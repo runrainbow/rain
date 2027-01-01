@@ -1,0 +1,182 @@
+require "http"
+require "json"
+require "uri"
+require "./access_token"
+require "./oauth2"
+require "./text"
+
+# What a token endpoint's answer means (RFC 6749 section 5): its token, or
+# why there's none. `now` is from before the request, so that a token is
+# never taken to live longer than it does. `secrets` is what the request
+# held that no message may repeat: some servers quote what they were sent
+# when they refuse it.
+private def read_answer(answer : Http::Response, now : Time, secrets : Array(String)) : AccessToken | TokenError
+  status = answer.status
+  good = status >= 200 && status < 300
+  parsed = Json.parse(answer.body)
+  if parsed.is_a?(Json::Any)
+    case parsed
+    in Object(members)
+      hidden = all_forms(secrets, members)
+      refusal = refusal_in(members, status, hidden)
+      return refusal if refusal
+      if good && names_token?(members)
+        token = AccessToken.from_members(answer.body, members, now)
+        return token.is_a?(TokenError) ? TokenError.new(shown(token.message, 300, hidden), status) : token
+      end
+    in _
+    end
+  end
+  TokenError.new(good ? "The token response has no access token" : "Unexpected response status: #{status}", status)
+end
+
+# The secrets of the request and the answer's own tokens, each as it is and
+# as a form has it, the longest first.
+private def all_forms(sent : Array(String), members : Hash(String, Json::Any)) : Array(String)
+  secrets = sent.clone
+  ["access_token", "refresh_token", "id_token"].each do |name|
+    if token = members[name]?
+      secrets << (token.as_s_or_nil || "")
+    end
+  end
+  forms = [] of String
+  secrets.each do |secret|
+    next if secret.empty?
+    form = Uri.encode_www_form(secret)
+    if form != secret
+      forms << small_escapes(form)
+      forms << form.gsub("+", "%20")
+      forms << small_escapes(form.gsub("+", "%20"))
+      forms << form
+    end
+    forms << secret.clone
+  end
+  forms.sort_by { |form| -form.bytesize }
+end
+
+# A form's text with `%2f` for `%2F`: both are used.
+private def small_escapes(form : String) : String
+  out = ""
+  escape = 0
+  form.each_char do |c|
+    out << (escape > 0 ? c.downcase : c).to_s
+    escape = c == '%' ? 2 : Math.max(escape - 1, 0)
+  end
+  out
+end
+
+# The error the server's answer says it is, whatever its status: some send
+# one with 200. An `error` that isn't text says less, but a token beside it
+# is still not one to trust.
+private def refusal_in(members : Hash(String, Json::Any), status : Int64, secrets : Array(String)) : TokenError?
+  error = members["error"]? || return nil
+  return nil if error.null?
+  code = error.as_s_or_nil || ""
+  if code.empty?
+    return names_token?(members) ? TokenError.new("The token response has an error beside its token", status) : nil
+  end
+  code_like = code_like?(code)
+  code = shown(code, 100, secrets.select { |s| s.bytesize > 7 || !code_like })
+  # A server with something else there than text has nothing to say to us.
+  told = members["error_description"]?.nil? ? nil : members["error_description"].as_s_or_nil
+  return TokenError.new(code, status, code) if told.nil? || told.empty?
+  description = shown(told, 300, secrets)
+  TokenError.new("#{code}: #{description}", status, code, description)
+end
+
+# Whether `text` is written as error codes are: small letters and `_`. A
+# secret of a few letters may be part of one by chance, and a program goes
+# by the code, so that isn't hidden.
+private def code_like?(text : String) : Bool
+  plain = true
+  text.each_byte { |b| plain = false if (b < 97_u8 || b > 122_u8) && b != 95_u8 }
+  plain
+end
+
+# Whether an answer has something that may be an access token.
+private def names_token?(members : Hash(String, Json::Any)) : Bool
+  token = members["access_token"]? || return false
+  case token
+  in String(text) then !text.empty?
+  in _ then false
+  end
+end
+
+# Whether the JSON object in `text`, of which `members` was made, names a
+# member twice. RFC 6749 section 3.2 forbids that, and programs differ in
+# which of the two they take. An object has one comma less than members.
+private def names_twice?(text : String, members : Hash(String, Json::Any)) : Bool
+  commas = 0
+  depth = 0
+  quoted = false
+  escaped = false
+  text.each_byte do |b|
+    if escaped
+      escaped = false
+    elsif quoted
+      escaped = b == 92_u8
+      quoted = b != 34_u8
+    else
+      case b
+      when 34_u8 then quoted = true
+      when 44_u8 then commas = commas &+ (depth == 1 ? 1 : 0)
+      when 91_u8, 123_u8 then depth = depth &+ 1
+      when 93_u8, 125_u8 then depth = depth &- 1
+      end
+    end
+  end
+  commas >= members.size && !members.empty?
+end
+
+# The text member `name` has, nil if it's missing or null.
+private def text_member(members : Hash(String, Json::Any), name : String) : String? | TokenError
+  value = members[name]? || return nil
+  case value
+  in Null then nil
+  in String(text) then text.clone
+  in _ then TokenError.new("The #{name} in the token response isn't text")
+  end
+end
+
+# The seconds a token has left: a number, or text that is one, since some
+# servers quote it. A part of a second is dropped (downwards: a token isn't
+# to be used after its time), and a number past what an `Int64` holds is the
+# largest one. What can't be read is an error: a token whose end isn't known
+# mustn't look like one that has none.
+private def seconds_left(members : Hash(String, Json::Any)) : Int64? | TokenError
+  value = members["expires_in"]? || return nil
+  return nil if value.null?
+  if text = value.as_s_or_nil
+    inner = Json.parse(text)
+    return whole_seconds(inner) if inner.is_a?(Json::Any)
+    return no_number
+  end
+  whole_seconds(value)
+end
+
+private def whole_seconds(value : Json::Any) : Int64 | TokenError
+  case value
+  in Int(n) then n
+  in Float(f)
+    if f >= 9.2e18
+      Int64::MAX
+    elsif f <= -9.2e18
+      Int64::MIN
+    else
+      f.floor.to_i64
+    end
+  in _ then no_number
+  end
+end
+
+private def no_number : TokenError = TokenError.new("The expires_in in the token response isn't a number")
+
+# A token's type for a message, if it looks like one: RFC 6749 appendix
+# A.13 allows letters, digits and `-._`. Anything else could be a token
+# that a server put in the wrong place.
+private def shown_type(value : Json::Any) : String
+  text = value.as_s_or_nil || return "(not text)"
+  named = !text.empty? && text.bytesize <= 32
+  text.each_byte { |b| named = false if !Uri.unreserved?(b) || b == 126_u8 }
+  named ? text : "(not a type's name)"
+end

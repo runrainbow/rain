@@ -1,0 +1,991 @@
+# crates/hir/src/body.rs, part 5 of 9: resolving a call to a function
+# and checking its arguments, blocks and `yield` (Rust lines 4467-5512:
+# `resolve_call` through `yield_expr`). See body_cx.rn for how the port's
+# body checker is shaped.
+#
+# Where the port differs in shape: Rust's `resolve_call` clones the
+# callee's `FuncDef`; this keeps a copy of only what it reads (its
+# parameters' names, types, modes and whether each has a default, and
+# its name, owner, body kind, drop and privacy), so a checked body isn't
+# copied. Its closures `yields` and `fits` are `res_yields` and
+# `res_fits`; the loop over `Paren`s to the expression inside is
+# `Bodies.res_inner_proc` and `Bodies.res_inner_ident`.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+
+struct Checker
+  # Whether function `g` yields, or will once its body says so (Rust's
+  # `yields` closure in `resolve_call`).
+  private def res_yields(g : FuncId) : Bool = !@prog.funcs[g.index].block.nil? || @infer_block.includes?(g)
+
+  # Whether `n` arguments (and a block when `has_block`) fit function
+  # `g`'s parameters: a block given to a method that doesn't yield may be
+  # an argument, the proc for a proc parameter (SPEC §8) (Rust's `fits`
+  # closure).
+  private def res_fits(g : FuncId, n : Int64, has_block : Bool) : Bool
+    count = n
+    count = n + 1 if has_block && !res_yields(g)
+    min = @prog.funcs[g.index].min_args
+    max = @prog.funcs[g.index].max_args
+    if @prog.splats.has_key?(g)
+      # The splat parameter takes any number of arguments.
+      low = min - 1
+      low = 0 if low < 0
+      return low <= count
+    end
+    min <= count && count <= max
+  end
+
+  # Picks the candidate the arguments fit and checks the call.
+  def resolve_call!(own candidates : Array(FuncId), own recv : Expr?, name : Syntax::Name, own args : Array(CallArg), span : Diagnostics::Span, owner : TypeId?, own class_args : Array(Ty)?) : Expr
+    # The block, if any, is the last argument.
+    cargs = args
+    block : Syntax::Block? = nil
+    if !cargs.empty? && cargs[cargs.size - 1].block?
+      if last = cargs.pop!
+        case last.value
+        in Block(b) then block = b.clone
+        else
+          nil
+        end
+      end
+    end
+    n = cargs.size
+    has_block = !block.nil?
+    # Each candidate's parameter defaults, which one declared later
+    # hasn't had checked yet: until then its defaults are missing, so a
+    # call leaving them out wouldn't fit it.
+    if candidates.size > 1
+      candidates.each do |g|
+        if g.index < @fn_source.size
+          if i = @fn_source[g.index]
+            check_defaults!(i)
+          end
+        end
+      end
+    end
+    # Among those the count fits, one that takes a block when one is
+    # given (and doesn't when none is): `File.open(path) { |f| ... }`.
+    chosen : FuncId? = nil
+    candidates.each do |g|
+      if chosen.nil? && res_fits(g, n, has_block) && res_yields(g) == has_block
+        chosen = g
+      end
+    end
+    if chosen.nil?
+      candidates.each do |g|
+        chosen = g if chosen.nil? && res_fits(g, n, has_block)
+      end
+    end
+    # With a single definition, bind anyway: the specific problem (a
+    # missing field, an argument given twice) is more useful than a count.
+    if chosen.nil? && candidates.size == 1
+      chosen = candidates[0]
+    end
+    picked = chosen
+    if picked.nil?
+      check_args_only!(cargs)
+      counts = [] of String
+      candidates.each do |c|
+        mn = @prog.funcs[c.index].min_args
+        mx = @prog.funcs[c.index].max_args
+        if mn == mx
+          counts << mn.to_s
+        else
+          counts << "#{mn} to #{mx}"
+        end
+      end
+      counts.sort!
+      uniq = [] of String
+      counts.each { |c| uniq << c if uniq.empty? || uniq[uniq.size - 1] != c }
+      sfx = n == 1 ? "" : "s"
+      verb = n == 1 ? "was" : "were"
+      d = Checker.dg("E0404", "`#{name.text}` takes #{uniq.join(" or ")} argument(s), but #{n} #{verb} given", span)
+      d.label = "#{n} argument#{sfx}"
+      err!(d)
+      return Bodies.error(span)
+    end
+    fid = picked
+    fi = fid.index
+    # The callee's parameter defaults, which a function (or a type's
+    # `new`) declared later hasn't had checked yet.
+    if fi < @fn_source.size
+      if i = @fn_source[fi]
+        check_defaults!(i)
+      end
+    end
+    ctor_type : TypeId? = nil
+    case @prog.funcs[fi].body
+    in Constructor(t) then ctor_type = t
+    else
+      nil
+    end
+    if !ctor_type.nil?
+      case @prog.funcs[fi].owner
+      in Class(t) then ensure_field_defaults!(t)
+      else
+        nil
+      end
+    end
+    # Visibility (Rust clones the whole `FuncDef` here; this keeps what's
+    # read below).
+    f_name = @prog.funcs[fi].name.clone
+    f_owner = @prog.funcs[fi].owner
+    f_drop = @prog.funcs[fi].drop
+    f_private = @prog.funcs[fi].is_private
+    f_private_drop = @prog.funcs[fi].private_drop
+    p_names = [] of String
+    p_tys = [] of Ty
+    p_mut = [] of Bool
+    p_has_default = [] of Bool
+    @prog.funcs[fi].params.each do |p|
+      p_names << p.name
+      p_tys << p.ty
+      p_mut << (p.mode == Syntax::Mode::Mut)
+      p_has_default << !p.default.nil?
+    end
+    np = p_names.size
+    is_instance = false
+    case f_owner
+    in Instance then is_instance = true
+    else
+      nil
+    end
+    if f_name == "finalize" && is_instance
+      check_args_only!(cargs)
+      d = Checker.dg("E0310", "`finalize` runs automatically and can't be called", name.span)
+      d.help = "it runs when the value's owner goes away; to end a value early, let it go out of scope or move it into a method that consumes it"
+      err!(d)
+      return Bodies.error(span)
+    end
+    if f_private
+      inside = false
+      if f_private_drop
+        inside = f_drop == @cx.sc.drop
+      else
+        case f_owner
+        in Instance(t) then inside = @cx.self_ty == t
+        in Class(t) then inside = @cx.self_ty == t
+        in Free then inside = f_drop == @cx.sc.drop
+        end
+      end
+      if !inside && f_private_drop
+        # `private(drop)`: name the drop it belongs to.
+        dn = @input.drops[f_drop].name.clone
+        # Named as the caller writes it: another drop's types carry its
+        # namespace.
+        ns = @input.drops[f_drop].namespace
+        what = ""
+        if ct = ctor_type
+          what = "`#{res_ns_name(ns, ct)}.new`"
+        else
+          case f_owner
+          in Instance(t) then what = "`#{res_ns_name(ns, t)}##{f_name}`"
+          in Class(t) then what = "`#{res_ns_name(ns, t)}.#{f_name}`"
+          in Free then what = "`#{ns}.#{f_name}`"
+          end
+        end
+        check_args_only!(cargs)
+        d = Checker.dg("E0412", "#{what} is private to drop `#{dn}`", name.span)
+        d.note!("it's declared `private(drop)`: only code in the `#{dn}` drop uses it")
+        err!(d)
+        return Bodies.error(span)
+      end
+      if !inside
+        if ct = ctor_type
+          tn = @prog.types[ct.index].name.clone
+          check_args_only!(cargs)
+          d = Checker.dg("E0412", "`#{tn}.new` is private", span)
+          d.note!("#{tn} declares `private new`, so only its own methods construct it")
+          d.help = constructor_hint(ct)
+          err!(d)
+          return Bodies.error(span)
+        end
+        private_err!(f_name, name.span, "private methods can only be called from the type's own methods")
+      end
+    end
+    is_ctor = !ctor_type.nil?
+    outside_ctor = false
+    if is_ctor
+      if o = owner
+        outside_ctor = @cx.self_ty != o
+      end
+    end
+    # Generic parameters: those the receiver (or `Type(Args).`) fixes,
+    # and those to infer from the arguments.
+    recv_ty : Ty? = nil
+    if r = recv
+      recv_ty = r.ty
+    end
+    map, inferable = generic_binding!(fid, recv_ty, class_args)
+    # A block given to a method that doesn't yield: the proc for the one
+    # proc parameter the arguments leave unfilled (SPEC §8).
+    ok = true
+    block_param : {Int64, Syntax::Block}? = nil
+    target = BlockTarget::Yield
+    yielding = false
+    if b = block
+      yielding = res_yields(fid)
+      target = block_target!(fid, cargs, outside_ctor, f_drop == @cx.sc.drop, yielding, b)
+    end
+    if bb = block.clone
+      case target
+      in Param(i)
+        block = nil
+        block_param = {i, bb}
+      in Yield then nil
+      in Ambiguous
+        # A method that yields still checks the block as its own.
+        if !yielding
+          block_not_taken!(bb, nil)
+          block = nil
+        end
+        ok = false
+      end
+    end
+    skip = -1
+    if bp = block_param
+      skip = bp[0]
+    end
+    # A splat parameter: the positional arguments from its index on
+    # become one array argument.
+    if splat_at = @prog.splats[fid]?
+      before = splat_at
+      before = splat_at - 1 if skip >= 0 && skip < splat_at
+      cargs = gather_splat!(fid, splat_at, before, cargs, map, span)
+    end
+    # Where each positional argument goes, for L0002's fix: naming one
+    # means naming those after it too, or they'd shift to the wrong
+    # parameters (`f(x, flag: true, y)` gives `y` to `flag` again).
+    positional = [] of {Int64, Diagnostics::Span, Bool}
+    pn = 0
+    cargs.each do |a|
+      if a.name.nil?
+        pn += 1 if pn == skip
+        positional << {pn, a.span, a.block?}
+        pn += 1
+      end
+    end
+    # Bind arguments.
+    slots = [] of Expr?
+    given = [] of Diagnostics::Span?
+    np.times do
+      slots << nil
+      given << nil
+    end
+    variant_ctor = false
+    if ct = ctor_type
+      variant_ctor = !@prog.types[ct.index].variant_of.nil? && np == 1
+    end
+    lower_name = false
+    if ch = f_name.char_at_byte(0)
+      lower_name = ch.ascii_lowercase? || ch == '_'
+    end
+    next_pos = 0
+    ai = 0
+    while ai < cargs.size
+      idx = -1
+      if nm = cargs[ai].name
+        found = -1
+        k = 0
+        while k < np
+          if found < 0 && p_names[k] == nm.text
+            found = k
+          end
+          k += 1
+        end
+        if found < 0
+          d = Checker.dg("E0416", "`#{f_name}` has no parameter `#{nm.text}`", nm.span)
+          if c = Diagnostics::Suggest.closest(nm.text, p_names)
+            d.fix!("use `#{c}:`", nm.span, c, Diagnostics::Applicability::Suggestion)
+          elsif !p_names.empty?
+            d.note!("parameters: #{p_names.map { |x| "`#{x}`" }.join(", ")}")
+          end
+          err!(d)
+          case cargs[ai].value
+          in Ast(e) then expr!(e, Want::Value)
+          in Mut(e) then expr!(e, Want::Value)
+          else
+            nil
+          end
+          ok = false
+          ai += 1
+          next
+        end
+        idx = found
+      else
+        # Positional arguments go around the block's parameter.
+        next_pos += 1 if next_pos == skip
+        i = next_pos
+        next_pos += 1
+        # `copy(a, b, true)`: say what the flag is (L0002).
+        case cargs[ai].value
+        in Ast(e)
+          is_flag = false
+          fv = false
+          case e.kind
+          in BoolLit(bv)
+            is_flag = true
+            fv = bv
+          else
+            nil
+          end
+          if is_flag
+            # A flag: a parameter declared `Bool` (a generic `T` that
+            # happens to be one names nothing). `Any::Bool(true)`: an enum
+            # member's one value says what it is.
+            in_core = false
+            if cd = @prog.core_drop
+              in_core = cd == @cx.sc.drop
+            end
+            if i < np && p_tys[i] == @prog.prim(Prim::Bool) && !variant_ctor && lower_name && !f_name.ends_with?("=") && !in_core
+              pname0 = p_names[i]
+              word = fv ? "true" : "false"
+              d = Checker.dg("L0002", "name this argument: `#{pname0}: #{word}`", e.span)
+              edits = [Diagnostics::Edit.new(span: Diagnostics::Span.at(e.span.file, e.span.start), replacement: "#{pname0}: ")]
+              message = "name it `#{pname0}:`"
+              # The positional arguments after it get their names too.
+              later = [] of {Int64, Diagnostics::Span}
+              positional.each do |q|
+                later << {q[0], q[1]} if q[0] > i && !q[2]
+              end
+              if !later.empty?
+                message = "name it `#{pname0}:`, and the arguments after it"
+                later.each do |l|
+                  if l[0] < np
+                    edits << Diagnostics::Edit.new(span: Diagnostics::Span.at(l[1].file, l[1].start), replacement: "#{p_names[l[0]]}: ")
+                  end
+                end
+              end
+              d.fix = Diagnostics::Fix.new(message: message, edits: edits, applicability: Diagnostics::Applicability::Auto)
+              err!(d)
+            end
+          end
+        else
+          nil
+        end
+        idx = i
+      end
+      if idx >= np
+        if ok
+          d = Checker.dg("E0404", "`#{f_name}` takes at most #{np} argument(s), but #{n} were given", cargs[ai].span)
+          d.label = "one too many"
+          err!(d)
+        end
+        case cargs[ai].value
+        in Ast(e) then expr!(e, Want::Value)
+        in Mut(e) then expr!(e, Want::Value)
+        else
+          nil
+        end
+        ok = false
+        ai += 1
+        next
+      end
+      if prev = given[idx]
+        d = Checker.dg("E0416", "`#{p_names[idx]}` is given twice", cargs[ai].span)
+        d.secondary!(prev, "first given here")
+        err!(d)
+        ok = false
+        ai += 1
+        next
+      end
+      given[idx] = cargs[ai].span
+      if outside_ctor
+        if t = owner
+          if !@prog.types[t.index].fields[idx].settable_from_outside(f_drop == @cx.sc.drop)
+            tn = @prog.types[t.index].name
+            fname = @prog.types[t.index].fields[idx].name
+            d = Checker.dg("E0411", "`#{fname}` is private to #{tn} and has a default, so only #{tn}'s own methods can set it", cargs[ai].span)
+            d.help = "leave it out to get the default, or add a constructor method to the type"
+            err!(d)
+            ok = false
+          end
+        end
+      end
+      ty = @prog.subst!(p_tys[idx], map)
+      open = @prog.has_params(ty) && inferable.any? { |p| mentions(ty, p) }
+      is_mut_param = p_mut[idx]
+      pname = p_names[idx]
+      # A proc whose parameter types are known but whose return type is
+      # one the call infers: checked against those parameter types, its
+      # return type inferred, as a `yield` block's is.
+      open_ret = open && open_proc_ret(ty, inferable)
+      want : Ty? = ty
+      want = nil if open && !open_ret
+      is_c_call = false
+      case @prog.funcs[fi].body
+      in Extern then is_c_call = true
+      else
+        nil
+      end
+      mut_arg = false
+      case cargs[ai].value
+      in Mut then mut_arg = true
+      else
+        nil
+      end
+      v = Bodies.error(span)
+      case cargs[ai].value
+      in Ast(e)
+        if is_c_call && !c_pointer_arg(e).nil?
+          v = pointer_arg!(e)
+        else
+          if Bodies.res_inner_proc(e)
+            @cx.kept_hint = KeptBy.new(call: {call_display!(fid), pname}, var: nil, block: false)
+            @cx.infer_proc_ret = open_ret
+          elsif iname = Bodies.res_inner_ident(e)
+            if id = local!(iname)
+              is_proc = false
+              case @cx.locals[id.index].ty
+              in Proc then is_proc = true
+              else
+                nil
+              end
+              if is_proc
+                # A proc put in a variable first: its messages name this
+                # call once the body is checked.
+                call = call_display!(fid)
+                @cx.proc_vars << {id, call, pname}
+              end
+            end
+          end
+          v = expr!(e, Want.of(want))
+          @cx.kept_hint = nil
+          @cx.infer_proc_ret = false
+          if is_mut_param
+            d = Checker.dg("E0309", "`#{pname}` is a `mut` parameter, so the call must say `mut`", e.span)
+            d.label = "lent for writing"
+            d.note!("SPEC §2: changing an argument is visible at the call site")
+            d.fix!("add `mut`", Diagnostics::Span.at(e.span.file, e.span.start), "mut ", Diagnostics::Applicability::Auto)
+            err!(d)
+          end
+        end
+      in Mut(e)
+        v = expr!(e, Want.of(want))
+        if !is_mut_param
+          kstart = e.span.start - 4
+          kstart = 0 if kstart < 0
+          kw = Diagnostics::Span.new(file: e.span.file, start: kstart, finish: e.span.start)
+          d = Checker.dg("E0309", "`#{pname}` isn't a `mut` parameter, so the argument can't be `mut`", kw)
+          d.fix!("remove `mut`", kw, "", Diagnostics::Applicability::Auto)
+          err!(d)
+        end
+        v = lent_mut!(v, is_mut_param)
+      in Typed(x) then v = x.clone
+      in Block then panic("the block was taken off the arguments")
+      end
+      if open
+        unify!(ty, v.ty, mut map, inferable)
+        ty = @prog.subst!(ty, map)
+      end
+      what = "argument `#{p_names[idx]}` of `#{f_name}`"
+      # Any pointer goes where C takes a `Void*`, as in C.
+      if is_c_call && is_pointer(v.ty) && is_void_pointer(ty)
+        v.ty = ty
+      end
+      # A `mut` argument is changed in place, so it can't be converted to
+      # a wider union: the change would go to a temporary.
+      if is_mut_param && mut_arg && !open && v.ty != ty && v.ty != Ty::Error && ty != Ty::Error && @prog.is_union(ty)
+        wn = @prog.ty_name(ty)
+        gn = @prog.ty_name(v.ty)
+        d = Checker.dg("E0403", "expected #{wn} for `mut` #{what}, found #{gn}", v.span)
+        d.help = "a `mut` argument is changed in place, so its type must be the parameter's: declare the variable with that type, or pass a local of it and copy the result back"
+        err!(d)
+        slots[idx] = v
+        ai += 1
+        next
+      end
+      slots[idx] = coerce!(v, ty, what)
+      ai += 1
+    end
+    if bp = block_param
+      idx = bp[0]
+      ty = @prog.subst!(p_tys[idx], map)
+      open_ret = open_proc_ret(ty, inferable)
+      kept = KeptBy.new(call: {call_display!(fid), p_names[idx]}, var: nil, block: true)
+      parts = @prog.proc_parts(ty)
+      if (pp = parts) && given[idx].nil?
+        given[idx] = bp[1].span
+        pv = block_proc!(bp[1], pp, open_ret, kept)
+        if open_ret
+          unify!(ty, pv.ty, mut map, inferable)
+          ty = @prog.subst!(ty, map)
+        end
+        what = "the block for `#{p_names[idx]}` of `#{f_name}`"
+        slots[idx] = coerce!(pv, ty, what)
+      else
+        block_not_taken!(bp[1], f_name)
+        ok = false
+      end
+    end
+    k = 0
+    while k < np
+      if given[k].nil? && !p_has_default[k] && ok
+        what = is_ctor ? "field" : "argument"
+        code = is_ctor ? "E0411" : "E0404"
+        d = Checker.dg(code, "missing #{what} `#{p_names[k]}` in the call to `#{f_name}`", span)
+        d.label = "`#{p_names[k]}` has no default"
+        err!(d)
+        ok = false
+      end
+      k += 1
+    end
+    # Pointers and C strings are read, written and made only in `unsafe`
+    # (SPEC §12).
+    fowner : TypeId? = nil
+    case @prog.funcs[fi].owner
+    in Instance(t) then fowner = t
+    in Class(t) then fowner = t
+    in Free then nil
+    end
+    pointer_op = false
+    from_c = false
+    if fo = fowner
+      pointer_op = @prog.types[fo.index].kind == TypeKind::Primitive(Prim::Pointer)
+      from_c = @prog.types[fo.index].kind == TypeKind::Primitive(Prim::String) && @prog.funcs[fi].name == "from_c"
+    end
+    if (pointer_op || from_c) && @cx.unsafe_depth == 0
+      d = Checker.dg("E0907", "`#{name.text}` works on a raw pointer; it needs `unsafe`", span)
+      d.help = "put the statement inside `unsafe do ... end` (SPEC §12)"
+      err!(d)
+      ok = false
+    end
+    ext = -1
+    case @prog.funcs[fi].body
+    in Extern(e) then ext = e
+    else
+      nil
+    end
+    if ext >= 0
+      lib_name = ""
+      if o = owner
+        lib_name = @prog.types[o.index].name
+      end
+      if @cx.unsafe_depth == 0
+        d = Checker.dg("E0902", "`#{lib_name}.#{name.text}` is a C function; calling it needs `unsafe`", span)
+        d.label = "C call outside `unsafe`"
+        d.help = "put the statement that calls it inside `unsafe do ... end`"
+        err!(d)
+        ok = false
+      end
+      if @prog.externs[ext].variadic
+        d = Checker.dg("E0904", "`#{lib_name}.#{name.text}` takes a variable number of arguments, which can't be called yet", span)
+        d.help = "variadic C calls arrive with the wider C interop in M8"
+        err!(d)
+        ok = false
+      end
+    end
+    infer_from_constraints!(mut map, inferable)
+    block_arg = call_block!(fid, name, block, mut map, inferable, span, mut ok)
+    ret0 = ensure_ret!(fid, name.span)
+    ret = @prog.subst!(ret0, map)
+    # Every inferable parameter the signature needs must be known now,
+    # and satisfy its constraints (reported here, at the call).
+    unknown = [] of ParamId
+    known = [] of ParamId
+    vals = [] of Ty
+    inferable.each do |p|
+      if x = map[p]?
+        known << p
+        vals << x
+      else
+        unknown << p
+      end
+    end
+    if ok && !unknown.empty? && mentions_any(ret, unknown)
+      names = unknown.map { |p| "`#{@prog.params[p.index].name}`" }
+      d = Checker.dg("E0505", "can't tell what #{names.join(" and ")} is in this call to `#{f_name}`", span)
+      d.help = "pass an argument that fixes it"
+      err!(d)
+      ok = false
+    end
+    if ok && !known.empty?
+      check_constraints!(known, vals, span, "this call to `#{f_name}`")
+    end
+    # What the method requires of its owner's parameters, as the receiver
+    # fixes them.
+    if ok
+      if reqs = @prog.requires[fid]?
+        reqs.each do |req|
+          if arg = map[req[0]]?
+            cs = @prog.params[req[1].index].constraints.clone
+            cs.each do |c0|
+              cq = @prog.subst!(c0, map)
+              if !satisfies!(arg, cq)
+                an = @prog.ty_name(arg)
+                cn = @prog.ty_name(cq)
+                pn2 = @prog.params[req[0].index].name
+                d = Checker.dg("E0506", "`#{f_name}` needs #{pn2} to include #{cn}, and #{an} doesn't", name.span)
+                d.help = "`#{f_name}` is only for elements that are #{cn}"
+                err!(d)
+                ok = false
+              end
+            end
+          end
+        end
+      end
+    end
+    # `Atomic.new(x)`: what an atomic can hold, as when it's written out.
+    if ok && !vals.empty?
+      case f_owner
+      in Class(t)
+        if @prog.types[t.index].kind == TypeKind::Primitive(Prim::Atomic)
+          v0 = vals[0]
+          pv0 = @prog.prim_of(v0)
+          held = pv0 == Prim::Int32 || pv0 == Prim::Int64 || pv0 == Prim::Bool
+          if !@prog.has_params(v0) && !held
+            vn = @prog.ty_name(v0)
+            d = Checker.dg("E0506", "`Atomic` holds an Int32, Int64 or Bool, not #{vn}", span)
+            d.help = "share other values with `Shared(T)`"
+            err!(d)
+          end
+        end
+      else
+        nil
+      end
+    end
+    targs = [] of Ty
+    @prog.generic_params(fid).each do |p|
+      if x = map[p]?
+        targs << x
+      else
+        targs << Ty::Param(p)
+      end
+    end
+    return Bodies.ex(ExprKind::Error, ret, span) if !ok
+    # A method that may change its receiver ends what flow typing knew
+    # about it and its fields.
+    if r = recv
+      setter = false
+      case @prog.funcs[fi].body
+      in Setter then setter = true
+      else
+        nil
+      end
+      if Bodies.changes_self(name.text) || setter
+        invalidate_inside!(r)
+      end
+    end
+    getter = false
+    case @prog.funcs[fi].body
+    in Getter then getter = true
+    else
+      nil
+    end
+    # A doc test's check of a value whose type has `inspect` compares
+    # that (`rain test`'s generated `rain_doc_expect_inspect`).
+    call_fid = fid
+    if g = doc_expect_inspect!(fid, mut slots)
+      call_fid = g
+      targs = [] of Ty
+    end
+    rb : Box(Expr)? = nil
+    if r = recv
+      rb = Box.new(r.clone)
+    end
+    call = Bodies.ex(ExprKind::Call(call_fid, rb, slots, targs, block_arg), ret, span)
+    return narrowed!(call) if getter
+    call
+  end
+
+  # A type's name as code in another drop writes it: with the drop's
+  # namespace `ns` unless it already has it (Rust's `tn` closure in
+  # `resolve_call`).
+  private def res_ns_name(ns : String, t : TypeId) : String
+    n = @prog.types[t.index].name.clone
+    return n if ns.empty? || n.starts_with?("#{ns}::")
+    "#{ns}::#{n}"
+  end
+
+  # The call as messages name it: `Http::Server.new`, `Router#get`,
+  # `serve`.
+  def call_display!(fid : FuncId) : String
+    name = @prog.funcs[fid.index].name.clone
+    d = @cx.sc.drop
+    case @prog.funcs[fid.index].owner
+    in Class(t) then return "#{@prog.qualified_name(t, d)}.#{name}"
+    in Instance(t) then return "#{@prog.qualified_name(t, d)}##{name}"
+    in Free then return name
+    end
+  end
+
+  # Which parameter of `fid` a block given with `args` fills (SPEC §8):
+  # the one proc (or nilable proc) parameter the arguments leave
+  # unfilled; with several, the one without a default; with none without
+  # a default, the only one with one. A method that yields takes the
+  # block for its `yield`, unless a proc parameter it needs is missing
+  # too (ambiguous). When the positional arguments fill every proc
+  # parameter, the block may still take the one proc parameter no
+  # argument names, and the positional arguments go around it:
+  # `at_first(5) { |n| ... }` for `def at_first(f : Int64 -> String, n :
+  # Int64)`.
+  def block_target!(fid : FuncId, args : Array(CallArg), outside_ctor : Bool, same_drop : Bool, yielding : Bool, b : Syntax::Block) : BlockTarget
+    p_names = [] of String
+    @prog.funcs[fid.index].params.each { |p| p_names << p.name }
+    positional = args.count { |a| a.name.nil? }
+    named = [] of Bool
+    p_names.each do |pn|
+      hit = false
+      args.each do |a|
+        if n = a.name
+          hit = true if n.text == pn
+        end
+      end
+      named << hit
+    end
+    # Parameters after a splat are only ever named.
+    reach = positional
+    if s = @prog.splats[fid]?
+      reach = s if s < reach
+    end
+    named1 = named.clone
+    c1 = @prog.block_candidates(fid, ->(i : Int64) { named1[i] || i < reach }, outside_ctor, same_drop)
+    required = c1[0]
+    optional = c1[1]
+    ambiguous = [] of Int64
+    if yielding
+      return BlockTarget::Yield if required.empty?
+      ambiguous = required.clone
+    elsif required.size == 1
+      return BlockTarget::Param(required[0])
+    elsif required.empty? && optional.size == 1
+      return BlockTarget::Param(optional[0])
+    elsif required.empty? && optional.empty?
+      # The positional arguments went to every proc parameter: the one no
+      # argument names, if there is one, and if the rest still fit around
+      # it.
+      named2 = named.clone
+      c2 = @prog.block_candidates(fid, ->(i : Int64) { named2[i] }, outside_ctor, same_drop)
+      unnamed = named.count { |x| !x }
+      splat = @prog.splats.has_key?(fid)
+      one = -1
+      if c2[0].size == 1
+        one = c2[0][0]
+      elsif c2[0].empty? && c2[1].size == 1
+        one = c2[1][0]
+      end
+      if one >= 0 && (splat || positional < unnamed)
+        return BlockTarget::Param(one)
+      end
+      c3 = @prog.block_candidates(fid, ->(_i : Int64) { false }, outside_ctor, same_drop)
+      if c3[0].empty? && c3[1].empty?
+        # No proc parameter for it: the call reports that the method
+        # doesn't take a block.
+        return BlockTarget::Yield
+      end
+      call = call_display!(fid)
+      items = [] of String
+      c3[0].each { |i| items << "`#{p_names[i]}`" }
+      c3[1].each { |i| items << "`#{p_names[i]}`" }
+      d = Checker.dg("E0404", "`#{call}` doesn't take a block here: the arguments already give its proc (#{items.join(", ")})", b.span)
+      d.help = "pass the proc either as an argument or as the block, not both"
+      err!(d)
+      return BlockTarget::Ambiguous
+    elsif required.empty?
+      ambiguous = optional.clone
+    else
+      ambiguous = required.clone
+    end
+    call = call_display!(fid)
+    list = ambiguous.map { |i| "`#{p_names[i]}`" }.join(", ")
+    msg = ""
+    if yielding
+      msg = "`#{call}` both yields to a block and takes a proc (#{list}): it's unclear which this block is"
+    else
+      msg = "`#{call}` takes more than one proc (#{list}): it's unclear which this block is"
+    end
+    d = Checker.dg("E0404", msg, b.span)
+    d.help = "pass the proc as a named argument instead: `#{p_names[ambiguous[0]]}: ->(...) { ... }`"
+    err!(d)
+    BlockTarget::Ambiguous
+  end
+
+  # Checks the block given to a call of `fid` against the block it yields
+  # to: its parameters get the yielded types, and its value must match
+  # what the block returns (inferring a generic return such as `map`'s
+  # `U`). The body may run any number of times, like a loop's.
+  def call_block!(fid : FuncId, name : Syntax::Name, block : Syntax::Block?, mut map : SortedMap(ParamId, Ty), inferable : Array(ParamId), span : Diagnostics::Span, mut ok : Bool) : Box(BlockArg)?
+    sig = @prog.funcs[fid.index].block.clone
+    if sig.nil? && !block.nil? && @infer_block.includes?(fid)
+      ensure_body!(fid)
+      sig = @prog.funcs[fid.index].block.clone
+    end
+    fname = @prog.funcs[fid.index].name.clone
+    if s = sig
+      if b = block
+        nil_ty = @prog.prim(Prim::Nil)
+        ptys = [] of Ty
+        s.params.each { |t| ptys << @prog.subst!(t, map) }
+        if b.params.size > ptys.size
+          plural = ptys.size == 1 ? "" : "s"
+          err!(Checker.dg("E0404", "`#{fname}`'s block takes #{ptys.size} parameter#{plural}, but this one has #{b.params.size}", b.span))
+          ok = false
+        end
+        saved = @cx.names.size
+        ids = [] of LocalId
+        i = 0
+        while i < b.params.size
+          t = Ty::Error
+          t = ptys[i] if i < ptys.size
+          ids << declare_local!(b.params[i].name.text, t, b.params[i].name.span)
+          i += 1
+        end
+        uses = [] of BlockUse
+        i = 0
+        while i < b.params.size
+          # One too many is reported above.
+          taken = b.params[i].mutable
+          taken = s.mut?(i) if i < s.params.size
+          uses << block_use!(b.params[i], taken, "`#{fname}`")
+          i += 1
+        end
+        bret = @prog.subst!(s.ret, map)
+        ignored = s.ret == nil_ty
+        open = mentions_any(bret, inferable)
+        r = ensure_ret!(fid, name.span)
+        call_ret = @prog.subst!(r, map)
+        call_ret = Ty::Error if mentions_any(call_ret, inferable)
+        assigned = assigned_locals(b.body, nil)
+        forget_for_loop!(assigned)
+        before = @cx.narrow.clone
+        jb : Ty? = nil
+        jb = bret if !ignored && !open
+        @cx.jumps << Jump::Block(jb, call_ret)
+        body = Bodies.error(b.span)
+        if ignored
+          body = block!(b.body, Want::Discard, b.span)
+        elsif open
+          v = block!(b.body, Want::Value, b.span)
+          unify!(bret, v.ty, mut map, inferable)
+          t2 = @prog.subst!(bret, map)
+          body = coerce!(v, t2, "the block's value")
+        else
+          v2 = block!(b.body, Want::Typed(bret), b.span)
+          body = coerce!(v2, bret, "the block's value")
+        end
+        @cx.jumps.pop!
+        @cx.narrow = before
+        forget_for_loop!(assigned)
+        while @cx.names.size > saved
+          @cx.names.pop!
+        end
+        return Box.new(BlockArg.new(params: ids, uses: uses, body: body, span: b.span))
+      end
+      d = Checker.dg("E0404", "`#{fname}` needs a block", span)
+      d.help = "pass one: `#{name.text}(...) do |x| ... end` or `#{name.text} { |x| ... }`"
+      err!(d)
+      ok = false
+      return nil
+    end
+    if b = block
+      block_not_taken!(b, fname)
+      ok = false
+    end
+    nil
+  end
+
+  # `yield args`: runs the block of the method being defined. A private
+  # method without a declared block type gets it from its first `yield`,
+  # with the block's value ignored.
+  def yield_expr!(args : Array(Syntax::Arg), span : Diagnostics::Span) : Expr
+    nil_ty = @prog.prim(Prim::Nil)
+    cur = @cx.func
+    if cur.nil?
+      err!(Checker.dg("E0418", "`yield` is only for methods that take a block", span))
+      return Bodies.error(span)
+    end
+    fid = cur
+    values = [] of Expr
+    sig = @prog.funcs[fid.index].block.clone
+    plain = 0
+    args.each do |a|
+      case a
+      in Pos, Mut then plain += 1
+      else
+        nil
+      end
+    end
+    if plain != args.size
+      err!(Checker.dg("E0404", "`yield` takes plain values", span))
+      return Bodies.error(span)
+    end
+    if s = sig
+      if plain != s.params.size
+        fname = @prog.funcs[fid.index].name
+        plural = s.params.size == 1 ? "" : "s"
+        err!(Checker.dg("E0404", "`#{fname}`'s block takes #{s.params.size} value#{plural}, but this `yield` passes #{plain}", span))
+        return Bodies.error(span)
+      end
+      i = 0
+      while i < args.size
+        case args[i]
+        in Pos(e)
+          if s.mut?(i)
+            values << block_value!(e, given: false, ty: s.params[i], taken: true, what: "the block")
+          else
+            values << value!(e, s.params[i])
+          end
+        in Mut(e) then values << block_value!(e, given: true, ty: s.params[i], taken: s.mut?(i), what: "the block")
+        else
+          nil
+        end
+        i += 1
+      end
+      muts = [] of Bool
+      values.each_with_index { |_v, k| muts << s.mut?(k) }
+      return Bodies.ex(ExprKind::Yield(values, muts), s.ret, span)
+    end
+    if @infer_block.includes?(fid)
+      muts = [] of Bool
+      args.each do |a|
+        case a
+        in Pos(e)
+          values << block_value!(e, given: false, ty: nil, taken: false, what: "the block")
+          muts << false
+        in Mut(e)
+          values << block_value!(e, given: true, ty: nil, taken: true, what: "the block")
+          muts << true
+        else
+          nil
+        end
+      end
+      params = values.map { |v| v.ty }
+      @prog.funcs[fid.index].block = BlockSig.new(params: params, muts: muts.clone, ret: nil_ty)
+      return Bodies.ex(ExprKind::Yield(values, muts), nil_ty, span)
+    end
+    fname = @prog.funcs[fid.index].name
+    d = Checker.dg("E0418", "`#{fname}` yields but takes no block", span)
+    d.help = "declare its block: `def #{fname}(& : T -> Nil)`"
+    err!(d)
+    Bodies.error(span)
+  end
+end
+
+module Bodies
+  # Whether `e`, inside any parentheses, is a `->` proc (part of Rust's
+  # loop over `AK::Paren` in `resolve_call`).
+  def self.res_inner_proc(e : Syntax::Expr) : Bool
+    case e.kind
+    in Paren(x) then Bodies.res_inner_proc(x.value)
+    in ProcLit then true
+    else
+      false
+    end
+  end
+
+  # The name `e` is, inside any parentheses, when it's a bare name.
+  def self.res_inner_ident(e : Syntax::Expr) : String?
+    case e.kind
+    in Paren(x) then Bodies.res_inner_ident(x.value)
+    in Ident(n) then n.clone
+    else
+      nil
+    end
+  end
+end

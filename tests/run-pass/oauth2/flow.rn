@@ -1,0 +1,139 @@
+# timeout: 120
+# The OAuth 2.0 authorization-code flow with PKCE against a fake
+# authorization server in the same program, over HTTPS with the test
+# certificates (no real network): the authorize URL, the server's
+# redirect back with a code, the exchange (the server checks the client's
+# Basic credentials and that SHA-256 of the verifier is the challenge it
+# was sent), a refresh, client credentials, and a bad code.
+require "oauth2"
+require "http"
+require "tls"
+require "json"
+require "base64"
+require "digest"
+
+FIXTURES = "fixtures/tls/"
+
+struct Done
+  include Error
+
+  getter message : String
+end
+
+def or_empty(s : String?) : String
+  if t = s
+    t.clone
+  else
+    ""
+  end
+end
+
+def json_error(code : String) : Http::Response
+  Http::Response.text("{\"error\":\"#{code}\",\"error_description\":\"rejected by the fake server\"}", 400)
+end
+
+# The token endpoint. The code is "code-" and the challenge it was issued
+# for, so the server needs no state to check the verifier.
+def token_endpoint(req : Http::Request) : Http::Response
+  return json_error("invalid_client") if or_empty(req.header("authorization")) != "Basic " + Base64.strict_encode("rain-app:s3cret")
+  grant = or_empty(Http::Params.get(req.body, "grant_type"))
+  if grant == "authorization_code"
+    code = or_empty(Http::Params.get(req.body, "code"))
+    return json_error("invalid_grant") unless code.starts_with?("code-")
+    verifier = or_empty(Http::Params.get(req.body, "code_verifier"))
+    challenge = Base64.urlsafe_encode_bytes(Digest::Sha256.digest(verifier), padding: false)
+    return json_error("invalid_grant") if "code-" + challenge != code
+    return json_error("invalid_request") if or_empty(Http::Params.get(req.body, "redirect_uri")) != "https://app.test/callback"
+    Http::Response.text("{\"access_token\":\"user-token\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"refresh-1\",\"scope\":\"read:user\"}")
+  elsif grant == "refresh_token"
+    return json_error("invalid_grant") if or_empty(Http::Params.get(req.body, "refresh_token")) != "refresh-1"
+    Http::Response.text("{\"access_token\":\"user-token-2\",\"token_type\":\"bearer\",\"expires_in\":3600}")
+  elsif grant == "client_credentials"
+    Http::Response.text("{\"access_token\":\"app-token\",\"token_type\":\"bearer\",\"scope\":\"#{or_empty(Http::Params.get(req.body, "scope"))}\"}")
+  else
+    json_error("unsupported_grant_type")
+  end
+end
+
+def show(t : Oauth2::AccessToken | Oauth2::TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case t
+  in Oauth2::AccessToken then "token #{t.access_token}, refresh #{or_empty(t.refresh_token)}, scope #{or_empty(t.scope)}, expires #{t.expires_at.nil? ? "never" : "later"}, header #{t.authorization_header}"
+  in Oauth2::TokenError then "token error #{t.status} #{or_empty(t.error)}: #{t.message}"
+  in Http::ClientError then "client error: #{t.message}"
+  in Tls::TlsError then "TLS: #{t.message}"
+  in IoError then "IO: #{t.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def login(port : Int64) : Done
+  ca = Tls::Context.client
+  return Done.new("no TLS context") unless ca.is_a?(Tls::Context)
+  # Without the CA the login below fails, which the test prints.
+  _ = ca.ca_certificates!(FIXTURES + "ca.pem")
+  client = Oauth2::Client.new(
+    "localhost",
+    "rain-app",
+    "s3cret",
+    port: port,
+    authorize_uri: "/login/oauth/authorize",
+    token_uri: "/login/oauth/access_token",
+    redirect_uri: "https://app.test/callback",
+    tls: ca.share,
+  )
+  pkce = Oauth2::Pkce.generate
+  url = client.get_authorize_uri(scope: "read:user", state: "st4te", pkce: pkce.clone)
+  puts url.sub(pkce.challenge, "CHALLENGE").sub(":#{port}/", ":PORT/")
+  # The user signs in; the server sends them back with a code.
+  http = Http::Client.new("localhost", port, tls: ca.share)
+  resp = http.get!(url[url.index_of("/login"), url.size - url.index_of("/login")])
+  callback = ""
+  if resp.is_a?(Http::Response)
+    callback = or_empty(resp.headers["location"]?)
+  end
+  puts "redirected to #{callback.sub(pkce.challenge, "CHALLENGE")}"
+  code = or_empty(Http::Params.get(callback, "code"))
+  puts "state comes back: #{Http::Params.get(callback, "state") == "st4te"}"
+  token = client.get_access_token_using_authorization_code(code, pkce: Oauth2::Pkce.from_verifier(pkce.verifier))
+  puts show(token)
+  puts "without the verifier: #{show(client.get_access_token_using_authorization_code(code))}"
+  puts "a made-up code: #{show(client.get_access_token_using_authorization_code("code-x", pkce: pkce))}"
+  if token.is_a?(Oauth2::AccessToken)
+    puts "refreshed: #{show(client.get_access_token_using_refresh_token(token.refresh_token))}"
+  end
+  puts "client credentials: #{show(client.get_access_token_using_client_credentials(scope: "repo"))}"
+  wrong = Oauth2::Client.new("localhost", "rain-app", "wrong", port: port, token_uri: "/login/oauth/access_token", tls: ca.share)
+  puts "a wrong secret: #{show(wrong.get_access_token_using_client_credentials)}"
+  Done.new("done")
+end
+
+server = Http::Server.new do |req|
+  if req.path.starts_with?("/login/oauth/authorize")
+    challenge = or_empty(Http::Params.get(req.path, "code_challenge"))
+    state = or_empty(Http::Params.get(req.path, "state"))
+    redirect = or_empty(Http::Params.get(req.path, "redirect_uri"))
+    r = Http::Response.text("", 302)
+    r.headers["location"] = redirect + "?" + Http::Params.encode({"code" => ["code-" + challenge], "state" => [state]})
+    r
+  elsif req.path == "/login/oauth/access_token" && req.method == "POST"
+    token_endpoint(req)
+  else
+    Http::Response.text("no page", 404)
+  end
+end
+ctx = Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+listener = TcpListener.bind("127.0.0.1", 0)
+if ctx.is_a?(Tls::Context) && listener.is_a?(TcpListener)
+  port = listener.port
+  r = scope(timeout: 100.seconds) do |s|
+    s.spawn { server.serve(listener, tls: ctx) }
+    s.spawn(port) { |p| login(p) }
+    nil
+  end
+  case r
+  in Done then puts r.message
+  in Nil then puts "the server ended?"
+  in TimeoutError then puts "timed out"
+  end
+end

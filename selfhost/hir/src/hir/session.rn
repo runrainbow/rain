@@ -1,0 +1,394 @@
+# crates/hir/src/session.rs: a checked program kept between edits (`rain
+# dev`, SPEC §16). After a full check the checker's state is kept, and an
+# edit that changes only text inside bodies (methods' bodies, test
+# blocks, the entry file's statements) is checked by moving the positions
+# in the edited files and checking only the bodies that changed.
+#
+# How the port differs: Rust's `Session::check` takes a `BodyCache` it
+# calls back once signatures are resolved; the port's caller does that
+# step itself, as stage 5b's checks do (PORTING.md, "Idioms found porting
+# the check cache"): `Session.begin` resolves signatures, the driver works
+# out its `BodyCache`, and `Session.check` checks every body with it (the
+# cache only watches: it marks unchanged bodies, `Program#unchanged`, and
+# leaves nothing out). Rust's `for_each_child_mut` over a body is
+# `Expr#map_children!`, so moving a body's positions rebuilds it
+# (`Session.moved_expr`). `Session#recheck!` takes the input over and
+# gives it back in `Recheck#input` (Rust's checker borrows it).
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./input"
+require "./program"
+require "./collect"
+require "./body"
+require "./check"
+require "./body_cache"
+
+# A body region of an edited file: its old and new byte ranges, and
+# whether its text changed (Rust's `Region`).
+@[Derive(Clone)]
+struct EditRegion
+  # Byte range in the old text.
+  property old_start : Int64
+  property old_end : Int64
+  # Byte range in the new text.
+  property new_start : Int64
+  property new_end : Int64
+  # Whether the text in it changed.
+  property changed : Bool
+end
+
+# An edited file whose text changed only inside bodies (Rust's
+# `FileEdit`).
+@[Derive(Clone)]
+struct FileEdit
+  # The file.
+  property file : Int64
+  # Each body region of the file, in order. Text outside them is the same
+  # before and after.
+  property regions : Array(EditRegion) = [] of EditRegion
+
+  # Where an offset of the old text is in the new text.
+  #
+  # ```rain
+  # e = FileEdit.new(file: 0, regions: [EditRegion.new(old_start: 2, old_end: 4, new_start: 2, new_end: 7, changed: true)])
+  # e.map(10) # => 13
+  # ```
+  def map(x : Int64) : Int64
+    has_last = false
+    last_o = 0
+    last_n = 0
+    @regions.each do |r|
+      break if x < r.old_start
+      if x < r.old_end
+        into = x - r.old_start
+        len = r.new_end - r.new_start
+        return r.new_start + (into < len ? into : len)
+      end
+      has_last = true
+      last_o = r.old_end
+      last_n = r.new_end
+    end
+    return last_n + (x - last_o) if has_last
+    x
+  end
+
+  # Whether a changed region overlaps `s` (a range of the old text).
+  def changes(s : Diagnostics::Span) : Bool
+    @regions.each do |r|
+      if r.changed
+        se = s.finish > s.start + 1 ? s.finish : s.start + 1
+        re = r.old_end > r.old_start + 1 ? r.old_end : r.old_start + 1
+        return true if r.old_start < se && s.start < re
+      end
+    end
+    false
+  end
+
+  # `s` moved, if it's in this file.
+  def move(s : Diagnostics::Span) : Diagnostics::Span
+    return s if s.file != @file
+    a = map(s.start)
+    b = map(s.finish)
+    Diagnostics::Span.new(file: @file, start: a, finish: b > a ? b : a)
+  end
+end
+
+# What `Session#recheck!` found (Rust's `Recheck`).
+struct Recheck
+  # Diagnostics from the bodies checked again.
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # Functions whose bodies were checked again.
+  property rechecked : Array(FuncId) = [] of FuncId
+  # Functions in edited files whose bodies are unchanged but moved.
+  property moved : Array(FuncId) = [] of FuncId
+  # An inferred return or block type changed: the session must be built
+  # again.
+  property declarations_changed : Bool = false
+  # The input `recheck!` took, given back.
+  property input : Input = Input.new(map: Diagnostics::SourceMap.new)
+end
+
+# A checked program and what checking more of it needs (Rust's
+# `Session`).
+struct Session
+  # The checker's state.
+  property state : CheckState = CheckState.new
+  # The diagnostics of the check that made it, sorted (taken by the
+  # caller).
+  property diags : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+
+  # A check up to its bodies (Rust's `Session::check` before the cache's
+  # `start`): the driver works out its cache from `ck.prog`.
+  def self.begin(input : Input) : Checker = Check.begin(input)
+
+  # Checks every body (Rust's `Session::check` after `start`): `cache`
+  # only watches. The session, with the diagnostics sorted in `diags`.
+  def self.check(mut ck : Checker, own cache : BodyCache) : Session
+    ck.leave_out = false
+    ck.check_bodies_with!(cache)
+    s = ck.suspend!
+    diags = s.diags.clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    Session.new(state: s.take_state!, diags: diags)
+  end
+
+  # The checked program is `state.prog` (Rust's `program()`; a method
+  # can't return a borrow).
+
+  # Forgets which bodies the cache said were unchanged, so nothing reuses
+  # its results.
+  def forget_unchanged! : Nil
+    @state.prog.unchanged = SortedSet(FuncId).new
+  end
+
+  # Takes `edits` (files whose text changed only inside bodies; `input`
+  # has their new text and syntax, the same files in the same order):
+  # moves positions, and checks again the bodies that changed.
+  def recheck!(own input : Input, edits : Array(FileEdit)) : Recheck
+    out = Recheck.new
+    main = @state.prog.main
+    recheck_fns = [] of Int64
+    recheck_main = false
+    recheck_tests = [] of {FuncId, String, Diagnostics::Span}
+    edits.each do |e|
+      i = 0
+      while i < @state.pending.size
+        if @state.pending[i].span.file == e.file
+          Session.sort_pending(e, @state.pending[i], i, mut recheck_fns, mut out)
+        end
+        i += 1
+      end
+      @state.prog.tests.each do |t|
+        if t.span.file == e.file
+          if e.changes(t.span)
+            recheck_tests << {t.func, t.name, t.span}
+          elsif e.map(t.span.start) != t.span.start
+            out.moved << t.func
+          end
+        end
+      end
+      # A changed region in no method or test: the entry file's
+      # statements.
+      e.regions.each do |r|
+        if r.changed && !in_function?(e.file, r.old_start, r.old_end)
+          recheck_main = true
+        end
+      end
+      if m = main
+        if !recheck_main && m.index < @state.prog.def_spans.size
+          if s = @state.prog.def_spans[m.index]
+            out.moved << m if s.file == e.file && e.map(s.start) != s.start
+          end
+        end
+      end
+    end
+    # Move every position in the edited files.
+    edits.each do |e|
+      Session.move_program!(mut @state.prog, e)
+      moved = [] of PendingFn
+      @state.pending.each do |p|
+        moved << PendingFn.new(id: p.id, scope: p.scope, span: e.move(p.span), name: e.move(p.name), derived: p.derived)
+      end
+      @state.pending = moved
+    end
+    # Check again what changed.
+    st = replace(mut @state, CheckState.new)
+    main_drop = input.main_drop
+    ck = Checker.resume_owned(input, st)
+    recheck_fns.each do |i|
+      id = ck.pending_fns[i].id
+      before_ret = ck.prog.ty_name(ck.prog.funcs[id.index].ret)
+      before_block = Session.block_names(ck.prog, ck.prog.funcs[id.index].block)
+      ck.reset_body!(i)
+      ck.check_fn!(i)
+      after_ret = ck.prog.ty_name(ck.prog.funcs[id.index].ret)
+      after_block = Session.block_names(ck.prog, ck.prog.funcs[id.index].block)
+      inferred = ck.inferred_ret.includes?(id) || ck.infer_block.includes?(id)
+      if inferred && (before_ret != after_ret || before_block != after_block)
+        out.declarations_changed = true
+      end
+      out.rechecked << id
+    end
+    if recheck_main
+      if m = main
+        d = 0
+        if md = main_drop
+          d = md
+        end
+        sc = CheckScope.of(ck.roots[d], d, 0, nil)
+        stmts = [] of MainStmt
+        ck.input.drops[d].files[0].ast.items.each do |item|
+          stmts << MainStmt.new(expr: item.clone, scope: sc) if !item.declaration?
+        end
+        ck.recheck_main!(m, stmts)
+        if nm = ck.prog.main
+          out.rechecked << nm
+        else
+          out.rechecked << m
+        end
+      end
+    end
+    recheck_tests.each do |t|
+      if nt = ck.recheck_test!(t[0], t[1], t[2])
+        out.rechecked << nt
+      end
+    end
+    s = ck.suspend!
+    diags = s.diags.clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    out.diagnostics = diags
+    @state = s.take_state!
+    out.input = replace(mut ck.input, Input.new(map: Diagnostics::SourceMap.new))
+    out
+  end
+
+  # Whether old range `start...fin` of `file` lies inside a function or a
+  # test.
+  private def in_function?(file : Int64, start : Int64, fin : Int64) : Bool
+    @state.pending.each do |p|
+      return true if p.span.file == file && p.span.start <= start && fin <= p.span.finish
+    end
+    @state.prog.tests.each do |t|
+      return true if t.span.file == file && t.span.start <= start && fin <= t.span.finish
+    end
+    false
+  end
+
+  # Whether pending function `p` (number `i`) is checked again or only
+  # moved by `e`.
+  private def self.sort_pending(e : FileEdit, p : PendingFn, i : Int64, mut recheck_fns : Array(Int64), mut out : Recheck) : Nil
+    if !p.derived && e.changes(p.span)
+      recheck_fns << i
+    elsif e.map(p.span.start) != p.span.start
+      out.moved << p.id
+    end
+  end
+
+  # A block's types by name, to compare across checks.
+  def self.block_names(p : Program, b : BlockSig?) : String
+    return "" if b.nil?
+    p.proc_name(b.params, b.muts, b.ret, nil)
+  end
+
+  # `e` with every position in the edited file moved.
+  def self.moved_expr(e : Expr, edit : FileEdit) : Expr
+    x = e.clone
+    x.span = edit.move(x.span)
+    x.map_children! { |c| Session.moved_expr(c, edit) }
+    case x.kind
+    in ExprKind::Call(func, recv, args, targs, block)
+      if b = block
+        nb = b.value.clone
+        nb.span = edit.move(nb.span)
+        rc : Box(Expr)? = nil
+        if r = recv
+          rc = Box.new(r.value.clone)
+        end
+        x.kind = ExprKind::Call(func, rc, args.clone, targs.clone, Box.new(nb))
+      end
+    else
+    end
+    x
+  end
+
+  private def self.moved_clauses(cs : Array(Clause), edit : FileEdit) : Array(Clause)
+    cs.map do |c|
+      n = c.clone
+      n.cond = Session.moved_expr(c.cond, edit)
+      n.span = edit.move(c.span)
+      n
+    end
+  end
+
+  # Moves every position in the edited file that the program holds.
+  def self.move_program!(mut p : Program, edit : FileEdit) : Nil
+    f = edit.file
+    i = 0
+    while i < p.types.size
+      if p.types[i].span.file == f
+        p.types[i].span = edit.move(p.types[i].span)
+        k = 0
+        while k < p.types[i].fields.size
+          p.types[i].fields[k].span = edit.move(p.types[i].fields[k].span)
+          if d = p.types[i].fields[k].default
+            p.types[i].fields[k].default = Session.moved_expr(d, edit)
+          end
+          k += 1
+        end
+      end
+      i += 1
+    end
+    i = 0
+    while i < p.funcs.size
+      # Everything of a function is in its own file.
+      if p.funcs[i].file == f
+        p.funcs[i].span = edit.move(p.funcs[i].span)
+        k = 0
+        while k < p.funcs[i].params.size
+          if d = p.funcs[i].params[k].default
+            p.funcs[i].params[k].default = Session.moved_expr(d, edit)
+          end
+          k += 1
+        end
+        if b = Session.code_of(p.funcs[i].body)
+          nb = b.clone
+          nb.exit = edit.move(nb.exit)
+          ls = [] of LocalDef
+          nb.locals.each do |l|
+            c = l.clone
+            c.span = edit.move(c.span)
+            ls << c
+          end
+          nb.locals = ls
+          nb.expr = Session.moved_expr(nb.expr, edit)
+          if c = nb.contracts
+            moved = c.clone
+            moved.expects = moved.expects.map { |g| Session.moved_clauses(g, edit) }
+            moved.olds = moved.olds.map { |o| {o[0], Session.moved_expr(o[1], edit)} }
+            moved.ensures = Session.moved_clauses(moved.ensures, edit)
+            nb.contracts = moved
+          end
+          p.funcs[i].body = FuncBody::Code(nb)
+        end
+      end
+      i += 1
+    end
+    i = 0
+    while i < p.consts.size
+      if p.consts[i].span.file == f
+        p.consts[i].span = edit.move(p.consts[i].span)
+        if v = p.consts[i].value
+          p.consts[i].value = Session.moved_expr(v, edit)
+        end
+      end
+      i += 1
+    end
+    i = 0
+    while i < p.tests.size
+      p.tests[i].span = edit.move(p.tests[i].span)
+      i += 1
+    end
+    i = 0
+    while i < p.params.size
+      p.params[i].span = edit.move(p.params[i].span)
+      i += 1
+    end
+    i = 0
+    while i < p.def_spans.size
+      if s = p.def_spans[i]
+        p.def_spans[i] = edit.move(s)
+      end
+      i += 1
+    end
+  end
+
+  # A function's body, if it has code.
+  def self.code_of(b : FuncBody) : Body?
+    case b
+    in FuncBody::Code(body) then return body.clone
+    else
+    end
+    nil
+  end
+end

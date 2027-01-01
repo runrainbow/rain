@@ -1,0 +1,169 @@
+# crates/driver/src/dev.rs's `Event` and the channels between `rain
+# dev`'s threads, as the port's fibers share them.
+#
+# How the port differs: Rust's `mpsc` channel has `try_recv`; Rain's
+# `Channel` doesn't, so `DevMailbox` is a queue behind a `Lock` with a
+# doorbell channel its one reader waits on. The watcher's list of files
+# (Rust's `Arc<Mutex<Watch>>`) is a `DevWatch`.
+require "json"
+require "./iface"
+
+# A report with no diagnostics, as `rain check --format=json` writes it
+# without its newline (Rust's `render::NO_DIAGNOSTICS`).
+DEV_NO_DIAGNOSTICS = "{\"version\":1,\"diagnostics\":[],\"summary\":{\"errors\":0,\"warnings\":0,\"panics\":0}}"
+
+# An API request (Rust's `dev_api::Request`).
+struct ApiRequest
+  # `GET` or `POST`.
+  property method : String
+  # `/inspect`, `/eval`, `/snapshot`, `/rollback`, `/diagnostics`.
+  property path : String
+  # The JSON body, or nil.
+  property body : Json::Any? = nil
+  # Where the answer goes.
+  property reply : Channel(ApiAnswer)
+end
+
+# An HTTP status and a JSON body.
+@[Derive(Clone)]
+struct ApiAnswer
+  property status : Int64
+  property body : JsonValue
+end
+
+# What the program's loop is told about (Rust's `Event`).
+enum DevEvent
+  # Watched files changed.
+  Changed(paths : Array(String))
+  # An API request.
+  Api(request : ApiRequest)
+  # The native program of this generation ended.
+  Ended(generation : Int64)
+  # The program sent a panic's raw report (Rust's reader thread prints it).
+  Panic(raw : String)
+  # The `rain` binary was replaced (Rust's `NewRain`).
+  NewRain
+end
+
+# A `rain` binary's modification time and size (`DevCmd.exe_stamp`).
+@[Derive(Eq, Clone)]
+struct ExeStamp
+  property seconds : Int64
+  property nanoseconds : Int64
+  property size : Int64
+end
+
+# The queue of events: any fiber pushes, `rain dev`'s loop takes them.
+struct DevMailbox
+  property lock : Shared(Lock) = Shared.new(Lock.new)
+  property queue : Shared(Array(DevEvent)) = Shared.new([] of DevEvent)
+  # The reader waits for a ring.
+  property waiting : Shared(Atomic(Bool)) = Shared.new(Atomic(Bool).new(false))
+  property bell : Channel(Int64) = Channel(Int64).new(capacity: 1)
+
+  # Another handle to the same queue.
+  def share : DevMailbox = DevMailbox.new(lock: @lock.share, queue: @queue.share, waiting: @waiting.share, bell: @bell.share)
+
+  # Adds an event.
+  def push(own ev : DevEvent) : Nil
+    @lock.borrow.acquire
+    @queue.borrow_mut.push!(ev)
+    ring = @waiting.borrow.get
+    @waiting.borrow.set(false)
+    @lock.borrow.release
+    _ = @bell.send(1) if ring
+  end
+
+  # The next event, waiting for one.
+  def receive : DevEvent
+    while true
+      @lock.borrow.acquire
+      if @queue.borrow.size > 0
+        ev = @queue.borrow_mut.delete_at!(0)
+        @lock.borrow.release
+        return ev
+      end
+      @waiting.borrow.set(true)
+      @lock.borrow.release
+      _ = @bell.receive
+    end
+    DevEvent::Ended(-1)
+  end
+
+  # The next event if there's one now (Rust's `try_recv`).
+  def try_receive : DevEvent?
+    @lock.borrow.acquire
+    if @queue.borrow.size > 0
+      ev = @queue.borrow_mut.delete_at!(0)
+      @lock.borrow.release
+      return ev
+    end
+    @lock.borrow.release
+    nil
+  end
+end
+
+# The files `rain dev` watches and their stamps when they were read
+# (Rust's `Watch`): each file's modification time in nanoseconds and size,
+# or nil when it's gone.
+@[Derive(Clone)]
+struct WatchList
+  property files : Array(String) = [] of String
+  property stamps : Array({Int64, Int64}?) = [] of {Int64, Int64}?
+end
+
+# The watch list, shared by the loop (which sets it) and the watcher.
+struct DevWatch
+  property lock : Shared(Lock) = Shared.new(Lock.new)
+  property list : Shared(WatchList) = Shared.new(WatchList.new)
+
+  # Another handle to the same list.
+  def share : DevWatch = DevWatch.new(lock: @lock.share, list: @list.share)
+
+  # Replaces the list.
+  def set(w : WatchList) : Nil
+    @lock.borrow.acquire
+    @list.borrow_mut.files = w.files.clone
+    @list.borrow_mut.stamps = w.stamps.clone
+    @lock.borrow.release
+  end
+
+  # The files whose stamps changed since the last look, which become the
+  # stamps compared next.
+  def changed : Array(String)
+    @lock.borrow.acquire
+    files = @list.borrow.files.clone
+    old = @list.borrow.stamps.clone
+    @lock.borrow.release
+    now = DevWatch.stamp(files)
+    out = [] of String
+    k = 0
+    while k < files.size
+      out << files[k] if k >= old.size || now[k] != old[k]
+      k += 1
+    end
+    @lock.borrow.acquire
+    # Only if the list wasn't replaced meanwhile.
+    if @list.borrow.files == files
+      @list.borrow_mut.stamps = now
+    else
+      out = [] of String
+    end
+    @lock.borrow.release
+    out
+  end
+
+  # Each file's modification time and size (nil if it's gone).
+  def self.stamp(files : Array(String)) : Array({Int64, Int64}?)
+    out = [] of {Int64, Int64}?
+    files.each do |f|
+      i = File.info(f)
+      if i.is_a?(File::Info)
+        out << {i.modification_seconds * 1_000_000_000 + i.modification_nanoseconds, i.size}
+      else
+        out << nil
+      end
+    end
+    out
+  end
+end

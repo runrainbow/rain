@@ -1,0 +1,666 @@
+# crates/syntax/src/parser/mod.rs: the recursive-descent parser
+# (GRAMMAR.md). Its methods are spread over parser.rn (this file),
+# parser_expr.rn, parser_decl.rn and parser_types.rn, as the Rust ones are
+# over mod.rs, expr.rs, decl.rs and types.rs.
+#
+# Error handling: a hard syntax error (E0101, E0106, ...) stops parsing the
+# file, so a file reports at most one of them and never a cascade. Errors
+# the parser can step over without guessing (missing parentheses,
+# other languages' syntax, a missing space before `:`) are recorded and
+# parsing continues.
+#
+# Differences from the Rust file: `PResult<T>` is `T | Abort`, and `?` is
+# `try`. Every method that moves through the tokens ends in `!`. The
+# `Ctx` members are `FileCtx`, `TypeCtx`, `EnumCtx` and `Code` (`File` and
+# `Type` name other types). Closures the Rust code calls on the spot are
+# methods here (`interpolation_body!`, `expr_only!`).
+
+require "diagnostics"
+require "./ast"
+require "./token"
+require "./lexer"
+require "./dump"
+
+# The result of parsing one file.
+#
+# ```rain
+# p = Parser.parse(0, "x = 1\n")
+# p.complete # => true
+# p.file.items.size # => 1
+# ```
+@[Derive(Clone)]
+struct Parsed
+  # The syntax tree; partial if parsing stopped at an error.
+  getter file : AstFile
+  # Lexical and syntax errors, in source order.
+  getter errors : Array(Diagnostics::Diagnostic)
+  # The tree covers the whole file: no hard syntax or lexical error
+  # stopped parsing, and no construct was replaced by an error node.
+  # Errors such as missing parentheses (E0107) leave the tree complete.
+  getter complete : Bool
+end
+
+# A hard syntax error was recorded; unwind to the top (the Rust `Abort`).
+private struct Abort
+  include Error
+
+  # What it means.
+  def message : String = "a hard syntax error stopped parsing"
+end
+
+# Where a body is being parsed; decides which declarations are allowed.
+private enum Ctx
+  # Top level of a file.
+  FileCtx
+  # Inside a `struct`, `class` or `module`.
+  TypeCtx
+  # Inside an `enum`.
+  EnumCtx
+  # Inside a method, block or control-flow body.
+  Code
+end
+
+# One scope of local variables; `boundary` marks a method's.
+@[Derive(Clone)]
+private struct ParseScope
+  getter vars : Array(String)
+  getter boundary : Bool
+
+  # Adds a variable.
+  private(drop) def add!(name : String)
+    @vars << name.clone
+  end
+end
+
+# Lets `parse` take a lexed file apart.
+struct Lexed
+  # Moves the tokens out.
+  private(drop) def take_tokens! : Array(Token) = replace(mut @tokens, [] of Token)
+
+  # Moves the comments out.
+  private(drop) def take_comments! : Array(Comment) = replace(mut @comments, [] of Comment)
+
+  # Moves the errors out.
+  private(drop) def take_errors! : Array(Diagnostics::Diagnostic) = replace(mut @errors, [] of Diagnostics::Diagnostic)
+end
+
+# The parser's state, and the entry points `Parser.parse`,
+# `Parser.parse_at`, `Parser.parse_mapped` and `Parser.parse_expr`.
+#
+# ```rain
+# e = Parser.parse_expr(0, "1 + 2")
+# e.is_a?(Expr) # => true
+# ```
+struct Parser
+  # Deepest nesting of expressions, types or patterns the parser accepts.
+  MAX_NESTING = 64
+
+  getter file : Int64
+  getter toks : Array(Token)
+  property pos : Int64 = 0
+  property errors : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # While positive, errors are not recorded (speculative parsing).
+  property quiet : Int64 = 0
+  # Start offset of the hard error that stopped parsing.
+  property fatal_at : Int64? = nil
+  # An error node stands in for a construct (`ExprKind::ErrorNode`).
+  property hole : Bool = false
+  # Local variable scopes; `boundary` marks a method boundary.
+  property scopes : Array(ParseScope) = [ParseScope.new(vars: [] of String, boundary: true)]
+  # Token index where the current statement's expression starts; a
+  # command call (no parentheses) is only allowed there.
+  property stmt_start : Int64? = nil
+  # While parsing a command call's argument, `do` blocks belong to the
+  # command, not to calls inside the argument (`puts x do ... end`).
+  property no_do : Bool = false
+  # A top-level statement other than `require` has been seen.
+  property seen_code : Bool = false
+  # Current nesting depth of expressions, types and patterns.
+  property depth : Int64 = 0
+  # The source text, when the tokens' spans index it: a contract clause
+  # keeps its condition as written.
+  property src : String = ""
+
+  # Parses a file.
+  #
+  # ```rain
+  # Parser.parse(0, "def f\n").errors[0].code # => "E0106"
+  # ```
+  def self.parse(file : Int64, src : String) : Parsed
+    lexed = Lexer.lex(file, src)
+    lex_errors = lexed.take_errors!
+    p = Parser.new(file: file, toks: lexed.take_tokens!)
+    p.src = src.clone
+    items = p.file_items!
+    file_ast = AstFile.new(items: items, comments: lexed.take_comments!)
+    complete = lex_errors.empty? && p.fatal_at.nil? && !p.hole
+    errors = lex_errors
+    first_lex_error : Int64? = nil
+    errors.each do |d|
+      if s = d.span
+        if f = first_lex_error
+          first_lex_error = s.start if s.start < f
+        else
+          first_lex_error = s.start
+        end
+      end
+    end
+    p.take_errors!.each do |d|
+      # A hard error after an unterminated string or similar is a
+      # consequence of it.
+      consequence = false
+      if s = d.span
+        if fa = p.fatal_at
+          if l = first_lex_error
+            consequence = fa == s.start && s.start >= l
+          end
+        end
+      end
+      errors << d.clone if !consequence
+    end
+    errors.sort! { |a, b| Parser.span_order(a, b) }
+    Parsed.new(file: file_ast, errors: errors, complete: complete)
+  end
+
+  # Orders diagnostics by span, those without one first (Rust's
+  # `sort_by_key(|d| d.span.map(|s| (s.start, s.end)))`).
+  private(drop) def self.span_order(a : Diagnostics::Diagnostic, b : Diagnostics::Diagnostic) : Int32
+    if sa = a.span
+      if sb = b.span
+        return sa.start < sb.start ? -1 : 1 if sa.start != sb.start
+        return sa.finish < sb.finish ? -1 : 1 if sa.finish != sb.finish
+        return 0
+      end
+      return 1
+    end
+    b.span.nil? ? 0 : -1
+  end
+
+  # Parses generated source (a derive's methods) as if all of it were at
+  # `at`: every node's span is `at`, so errors in it point at what asked
+  # for it (the `@[Derive(...)]` annotation). `at` must not be empty.
+  #
+  # ```rain
+  # at = Diagnostics::Span.new(file: 0, start: 3, finish: 9)
+  # Parser.parse_at("def f\nend\n", at).file.items[0].span.start # => 3
+  # ```
+  def self.parse_at(src : String, at : Diagnostics::Span) : Parsed
+    lexed = Lexer.lex(at.file, src)
+    tokens = lexed.take_tokens!
+    Parser.respan_at(mut tokens, at)
+    comments = lexed.take_comments!
+    i = 0
+    while i < comments.size
+      comments[i].span = at
+      i += 1
+    end
+    p = Parser.new(file: at.file, toks: tokens)
+    items = p.file_items!
+    errors = lexed.take_errors!
+    errors.concat!(p.take_errors!)
+    complete = errors.empty? && p.fatal_at.nil?
+    Parsed.new(file: AstFile.new(items: items, comments: comments), errors: errors, complete: complete)
+  end
+
+  private(drop) def self.respan_at(mut tokens : Array(Token), at : Diagnostics::Span) : Nil
+    i = 0
+    while i < tokens.size
+      tokens[i].span = at
+      rebuilt : Tok? = nil
+      case tokens[i].tok
+      in Str(parts) then rebuilt = Tok::Str(Parser.respan_parts_at(parts, at))
+      in Heredoc(parts, _) then rebuilt = Tok::Heredoc(Parser.respan_parts_at(parts, at), at)
+      else
+        nil
+      end
+      if r = rebuilt
+        tokens[i].tok = r.clone
+      end
+      i += 1
+    end
+  end
+
+  private(drop) def self.respan_parts_at(parts : Array(LexPart), at : Diagnostics::Span) : Array(LexPart)
+    out = [] of LexPart
+    parts.each do |part|
+      case part
+      in Text(t) then out << LexPart::Text(t)
+      in Interp(inner)
+        toks = inner.clone
+        Parser.respan_at(mut toks, at)
+        out << LexPart::Interp(toks)
+      end
+    end
+    out
+  end
+
+  # Parses generated source (a template turned into Rain), giving each
+  # token the span `map` chooses for its byte range in `src`: positions in
+  # the file the source was generated from, so errors point there.
+  #
+  # ```rain
+  # m = ->(s : Int64, e : Int64) { Diagnostics::Span.new(file: 1, start: s + 10, finish: e + 10) }
+  # Parser.parse_mapped("x\n", m).file.items[0].span.start # => 10
+  # ```
+  def self.parse_mapped(src : String, map : (Int64, Int64) -> Diagnostics::Span) : Parsed
+    first = map.call(0, 0)
+    lexed = Lexer.lex(first.file, src)
+    tokens = lexed.take_tokens!
+    Parser.respan_mapped(mut tokens, map)
+    comments = lexed.take_comments!
+    i = 0
+    while i < comments.size
+      cs = comments[i].span
+      comments[i].span = map.call(cs.start, cs.finish)
+      i += 1
+    end
+    errors = lexed.take_errors!
+    i = 0
+    while i < errors.size
+      if sp = errors[i].span
+        errors[i].span = map.call(sp.start, sp.finish)
+      end
+      i += 1
+    end
+    p = Parser.new(file: first.file, toks: tokens)
+    items = p.file_items!
+    errors.concat!(p.take_errors!)
+    complete = errors.empty? && p.fatal_at.nil?
+    Parsed.new(file: AstFile.new(items: items, comments: comments), errors: errors, complete: complete)
+  end
+
+  private(drop) def self.respan_mapped(mut tokens : Array(Token), map : (Int64, Int64) -> Diagnostics::Span) : Nil
+    i = 0
+    while i < tokens.size
+      ts = tokens[i].span
+      tokens[i].span = map.call(ts.start, ts.finish)
+      rebuilt : Tok? = nil
+      case tokens[i].tok
+      in Str(parts) then rebuilt = Tok::Str(Parser.respan_parts_mapped(parts, map))
+      in Heredoc(parts, body) then rebuilt = Tok::Heredoc(Parser.respan_parts_mapped(parts, map), map.call(body.start, body.finish))
+      else
+        nil
+      end
+      if r = rebuilt
+        tokens[i].tok = r.clone
+      end
+      i += 1
+    end
+  end
+
+  private(drop) def self.respan_parts_mapped(parts : Array(LexPart), map : (Int64, Int64) -> Diagnostics::Span) : Array(LexPart)
+    out = [] of LexPart
+    parts.each do |part|
+      case part
+      in Text(t) then out << LexPart::Text(t)
+      in Interp(inner)
+        toks = inner.clone
+        Parser.respan_mapped(mut toks, map)
+        out << LexPart::Interp(toks)
+      end
+    end
+    out
+  end
+
+  # Parses a single expression, for tests and tools.
+  #
+  # ```rain
+  # Parser.parse_expr(0, "1 +").is_a?(Expr) # => false
+  # ```
+  def self.parse_expr(file : Int64, src : String) : Expr | Array(Diagnostics::Diagnostic)
+    lexed = Lexer.lex(file, src)
+    lex_errors = lexed.take_errors!
+    return lex_errors if !lex_errors.empty?
+    p = Parser.new(file: file, toks: lexed.take_tokens!)
+    result = p.expr_only!
+    case result
+    in Expr
+      return result if p.errors.empty?
+    in Abort then nil
+    end
+    p.take_errors!
+  end
+
+  # The closure `parse_expr` runs: one expression and the end.
+  private(drop) def expr_only! : Expr | Abort
+    skip_newlines!
+    e = try expr!
+    skip_newlines!
+    case @toks[cur].tok
+    in Eof then nil
+    else
+      return unexpected!("the end of the expression")
+    end
+    e
+  end
+
+  # Moves the errors out.
+  private(drop) def take_errors! : Array(Diagnostics::Diagnostic) = replace(mut @errors, [] of Diagnostics::Diagnostic)
+
+  # ----- token access -----
+
+  # The index of the current token.
+  private(drop) def cur : Int64 = @pos < @toks.size - 1 ? @pos : @toks.size - 1
+
+  # The index `n` tokens ahead.
+  private(drop) def at(n : Int64) : Int64 = @pos + n < @toks.size - 1 ? @pos + n : @toks.size - 1
+
+  # The current token, copied.
+  private(drop) def peek : Token = @toks[cur].clone
+
+  # The token `n` ahead, copied.
+  private(drop) def peek_at(n : Int64) : Token = @toks[at(n)].clone
+
+  # Where the current token is.
+  private(drop) def peek_span : Diagnostics::Span = @toks[cur].span
+
+  # Moves past the current token and returns it.
+  private(drop) def bump! : Token
+    t = @toks[cur].clone
+    @pos += 1 if @pos < @toks.size - 1
+    t
+  end
+
+  # Moves past the current token (`bump` with its value unused).
+  private(drop) def advance! : Nil
+    @pos += 1 if @pos < @toks.size - 1
+  end
+
+  private(drop) def at_op(op : String) : Bool = @toks[cur].op?(op)
+
+  private(drop) def at_kw(kw : String) : Bool = @toks[cur].kw?(kw)
+
+  private(drop) def at_ident(name : String) : Bool
+    case @toks[cur].tok
+    in Ident(s) then s == name
+    else
+      false
+    end
+  end
+
+  private(drop) def eat_op!(op : String) : Bool
+    if at_op(op)
+      advance!
+      return true
+    end
+    false
+  end
+
+  private(drop) def eat_kw!(kw : String) : Bool
+    if at_kw(kw)
+      advance!
+      return true
+    end
+    false
+  end
+
+  private(drop) def at_newline : Bool
+    case @toks[cur].tok
+    in Newline then true
+    else
+      false
+    end
+  end
+
+  private(drop) def at_eof : Bool
+    case @toks[cur].tok
+    in Eof then true
+    else
+      false
+    end
+  end
+
+  private(drop) def skip_newlines! : Nil
+    while at_newline
+      advance!
+    end
+  end
+
+  # End offset of the last consumed token.
+  private(drop) def prev_end : Int64
+    return 0 if @pos == 0
+    @toks[@pos - 1].span.finish
+  end
+
+  private(drop) def span_from(start : Int64) : Diagnostics::Span
+    e = prev_end
+    Diagnostics::Span.new(file: @file, start: start, finish: e > start ? e : start)
+  end
+
+  private(drop) def span_of(start : Int64, finish : Int64) : Diagnostics::Span = Diagnostics::Span.new(file: @file, start: start, finish: finish)
+
+  # Goes one nesting level deeper, failing past `MAX_NESTING` so
+  # pathological input can't overflow the stack (the Rust `nested`; the
+  # caller goes back up with `@depth -= 1`).
+  private(drop) def enter! : Nil | Abort
+    if @depth >= MAX_NESTING
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "code is nested more than #{MAX_NESTING} levels deep", peek_span, help: "split the expression into smaller pieces with local variables"))
+    end
+    @depth += 1
+    nil
+  end
+
+  # ----- errors -----
+
+  # Records a recoverable error.
+  private(drop) def soft!(own d : Diagnostics::Diagnostic) : Nil
+    @errors << d if @quiet == 0
+  end
+
+  # Records a hard error; the caller returns the `Abort`.
+  private(drop) def fatal!(own d : Diagnostics::Diagnostic) : Abort
+    if @quiet == 0 && @fatal_at.nil?
+      if s = d.span
+        @fatal_at = s.start
+      end
+      @errors << d
+    end
+    Abort.new
+  end
+
+  # "expected X, found Y" at the current token.
+  private(drop) def unexpected!(expected : String) : Abort
+    span = peek_span
+    d = Diag.at(Diagnostics::Codes::E0101, "expected #{expected}, found #{Parser.describe(@toks[cur].tok)}", span, label: "expected #{expected}")
+    fatal!(d)
+  end
+
+  # "expected X, found Y" where a name is expected; a keyword there says
+  # it's a keyword and can't name `what` (a field, a parameter, ...).
+  private(drop) def unexpected_name!(expected : String, what : String) : Abort
+    kw = ""
+    case @toks[cur].tok
+    in Kw(k) then kw = k
+    else
+      nil
+    end
+    return keyword_as_name!(kw, what) if !kw.empty?
+    unexpected!(expected)
+  end
+
+  # The keyword at the current token can't name `what`; suggests a name.
+  private(drop) def keyword_as_name!(kw : String, what : String) : Abort
+    d = Diag.at(Diagnostics::Codes::E0101, "`#{kw}` is a keyword and can't name #{what}", peek_span, label: "a keyword", help: "pick another name, such as `#{Parser.keyword_rename(kw)}`")
+    fatal!(d)
+  end
+
+  private(drop) def expect_op!(op : String) : Token | Abort
+    return bump! if at_op(op)
+    unexpected!("`#{op}`")
+  end
+
+  # Expects `end` closing the construct opened by `opener`.
+  private(drop) def expect_end!(opener : Token) : Nil | Abort
+    return nil if eat_kw!("end")
+    if at_eof
+      what = Parser.describe(opener.tok)
+      line_hint = "add `end` where it should close"
+      d = Diag.at(Diagnostics::Codes::E0106, "#{what} is never closed", opener.span, label: "opened here", help: line_hint)
+      return fatal!(d)
+    end
+    unexpected!("`end`")
+  end
+
+  # ----- scopes -----
+
+  private(drop) def push_scope!(boundary : Bool) : Nil
+    @scopes << ParseScope.new(vars: [] of String, boundary: boundary)
+  end
+
+  private(drop) def pop_scope! : Nil
+    @scopes.pop!
+  end
+
+  private(drop) def declare!(name : String) : Nil
+    n = @scopes.size
+    return if n == 0
+    return if @scopes[n - 1].vars.includes?(name)
+    @scopes[n - 1].add!(name)
+  end
+
+  private(drop) def local?(name : String) : Bool
+    i = @scopes.size - 1
+    while i >= 0
+      return true if @scopes[i].vars.includes?(name)
+      return false if @scopes[i].boundary
+      i -= 1
+    end
+    false
+  end
+
+  # ----- files and bodies -----
+
+  private(drop) def file_items! : Array(Expr)
+    items = [] of Expr
+    _ = body_into!(Ctx::FileCtx, mut items)
+    items
+  end
+
+  # Parses statements up to a body terminator (`end`, `else`, `elsif`,
+  # `when`, `in`, `}` or end of input), which is not consumed.
+  private(drop) def body!(ctx : Ctx) : Array(Expr) | Abort
+    out = [] of Expr
+    try body_into!(ctx, mut out)
+    out
+  end
+
+  private(drop) def body_into!(ctx : Ctx, mut out : Array(Expr)) : Nil | Abort
+    while true
+      skip_newlines!
+      if at_body_end
+        if ctx == Ctx::FileCtx && !at_eof
+          return unexpected!("a statement")
+        end
+        return nil
+      end
+      stmt = try statement!(ctx)
+      out << stmt
+      next if at_newline
+      next if at_body_end
+      return unexpected!("the end of the statement")
+    end
+    nil
+  end
+
+  private(drop) def at_body_end : Bool
+    i = cur
+    case @toks[i].tok
+    in Eof then return true
+    else
+      nil
+    end
+    @toks[i].op?("}") || @toks[i].kw?("end") || @toks[i].kw?("else") || @toks[i].kw?("elsif") || @toks[i].kw?("when") || @toks[i].kw?("in")
+  end
+
+  # Parses the tokens of a `#{...}` interpolation.
+  private(drop) def interpolation!(own toks : Array(Token)) : Expr | Abort
+    sub = Parser.new(file: @file, toks: toks)
+    sub.scopes = @scopes.clone
+    sub.quiet = @quiet
+    result = sub.interpolation_body!
+    @errors.concat!(sub.take_errors!)
+    @hole = true if sub.hole
+    if !sub.fatal_at.nil? && @fatal_at.nil?
+      @fatal_at = sub.fatal_at
+    end
+    result
+  end
+
+  # The closure `interpolation` runs on the sub-parser.
+  private(drop) def interpolation_body! : Expr | Abort
+    skip_newlines!
+    if at_eof
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "empty interpolation", peek_span, help: "put an expression inside `\#{}`, or remove it"))
+    end
+    e = try expr!
+    skip_newlines!
+    if !at_eof
+      return unexpected!("`}` closing the interpolation")
+    end
+    e
+  end
+
+  private(drop) def str_lit!(parts : Array(LexPart)) : StrLit | Abort
+    out = [] of StrPart
+    parts.each do |part|
+      case part
+      in Text(t) then out << StrPart::Text(t)
+      in Interp(toks)
+        e = try interpolation!(toks.clone)
+        out << StrPart::Interp(Box.new(e))
+      end
+    end
+    StrLit.new(parts: out)
+  end
+
+  # A name to suggest in place of a keyword used as a name.
+  #
+  # ```rain
+  # Parser.keyword_rename("private") # => "is_private"
+  # ```
+  private(drop) def self.keyword_rename(kw : String) : String
+    case kw
+    when "private", "abstract" then "is_#{kw}"
+    when "def" then "definition"
+    when "fun" then "func"
+    when "lib" then "library"
+    when "module" then "module_name"
+    when "class" then "class_name"
+    when "require" then "required"
+    when "next" then "next_one"
+    when "end" then "finish"
+    when "in" then "inside"
+    when "of" then "owner"
+    when "forall" then "for_all"
+    else
+      "#{kw}_value"
+    end
+  end
+
+  # Describes a token for error messages.
+  #
+  # ```rain
+  # Parser.describe(Tok::Newline) # => "the end of the line"
+  # ```
+  private(drop) def self.describe(t : Tok) : String
+    case t
+    in Ident(s) then "`#{s}`"
+    in Const(s) then "`#{s}`"
+    in Field(s) then "`@#{s}`"
+    in Label(s) then "`#{s}:`"
+    in Kw(k) then "`#{k}`"
+    in Int(s) then "the number `#{s}`"
+    in Float(s) then "the number `#{s}`"
+    in CharTok then "a char literal"
+    in Str then "a string"
+    in Heredoc then "a heredoc"
+    in Symbol(s) then "`:#{s}`"
+    in RegexTok then "a regex"
+    in Magic(s) then "`#{s}`"
+    in AnnotationStart then "`@[`"
+    in Op(o) then "`#{o}`"
+    in Newline then "the end of the line"
+    in Eof then "the end of the file"
+    end
+  end
+end

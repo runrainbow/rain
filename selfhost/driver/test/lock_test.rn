@@ -1,0 +1,205 @@
+# crates/driver/src/lock.rs's unit tests, and git dependencies on a
+# repository made here (skipped when `git` is missing).
+
+private def lock_scratch(name : String) : String = "#{Dir.tempdir}/rain-lock-test-#{Os.pid}-#{name}"
+
+# Runs git in `dir`; whether it worked.
+private def lock_git(dir : String, args : Array(String)) : Bool
+  all = ["-C", dir.clone, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+  args.each { |a| all << a }
+  r = Process.run("git", all)
+  r.is_a?(ProcessResult) && r.success?
+end
+
+private def lock_has_git : Bool
+  r = Process.run("git", ["--version"])
+  r.is_a?(ProcessResult) && r.success?
+end
+
+# A repository at `dir` with a drop in it, committed; its commit id.
+private def lock_make_repo(dir : String) : String
+  _ = Os.remove_tree(dir)
+  assert Dir.mkdir_p(dir).nil?
+  assert File.write("#{dir}/rain.yml", "name: dep\nedition: \"2026\"\n").nil?
+  assert lock_git(dir, ["init", "--quiet"])
+  assert lock_git(dir, ["add", "rain.yml"])
+  assert lock_git(dir, ["commit", "--quiet", "-m", "first"])
+  assert lock_git(dir, ["tag", "v1"])
+  r = Process.run("git", ["-C", dir.clone, "rev-parse", "HEAD"])
+  if r.is_a?(ProcessResult)
+    return r.output.strip
+  end
+  ""
+end
+
+# Security review 2026-10-30: what reaches git's command line.
+test "lock: git sources that could be options or commands are refused" do
+  ["--upload-pack=touch /tmp/x", "-u", "ext::sh -c touch% /tmp/x", "fd::3", "testgit::/tmp/x", "https://x\n"].each do |url|
+    assert Driver::LockFile.check_source(url, nil).is_a?(Driver::GitError)
+  end
+  ["https://example.com/x.git", "file:///tmp/repo", "git@github.com:a/b.git", "ssh://[::1]/repo"].each do |url|
+    assert Driver::LockFile.check_source(url, nil).nil?
+  end
+  url = "https://example.com/x"
+  ["--output=/tmp/x", "a..b", "v1 2", ""].each do |bad|
+    assert Driver::LockFile.check_source(url, Driver::GitPin::Tag(bad)).is_a?(Driver::GitError)
+    assert Driver::LockFile.check_source(url, Driver::GitPin::Rev(bad)).is_a?(Driver::GitError)
+  end
+  assert Driver::LockFile.check_source(url, Driver::GitPin::Tag("v1.2.0")).nil?
+  assert Driver::LockFile.check_source(url, Driver::GitPin::Branch("feature/x")).nil?
+  assert Driver::LockFile.is_commit_id("a" * 40)
+  assert !Driver::LockFile.is_commit_id("--help")
+  assert !Driver::LockFile.is_commit_id("A" * 40)
+  assert !Driver::LockFile.is_commit_id("../../x")
+end
+
+# A symlink is hashed as a link, not as what it points at.
+test "lock: tree hash does not follow symlinks" do
+  base = lock_scratch("tree")
+  _ = Os.remove_tree(base)
+  a = "#{base}/a"
+  b = "#{base}/b"
+  out = "#{base}/out"
+  [a, b, out].each { |d| assert Dir.mkdir_p(d).nil? }
+  assert File.write("#{out}/f.txt", "outside").nil?
+  assert Dir.mkdir_p("#{a}/d").nil?
+  assert File.write("#{a}/d/f.txt", "outside").nil?
+  assert File.symlink(out, "#{b}/d").nil?
+  assert Driver::LockFile.tree_hash(a) != Driver::LockFile.tree_hash(b)
+  _ = Os.remove_tree(base)
+end
+
+test "lock: round trips text" do
+  l = Driver::LockFile.empty("rain.lock")
+  l.entries["http_client"] = Driver::LockEntry.new(git: "https://example.com/x y", pin: "tag v1.2.0", commit: "abc", sha256: "def")
+  l.entries["json_parser"] = Driver::LockEntry.new(path: "../json_parser")
+  text = l.text
+  dir = lock_scratch("round")
+  assert Dir.mkdir_p(dir).nil?
+  assert File.write("#{dir}/rain.lock", text).nil?
+  back = Driver::LockFile.read(dir)
+  case back
+  in Driver::LockFile
+    assert back.entries.keys == l.entries.keys
+    assert back.entries.values == l.entries.values
+  in String then assert false
+  end
+  _ = Os.remove_tree(dir)
+end
+
+test "lock: the text is Rust's, quoting what isn't plain" do
+  l = Driver::LockFile.empty("rain.lock")
+  l.entries["b"] = Driver::LockEntry.new(git: "https://x/a \"q\"", pin: "branch main", commit: "c", sha256: "s")
+  l.entries["a"] = Driver::LockEntry.new(path: "../a")
+  assert_eq(l.text, "# rain.lock: the exact sources of this drop's dependencies, written by\n# rain. Commit it; `rain update` resolves git dependencies again.\na:\n  path: ../a\nb:\n  git: \"https://x/a \\\"q\\\"\"\n  pin: \"branch main\"\n  commit: c\n  sha256: s\n")
+end
+
+test "lock: a broken rain.lock is an error naming it" do
+  dir = lock_scratch("broken")
+  assert Dir.mkdir_p(dir).nil?
+  assert File.write("#{dir}/rain.lock", "a: [b\n").nil?
+  r = Driver::LockFile.read(dir)
+  assert r == "`#{dir}/rain.lock` isn't valid: unclosed `[`" if r.is_a?(String)
+  assert r.is_a?(String)
+  assert File.write("#{dir}/rain.lock", "- a\n").nil?
+  r2 = Driver::LockFile.read(dir)
+  assert r2 == "`#{dir}/rain.lock` must be a mapping of dependencies" if r2.is_a?(String)
+  assert r2.is_a?(String)
+  _ = Os.remove_tree(dir)
+end
+
+test "lock: path dependencies are recorded, and finish writes only changes" do
+  dir = lock_scratch("finish")
+  _ = Os.remove_tree(dir)
+  assert Dir.mkdir_p(dir).nil?
+  l = Driver::LockFile.empty("#{dir}/rain.lock")
+  l.entries["gone"] = Driver::LockEntry.new(path: "../gone")
+  l.path_dep!("json", "../json", dir)
+  assert l.finish! == true
+  assert_eq(File.read("#{dir}/rain.lock"), "# rain.lock: the exact sources of this drop's dependencies, written by\n# rain. Commit it; `rain update` resolves git dependencies again.\njson:\n  path: ../json\n")
+  again = Driver::LockFile.read(dir)
+  if again.is_a?(Driver::LockFile)
+    again.path_dep!("json", "../json", dir)
+    assert again.finish! == false
+  else
+    assert false
+  end
+  _ = Os.remove_tree(dir)
+end
+
+test "lock: a path another drop names is recorded as the main drop reaches it" do
+  dir = lock_scratch("rebase")
+  _ = Os.remove_tree(dir)
+  assert Dir.mkdir_p("#{dir}/app").nil?
+  l = Driver::LockFile.empty("#{dir}/app/rain.lock")
+  l.path_dep!("contract", "../contract", "#{dir}/app")
+  l.path_dep!("objects", "../shop/objects", "#{dir}/app")
+  l.path_dep!("contract", "../../contract", "#{dir}/app/../shop/objects")
+  assert l.finish! == true
+  text = File.read("#{dir}/app/rain.lock")
+  assert text.is_a?(String)
+  if text.is_a?(String)
+    assert text.ends_with?("contract:\n  path: ../contract\nobjects:\n  path: ../shop/objects\n")
+  end
+  _ = Os.remove_tree(dir)
+end
+
+test "lock: a folder inside a git dependency's checkout isn't recorded" do
+  dir = lock_scratch("nested")
+  _ = Os.remove_tree(dir)
+  assert Dir.mkdir_p("#{dir}/app").nil?
+  l = Driver::LockFile.empty("#{dir}/app/rain.lock")
+  l.path_dep!("words", "./words", Driver::LockFile.checkout_dir("greeter", "0123456789abcdef0123456789abcdef01234567"))
+  assert l.finish! == false
+  _ = Os.remove_tree(dir)
+end
+
+test "lock: fetch and resolve a repository's pins" do
+  if lock_has_git
+    src = lock_scratch("origin")
+    commit = lock_make_repo(src)
+    assert Driver::LockFile.is_commit_id(commit)
+    mirror = lock_scratch("mirror")
+    _ = Os.remove_tree(mirror)
+    assert Driver::LockFile.fetch(mirror, src).nil?
+    assert Driver::LockFile.resolve(mirror, nil) == commit
+    assert Driver::LockFile.resolve(mirror, Driver::GitPin::Tag("v1")) == commit
+    assert Driver::LockFile.resolve(mirror, Driver::GitPin::Branch("main")) == commit
+    missing = Driver::LockFile.resolve(mirror, Driver::GitPin::Tag("v9"))
+    assert missing.message == "no tag `v9` in the repository" if missing.is_a?(Driver::GitError)
+    assert missing.is_a?(Driver::GitError)
+    # A second fetch updates the mirror.
+    assert Driver::LockFile.fetch(mirror, src).nil?
+    _ = Os.remove_tree(src)
+    _ = Os.remove_tree(mirror)
+  end
+end
+
+# The whole flow writes into the cache, so it runs only with a cache of
+# its own (`RAIN_CACHE_DIR`, as `cargo test` and compiletest set).
+test "lock: a git dependency is checked out, locked and reused" do
+  if lock_has_git && !ENV["RAIN_CACHE_DIR"]?.nil?
+    src = lock_scratch("dep")
+    commit = lock_make_repo(src)
+    l = Driver::LockFile.empty(lock_scratch("dep.lock"))
+    dir = l.git_dep!("dep#{Os.pid}", src, Driver::GitPin::Tag("v1"))
+    if dir.is_a?(String)
+      assert File.file?("#{dir}/rain.yml")
+      e = l.entries["dep#{Os.pid}"]?
+      if entry = e
+        assert entry.commit == commit
+        assert entry.pin == "tag v1"
+        assert entry.sha256 == Driver::LockFile.tree_hash(dir)
+      else
+        assert false
+      end
+      # Locked now: the same checkout, without resolving again.
+      again = l.git_dep!("dep#{Os.pid}", src, Driver::GitPin::Tag("v1"))
+      assert again == dir if again.is_a?(String)
+      _ = Os.remove_tree(dir)
+    else
+      panic(dir.message)
+    end
+    _ = Os.remove_tree(src)
+  end
+end

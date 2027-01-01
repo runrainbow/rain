@@ -1,0 +1,141 @@
+require "./bytes"
+require "./errors"
+require "./inflater"
+
+# How much the first read asks for, and how much one asks for later: each
+# asks for twice what the last did. So a small stream inside a large `Io`
+# doesn't cost a large read, most of which has to be given back.
+private FIRST_READ = 512
+private LARGEST_READ = 65_536
+
+# What has come from an `Io` and isn't used yet: `data` from `at` on. The
+# `Io` itself is lent to each call that may need it, so that one a caller
+# only lends can be read too.
+private struct Intake
+  getter data : Array(UInt8) = [] of UInt8
+  getter at : Int64 = 0
+  # How many bytes have been used in all.
+  getter passed : Int64 = 0
+  @next_read : Int64 = FIRST_READ
+
+  # An intake of bytes that are all there already, to be used with
+  # `NothingMore`.
+  def self.of(own data : Array(UInt8)) : Intake = Intake.new(data: data)
+
+  # How many bytes are here.
+  def size : Int64 = @data.size - @at
+
+  # Reads more, behind what's here. False at the end of the `Io`.
+  def fill!(io : Io, least : Int64 = 1) : Bool | IoError
+    more = try io.read_bytes(Math.max(@next_read, least))
+    @next_read = Math.min(@next_read * 2, LARGEST_READ)
+    return false if more.empty?
+    if size == 0
+      @data = more
+    else
+      # The used bytes go once for each time some were used. Until then,
+      # what comes is added in place, so bytes that drip in one at a time
+      # cost no more than their number.
+      @data = @data[@at, size] if @at > 0
+      @data.concat!(more)
+    end
+    @at = 0
+    true
+  end
+
+  # Reads until `count` bytes are here, side by side in `data`. False if the
+  # `Io` ends first.
+  def reach!(io : Io, count : Int64) : Bool | IoError
+    while size < count
+      return false if !try fill!(io, count - size)
+    end
+    true
+  end
+
+  # `reach!`, but it's an error if the `Io` ends first.
+  def need!(io : Io, count : Int64) : IoError? = try (reach!(io, count)) ? nil : cut_short
+
+  # Moves past `count` bytes that are here.
+  def use!(count : Int64) : Nil
+    panic("used more than there is") if count < 0 || count > size
+    @at += count
+    @passed += count
+  end
+
+  # Moves past `count` bytes that are here, and adds their CRC-32 to `crc`.
+  def sum!(crc : UInt64, count : Int64) : UInt64
+    from = @at
+    use!(count)
+    crc_of(crc, mut @data, from, count)
+  end
+
+  # The next `count` bytes. However many that is, memory is only taken for
+  # those that come.
+  def take!(io : Io, count : Int64) : Array(UInt8) | IoError
+    out = [] of UInt8
+    while true
+      part = @data[@at, count - out.size]
+      use!(part.size)
+      if out.empty?
+        out = part
+      else
+        out.concat!(part)
+      end
+      return out if out.size == count
+      return cut_short if !try fill!(io)
+    end
+    out
+  end
+
+  # Moves past the next `count` bytes.
+  def skip!(io : Io, count : Int64) : IoError?
+    left = count
+    while left > size
+      left -= size
+      use!(size)
+      return cut_short if !try fill!(io)
+    end
+    use!(left)
+    nil
+  end
+
+  # Gives the `Io` back what was read from it and not used.
+  def give_back!(io : Io) : IoError?
+    rest = size
+    return nil if rest == 0
+    @data = [] of UInt8
+    @at = 0
+    io.unread(rest)
+  end
+
+  # Decompresses from what's here, at most `most` bytes of it, into the
+  # `room` bytes of `out` at `at`. Whether the stream ended; `inflater.made`
+  # says how much was made, which without an end is something.
+  def inflate!(io : Io, mut inflater : Inflater, most : Int64, mut out : Array(UInt8), at : Int64, room : Int64) : Bool | IoError
+    used = 0
+    while true
+      from = @at
+      ended = try inflater.run!(mut @data, from, from + Math.min(size, most - used), mut out, at, room)
+      use!(inflater.used)
+      used += inflater.used
+      return ended if ended || inflater.made > 0
+      next if inflater.used > 0 && size > 0 && used < most
+      return cut_short if used == most
+      # zlib is asked first: it may have more to give without reading, and
+      # reading might wait for a sender that waits for an answer.
+      return cut_short if !try fill!(io)
+    end
+    false
+  end
+end
+
+# The `Io` of an intake that has all its bytes: always at its end.
+private struct NothingMore
+  include Io
+
+  def read_bytes(max : Int64) : IoError | Array(UInt8) = [] of UInt8
+
+  def write(bytes : Array(UInt8)) : IoError? = nil
+
+  def unread(count : Int64) : IoError? = nil
+end

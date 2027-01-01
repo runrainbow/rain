@@ -1,0 +1,253 @@
+# Pipes, terminals and other processes, on the real files.
+require "./support"
+
+# Runs `script` beside the test, and returns its process id. (`Process`
+# brings the standard library's own `File` into the test, and the compiler
+# mixes it up with the drop's when a value is dropped.)
+private def start(script : String) : Int64
+  r = Os.process_spawn("sh", ["-c", script.clone], [] of String, "", [-3_i64, -3_i64, -3_i64], 0)
+  r.empty? ? panic("sh didn't start") : r[0]
+end
+
+private def finish(pid : Int64)
+  assert_eq(Os.process_wait(pid, block: true), 0)
+end
+
+test "lines from a named pipe, which can't seek" do
+  dir = real_dir
+  pipe = File.join(dir, "pipe")
+  finish(start("mkfifo #{pipe}"))
+  # A line in halves, two at once, and one without an end.
+  writer = start("{ printf 'one\\ntwo\\nthr'; sleep 0.2; printf 'ee\\né'; } > #{pipe}")
+  f = opened(pipe)
+  took = Time.measure do
+    assert_eq(line(f.gets), "one")
+    assert_eq(line(f.gets), "two")
+  end
+  assert(took < 150.milliseconds)
+  # What was read ahead comes first, without waiting for more.
+  assert_eq(bytes(f.read_bytes(100)), "thr".bytes)
+  done(f.unread(2))
+  assert(f.pos.is_a?(IoError) && f.seek(0).is_a?(IoError) && f.size.is_a?(IoError) && f.rewind.is_a?(IoError))
+  assert(f.unread(1000).is_a?(IoError))
+  assert(f.truncate(0).is_a?(IoError))
+  assert_eq(line(f.gets), "hree")
+  # Nothing's lost by asking for the number either.
+  _ = f.fd
+  c = f.read_char
+  assert(c.is_a?(Char) && c == 'é')
+  assert(f.read_char.is_a?(Nil))
+  done(f.unread(2))
+  assert_eq(text(f.read), "é")
+  finish(writer)
+  delete_all(dir)
+end
+
+test "a loop over a pipe that was left at the end of what came" do
+  dir = real_dir
+  pipe = File.join(dir, "pipe")
+  finish(start("mkfifo #{pipe}"))
+  writer = start("{ printf abc; sleep 0.2; printf def; sleep 0.2; printf ghi; } > #{pipe}")
+  f = opened(pipe)
+  n = 0
+  done(f.each_byte do |_b|
+    n += 1
+    break nil if n == 3
+  end)
+  assert_eq(bytes(f.read_bytes(100)), "def".bytes)
+  seen = ""
+  done(f.each_char { |c| seen << c.to_s })
+  assert_eq(seen, "ghi")
+  finish(writer)
+  delete_all(dir)
+end
+
+test "many lines through a pipe" do
+  dir = real_dir
+  pipe = File.join(dir, "pipe")
+  finish(start("mkfifo #{pipe}"))
+  writer = start("seq 1 200000 > #{pipe}")
+  n = 0
+  done(File.each_line(pipe) do |l|
+    n += 1
+    assert_eq(l.to_i64, n)
+  end)
+  assert_eq(n, 200_000)
+  finish(writer)
+  # A copy from a pipe, as `cat` does it.
+  writer = start("seq 1 200000 > #{pipe}")
+  done(File.copy(pipe, File.join(dir, "copy")))
+  finish(writer)
+  assert_eq(names(File.read_lines(File.join(dir, "copy"))).size, 200_000)
+  delete_all(dir)
+end
+
+test "nothing here waits for a pipe's other side" do
+  dir = real_dir
+  pipe = File.join(dir, "pipe")
+  finish(start("mkfifo #{pipe}"))
+  assert(!File.same_content?(pipe, pipe))
+  assert(!File.empty?(pipe))
+  assert_eq(number(File.size(pipe)), 0)
+  done(File.touch(pipe, Time.unix(42)))
+  info = File.info(pipe)
+  assert(info.is_a?(File::Info) && info.type == File::Type::Pipe && info.modification_seconds == 42)
+  delete_all(dir)
+end
+
+test "whoever shares the descriptor goes on where the program stopped" do
+  dir = real_dir
+  path = File.join(dir, "shared")
+  done(File.write(path, "one\ntwo\nthree\nfour\n"))
+  f = opened(path)
+  assert_eq(line(f.gets), "one")
+  shared = Os.process_spawn("head", ["-c", "4"], [] of String, "", [f.fd, -1_i64, -3_i64], 0)
+  assert_eq(shared.size, 4)
+  assert_eq(Os.process_wait(shared[0], block: true), 0)
+  assert_eq(Os.pipe_read(shared[2], 100), "two\n".bytes)
+  _ = Os.pipe_close(shared[2])
+  # And the program after them, which had read ahead before.
+  assert_eq(line(f.gets), "three")
+  assert_eq(line(f.gets), "four")
+  delete_all(dir)
+end
+
+test "closing leaves the position where reading stopped" do
+  dir = real_dir
+  path = File.join(dir, "shared")
+  done(File.write(path, "one\ntwo\n"))
+  # `/dev/fd/N` is the same open file, not a new one, on macOS.
+  first = Os.open_read(path)
+  f = opened("/dev/fd/#{first}")
+  if Os.fd_seek(first, 1, 0) == 1 && number(f.pos) == 1
+    _ = f.rewind
+    assert_eq(line(f.gets), "one")
+    done(f.close!)
+    assert_eq(Os.fd_seek(first, 0, 1), 4)
+  end
+  _ = Os.fd_close(first)
+  delete_all(dir)
+end
+
+test "copy while the paths are swapped" do
+  dir = real_dir
+  secret = File.join(dir, "secret")
+  open = File.join(dir, "open")
+  done(File.write(secret, "s" * 1000, perm: 0o600))
+  done(File.write(open, "o" * 1000, perm: 0o644))
+  # What `src` names changes all the time between a file for all and a
+  # secret one.
+  link = File.join(dir, "src")
+  done(File.symlink("open", link))
+  swapper = start("cd #{dir}; i=0; while [ -e open ] && [ $i -lt 5000 ]; do i=$((i+1)); ln -s secret t && mv -f t src; ln -s open t && mv -f t src; done 2>/dev/null; true")
+  dst = File.join(dir, "dst")
+  leaks = 0
+  copied = 0
+  1500.times do |_n|
+    _ = File.delete?(dst)
+    if File.copy(link, dst).nil?
+      copied += 1
+      info = File.info(dst)
+      assert(info.is_a?(File::Info))
+      wide = info.is_a?(File::Info) && info.permissions & 0o077 != 0
+      leaks += 1 if wide && text(File.read(dst)).starts_with?("s")
+    end
+  end
+  done(File.delete(open))
+  finish(swapper)
+  assert(copied > 0)
+  assert_eq(leaks, 0)
+  delete_all(dir)
+end
+
+test "one thread writes what another waits to read" do
+  dir = real_dir
+  path = File.join(dir, "both-ways")
+  finish(start("mkfifo #{path}"))
+  f = opened(path, "r+")
+  read = scope(parallel: true) do |s|
+    reader = s.spawn { [line(f.gets) || "", line(f.gets) || ""] }
+    _ = sleep(50.milliseconds)
+    done(f.print("he"))
+    _ = sleep(20.milliseconds)
+    done(f.print("llo\nwor"))
+    _ = sleep(20.milliseconds)
+    done(f.print("ld\n"))
+    reader.wait
+  end
+  assert_eq(read, ["hello", "world"])
+  # And who is cancelled while waiting loses nothing.
+  gave_up = scope(timeout: 50.milliseconds) do |_s|
+    done(f.print("half"))
+    r = f.gets
+    assert(r.is_a?(IoError))
+    nil
+  end
+  assert(gave_up.is_a?(TimeoutError))
+  done(f.print(" and half\n"))
+  assert_eq(line(f.gets), "half and half")
+  delete_all(dir)
+end
+
+test "a big write to a two-way pipe, and the read that makes room for it" do
+  dir = real_dir
+  path = File.join(dir, "both-ways")
+  finish(start("mkfifo #{path}"))
+  f = opened(path, "r+")
+  text = "0123456789abcde\n" * 20_000
+  size = scope(parallel: true) do |s|
+    writer = s.spawn { done(f.print(text)) }
+    size = 0
+    while size < text.bytesize
+      bytes = f.read_bytes(100_000)
+      break if bytes.is_a?(IoError)
+      size += bytes.size
+    end
+    writer.wait
+    size
+  end
+  assert_eq(size, 320_000)
+  delete_all(dir)
+end
+
+test "two wait for a line each, and one read brings both" do
+  dir = real_dir
+  path = File.join(dir, "both-ways")
+  finish(start("mkfifo #{path}"))
+  f = opened(path, "r+")
+  read = scope do |s|
+    a = s.spawn { line(f.gets) || "" }
+    b = s.spawn { line(f.gets) || "" }
+    _ = sleep(20.milliseconds)
+    done(f.print("one\ntwo\n"))
+    [a.wait, b.wait].sort
+  end
+  assert_eq(read, ["one", "two"])
+  delete_all(dir)
+end
+
+test "a line waited for begins after what a loop took meanwhile" do
+  dir = real_dir
+  path = File.join(dir, "both-ways")
+  finish(start("mkfifo #{path}"))
+  f = opened(path, "r+")
+  done(f.print("abc"))
+  read = scope do |s|
+    loop = s.spawn do
+      taken = 0
+      _ = f.each_byte do |_b|
+        taken += 1
+        # Meanwhile the reader looks through what's left, and waits.
+        _ = sleep(50.milliseconds) if taken == 1
+        break nil if taken == 3
+      end
+      done(f.print("\nrest\n"))
+    end
+    _ = sleep(10.milliseconds)
+    lines = [line(f.gets) || "", line(f.gets) || ""]
+    loop.wait
+    lines
+  end
+  assert_eq(read, ["", "rest"])
+  delete_all(dir)
+end

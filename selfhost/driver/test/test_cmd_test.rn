@@ -1,0 +1,160 @@
+# Tests of `rain test`'s port: property.rs's unit tests, and testing.rs's
+# and native_tests.rs's helpers.
+require "diagnostics"
+require "syntax"
+
+test "property: shrinks to the smallest failing list" do
+  # Fails when the sum of the first three choices is at least 10.
+  start = [50_i64, 70_i64, 90_i64, 3_i64, 4_i64, 5_i64]
+  small = Driver::PropertyRun.shrink(start) { |c| ptest_sum3(c) >= 10 }
+  assert_eq(ptest_sum3(small), 10)
+  assert small.size <= 3
+end
+
+test "property: corpus names are safe" do
+  assert_eq(Driver::PropertyRun.corpus_dir("x", "parser survives / anything"), "x/test/corpus/parser_survives___anything")
+end
+
+test "property: SplitMix64 and FNV-1a as Rust's" do
+  r = Driver::PropRng.new(state: 0_u64)
+  assert_eq(r.next!, 16294208416658607535_u64)
+  assert_eq(r.next!, 7960286522194355700_u64)
+  assert_eq(Driver::PropertyRun.name_hash("abc"), 0xe71fa2190541574b_u64)
+end
+
+test "property: mutations stay within 4096 bytes" do
+  rng = Driver::PropRng.new(state: 7_u64)
+  b = [] of UInt8
+  200.times { b = Driver::PropertyRun.mutate(b, [1_u8, 2_u8, 3_u8], mut rng) }
+  assert b.size <= 4096
+end
+
+test "testing: literals and declared names" do
+  assert_eq(Driver::Testing.literal("a\"b\\c\n\t" + "#" + "{x#y"), "\"a\\\"b\\\\c\\n\\t\\" + "#" + "{x#y\"")
+  assert_eq(Driver::Testing.declared_name("  abstract def area : Float64"), "area")
+  assert_eq(Driver::Testing.declared_name("struct Cart(T)"), "Cart")
+  assert_eq(Driver::Testing.declared_name("RATE = 8"), "RATE")
+  assert Driver::Testing.declared_name("private def x").nil?
+end
+
+test "testing: doc test source maps lines back" do
+  map = Diagnostics::SourceMap.new
+  text = "# Adds.\n#\n# ```rain\n# add(1, 2) # => 3\n# ```\ndef add(a : Int64, b : Int64) : Int64 = a + b\n"
+  id = map.add!("src/a.rn", text)
+  file = Driver::DropFile.new(id: id, path: "src/a.rn", ast: Syntax::Parser.parse(id, text).file.clone)
+  got = Driver::Testing.doc_test_source(map, [file], "")
+  assert !got.nil?
+  if g = got
+    assert g[0].includes?("test \"doc: add (src/a.rn:3)\" do\n  rain_doc_expect(add(1, 2), \"3\")\nend\n")
+    assert_eq(g[1].size, g[0].lines.size)
+  end
+end
+
+test "native tests: markers and lines" do
+  assert_eq(Driver::TestServer.find("ab\u001erain-case-end 0\n".bytes, Driver::TestServer.end_mark.bytes), 2)
+  assert_eq(Driver::TestServer.status_of(" 101\n"), 101)
+  assert_eq(Driver::TestServer.status_of("x"), 1)
+  assert_eq(Driver::PropertyRun.lines("a\r\nb\n"), ["a", "b"])
+end
+
+private def ptest_sum3(c : Array(Int64)) : Int64
+  s = 0_i64
+  i = 0
+  while i < 3 && i < c.size
+    s += c[i]
+    i += 1
+  end
+  s
+end
+
+test "test files: the folder a test may read is its repository's" do
+  root = File.tempname("files-root")
+  drop = "#{root}/repo/libs/one"
+  assert Dir.mkdir_p(drop).nil?
+  assert Dir.mkdir_p("#{root}/repo/.git").nil?
+  base = Driver::Paths.canonicalize("#{root}/repo")
+  assert !base.nil?
+  assert_eq(Driver::Paths.canonicalize(Driver::TestCmd.files_root(drop)), base)
+  # A workspace, not the repository it's in.
+  work = "#{root}/repo/.lit/workspaces/w/libs/one"
+  assert Dir.mkdir_p(work).nil?
+  assert_eq(Driver::Paths.canonicalize(Driver::TestCmd.files_root(work)), Driver::Paths.canonicalize("#{root}/repo/.lit/workspaces/w"))
+end
+
+test "test files: without a version-control folder, the outermost drop's folder" do
+  root = File.tempname("files-root-zip")
+  drop = "#{root}/copy/libs/one"
+  assert Dir.mkdir_p(drop).nil?
+  assert File.write("#{drop}/rain.yml", "name: one\n").nil?
+  assert_eq(Driver::Paths.canonicalize(Driver::TestCmd.files_root(drop)), Driver::Paths.canonicalize(drop))
+  assert File.write("#{root}/copy/rain.yml", "name: copy\n").nil?
+  assert_eq(Driver::Paths.canonicalize(Driver::TestCmd.files_root(drop)), Driver::Paths.canonicalize("#{root}/copy"))
+end
+
+test "test files: paths a test read leave its stderr, once each" do
+  seen = Set(String).new
+  mark = Driver::TestServer.file_mark
+  text = "one\n#{mark}f /a b\ntw#{mark}l /c\no\n#{mark}f /a b\nend"
+  rest = Driver::TestServer.split_files(text.bytes, mut seen)
+  assert_eq(String.from_bytes(rest), "one\ntwo\nend")
+  assert_eq(seen.size, 2)
+  assert seen.includes?("f /a b")
+  assert seen.includes?("l /c")
+end
+
+test "test files: a result is kept only while the files it read are the same" do
+  dir = File.tempname("inputs")
+  assert Dir.mkdir_p("#{dir}/sub").nil?
+  file = "#{dir}/a.txt"
+  assert File.write(file, "one").nil?
+  saved = ""
+  if s = Driver::CachedTests.file_inputs(["f #{file}", "f #{dir}/none", "l #{dir}"])
+    saved = s
+  end
+  assert_eq(saved.lines.size, 3)
+  assert Driver::CachedTests.files_unchanged(saved)
+  assert Driver::CachedTests.files_unchanged("")
+  assert File.write(file, "two").nil?
+  assert !Driver::CachedTests.files_unchanged(saved)
+  assert File.write(file, "one").nil?
+  assert Driver::CachedTests.files_unchanged(saved)
+  # A new entry in a folder it listed, and a path that wasn't there.
+  assert File.write("#{dir}/none", "").nil?
+  assert !Driver::CachedTests.files_unchanged(saved)
+  # A path that can't be named: the result isn't kept.
+  assert Driver::CachedTests.file_inputs(["u /x"]).nil?
+end
+
+test "test files: what gives a test the real files" do
+  assert_eq(Driver::CachedTests.needs_real_files("", "", "ffi"), "ffi")
+  assert_eq(Driver::CachedTests.needs_real_files("Os", "process_start", "exec"), "exec")
+  assert_eq(Driver::CachedTests.needs_real_files("Net", "connect_unix", "net"), "unix sockets")
+  assert Driver::CachedTests.needs_real_files("Os", "read_file", "fs.read").nil?
+  assert Driver::CachedTests.files_only("Os", "temp_salt")
+  assert Driver::CachedTests.files_only("Os", "mkdir")
+  assert !Driver::CachedTests.files_only("Os", "clock_mono")
+end
+
+test "folder: a drop's own code runs the drop, other folders their files" do
+  # In a folder of its own, so no real `rain.yml` is above it.
+  root = "/ptest_folder"
+  ["", "/src", "/test", "/checks", "/checks/more", "/checks/corpus", "/checks/inner", "/none"].each { |d| assert(Dir.mkdir_p("#{root}#{d}").nil?) }
+  passes = "test \"a\" do\n  assert true\nend\n"
+  [{"rain.yml", "name: app\n"}, {"checks/b.rn", passes}, {"checks/more/a.rn", passes}, {"checks/broken.rn", "def\n"}, {"checks/plain.rn", "puts 1\n"}, {"checks/corpus/c.rn", passes}, {"checks/inner/rain.yml", "name: inner\n"}, {"none/x.rn", "puts 1\n"}].each { |f| assert(File.write("#{root}/#{f[0]}", f[1]).nil?) }
+  assert(Driver::TestFolder.at(root, given: true).nil?)
+  assert(Driver::TestFolder.at("#{root}/src", given: true).nil?)
+  assert(Driver::TestFolder.at("#{root}/test", given: true).nil?)
+  # Without a path, the drop the current directory is in.
+  assert(Driver::TestFolder.at("#{root}/checks", given: false).nil?)
+  if f = Driver::TestFolder.at("#{root}/checks", given: true)
+    assert_eq(f.files, ["#{root}/checks/b.rn", "#{root}/checks/broken.rn", "#{root}/checks/more/a.rn"])
+    assert_eq(f.drops, ["#{root}/checks/inner"])
+  else
+    assert false
+  end
+  if f = Driver::TestFolder.at("#{root}/none", given: true)
+    assert(f.files.empty? && f.any)
+  else
+    assert false
+  end
+end

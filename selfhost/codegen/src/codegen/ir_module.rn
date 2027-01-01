@@ -1,0 +1,1262 @@
+# crates/codegen_llvm/src/ir.rs, part 2 of 7: Rust lines 895-2508,
+# `Module`'s methods (here `Gen`'s; ir.rn's header says how): the C
+# wrapper of an `@[Export]` function, LLVM types, sizes, C strings and
+# literals, panic sites, the ABI and signatures, declarations, the drop,
+# free and clone helpers, vtables and their thunks, spawn and `par_map`
+# thunks, frame tables, trampolines and `function`, which generates one
+# function with the `FnGen` methods (ir_fn.rn and after).
+#
+# Every method takes the program `p` first. Rust's `self.p.x` is `p.x`;
+# its `crate::layout::f(self.p, t, self.ptr)` is `Mir::Layout.f(p, t,
+# @ptr)`. Rust's `MAX_DEPTH` and `STR` are `Ir::MAX_DEPTH` and `Ir::STR`.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./lib"
+require "./ir"
+require "./ir_live"
+
+struct Gen
+  # The C function for an `@[Export]` one: it sets up the runtime for the
+  # calling thread, turns C strings into `String`s and back (a `malloc`ed
+  # copy the caller frees), and calls the Rain function.
+  def export_wrapper!(p : Mir::Program, id : Mir::FnId, cname : String) : Nil
+    export_wrapper_of!(p, p.funcs[id.index], cname)
+  end
+
+  # `export_wrapper!` with the function.
+  private def export_wrapper_of!(p : Mir::Program, f : Mir::Function, cname : String) : Nil
+    abi = abi(p, f)
+    ret = signature(p, f)[0]
+    sym = f.symbol
+    body = ""
+    cparams = [] of String
+    args = ["i64 0", "ptr %stack"]
+    strings = [] of Int64
+    body << "  call void @rain_export_enter()\n"
+    body << "  %stack = load ptr, ptr @rain_stack_base\n"
+    i = 0
+    while i < f.params && i < abi.size
+      t = f.locals[i].ty.clone
+      cparams << "#{export_c_ty(p, t)} #{Gen.c_ext(t)}%p#{i}"
+      if Ir.is_prim(t, Mir::Prim::String)
+        body << "  %s#{i} = alloca #{Ir::STR}\n"
+        body << "  call void @rain_str_from_c(ptr %s#{i}, ptr %p#{i})\n"
+        args << "ptr %s#{i}"
+        strings << i
+      else
+        case abi[i]
+        in Abi::Value
+          args << "#{ty(p, t)} %p#{i}"
+        else
+          lt = ty(p, t)
+          body << "  %a#{i} = alloca #{lt}\n"
+          body << "  store #{lt} %p#{i}, ptr %a#{i}\n"
+          args << "ptr %a#{i}"
+        end
+      end
+      i += 1
+    end
+    body << "  %r = call #{ret} @\"#{sym}\"(#{args.join(", ")})\n"
+    strings.each { |k| body << "  call void @rain_str_drop(ptr %s#{k})\n" }
+    cret = export_c_ty(p, f.ret)
+    if Ir.is_prim(f.ret, Mir::Prim::Nil)
+      body << "  ret void\n"
+    elsif Ir.is_prim(f.ret, Mir::Prim::String)
+      body << "  %rs = alloca #{Ir::STR}\n"
+      body << "  store #{Ir::STR} %r, ptr %rs\n"
+      body << "  %c = call ptr @rain_str_cstr(ptr %rs)\n"
+      body << "  call void @rain_str_drop(ptr %rs)\n"
+      body << "  ret ptr %c\n"
+    else
+      body << "  ret #{cret} %r\n"
+    end
+    @defs << "define #{Gen.c_ext(f.ret)}#{cret} @\"#{cname}\"(#{cparams.join(", ")}) {\n#{body}}\n\n"
+  end
+
+  # `export_wrapper`'s `c_ty`: a parameter's or result's C type.
+  private def export_c_ty(p : Mir::Program, t : Mir::Ty) : String
+    return "ptr" if Ir.is_prim(t, Mir::Prim::String)
+    return "void" if Ir.is_prim(t, Mir::Prim::Nil)
+    ty(p, t)
+  end
+
+  # `export_wrapper`'s `ext`: how C widens a small integer.
+  private def self.c_ext(t : Mir::Ty) : String
+    return "zeroext " if Ir.is_prim(t, Mir::Prim::Bool) || Ir.is_prim(t, Mir::Prim::UInt8) || Ir.is_prim(t, Mir::Prim::UInt16)
+    return "signext " if Ir.is_prim(t, Mir::Prim::Int8) || Ir.is_prim(t, Mir::Prim::Int16)
+    ""
+  end
+
+  # A type's LLVM type.
+  def ty(p : Mir::Program, t : Mir::Ty) : String
+    case t
+    in Mir::Ty::Prim(pr) then return Gen.prim_ty(pr)
+    # A class value is a pointer to its object (null once moved).
+    in Mir::Ty::Struct(s)
+      return "ptr" if p.structs[s].heap
+      return body_ty(p, s)
+    in Mir::Ty::Union(_) then return "{ i32, [#{payload_words(p, t)} x i64] }"
+    in Mir::Ty::Array(_) then return Ir::STR
+    # The value's address and its type's vtable.
+    in Mir::Ty::Dyn(_) then return "{ ptr, ptr }"
+    # A pointer to the control block (a guard tags it: bit 0 set for a
+    # writable borrow).
+    in Mir::Ty::Shared(_) then return "ptr"
+    in Mir::Ty::Weak(_) then return "ptr"
+    in Mir::Ty::Guard then return "ptr"
+    in Mir::Ty::Arena then return "ptr"
+    # A runtime fiber or scope record, or a lock (null: none, or moved).
+    in Mir::Ty::Fiber(_) then return "ptr"
+    in Mir::Ty::Scope then return "ptr"
+    in Mir::Ty::Lock then return "ptr"
+    in Mir::Ty::Ptr(_) then return "ptr"
+    # A `Bool` atomic is a byte: LLVM's atomics need whole bytes.
+    in Mir::Ty::Atomic(e)
+      return "i8" if Ir.is_prim(e.value, Mir::Prim::Bool)
+      return ty(p, e.value)
+      # The elements, inline (SPEC §4).
+    in Mir::Ty::StaticArray(e, n)
+      size = 0_i64
+      if k = n
+        size = k
+      else
+        panic("a known size")
+      end
+      return "[#{size} x #{ty(p, e.value)}]"
+    in Mir::Ty::Param(_) then panic("check-only code isn't compiled")
+    end
+    ""
+  end
+
+  # A primitive's LLVM type.
+  private def self.prim_ty(pr : Mir::Prim) : String
+    case pr
+    in Mir::Prim::Int32, Mir::Prim::Char, Mir::Prim::UInt32 then return "i32"
+    in Mir::Prim::Int64, Mir::Prim::UInt64 then return "i64"
+    in Mir::Prim::Int8, Mir::Prim::UInt8 then return "i8"
+    in Mir::Prim::Int16, Mir::Prim::UInt16 then return "i16"
+    in Mir::Prim::Float32 then return "float"
+    in Mir::Prim::Float64 then return "double"
+    in Mir::Prim::Bool then return "i1"
+    in Mir::Prim::Nil then return "{}"
+    in Mir::Prim::String then return Ir::STR
+    end
+    ""
+  end
+
+  # A struct's fields as an LLVM struct, plus the "alive" byte of a value
+  # type with `finalize` (a class's null pointer serves instead). For a
+  # class, this is its heap object.
+  def body_ty(p : Mir::Program, s : Int64) : String
+    parts = [] of String
+    p.structs[s].fields.each { |fd| parts << ty(p, fd[1]) }
+    if !p.structs[s].finalizer.nil? && !p.structs[s].heap
+      parts << "i8"
+    end
+    return "{}" if parts.empty?
+    "{ #{parts.join(", ")} }"
+  end
+
+  # Size and alignment of a struct's fields (a class's heap object).
+  def body_size_align(p : Mir::Program, s : Int64) : {UInt64, UInt64}
+    Mir::Layout.body_size_align(p, s, @ptr)
+  end
+
+  # A `Shared(T)` control block: strong count, weak count, borrow flag,
+  # then the value. Its LLVM type and size.
+  def shared_block(p : Mir::Program, t : Mir::Ty) : {String, UInt64}
+    sa = size_align(p, t)
+    a = sa[1] < 8_u64 ? 8_u64 : sa[1]
+    size = Gen.div_ceil(Gen.div_ceil(24_u64, a) * a + sa[0], a) * a
+    {"{ i64, i64, i64, #{ty(p, t)} }", size}
+  end
+
+  # Rust's `u64::div_ceil`.
+  private def self.div_ceil(x : UInt64, y : UInt64) : UInt64 = (x + y - 1_u64) // y
+
+  # Size and alignment of a type's LLVM layout, in bytes.
+  def size_align(p : Mir::Program, t : Mir::Ty) : {UInt64, UInt64}
+    Mir::Layout.size_align(p, t, @ptr)
+  end
+
+  # How many 8-byte words a union's payload needs for its largest member.
+  def payload_words(p : Mir::Program, t : Mir::Ty) : UInt64
+    Mir::Layout.payload_words(p, t, @ptr)
+  end
+
+  # A name for a type in helper function names.
+  def type_key(p : Mir::Program, t : Mir::Ty) : String
+    p.ty_name(t)
+  end
+
+  # A NUL-terminated C string constant.
+  def cstr!(p : Mir::Program, s : String) : String
+    if n = @cstrs[s]?
+      return n.clone
+    end
+    name = "@.c#{@cstrs.size}"
+    @consts << "#{name} = private unnamed_addr constant [#{s.bytesize + 1} x i8] c\"#{Ir.escape_str(s)}\\00\"\n"
+    @cstrs[s.clone] = name
+    name
+  end
+
+  # A `String` constant (static bytes, never freed).
+  def lit!(p : Mir::Program, s : String) : String
+    if s.empty?
+      return "#{Ir::STR} { ptr null, i64 0, i64 0 }"
+    end
+    name = ""
+    if n = @lits[s]?
+      name = n
+    else
+      name = "@.s#{@lits.size}"
+      @consts << "#{name} = private unnamed_addr constant [#{s.bytesize} x i8] c\"#{Ir.escape_str(s)}\"\n"
+      @lits[s.clone] = name
+    end
+    "#{Ir::STR} { ptr #{name}, i64 #{s.bytesize}, i64 0 }"
+  end
+
+  # A site record for panic reports: function, span, and the rendered
+  # source snippet.
+  def site!(p : Mir::Program, owner : Mir::Function, span : Diagnostics::Span, label : String?, secondary : {Diagnostics::Span, String}?) : String
+    if @relative && span.file == owner.span.file
+      return relative_site!(p, owner, span, label, secondary)
+    end
+    fname = @map.name(span.file)
+    lc = @map.line_col(span.file, span.start)
+    loc = "#{fname}:#{lc.line}:#{lc.col}"
+    # Render a diagnostic with marker text to get the exact layout. The
+    # markers are private-use characters, not control characters, which
+    # the human renderer shows as symbols.
+    msg_mark = "\u{e000}"
+    note_mark = "\u{e001}"
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::R0101, msg_mark, span)
+    if l = label
+      d.label = l.clone
+    end
+    if sec = secondary
+      d.secondary!(sec[0], sec[1])
+    end
+    d.note!(note_mark)
+    text = Diagnostics::Render.human(@map, [d])
+    start = 0_i64
+    if i = text.byte_index(msg_mark)
+      start = i + msg_mark.bytesize
+    end
+    after_msg = text.byte_slice(start, text.bytesize - start)
+    if after_msg.starts_with?("\n")
+      after_msg = after_msg.byte_slice(1, after_msg.bytesize - 1)
+    end
+    note_at = after_msg.bytesize
+    if j = after_msg.byte_index(note_mark)
+      note_at = j
+    end
+    before_note = after_msg.byte_slice(0, note_at)
+    line_start = 0_i64
+    if k = before_note.byte_rindex("\n")
+      line_start = k + 1
+    end
+    snippet = before_note.byte_slice(0, line_start)
+    pad_len = 0_i64
+    rest = before_note.byte_slice(line_start, before_note.bytesize - line_start)
+    if q = rest.byte_index(" = note: ")
+      pad_len = q
+    end
+    pad = " " * pad_len
+    fc = cstr!(p, owner.name)
+    fl = cstr!(p, fname)
+    lo = cstr!(p, loc)
+    pd = cstr!(p, pad)
+    sn = cstr!(p, snippet)
+    # For panics inside a drop: the label and the second location, for
+    # the machine-readable report (the snippet already shows them).
+    lb = "null"
+    if l = label
+      lb = cstr!(p, l)
+    end
+    sf = "null"
+    ss = 0_i64
+    se = 0_i64
+    sl = "null"
+    if sec = secondary
+      sname = @map.name(sec[0].file)
+      sf = cstr!(p, sname)
+      ss = sec[0].start
+      se = sec[0].finish
+      sl = cstr!(p, sec[1])
+    end
+    name = "@.site#{@sites}"
+    @sites += 1
+    @consts << "#{name} = private constant { ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr } { ptr #{fc}, ptr #{fl}, i64 #{span.start}, i64 #{span.finish}, ptr #{lo}, ptr #{pd}, ptr #{sn}, ptr #{lb}, ptr #{sf}, i64 #{ss}, i64 #{se}, ptr #{sl}, ptr null }\n"
+    name
+  end
+
+  # A table of sites (`ptr` constants, or `null`), one per return of a
+  # function, for a shared drop to pick its site from (`exit_drops!`).
+  def exit_sites!(p : Mir::Program, sites : Array(String)) : String
+    name = "@.exitsites#{@exit_tables}"
+    @exit_tables += 1
+    entries = sites.map { |s| "ptr #{s}" }
+    @consts << "#{name} = private constant [#{sites.size} x ptr] [#{entries.join(", ")}]\n"
+    name
+  end
+
+  # A site record for a program `rain dev` runs: positions relative to
+  # `owner`'s start (a secondary span in another file stays as it is),
+  # `owner`'s symbol as its key, and no rendered text, which `rain dev`
+  # makes from the source as it is when a panic is reported.
+  def relative_site!(p : Mir::Program, owner : Mir::Function, span : Diagnostics::Span, label : String?, secondary : {Diagnostics::Span, String}?) : String
+    base = owner.span.start
+    file = @map.name(span.file)
+    fc = cstr!(p, owner.name)
+    fl = cstr!(p, file)
+    empty = cstr!(p, "")
+    key = cstr!(p, owner.symbol)
+    lb = "null"
+    if l = label
+      lb = cstr!(p, l)
+    end
+    sf = "null"
+    ss = 0_i64
+    se = 0_i64
+    sl = "null"
+    if sec = secondary
+      sname = @map.name(sec[0].file)
+      shift = sec[0].file == owner.span.file ? base : 0_i64
+      sf = cstr!(p, sname)
+      ss = sec[0].start - shift
+      se = sec[0].finish - shift
+      sl = cstr!(p, sec[1])
+    end
+    name = "@.site#{@sites}"
+    @sites += 1
+    @consts << "#{name} = private constant { ptr, ptr, i64, i64, ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr } { ptr #{fc}, ptr #{fl}, i64 #{span.start - base}, i64 #{span.finish - base}, ptr #{empty}, ptr #{empty}, ptr #{empty}, ptr #{lb}, ptr #{sf}, i64 #{ss}, i64 #{se}, ptr #{sl}, ptr #{key} }\n"
+    name
+  end
+
+  # How each parameter of a function is passed.
+  def abi(p : Mir::Program, f : Mir::Function) : Array(Abi)
+    out = [] of Abi
+    i = 0
+    while i < f.params
+      out << abi_of(p, f, i)
+      i += 1
+    end
+    out
+  end
+
+  # `abi` of parameter `i`.
+  private def abi_of(p : Mir::Program, f : Mir::Function, i : Int64) : Abi
+    t = f.locals[i].ty.clone
+    if k = Ir.param_kind(f.locals[i].kind)
+      return Abi::Pointer if k == Mir::ParamKind::Mut
+      return Abi::Pointer if k == Mir::ParamKind::Read && (!p.is_copy(t) || big(p, t))
+    end
+    # Procs and spawned blocks are called from thunks that keep their
+    # arguments as values.
+    return Abi::Owned if big(p, t) && f.parent.nil?
+    Abi::Value
+  end
+
+  # Whether a value of this type holds a big inline array (a `StaticArray`
+  # over 64 bytes, or a value holding one): moved and copied with
+  # `memcpy`, passed by pointer and returned through one (`ret_out`).
+  def big(p : Mir::Program, t : Mir::Ty) : Bool
+    seen = [] of Int64
+    Ir.has_static(p, t, mut seen) && size_align(p, t)[0] > 64_u64
+  end
+
+  # `FnGen::global_locals` for `f`: each lent local of a big type, or of one
+  # changed in place (an `Atomic`, a `Lock`: a change to a copy of it is
+  # lost), whose every assignment reads the same constant, with that
+  # constant's global.
+  def global_locals(p : Mir::Program, f : Mir::Function) : Hash(Int64, String)
+    # By local: the constant every assignment reads, or -1.
+    seen = Hir::SortedMap(Int64, Int64).new
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Mir::Statement::Assign(pl, rv)
+          if pl.fields.empty? && f.locals[pl.local.index].kind == Mir::LocalKind::Lent
+            g = -1_i64
+            case rv
+            in Mir::Rvalue::Global(x) then g = x
+            else
+            end
+            l = pl.local.index
+            if !seen.has_key?(l)
+              seen[l] = g
+            else
+              seen.update!(l, g) { |e| e == g ? e : -1_i64 }
+            end
+          end
+        else
+        end
+      end
+    end
+    out = {} of Int64 => String
+    k = 0
+    while k < seen.size
+      l = seen.keys[k]
+      g = seen.values[k]
+      if g >= 0 && (big(p, f.locals[l].ty) || p.changed_in_place(f.locals[l].ty))
+        init = p.globals[g][1]
+        out[l] = "@\"#{p.funcs[init.index].symbol}.value\""
+      end
+      k += 1
+    end
+    out
+  end
+
+  # The line that zeroes a value of type `t` at `ptr`: a `memset` for a
+  # big inline array, which LLVM would otherwise store element by element.
+  def zero_line(p : Mir::Program, t : Mir::Ty, ptr : String) : String
+    if big(p, t)
+      size = size_align(p, t)[0]
+      return "call void @llvm.memset.p0.i64(ptr #{ptr}, i8 0, i64 #{size}, i1 false)"
+    end
+    "store #{ty(p, t)} zeroinitializer, ptr #{ptr}"
+  end
+
+  # Whether `f` returns its value through a pointer the caller passes last
+  # (a big inline array, as `big` says) rather than as a value.
+  def ret_out(p : Mir::Program, f : Mir::Function) : Bool
+    f.parent.nil? && big(p, f.ret)
+  end
+
+  # What LLVM may assume about parameter `i` of `f`'s definition: a
+  # pointer parameter points at the caller's place, valid for the whole
+  # call, and no other pointer reaches that memory while the call writes
+  # it (SPEC §1.3, §1.5), so it is `noalias`, but for values changed
+  # through a read-only borrow or by the runtime. Dev builds, whose frames
+  # `rain dev --api` reads while stopped, assume nothing.
+  def param_attrs(p : Mir::Program, f : Mir::Function, i : Int64, abi : Abi) : String
+    return "" if @dev || abi == Abi::Value
+    t = f.locals[i].ty.clone
+    sa = Mir::Layout.size_align(p, t, @ptr)
+    a = ""
+    seen = [] of Int64
+    a << " noalias" if Ir.plain_memory(p, t, mut seen)
+    a << " nonnull align #{sa[1]}"
+    a << " dereferenceable(#{sa[0]})" if sa[0] > 0_u64
+    a
+  end
+
+  # A function's LLVM return type and parameter types (after the hidden
+  # depth and stack). A function that returns through a pointer
+  # (`ret_out`) returns `void` and takes the pointer last.
+  def signature(p : Mir::Program, f : Mir::Function) : {String, Array(String)}
+    abi = abi(p, f)
+    params = [] of String
+    i = 0
+    while i < abi.size && i < f.locals.size
+      if abi[i] == Abi::Value
+        params << ty(p, f.locals[i].ty)
+      else
+        params << "ptr"
+      end
+      i += 1
+    end
+    if ret_out(p, f)
+      params << "ptr"
+      return {"void", params}
+    end
+    {ty(p, f.ret), params}
+  end
+
+  # Declares a function defined in another unit.
+  def use_fn!(p : Mir::Program, id : Mir::FnId) : Nil
+    return if @here.includes?(id.index) || @copies.includes?(id.index)
+    use_fn_of!(p, id, p.funcs[id.index])
+  end
+
+  # `use_fn!` with the function.
+  private def use_fn_of!(p : Mir::Program, id : Mir::FnId, f : Mir::Function) : Nil
+    size = 0_i64
+    f.blocks.each { |b| size += b.stmts.size + 1 }
+    # A dev build copies nothing: a copy wouldn't see a patch.
+    if !@dev && size <= Ir::INLINE_STATEMENTS && !f.check_only && (f.drop != @drop || f.instance)
+      @copies << id.index
+      if !@symbols.includes?(f.symbol)
+        @symbols << f.symbol
+        @pending << id
+      end
+      return
+    end
+    return if @symbols.includes?(f.symbol)
+    key = "fn #{f.symbol}"
+    return if @decls.has_key?(key)
+    sig = signature(p, f)
+    all = ["i64", "ptr"]
+    sig[1].each { |x| all << x }
+    @decls[key] = "declare #{sig[0]} @\"#{f.symbol}\"(#{all.join(", ")})"
+  end
+
+  # The drop (or free-only) helper for a union: drops the member its tag
+  # names, then zeroes the value.
+  def union_helper!(p : Mir::Program, kind : String, ty : Mir::Ty, free_only : Bool) : String
+    name = "@\"#{kind}.#{type_key(p, ty)}\""
+    return name if @helpers.has_key?(name)
+    @helpers[name] = ""
+    ms = [] of Mir::Ty
+    case ty
+    in Mir::Ty::Union(x) then ms = x.clone
+    else
+      panic("a union")
+    end
+    lty = ty(p, ty)
+    # A nilable value's tag check is inlined, as a class's is (see
+    # `class_helper!`), so LLVM drops the calls for places it knows are
+    # nil or moved out of. Unions with more to drop stay calls.
+    small = ms.count { |m| p.needs_drop(m) } <= 2
+    b = "define internal void #{name}(ptr %p)#{small ? " alwaysinline" : ""} {\nentry:\n  %tp = getelementptr inbounds #{lty}, ptr %p, i32 0, i32 0\n  %tag = load i32, ptr %tp\n  %pay = getelementptr inbounds #{lty}, ptr %p, i32 0, i32 1\n"
+    i = 0
+    while i < ms.size
+      if p.needs_drop(ms[i])
+        h = free_only ? free_helper!(p, ms[i]) : drop_helper!(p, ms[i])
+        b << "  %is#{i} = icmp eq i32 %tag, #{i}\n  br i1 %is#{i}, label %d#{i}, label %n#{i}\nd#{i}:\n  call void #{h}(ptr %pay)\n  br label %n#{i}\nn#{i}:\n"
+      end
+      i += 1
+    end
+    if !free_only
+      b << "  #{zero_line(p, ty, "%p")}\n"
+    end
+    b << "  ret void\n}\n\n"
+    @helpers[name] = b
+    name
+  end
+
+  # The drop (or free-only) helper for an array: drops each element in
+  # order, then frees the buffer.
+  def array_helper!(p : Mir::Program, kind : String, ty : Mir::Ty, free_only : Bool) : String
+    name = "@\"#{kind}.#{type_key(p, ty)}\""
+    return name if @helpers.has_key?(name)
+    @helpers[name] = ""
+    e = Mir::Ty::Guard
+    case ty
+    in Mir::Ty::Array(x) then e = x.value.clone
+    else
+      panic("an array")
+    end
+    elty = ty(p, e)
+    size = size_align(p, e)[0]
+    b = "define internal void #{name}(ptr %p) {\nentry:\n"
+    if Ir.is_prim(e, Mir::Prim::String)
+      # Strings, the commonest elements (`split`, `lines`), are dropped in
+      # one call that frees each and then the buffer.
+      b << "  call void @rain_array_drop_strs(ptr %p)\n  ret void\n}\n\n"
+      @helpers[name] = b
+      return name
+    end
+    if p.needs_drop(e)
+      h = free_only ? free_helper!(p, e) : drop_helper!(p, e)
+      b << "  %i = alloca i64\n  store i64 0, ptr %i\n  %lp = getelementptr inbounds #{Ir::STR}, ptr %p, i32 0, i32 1\n  %bp = getelementptr inbounds #{Ir::STR}, ptr %p, i32 0, i32 0\n  br label %head\nhead:\n  %iv = load i64, ptr %i\n  %len = load i64, ptr %lp\n  %more = icmp slt i64 %iv, %len\n  br i1 %more, label %body, label %done\nbody:\n  %buf = load ptr, ptr %bp\n  %ep = getelementptr inbounds #{elty}, ptr %buf, i64 %iv\n  call void #{h}(ptr %ep)\n  %next = add i64 %iv, 1\n  store i64 %next, ptr %i\n  br label %head\ndone:\n"
+    end
+    # The buffer is freed only if there is one (no call otherwise), as
+    # `rain_array_free` would, but without passing it the array: an array
+    # whose address goes nowhere else stays in registers.
+    b << "  %cp = getelementptr inbounds #{Ir::STR}, ptr %p, i32 0, i32 2\n  %cap = load i64, ptr %cp\n  %own = icmp ne i64 %cap, 0\n  br i1 %own, label %live, label %none\nlive:\n  %bp0 = getelementptr inbounds #{Ir::STR}, ptr %p, i32 0, i32 0\n  %buf0 = load ptr, ptr %bp0\n  %bytes = mul i64 %cap, #{size}\n  call void @rain_box_free(ptr %buf0, i64 %bytes)\n  store #{Ir::STR} zeroinitializer, ptr %p\n  ret void\nnone:\n  store #{Ir::STR} zeroinitializer, ptr %p\n  ret void\n}\n\n"
+    @helpers[name] = b
+    name
+  end
+
+  # Drops (or frees) each element of a `StaticArray` in turn, first to
+  # last: `void(ptr)`. Each element's own helper leaves it zero.
+  def static_array_helper!(p : Mir::Program, kind : String, ty : Mir::Ty, free_only : Bool) : String
+    name = "@\"#{kind}.#{type_key(p, ty)}\""
+    return name if @helpers.has_key?(name)
+    @helpers[name] = ""
+    e = Mir::Ty::Guard
+    n = 0_i64
+    case ty
+    in Mir::Ty::StaticArray(x, k)
+      e = x.value.clone
+      if kk = k
+        n = kk
+      else
+        panic("a known size")
+      end
+    else
+      panic("a static array")
+    end
+    aty = ty(p, ty)
+    h = free_only ? free_helper!(p, e) : drop_helper!(p, e)
+    b = "define internal void #{name}(ptr %p) {\nentry:\n  br label %head\nhead:\n  %iv = phi i64 [ 0, %entry ], [ %next, %body ]\n  %more = icmp ult i64 %iv, #{n}\n  br i1 %more, label %body, label %done\nbody:\n  %ep = getelementptr inbounds #{aty}, ptr %p, i64 0, i64 %iv\n  call void #{h}(ptr %ep)\n  %next = add i64 %iv, 1\n  br label %head\ndone:\n  ret void\n}\n"
+    @helpers[name] = b
+    name
+  end
+
+  # The LLVM type of interface `d`'s vtables: the box's drop and free
+  # functions (or null), the value's size, then each method's thunk.
+  def vtable_ty(p : Mir::Program, d : Int64) : String
+    "{ ptr, ptr, i64, [#{p.dyns[d].slots.size} x ptr]#{@inspect ? ", i64" : ""} }"
+  end
+
+  # How a call through an interface passes each argument, `self` first.
+  def slot_abi(p : Mir::Program, slot : Mir::DynSlot) : Array(Abi)
+    # `self` is always the box's (or lent place's) address.
+    out = [Abi::Pointer]
+    slot.params.each do |pk|
+      if pk[1] == Mir::ParamKind::Mut
+        out << Abi::Pointer
+      elsif pk[1] == Mir::ParamKind::Read && (!p.is_copy(pk[0]) || big(p, pk[0]))
+        out << Abi::Pointer
+      else
+        out << Abi::Value
+      end
+    end
+    out
+  end
+
+  # The vtable global for implementation `v`, defined in this unit. A
+  # named type's vtable is shared by every unit (`linkonce_odr`, named by
+  # the types), so its address identifies the type: what testing an
+  # abstract class's value compares. A proc's stays private.
+  def vtable!(p : Mir::Program, v : Int64) : String
+    shared = true
+    case p.vtables[v].ty
+    in Mir::Ty::Struct(s) then shared = !p.structs[s].name.ends_with?(" env")
+    else
+    end
+    iface = p.vtables[v].iface
+    name = shared ? "@\"vt.#{p.ty_name(p.vtables[v].ty)} as #{p.dyns[iface].name}\"" : "@\"vt.#{v}\""
+    return name if @helpers.has_key?(name)
+    @helpers[name] = ""
+    drop = "null"
+    free = "null"
+    if p.needs_drop(p.vtables[v].ty)
+      drop = drop_helper!(p, p.vtables[v].ty)
+      free = free_helper!(p, p.vtables[v].ty)
+    end
+    size = size_align(p, p.vtables[v].ty)[0]
+    thunks = [] of String
+    i = 0
+    while i < p.dyns[iface].slots.size
+      thunks << "ptr #{thunk!(p, v, i, p.dyns[iface].slots[i], p.vtables[v].methods[i], p.vtables[v].ty)}"
+      i += 1
+    end
+    lty = vtable_ty(p, iface)
+    linkage = shared ? "linkonce_odr" : "internal"
+    tail = @inspect ? ", i64 #{v}" : ""
+    @helpers[name] = "#{name} = #{linkage} constant #{lty} { ptr #{drop}, ptr #{free}, i64 #{size}, [#{p.dyns[iface].slots.size} x ptr] [#{thunks.join(", ")}]#{tail} }\n\n"
+    name
+  end
+
+  # Calls `fid`, a type's method for an interface slot, with `self` given
+  # as a pointer to the value (loaded first if it takes it by value).
+  def thunk!(p : Mir::Program, v : Int64, i : Int64, slot : Mir::DynSlot, fid : Mir::FnId, ty : Mir::Ty) : String
+    name = "@\"vt.#{v}.#{i}\""
+    use_fn!(p, fid)
+    thunk_of!(p, name, slot, p.funcs[fid.index], ty)
+    name
+  end
+
+  # `thunk!` with the method.
+  private def thunk_of!(p : Mir::Program, name : String, slot : Mir::DynSlot, callee : Mir::Function, ty : Mir::Ty) : Nil
+    fabi = abi(p, callee)
+    sig = signature(p, callee)
+    ret = sig[0]
+    ptys = sig[1]
+    sym = callee.symbol
+    cabi = slot_abi(p, slot)
+    params = ["i64 %depth", "ptr %stack", "ptr %self"]
+    args = ["i64 %depth", "ptr %stack"]
+    b = ""
+    if fabi[0] == Abi::Pointer
+      args << "ptr %self"
+    elsif fabi[0] == Abi::Owned
+      lty = ty(p, ty)
+      size = size_align(p, ty)[0]
+      b << "  %me = alloca #{lty}\n  call void @llvm.memcpy.p0.p0.i64(ptr %me, ptr %self, i64 #{size}, i1 false)\n"
+      args << "ptr %me"
+    else
+      lty = ty(p, ty)
+      b << "  %me = load #{lty}, ptr %self\n"
+      args << "#{lty} %me"
+    end
+    k = 1
+    while k < fabi.size
+      pt = slot.params[k - 1][0].clone
+      lty = ty(p, pt)
+      ca = cabi[k]
+      fa = fabi[k]
+      if ca == Abi::Pointer && fa == Abi::Pointer
+        params << "ptr %p#{k}"
+        args << "ptr %p#{k}"
+      elsif ca == Abi::Value && fa == Abi::Value
+        params << "#{ptys[k]} %p#{k}"
+        args << "#{ptys[k]} %p#{k}"
+      elsif ca == Abi::Pointer && fa == Abi::Value
+        params << "ptr %p#{k}"
+        b << "  %v#{k} = load #{lty}, ptr %p#{k}\n"
+        args << "#{lty} %v#{k}"
+      elsif ca == Abi::Value
+        params << "#{lty} %p#{k}"
+        b << "  %s#{k} = alloca #{lty}\n  store #{lty} %p#{k}, ptr %s#{k}\n"
+        args << "ptr %s#{k}"
+      elsif ca == Abi::Pointer && fa == Abi::Owned
+        # The callee owns its copy of a big value.
+        params << "ptr %p#{k}"
+        size = size_align(p, pt)[0]
+        b << "  %s#{k} = alloca #{lty}\n  call void @llvm.memcpy.p0.p0.i64(ptr %s#{k}, ptr %p#{k}, i64 #{size}, i1 false)\n"
+        args << "ptr %s#{k}"
+      else
+        panic("interface slots take values or pointers")
+      end
+      k += 1
+    end
+    df = ""
+    if ret_out(p, callee)
+      # The slot returns the value; the method writes it through a
+      # pointer.
+      rt = ty(p, callee.ret)
+      args << "ptr %out"
+      df = "define internal #{rt} #{name}(#{params.join(", ")}) {\nentry:\n  %out = alloca #{rt}\n#{b}  call void @\"#{sym}\"(#{args.join(", ")})\n  %r = load #{rt}, ptr %out\n  ret #{rt} %r\n}\n\n"
+    else
+      df = "define internal #{ret} #{name}(#{params.join(", ")}) {\nentry:\n#{b}  %r = call #{ret} @\"#{sym}\"(#{args.join(", ")})\n  ret #{ret} %r\n}\n\n"
+    end
+    @helpers[name.clone] = df
+  end
+
+  # Drops (or with `free_only`, frees) an interface value's box: the value
+  # inside through its vtable, then the box. Null is moved out.
+  def dyn_helper!(p : Mir::Program, free_only : Bool) : String
+    kind = free_only ? "free" : "drop"
+    name = "@\"#{kind}.dyn\""
+    return name if @helpers.has_key?(name)
+    slot = free_only ? 1 : 0
+    @helpers[name] = "define internal void #{name}(ptr %p) {\nentry:\n  %data = load ptr, ptr %p\n  %none = icmp eq ptr %data, null\n  br i1 %none, label %done, label %some\nsome:\n  %vp = getelementptr inbounds { ptr, ptr }, ptr %p, i32 0, i32 1\n  %vt = load ptr, ptr %vp\n  %hp = getelementptr inbounds { ptr, ptr, i64 }, ptr %vt, i32 0, i32 #{slot}\n  %h = load ptr, ptr %hp\n  %noh = icmp eq ptr %h, null\n  br i1 %noh, label %free, label %call\ncall:\n  call void %h(ptr %data)\n  br label %free\nfree:\n  %sp = getelementptr inbounds { ptr, ptr, i64 }, ptr %vt, i32 0, i32 2\n  %size = load i64, ptr %sp\n  call void @rain_box_free(ptr %data, i64 %size)\n  store { ptr, ptr } zeroinitializer, ptr %p\n  br label %done\ndone:\n  ret void\n}\n\n"
+    name
+  end
+
+  # Drops a `Shared` handle (the last one drops the value), a `Weak`
+  # handle, or a borrow guard (releasing the borrow). Null is moved out.
+  def shared_helper!(p : Mir::Program, ty : Mir::Ty) : String
+    name = "@\"drop.#{type_key(p, ty)}\""
+    return name if @helpers.has_key?(name)
+    @helpers[name] = ""
+    b = "define internal void #{name}(ptr %p) {\nentry:\n  %h = load ptr, ptr %p\n  %gone = icmp eq ptr %h, null\n  br i1 %gone, label %done, label %live\nlive:\n"
+    case ty
+    in Mir::Ty::Guard
+      b << "  call void @rain_unborrow(ptr %h)\n  br label %clear\n"
+    in Mir::Ty::Shared(t)
+      bs = shared_block(p, t.value)
+      block = bs[0]
+      b << "  %sp = getelementptr inbounds #{block}, ptr %h, i32 0, i32 0\n  %old = atomicrmw sub ptr %sp, i64 1 seq_cst\n  %last = icmp eq i64 %old, 1\n  br i1 %last, label %value, label %clear\nvalue:\n"
+      if p.needs_drop(t.value)
+        h = drop_helper!(p, t.value)
+        b << "  %vp = getelementptr inbounds #{block}, ptr %h, i32 0, i32 3\n  call void #{h}(ptr %vp)\n"
+      end
+      b << "  %wp = getelementptr inbounds #{block}, ptr %h, i32 0, i32 1\n  %oldw = atomicrmw sub ptr %wp, i64 1 seq_cst\n  %lastw = icmp eq i64 %oldw, 1\n  br i1 %lastw, label %free, label %clear\nfree:\n  call void @rain_box_free(ptr %h, i64 #{bs[1]})\n  br label %clear\n"
+    in Mir::Ty::Weak(t)
+      bs = shared_block(p, t.value)
+      b << "  %wp = getelementptr inbounds #{bs[0]}, ptr %h, i32 0, i32 1\n  %oldw = atomicrmw sub ptr %wp, i64 1 seq_cst\n  %lastw = icmp eq i64 %oldw, 1\n  br i1 %lastw, label %free, label %clear\nfree:\n  call void @rain_box_free(ptr %h, i64 #{bs[1]})\n  br label %clear\n"
+    else
+      panic("not a Shared type")
+    end
+    b << "clear:\n  store ptr null, ptr %p\n  br label %done\ndone:\n  ret void\n}\n\n"
+    @helpers[name] = b
+    name
+  end
+
+  # Frees an explicit arena (null: moved out).
+  def arena_helper!(p : Mir::Program) : String
+    name = "@\"drop.Arena\""
+    if !@helpers.has_key?(name)
+      @helpers[name] = "define internal void #{name}(ptr %p) {\nentry:\n  %a = load ptr, ptr %p\n  call void @rain_arena_free(ptr %a)\n  store ptr null, ptr %p\n  ret void\n}\n\n"
+    end
+    name
+  end
+
+  # Drops a fiber handle: `void(ptr)`.
+  def fiber_helper!(p : Mir::Program, ty : Mir::Ty) : String
+    name = "@\"drop.#{type_key(p, ty)}\""
+    if !@helpers.has_key?(name)
+      @helpers[name] = "define internal void #{name}(ptr %p) {\nentry:\n  %h = load ptr, ptr %p\n  %gone = icmp eq ptr %h, null\n  br i1 %gone, label %done, label %live\nlive:\n  call void @rain_fiber_release(ptr %h)\n  store ptr null, ptr %p\n  br label %done\ndone:\n  ret void\n}\n\n"
+    end
+    name
+  end
+
+  # The thunk a spawned fiber starts in: it reads the arguments (a struct
+  # of type `args`, freed once read) and calls the function with them,
+  # storing its value: `void(ptr args, ptr out)`.
+  def spawn_thunk!(p : Mir::Program, id : Mir::FnId, args : String, params : Array(String), inline : Array(String?)) : String
+    name = "@\"spawn.thunk.#{p.funcs[id.index].symbol}\""
+    return name if @helpers.has_key?(name)
+    ret = signature(p, p.funcs[id.index])[0]
+    sym = p.funcs[id.index].symbol
+    pers = personality(p)
+    b = "define internal void #{name}(ptr %args, ptr %out)#{pers} {\nentry:\n  %stack = load ptr, ptr @rain_stack_base\n"
+    vals = ["i64 0", "ptr %stack"]
+    i = 0
+    while i < params.size
+      inl : String? = nil
+      if i < inline.size
+        inl = inline[i].clone
+      end
+      if vt = inl
+        # The fiber's own copy, on its stack (the record is freed before
+        # the call).
+        b << "  %p#{i} = getelementptr inbounds #{args}, ptr %args, i32 0, i32 #{i}\n  %c#{i} = alloca #{vt}\n  call void @llvm.memcpy.p0.p0.i64(ptr %c#{i}, ptr %p#{i}, i64 ptrtoint (ptr getelementptr (#{vt}, ptr null, i32 1) to i64), i1 false)\n"
+        vals << "ptr %c#{i}"
+      else
+        b << "  %p#{i} = getelementptr inbounds #{args}, ptr %args, i32 0, i32 #{i}\n  %a#{i} = load #{params[i]}, ptr %p#{i}\n"
+        vals << "#{params[i]} %a#{i}"
+      end
+      i += 1
+    end
+    b << "  call void @rain_spawn_args_free(ptr %args, i64 ptrtoint (ptr getelementptr (#{args}, ptr null, i32 1) to i64))\n"
+    b << entry_call(p, ret, sym, vals, "store {ret} %r, ptr %out\n  ret void")
+    @helpers[name] = b
+    name
+  end
+
+  # For each parameter of spawned function `id`: the LLVM type of a
+  # copy-type value that its spawn record holds inline, where the
+  # parameter is passed by pointer (a big read-only one, `Abi::Pointer`).
+  # SPEC §9: a spawned block's copy-type captures are copied when it's
+  # spawned.
+  def spawn_inline(p : Mir::Program, id : Mir::FnId, abi : Array(Abi)) : Array(String?)
+    out = [] of String?
+    i = 0
+    while i < abi.size
+      if abi[i] == Abi::Pointer && p.is_copy(p.funcs[id.index].locals[i].ty)
+        out << ty(p, p.funcs[id.index].locals[i].ty)
+      else
+        out << nil
+      end
+      i += 1
+    end
+    out
+  end
+
+  # A `par_map` task: `void(ptr env, i64 i)`, calling the block's function
+  # with the captures from `env` (a struct of type `env_ty`, then pointers
+  # to the elements and the results) and element `i`, storing the value as
+  # result `i`.
+  def par_task!(p : Mir::Program, id : Mir::FnId, env_ty : String, params : Array(String), elem : String, out : String, elem_by_pointer : Bool) : String
+    name = "@\"par.task.#{p.funcs[id.index].symbol}\""
+    return name if @helpers.has_key?(name)
+    ret = signature(p, p.funcs[id.index])[0]
+    sym = p.funcs[id.index].symbol
+    k = params.size - 1
+    pers = personality(p)
+    b = "define internal void #{name}(ptr %env, i64 %i)#{pers} {\nentry:\n  %stack = load ptr, ptr @rain_stack_base\n"
+    vals = ["i64 0", "ptr %stack"]
+    i = 0
+    while i < k
+      b << "  %p#{i} = getelementptr inbounds #{env_ty}, ptr %env, i32 0, i32 #{i}\n  %a#{i} = load #{params[i]}, ptr %p#{i}\n"
+      vals << "#{params[i]} %a#{i}"
+      i += 1
+    end
+    b << "  %dp = getelementptr inbounds #{env_ty}, ptr %env, i32 0, i32 #{k}\n  %data = load ptr, ptr %dp\n  %e = getelementptr inbounds #{elem}, ptr %data, i64 %i\n"
+    if elem_by_pointer
+      vals << "ptr %e"
+    else
+      b << "  %ev = load #{elem}, ptr %e\n"
+      vals << "#{elem} %ev"
+    end
+    after = "%op = getelementptr inbounds #{env_ty}, ptr %env, i32 0, i32 #{k + 1}\n  %odata = load ptr, ptr %op\n  %slot = getelementptr inbounds #{out}, ptr %odata, i64 %i\n  store {ret} %r, ptr %slot\n  ret void"
+    b << entry_call(p, ret, sym, vals, after)
+    @helpers[name] = b
+    name
+  end
+
+  # The personality a definition with landing pads names.
+  def personality(p : Mir::Program) : String
+    @unwind ? " personality ptr @rain_personality" : ""
+  end
+
+  # The end of a fiber's entry thunk: the call of the fiber's function
+  # (`%r`), then `after`. Where a panic unwinds, the call is an `invoke`
+  # whose landing pad catches it and ends the fiber (`rain_fiber_caught`;
+  # SPEC §7), so no panic unwinds past a fiber's entry.
+  def entry_call(p : Mir::Program, ret : String, sym : String, vals : Array(String), after : String) : String
+    after2 = after.gsub_str("{ret}", ret)
+    if !@unwind
+      return "  %r = call #{ret} @\"#{sym}\"(#{vals.join(", ")})\n  #{after2}\n}\n"
+    end
+    "  %r = invoke #{ret} @\"#{sym}\"(#{vals.join(", ")}) to label %done unwind label %caught\ndone:\n  #{after2}\ncaught:\n  %lp = landingpad { ptr, i32 } catch ptr null\n  %x = extractvalue { ptr, i32 } %lp, 0\n  call void @rain_fiber_caught(ptr %x)\n  ret void\n}\n"
+  end
+
+  # Frees a lock: `void(ptr)`.
+  def lock_helper!(p : Mir::Program) : String
+    name = "@\"drop.Lock\""
+    if !@helpers.has_key?(name)
+      @helpers[name] = "define internal void #{name}(ptr %p) {\nentry:\n  %h = load ptr, ptr %p\n  %gone = icmp eq ptr %h, null\n  br i1 %gone, label %done, label %live\nlive:\n  call void @rain_lock_free(ptr %h)\n  store ptr null, ptr %p\n  br label %done\ndone:\n  ret void\n}\n\n"
+    end
+    name
+  end
+
+  # Drops a string: `void(ptr)`. Inline, so a literal or a moved-out
+  # string (no buffer of its own) costs no call into the runtime.
+  def str_helper!(p : Mir::Program) : String
+    name = "@\"drop.String\""
+    if !@helpers.has_key?(name)
+      @helpers[name] = "define internal void #{name}(ptr %p) alwaysinline {\nentry:\n  %cp = getelementptr inbounds #{Ir::STR}, ptr %p, i32 0, i32 2\n  %cap = load i64, ptr %cp\n  %own = icmp sgt i64 %cap, 0\n  br i1 %own, label %live, label %done\nlive:\n  call void @rain_str_drop(ptr %p)\n  ret void\ndone:\n  store #{Ir::STR} zeroinitializer, ptr %p\n  ret void\n}\n\n"
+    end
+    name
+  end
+
+  # Whether two strings hold the same bytes: `i1(ptr, ptr)`. Inline, with
+  # C's `memcmp`, which LLVM expands for a literal's known length.
+  def str_eq_helper!(p : Mir::Program) : String
+    name = "@\"str.eq\""
+    if !@helpers.has_key?(name)
+      # `size_t` is the pointer's size (32 bits on WASM).
+      size = "i64"
+      len = "  %n = add i64 %la, 0\n"
+      if @ptr == 4_u64
+        size = "i32"
+        len = "  %n = trunc i64 %la to i32\n"
+      end
+      if !@decls.has_key?("c memcmp")
+        @decls["c memcmp"] = "declare i32 @\"memcmp\"(ptr, ptr, #{size})"
+      end
+      @helpers[name] = "define internal i1 #{name}(ptr %a, ptr %b) alwaysinline {\nentry:\n  %lap = getelementptr inbounds #{Ir::STR}, ptr %a, i32 0, i32 1\n  %la = load i64, ptr %lap\n  %lbp = getelementptr inbounds #{Ir::STR}, ptr %b, i32 0, i32 1\n  %lb = load i64, ptr %lbp\n  %same = icmp eq i64 %la, %lb\n  br i1 %same, label %len, label %no\nlen:\n  %empty = icmp eq i64 %la, 0\n  br i1 %empty, label %yes, label %cmp\ncmp:\n  %pa = load ptr, ptr %a\n  %pb = load ptr, ptr %b\n#{len}  %c = call i32 @\"memcmp\"(ptr %pa, ptr %pb, #{size} %n)\n  %eq = icmp eq i32 %c, 0\n  ret i1 %eq\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}\n\n"
+    end
+    name
+  end
+
+  # `String#byte_raw`: the byte at an index, or -1 outside the string:
+  # `i64(ptr, i64)`, inline (parsers call it per byte).
+  def str_byte_helper!(p : Mir::Program) : String
+    name = "@\"str.byte\""
+    if !@helpers.has_key?(name)
+      @helpers[name] = "define internal i64 #{name}(ptr %s, i64 %i) alwaysinline {\nentry:\n  %lp = getelementptr inbounds #{Ir::STR}, ptr %s, i32 0, i32 1\n  %len = load i64, ptr %lp\n  %in = icmp ult i64 %i, %len\n  br i1 %in, label %get, label %out\nget:\n  %p = load ptr, ptr %s\n  %bp = getelementptr inbounds i8, ptr %p, i64 %i\n  %b = load i8, ptr %bp\n  %v = zext i8 %b to i64\n  ret i64 %v\nout:\n  ret i64 -1\n}\n\n"
+    end
+    name
+  end
+
+  # Which helper family a type's drop or free goes to: 0 arena, 1 lock,
+  # 2 fiber, 3 shared/weak/guard, 4 interface, 5 union, 6 array, 7 static
+  # array, 8 struct, 9 anything else (a string).
+  private def self.helper_kind(ty : Mir::Ty) : Int64
+    case ty
+    in Mir::Ty::Arena then return 0
+    in Mir::Ty::Lock then return 1
+    in Mir::Ty::Fiber(_) then return 2
+    in Mir::Ty::Shared(_) then return 3
+    in Mir::Ty::Weak(_) then return 3
+    in Mir::Ty::Guard then return 3
+    in Mir::Ty::Dyn(_) then return 4
+    in Mir::Ty::Union(_) then return 5
+    in Mir::Ty::Array(_) then return 6
+    in Mir::Ty::StaticArray(_, _) then return 7
+    in Mir::Ty::Struct(_) then return 8
+    else
+    end
+    9
+  end
+
+  # A struct type's index (only called on one).
+  private def self.struct_of(ty : Mir::Ty) : Int64
+    case ty
+    in Mir::Ty::Struct(s) then return s
+    else
+    end
+    -1
+  end
+
+  # The drop helper for a type: `void(ptr)`.
+  def drop_helper!(p : Mir::Program, ty : Mir::Ty) : String
+    kind = Gen.helper_kind(ty)
+    return arena_helper!(p) if kind == 0
+    return lock_helper!(p) if kind == 1
+    return fiber_helper!(p, ty) if kind == 2
+    return shared_helper!(p, ty) if kind == 3
+    return dyn_helper!(p, free_only: false) if kind == 4
+    return union_helper!(p, "drop", ty, free_only: false) if kind == 5
+    return array_helper!(p, "drop", ty, free_only: false) if kind == 6
+    return static_array_helper!(p, "drop", ty, free_only: false) if kind == 7
+    return str_helper!(p) if kind == 9
+    s = Gen.struct_of(ty)
+    name = "@\"drop.#{p.structs[s].name}\""
+    return name if @helpers.has_key?(name)
+    if p.structs[s].heap
+      return class_helper!(p, s, name, free_only: false)
+    end
+    @helpers[name] = ""
+    lty = ty(p, ty)
+    b = "define internal void #{name}(ptr %p) {\nentry:\n"
+    if fin = p.structs[s].finalizer
+      use_fn!(p, fin)
+      fin_sym = p.funcs[fin.index].symbol
+      flag = p.structs[s].fields.size
+      b << "  %fp = getelementptr inbounds #{lty}, ptr %p, i32 0, i32 #{flag}\n  %alive = load i8, ptr %fp\n  %dead = icmp eq i8 %alive, 0\n  br i1 %dead, label %done, label %live\nlive:\n"
+      b << Gen.finalize_call(fin_sym)
+    end
+    i = 0
+    while i < p.structs[s].fields.size
+      if p.needs_drop(p.structs[s].fields[i][1])
+        h = drop_helper!(p, p.structs[s].fields[i][1])
+        b << "  %f#{i} = getelementptr inbounds #{lty}, ptr %p, i32 0, i32 #{i}\n  call void #{h}(ptr %f#{i})\n"
+      end
+      i += 1
+    end
+    b << "  #{zero_line(p, ty, "%p")}\n"
+    if !p.structs[s].finalizer.nil?
+      b << "  br label %done\ndone:\n"
+    end
+    b << "  ret void\n}\n\n"
+    @helpers[name] = b
+    name
+  end
+
+  # The call of `finalize` (`fin_sym`) on `%p` a drop helper makes. A panic
+  # in it is reported at the statement that dropped the value (the
+  # barrier). The outermost one that starts within `CLEANUP_FRAMES` of the
+  # depth limit counts from that many calls less, on a call stack that
+  # begins as many entries later, so it may still nest calls into the room
+  # past the limit: a value can be finalized while the limit's own panic
+  # unwinds.
+  private def self.finalize_call(fin_sym : String) : String
+    near = Ir::MAX_DEPTH - Ir::CLEANUP_FRAMES
+    code = <<-CODE
+        %depth = load i64, ptr @rain_depth
+        %stack = load ptr, ptr @rain_stack_base
+        %old = load i64, ptr @rain_barrier
+        %none = icmp slt i64 %old, 0
+        %nb = select i1 %none, i64 %depth, i64 %old
+        store i64 %nb, ptr @rain_barrier
+        %near = icmp sge i64 %depth, #{near}
+        br i1 %near, label %deep, label %plain
+      plain:
+        call {} @"#{fin_sym}"(i64 %depth, ptr %stack, ptr %p)
+        br label %finalized
+      deep:
+        %by = select i1 %none, i64 #{Ir::CLEANUP_FRAMES}, i64 0
+        %fdepth = sub i64 %depth, %by
+        %over = icmp sge i64 %fdepth, #{Ir::MAX_DEPTH}
+        br i1 %over, label %fail, label %room
+      fail:
+        %dm = sub i64 %depth, 1
+        call void @rain_fail_depth(i64 %dm, i32 1)
+        unreachable
+      room:
+        %fstack = getelementptr inbounds ptr, ptr %stack, i64 %by
+        store ptr %fstack, ptr @rain_stack_base
+        call {} @"#{fin_sym}"(i64 %fdepth, ptr %fstack, ptr %p)
+        store ptr %stack, ptr @rain_stack_base
+        store i64 %depth, ptr @rain_depth
+        br label %finalized
+      finalized:
+        store i64 %old, ptr @rain_barrier
+      CODE
+    code + "
+"
+  end
+
+  # Drops (or with `free_only`, frees without `finalize`) a class value:
+  # nothing if it was moved out (null); otherwise its `finalize`, its
+  # fields, then its object, leaving the place null.
+  def class_helper!(p : Mir::Program, s : Int64, name : String, free_only : Bool) : String
+    @helpers[name.clone] = ""
+    body = body_ty(p, s)
+    size = body_size_align(p, s)[0]
+    # The helper callers see only checks for an object, inlined, so LLVM
+    # drops the calls for places it knows are empty (moved out of, or
+    # never set); the work is out of line, where recursive types (trees,
+    # lists) recurse.
+    trimmed = name.clone
+    while trimmed.ends_with?("\"")
+      trimmed = trimmed.byte_slice(0, trimmed.bytesize - 1)
+    end
+    work = "#{trimmed}.live\""
+    b = "define internal void #{name}(ptr %p) alwaysinline {\nentry:\n  %obj = load ptr, ptr %p\n  %gone = icmp eq ptr %obj, null\n  br i1 %gone, label %done, label %live\nlive:\n  call void #{work}(ptr %p)\n  ret void\ndone:\n  ret void\n}\n\ndefine internal void #{work}(ptr %p) {\nentry:\n  %obj = load ptr, ptr %p\n  %gone = icmp eq ptr %obj, null\n  br i1 %gone, label %done, label %live\nlive:\n"
+    if fin = p.structs[s].finalizer
+      if !free_only
+        use_fn!(p, fin)
+        fin_sym = p.funcs[fin.index].symbol
+        b << Gen.finalize_call(fin_sym)
+      end
+    end
+    i = 0
+    while i < p.structs[s].fields.size
+      if p.needs_drop(p.structs[s].fields[i][1])
+        h = free_only ? free_helper!(p, p.structs[s].fields[i][1]) : drop_helper!(p, p.structs[s].fields[i][1])
+        b << "  %f#{i} = getelementptr inbounds #{body}, ptr %obj, i32 0, i32 #{i}\n  call void #{h}(ptr %f#{i})\n"
+      end
+      i += 1
+    end
+    b << "  call void @rain_box_free(ptr %obj, i64 #{size})\n  store ptr null, ptr %p\n  br label %done\ndone:\n  ret void\n}\n\n"
+    @helpers[name.clone] = b
+    name.clone
+  end
+
+  # A function that frees the memory a constant's value owns, without
+  # running `finalize` (see `rain_at_exit` in the runtime).
+  def free_global!(p : Mir::Program, sym : String, ty : Mir::Ty) : String
+    name = "@\"#{sym}.free\""
+    if !@helpers.has_key?(name)
+      h = free_helper!(p, ty)
+      @helpers[name] = "define internal void #{name}() {\nentry:\n  call void #{h}(ptr @\"#{sym}.value\")\n  ret void\n}\n\n"
+    end
+    name
+  end
+
+  # Frees what a value owns without running `finalize`: `void(ptr)`.
+  def free_helper!(p : Mir::Program, ty : Mir::Ty) : String
+    kind = Gen.helper_kind(ty)
+    return arena_helper!(p) if kind == 0
+    return lock_helper!(p) if kind == 1
+    return fiber_helper!(p, ty) if kind == 2
+    return shared_helper!(p, ty) if kind == 3
+    return dyn_helper!(p, free_only: true) if kind == 4
+    return union_helper!(p, "free", ty, free_only: true) if kind == 5
+    return array_helper!(p, "free", ty, free_only: true) if kind == 6
+    return static_array_helper!(p, "free", ty, free_only: true) if kind == 7
+    return str_helper!(p) if kind == 9
+    s = Gen.struct_of(ty)
+    name = "@\"free.#{p.structs[s].name}\""
+    return name if @helpers.has_key?(name)
+    if p.structs[s].heap
+      return class_helper!(p, s, name, free_only: true)
+    end
+    @helpers[name] = ""
+    lty = ty(p, ty)
+    b = "define internal void #{name}(ptr %p) {\nentry:\n"
+    i = 0
+    while i < p.structs[s].fields.size
+      if p.needs_drop(p.structs[s].fields[i][1])
+        h = free_helper!(p, p.structs[s].fields[i][1])
+        b << "  %f#{i} = getelementptr inbounds #{lty}, ptr %p, i32 0, i32 #{i}\n  call void #{h}(ptr %f#{i})\n"
+      end
+      i += 1
+    end
+    b << "  ret void\n}\n\n"
+    @helpers[name] = b
+    name
+  end
+
+  # For `rain dev --api` (`Unit#inspect`): the function's frame table (its
+  # id, then each named local's address, `Codegen.inspect_locals`, then
+  # the address of one byte per named local, set once it's been assigned:
+  # `mark_assigned!`), put in its call stack's second half, and a safe
+  # point; then the branch to the first block. Rust's `g` is this
+  # generator's function state.
+  def frame_table!(p : Mir::Program, id : Mir::FnId, f : Mir::Function) : String
+    locals = Codegen.inspect_locals(f)
+    n = locals.size + 2
+    k_all = locals.size < 1 ? 1_i64 : locals.size
+    out = "  %dev.frame = alloca [#{n} x ptr]\n  store ptr inttoptr (i64 #{id.index} to ptr), ptr %dev.frame\n  %dev.set = alloca [#{k_all} x i8]\n  store [#{k_all} x i8] zeroinitializer, ptr %dev.set\n"
+    k = 0
+    while k < locals.size
+      i = locals[k]
+      at = "%l#{i}"
+      if by_pointer(f, Mir::Local.new(i))
+        at = "%a#{i}"
+      elsif gl = @glocals[i]?
+        at = gl
+      end
+      out << "  %dev.f#{k} = getelementptr inbounds [#{n} x ptr], ptr %dev.frame, i64 0, i64 #{k + 1}\n  store ptr #{at}, ptr %dev.f#{k}\n  %dev.a#{k} = getelementptr inbounds [#{k_all} x i8], ptr %dev.set, i64 0, i64 #{k}\n"
+      # Parameters come assigned.
+      if i < f.params
+        out << "  store i8 1, ptr %dev.a#{k}\n"
+      end
+      k += 1
+    end
+    out << "  %dev.fs = getelementptr inbounds [#{n} x ptr], ptr %dev.frame, i64 0, i64 #{n - 1}\n  store ptr %dev.set, ptr %dev.fs\n"
+    # An eval's `rain_dev_see(value)` shows `rain dev` the value.
+    if f.name.starts_with?("rain_dev_see") && f.params >= 1
+      at0 = by_pointer(f, Mir::Local.new(0)) ? "%a0" : "%l0"
+      out << "  call void @rain_dev_seen(ptr #{at0})\n"
+    end
+    site = site!(p, f, f.span, nil, nil)
+    out << "  %dev.ti = add i64 %depth, #{Codegen::FRAME_TABLES}\n  %dev.t = getelementptr inbounds ptr, ptr %stack, i64 %dev.ti\n  store ptr %dev.frame, ptr %dev.t\n  %dev.p = load atomic i8, ptr @rain_dev_pause monotonic, align 1\n  %dev.s = icmp ne i8 %dev.p, 0\n  br i1 %dev.s, label %dev.park, label %bb0\ndev.park:\n  store ptr #{site}, ptr %slot\n  call void @rain_dev_park(i64 %depth1, ptr %stack)\n  br label %bb0\n"
+    out
+  end
+
+  # A dev build's `@sym`: calls whatever `@"sym.slot"` points at (a plain
+  # call: `musttail` fails at -O0 for some signatures), first `@body`.
+  # With `define_slot` false the slot is another unit's. `params` are the
+  # definition's (`i64 %depth`, ...).
+  def trampoline!(p : Mir::Program, sym : String, body : String, ret : String, params : Array(String), define_slot : Bool) : Nil
+    slot = define_slot ? "@\"#{sym}.slot\" = global ptr @\"#{body}\"\n" : "@\"#{sym}.slot\" = external global ptr\n"
+    call = ""
+    if ret == "void"
+      call = "  tail call void %f(#{params.join(", ")})\n  ret void"
+    else
+      call = "  %r = tail call #{ret} %f(#{params.join(", ")})\n  ret #{ret} %r"
+    end
+    @defs << "#{slot}define #{ret} @\"#{sym}\"(#{params.join(", ")}) {\nentry:\n  %f = load atomic ptr, ptr @\"#{sym}.slot\" monotonic, align 8\n#{call}\n}\n\n"
+  end
+
+  # Generates function `id`.
+  def function!(p : Mir::Program, id : Mir::FnId) : Nil
+    function_of!(p, id, p.funcs[id.index])
+  end
+
+  # `function!` with the function.
+  private def function_of!(p : Mir::Program, id : Mir::FnId, f : Mir::Function) : Nil
+    glocals = global_locals(p, f)
+    proof : Array(Array(UInt8))? = nil
+    if !@keep_checks
+      proof = Mir::Proven.find(p, f)
+    end
+    start_fn!(abi(p, f), Ir.reachable(f), glocals, proof)
+    # A panic unwinding through a function that owns something drops it
+    # on the way (SPEC §7): every call that may unwind becomes an
+    # `invoke` whose landing pad does that.
+    cleanup = @unwind && Ir.needs_cleanup(p, f)
+    @marks = cleanup
+    body!(p, f)
+    fail_blocks!
+    if cleanup
+      landing_pad!(p, f)
+    end
+    begins_scopes = Ir.has_stmt(f, 0)
+    enters_arenas = Ir.has_stmt(f, 1)
+    sig = signature(p, f)
+    ret = sig[0]
+    # The call depth comes in as a hidden first argument: keeping it in a
+    # register instead of a global is most of a call's cost.
+    params = ["i64 %depth", "ptr %stack"]
+    i = 0
+    while i < sig[1].size
+      if i < @fabi.size
+        params << "#{sig[1][i]}#{param_attrs(p, f, i, @fabi[i])} %a#{i}"
+      else
+        # Where a big result goes (`ret_out`).
+        params << "#{sig[1][i]} %out"
+      end
+      i += 1
+    end
+    # In a dev build `@f` is a trampoline through `@"f.slot"`, which a
+    # patch can point at a new body; the body is `@"f.body"`.
+    name = f.symbol
+    replaced = false
+    if pt = @patch
+      if pt.replaces.has_key?(id.index)
+        replaced = true
+        name = "#{f.symbol}.dev#{pt.number}"
+      end
+    end
+    if replaced
+      @patch_inits << {name, f.symbol}
+    elsif @dev
+      trampoline!(p, f.symbol, "#{f.symbol}.body", ret, params, define_slot: true)
+      name = "#{f.symbol}.body"
+    end
+    pers = cleanup || @catches ? " personality ptr @rain_personality" : ""
+    df = "define #{@linkage}#{ret} @\"#{name}\"(#{params.join(", ")})#{pers} {\nentry:\n"
+    df << @allocas
+    entry = @inspect ? frame_table!(p, id, f) : "  br label %bb0\n"
+    # A function that picks allocators records the arena state it was
+    # called with, and so does one whose landing pad leaves its arena
+    # blocks; one whose landing pad ends its scopes records the innermost
+    # scope it began in.
+    if Ir.has_stmt(f, 2) || (cleanup && enters_arenas)
+      df << "  %arena_top = call i64 @rain_arena_top()\n  %alloc_level = call i64 @rain_alloc_level()\n"
+    end
+    if cleanup && begins_scopes
+      df << "  %scope_mark = call ptr @rain_scope_mark()\n"
+    end
+    df << "  %depth1 = add i64 %depth, 1\n  %slot = getelementptr inbounds ptr, ptr %stack, i64 %depth\n  %toodeep = icmp sge i64 %depth1, #{Ir::MAX_DEPTH}\n#{entry}"
+    df << @out
+    df << "}\n\n"
+    @defs << df
+  end
+end

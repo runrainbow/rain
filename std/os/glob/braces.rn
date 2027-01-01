@@ -1,0 +1,226 @@
+require "../path/front"
+require "./simple"
+require "../glob"
+
+# What a sign of a pattern is, if its place lets it be that. `Plain` is any
+# other character, and one with a `\` before it.
+private enum GlobSign
+  Plain
+  Separator
+  Star
+  Optional
+  SetOpen
+  SetClose
+  Negation
+  Dash
+  # The `{`, `,` and `}` of a group; those that belong to none are plain.
+  Group
+  Or
+  GroupEnd
+end
+
+# The most text, in bytes, that braces may spell out to for `find`, which
+# has to hold it: `MAX_ALTERNATIVES` patterns of 256 bytes. Each part between
+# separators takes about a hundred bytes more, so this is what keeps a short
+# pattern from asking for gigabytes.
+private MOST_TEXT = 1_048_576
+
+# One character of a pattern.
+private struct GlobToken
+  property sign : GlobSign
+  # What it is where it's plain.
+  getter char : Char
+  # Where it starts in the pattern.
+  getter start : Int64
+  # For `{` and `,`: the next `,` of the group or its `}`.
+  property following : Int64 = 0
+  # For `,`: the group's `}`.
+  property ending : Int64 = 0
+end
+
+# A pattern taken apart, with its groups found.
+#
+# Spelling a pattern out is choosing, at each `{` on the way through the
+# tokens, which alternative to walk into, and stepping from its end to behind
+# the group. So the links between tokens stand for all the patterns it spells
+# out to, however many they are.
+private struct GlobBraces
+  getter tokens : Array(GlobToken)
+  # How many patterns it spells out to and how many tokens those have, both
+  # no more than about `MOST_TEXT`.
+  getter count : Int64
+  getter total : Int64
+
+  def self.of(pattern : String, windows : Bool) : GlobBraces
+    tokens = [] of GlobToken
+    size = pattern.bytesize
+    i = 0
+    while i < size
+      start = i
+      b = byte(pattern, i)
+      escaped = b == BACKSLASH && !windows && i + 1 < size
+      if escaped
+        i += 1
+        b = byte(pattern, i)
+      end
+      char = pattern.char_at_byte(i) || '\0'
+      sign = if separator?(b, windows)
+               GlobSign::Separator
+             elsif escaped
+               GlobSign::Plain
+             else
+               sign_of(char)
+             end
+      tokens << GlobToken.new(sign: sign, char: char, start: start)
+      i += width(b)
+    end
+    link!(mut tokens)
+    count, total = measure(tokens)
+    GlobBraces.new(tokens: tokens, count: count, total: total)
+  end
+
+  private def self.sign_of(char : Char) : GlobSign
+    case char
+    when '*' then GlobSign::Star
+    when '?' then GlobSign::Optional
+    when '[' then GlobSign::SetOpen
+    when ']' then GlobSign::SetClose
+    when '!', '^' then GlobSign::Negation
+    when '-' then GlobSign::Dash
+    when '{' then GlobSign::Group
+    when ',' then GlobSign::Or
+    when '}' then GlobSign::GroupEnd
+    else
+      GlobSign::Plain
+    end
+  end
+
+  # Links the tokens of each group, and makes those of none plain.
+  private def self.link!(mut tokens : Array(GlobToken)) : Nil
+    # Of each group that's open: its `{`, the last `{` or `,`, and where its
+    # first `,` stands in `commas`.
+    opened = [] of Int64
+    last = [] of Int64
+    first_comma = [] of Int64
+    commas = [] of Int64
+    i = 0
+    while i < tokens.size
+      case tokens[i].sign
+      when GlobSign::Group
+        opened << i
+        last << i
+        first_comma << commas.size
+      when GlobSign::Or
+        if last.empty?
+          tokens[i].sign = GlobSign::Plain
+        else
+          tokens[last[last.size - 1]].following = i
+          last[last.size - 1] = i
+          commas << i
+        end
+      when GlobSign::GroupEnd
+        if before = last.pop!
+          tokens[before].following = i
+          _ = opened.pop!
+          from = first_comma.pop! || 0
+          while commas.size > from
+            tokens[commas.pop! || 0].ending = i
+          end
+        else
+          tokens[i].sign = GlobSign::Plain
+        end
+      end
+      i += 1
+    end
+    # Those still open have no `}`.
+    opened.each { |open| tokens[open].sign = GlobSign::Plain }
+    commas.each { |comma| tokens[comma].sign = GlobSign::Plain }
+  end
+
+  # How many patterns the tokens spell out to, and how many of them those have
+  # together. Both stop growing at a limit, so nothing overflows.
+  private def self.measure(tokens : Array(GlobToken)) : {Int64, Int64}
+    # What's before each open group, and its alternatives so far.
+    before = [] of {Int64, Int64}
+    gathered = [] of {Int64, Int64}
+    count = 1
+    total = 0
+    tokens.each do |token|
+      case token.sign
+      when GlobSign::Group
+        before << {count, total}
+        gathered << {0, 0}
+        count = 1
+        total = 1
+      when GlobSign::Or, GlobSign::GroupEnd
+        so_far = gathered.pop! || {0, 0}
+        count = bounded(so_far[0] + count)
+        total = bounded(so_far[1] + total)
+        if token.sign == GlobSign::Or
+          gathered << {count, total}
+          count = 1
+          total = 1
+        else
+          outer = before.pop! || {1, 0}
+          total = bounded(outer[1] * count + total * outer[0])
+          count = bounded(outer[0] * count)
+        end
+      else
+        total = bounded(total + count)
+      end
+    end
+    {count, total}
+  end
+
+  # Past what's allowed, but small enough that two of them can be
+  # multiplied.
+  private def self.bounded(n : Int64) : Int64 = n > MOST_TEXT ? MOST_TEXT + 1 : n
+
+  # Whether there's a group at all.
+  def any? : Bool = @tokens.any? { |token| token.sign == GlobSign::Group }
+
+  def too_many? : Bool = @count > File::MAX_ALTERNATIVES
+
+  def too_long? : Bool = too_many? || @total > MOST_TEXT
+
+  # Every pattern without its groups. Ask `too_long?` first.
+  def spell_out(pattern : String) : Array(String)
+    found = [] of String
+    text = [] of UInt8
+    # Alternatives to walk into, by the `,` before them, and how much text was
+    # before their groups. The first is the pattern's start.
+    waiting = [{-1, 0}]
+    while choice = waiting.pop!
+      comma, size = choice
+      text.resize!(size, 0_u8)
+      add_next(mut waiting, comma, size) if comma >= 0
+      i = comma + 1
+      while i < @tokens.size
+        case @tokens[i].sign
+        when GlobSign::Group
+          add_next(mut waiting, i, text.size)
+        when GlobSign::Or
+          i = @tokens[i].ending
+        when GlobSign::GroupEnd
+        else
+          at = @tokens[i].start
+          stop = i + 1 < @tokens.size ? @tokens[i + 1].start : pattern.bytesize
+          while at < stop
+            text << byte(pattern, at)
+            at += 1
+          end
+        end
+        i += 1
+      end
+      found << String.from_bytes(text)
+    end
+    found
+  end
+
+  # Remembers the alternative after the one that starts behind token `i`, if
+  # there's another.
+  private def add_next(mut waiting : Array({Int64, Int64}), i : Int64, size : Int64) : Nil
+    following = @tokens[i].following
+    waiting << {following, size} if @tokens[following].sign == GlobSign::Or
+  end
+end

@@ -1,0 +1,120 @@
+require "../any"
+require "../bytes"
+require "../message"
+require "../reader"
+require "./members"
+require "./places"
+require "./properties"
+require "./block"
+
+# A value that has a name.
+private struct Anchor
+  getter value : Any
+  # A scalar as it's written, for an alias that's a key; nil for a
+  # collection.
+  getter text : String?
+  getter size : Size
+end
+
+# How much of a value a copy copies.
+private struct Size
+  # Its nodes, 64 bytes of text counting as one.
+  getter nodes : Int64
+  # How many collections are inside each other.
+  getter levels : Int64
+end
+
+private struct Reader
+  # Gives `value`, which is complete, the name its properties have, if they
+  # have one. Aliases copy it from there. `text` is a scalar's.
+  private(drop) def name_value!(own value : Any, properties : Properties, text : String?) : Any
+    return value if properties.name_to == 0 || failed?
+    name = @text.byte_slice(properties.name_from, properties.name_to - properties.name_from)
+    # A number's text may be long too.
+    size = text.nil? ? size_of(value) : Size.new(nodes: 1 + text.bytesize // NODE_TEXT, levels: 0)
+    count_copy!(size.nodes, @at)
+    return Any::Null if failed?
+    @anchors[name] = Anchor.new(value: value.clone, text: text.clone, size: size)
+    value
+  end
+
+  # What the alias of `name` at byte `at` stands for.
+  private(drop) def aliased!(name : String, at : Int64) : Any
+    return Any::Null if failed?
+    size = known!(name, at)
+    return Any::Null if size.nil?
+    # Aliases in anchors could else nest without end.
+    too_deep!(at) if @depth + size.levels > MAX_DEPTH
+    count_copy!(size.nodes, at)
+    failed? ? Any::Null : @anchors[name].value.clone
+  end
+
+  # The text of the scalar that the alias of `name` at byte `at` stands for,
+  # which is a key.
+  private(drop) def aliased_key!(name : String, at : Int64) : String
+    size = known!(name, at)
+    return "" if size.nil?
+    count_copy!(size.nodes, at)
+    text = @anchors[name].text.clone
+    return text unless text.nil?
+    stop!(NO_KEY, at)
+    ""
+  end
+
+  private def known!(name : String, at : Int64) : Size?
+    if anchor = @anchors[name]?
+      return anchor.size
+    end
+    stop!("Unknown anchor '#{shown(name)}'", at)
+    nil
+  end
+
+  # Adds a member to a mapping. `merge` says that its key is a plain `<<`.
+  private(drop) def add!(mut members : Mapping, own key : String, own value : Any, merge : Bool) : Nil
+    return if failed?
+    if merge && mappings?(value)
+      # Merges in merges copy the same members again and again.
+      count_copy!(size_of(value).nodes, @at)
+      members.merge!(value) unless failed?
+    else
+      members.put!(key, value)
+    end
+  end
+
+  # Counts a copy that's to be made.
+  private def count_copy!(nodes : Int64, at : Int64) : Nil
+    @copied += nodes
+    most = FREE_COPIES + 10 * @text.bytesize
+    most = MAX_COPIED if most > MAX_COPIED
+    stop!("anchors and aliases copy more than #{most} nodes", at) if @copied > most
+  end
+end
+
+private def size_of(value : Any) : Size
+  nodes = 1
+  levels = 0
+  case value
+  in String(text) then nodes += text.bytesize // NODE_TEXT
+  in Array(items)
+    items.each do |item|
+      size = size_of(item)
+      nodes += size.nodes
+      levels = size.levels if size.levels > levels
+    end
+    levels += 1
+  in Hash(members)
+    members.each do |key, member|
+      size = size_of(member)
+      nodes += size.nodes + 1 + key.bytesize // NODE_TEXT
+      levels = size.levels if size.levels > levels
+    end
+    levels += 1
+  in _
+  end
+  Size.new(nodes: nodes, levels: levels)
+end
+
+private MAX_COPIED = 1000000
+private FREE_COPIES = 50000
+private NODE_TEXT = 64
+private NO_KEY = "a collection can't be a key"

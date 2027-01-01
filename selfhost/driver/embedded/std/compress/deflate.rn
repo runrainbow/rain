@@ -1,0 +1,342 @@
+require "./defaults"
+require "./feed"
+require "./packer"
+require "./whole"
+require "./wrapping"
+
+# Deflate data without anything around it (RFC 1951), as zip archives and
+# some protocols hold it. Nothing in it says what it is or whether it's
+# whole and right; `Zlib` and `Gzip` add a checksum.
+#
+# ```rain
+# require "compress"
+#
+# packed = Compress::Deflate.compress_string("rain, rain, rain")
+# Compress::Deflate.decompress_string(packed) # => "rain, rain, rain"
+# ```
+module Deflate
+  # How hard to try: a level from 0, which stores the data as it is, by 1,
+  # the fastest, to 9, the smallest. The default is a balance zlib picks (6).
+  NO_COMPRESSION = 0_i32
+  BEST_SPEED = 1_i32
+  BEST_COMPRESSION = 9_i32
+  DEFAULT_COMPRESSION = -1_i32
+
+  # How the compressor looks for what repeats. Any choice gives right
+  # output; for data of a kind it suits, another than `Default` makes it
+  # smaller or faster.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # out = Io::Memory.new
+  # writer = Compress::Deflate::Writer.from(out.share, strategy: Compress::Deflate::Strategy::HuffmanOnly)
+  # writer.write("aaaaaaaa".bytes).nil? # => true
+  # writer.close.nil? # => true
+  # Compress::Deflate.decompress_string(out.to_bytes) # => "aaaaaaaa"
+  # ```
+  enum Strategy
+    Default
+    # For values that are mostly small and vary at random, as a filter
+    # leaves: fewer matches, more Huffman coding.
+    Filtered
+    # No matches at all.
+    HuffmanOnly
+    # Only runs of one byte.
+    Rle
+    # No Huffman codes made for the data, so no block carries any.
+    Fixed
+
+    # zlib's number for it.
+    private(drop) def code : Int32
+      case self
+      in Default then 0_i32
+      in Filtered then 1_i32
+      in HuffmanOnly then 2_i32
+      in Rle then 3_i32
+      in Fixed then 4_i32
+      end
+    end
+  end
+
+  # `data`, compressed. A `level` that isn't -1 to 9 panics.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # packed = Compress::Deflate.compress(("rain " * 100).bytes, level: 9)
+  # packed.size < 50 # => true
+  # ```
+  def self.compress(data : Array(UInt8), level : Int32 = -1) : Array(UInt8)
+    pack(data, Wrapping::Bare, level, [] of UInt8)
+  end
+
+  # The bytes of `text`, compressed, as `compress` does.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # Compress::Deflate.compress_string("rain") == Compress::Deflate.compress("rain".bytes) # => true
+  # ```
+  def self.compress_string(text : String, level : Int32 = -1) : Array(UInt8)
+    compress(text.bytes, level)
+  end
+
+  # What `data` was made from, or an error if it's damaged or cut short, or
+  # if that's more than `max_size` bytes. What follows the stream in `data`
+  # is ignored.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # packed = Compress::Deflate.compress([1_u8, 2_u8, 3_u8])
+  # Compress::Deflate.decompress(packed) # => [1, 2, 3]
+  # e = Compress::Deflate.decompress(packed, max_size: 2)
+  # e.is_a?(IoError) && e.message == "Decompressed data is over max_size (2 bytes)" # => true
+  # ```
+  def self.decompress(data : Array(UInt8), max_size : Int64 = MAX_SIZE) : IoError | Array(UInt8)
+    unpack(Wrapping::Bare, data, max_size)
+  end
+
+  # `decompress` as text. Bytes that aren't UTF-8 read as U+FFFD.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # Compress::Deflate.decompress_string(Compress::Deflate.compress_string("Regen")) # => "Regen"
+  # ```
+  def self.decompress_string(data : Array(UInt8), max_size : Int64 = MAX_SIZE) : String | IoError
+    String.from_bytes(try decompress(data, max_size))
+  end
+
+  # An `Io` that decompresses what another holds, as it's read. It's a
+  # handle: reading works through a read-only borrow, and `share` makes
+  # another to the same stream. Only one fiber may use a stream at a time.
+  #
+  # It ends where the stream does. What comes after it has been given back to
+  # the `Io` below (its `unread`) by then, and can be read from there.
+  #
+  # After an error, every read is that error. The `Io` below isn't closed.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # below = Io::Memory.from_bytes(Compress::Deflate.compress_string("one\ntwo\n"))
+  # reader = Compress::Deflate::Reader.from(below)
+  # if reader.is_a?(Compress::Deflate::Reader)
+  #   reader.gets # => "one"
+  #   reader.read # => "two\n"
+  # end
+  # ```
+  struct Reader
+    include Io
+
+    private new
+
+    @feed : Shared(Feed)
+
+    # A reader of the stream that `io` holds from here on. More than `max_size`
+    # bytes out of it, if that's given, are an error, once those have been
+    # read.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.from_bytes(Compress::Deflate.compress_string("rain" * 100))
+    # reader = Compress::Deflate::Reader.from(below, max_size: 10)
+    # reader.is_a?(Compress::Deflate::Reader) && reader.read.is_a?(IoError) # => true
+    # ```
+    def self.from(own io : Io, max_size : Int64? = nil) : IoError | Reader
+      Reader.new(Shared.new(try Feed.open(io, Wrapping::Bare, max_size)))
+    end
+
+    # Another handle to the same stream.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.from_bytes(Compress::Deflate.compress_string("ab"))
+    # reader = Compress::Deflate::Reader.from(below)
+    # if reader.is_a?(Compress::Deflate::Reader)
+    #   reader.share.read_bytes(1) # => [97]
+    #   reader.read_bytes(1) # => [98]
+    # end
+    # ```
+    def share : Reader = Reader.new(@feed.share)
+
+    # The next bytes: at most `max`, and at least one until the stream has
+    # ended.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.from_bytes(Compress::Deflate.compress([1_u8, 2_u8, 3_u8]))
+    # reader = Compress::Deflate::Reader.from(below)
+    # if reader.is_a?(Compress::Deflate::Reader)
+    #   reader.read_bytes(2) # => [1, 2]
+    #   reader.read_bytes(2) # => [3]
+    #   reader.read_bytes(2) # => []
+    # end
+    # ```
+    def read_bytes(max : Int64) : IoError | Array(UInt8) = @feed.borrow_mut.read!(max)
+
+    # An error: a reader only reads.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.from_bytes(Compress::Deflate.compress_string("ab"))
+    # reader = Compress::Deflate::Reader.from(below)
+    # reader.is_a?(Compress::Deflate::Reader) && reader.write([1_u8]).nil? # => false
+    # ```
+    def write(bytes : Array(UInt8)) : IoError? = IoError.other("Can't write to Compress::Deflate::Reader")
+
+    # Gives back the last `count` bytes read, so that they're read again.
+    # The last 65,536 can always be given back; more than were read, or are
+    # kept, is an error.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.from_bytes(Compress::Deflate.compress([1_u8, 2_u8, 3_u8]))
+    # reader = Compress::Deflate::Reader.from(below)
+    # if reader.is_a?(Compress::Deflate::Reader)
+    #   reader.read_bytes(3) # => [1, 2, 3]
+    #   reader.unread(2).nil? # => true
+    #   reader.read_bytes(3) # => [2, 3]
+    # end
+    # ```
+    def unread(count : Int64) : IoError? = @feed.borrow_mut.unread!(count)
+  end
+
+  # An `Io` that compresses what's written to it into another. It's a
+  # handle: writing works through a read-only borrow, and `share` makes
+  # another to the same stream. Only one fiber may use a stream at a time.
+  #
+  # `close` ends the stream, and has to be called: one dropped without it is
+  # cut short. The `Io` below isn't closed. Once writing to that fails, every
+  # call is that error.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # below = Io::Memory.new
+  # writer = Compress::Deflate::Writer.from(below.share)
+  # writer.print("rain, ").nil? # => true
+  # writer.print("rain").nil? # => true
+  # writer.close.nil? # => true
+  # Compress::Deflate.decompress_string(below.to_bytes) # => "rain, rain"
+  # ```
+  struct Writer
+    include Io
+
+    private new
+
+    @packer : Shared(Packer)
+
+    # A writer into `io`. A `level` that isn't -1 to 9 panics.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.new
+    # writer = Compress::Deflate::Writer.from(below.share, level: 1)
+    # writer.close.nil? # => true
+    # Compress::Deflate.decompress(below.to_bytes) # => []
+    # ```
+    def self.from(own io : Io, level : Int32 = -1, strategy : Strategy = Strategy::Default) : Writer
+      Writer.new(Shared.new(Packer.open(io, Wrapping::Bare, level, strategy.code)))
+    end
+
+    # Runs the block with a writer into `io`, closes the writer, and returns
+    # the first error of either.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.new
+    # Compress::Deflate::Writer.open(below.share) { |w| _ = w.print("rain") } # => nil
+    # Compress::Deflate.decompress_string(below.to_bytes) # => "rain"
+    # ```
+    def self.open(own io : Io, level : Int32 = -1, & : Writer -> Nil) : IoError?
+      writer = from(io, level)
+      yield writer
+      writer.close
+    end
+
+    # Another handle to the same stream.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.new
+    # writer = Compress::Deflate::Writer.from(below.share)
+    # writer.share.print("rain").nil? # => true
+    # writer.close.nil? # => true
+    # Compress::Deflate.decompress_string(below.to_bytes) # => "rain"
+    # ```
+    def share : Writer = Writer.new(@packer.share)
+
+    # An error: a writer only writes.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # Compress::Deflate::Writer.from(Io::Memory.new).read_bytes(1).is_a?(IoError) # => true
+    # ```
+    def read_bytes(max : Int64) : IoError | Array(UInt8) = cant_read
+
+    # Compresses `bytes`. They reach the `Io` below with later ones, or with
+    # `flush` or `close`.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # writer = Compress::Deflate::Writer.from(Io::Memory.new)
+    # writer.write([1_u8, 2_u8]).nil? # => true
+    # writer.close.nil? # => true
+    # writer.write([3_u8]).nil? # => false
+    # ```
+    def write(bytes : Array(UInt8)) : IoError? = @packer.borrow_mut.write!(bytes)
+
+    # An error: a writer only writes.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # Compress::Deflate::Writer.from(Io::Memory.new).unread(1).nil? # => false
+    # ```
+    def unread(count : Int64) : IoError? = cant_read
+
+    # Writes all there is so far to the `Io` below, so that whoever reads the
+    # stream can decompress everything written until now. It costs a few
+    # bytes each time.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # below = Io::Memory.new
+    # writer = Compress::Deflate::Writer.from(below.share)
+    # writer.print("rain").nil? # => true
+    # writer.flush.nil? # => true
+    # reader = Compress::Deflate::Reader.from(Io::Memory.from_bytes(below.to_bytes))
+    # reader.is_a?(Compress::Deflate::Reader) && reader.read_bytes(10) == "rain".bytes # => true
+    # ```
+    def flush : IoError? = @packer.borrow_mut.flush!
+
+    # Ends the stream and writes what's left of it to the `Io` below. Closing
+    # again does nothing.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # writer = Compress::Deflate::Writer.from(Io::Memory.new)
+    # writer.close.nil? # => true
+    # writer.close.nil? # => true
+    # writer.flush.nil? # => false
+    # ```
+    def close : IoError? = @packer.borrow_mut.close!
+
+    private def cant_read : IoError = IoError.other("Can't read from Compress::Deflate::Writer")
+  end
+end

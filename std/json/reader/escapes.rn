@@ -1,0 +1,130 @@
+require "../bytes"
+require "../reader"
+require "./fault"
+
+struct Reader
+  # Reads the rest of a string that isn't plain: from byte `start` of the
+  # text, where `stop` is the first byte that isn't, or the text's end.
+  private(drop) def escaped_string!(start : Int64, stop : Int64) : String
+    out = [] of UInt8
+    from = start
+    to = stop
+    while true
+      while from < to && (b = @text.byte_at_or_nil(from))
+        out << b
+        from = from &+ 1
+      end
+      if to >= @text.bytesize
+        # At the quote it begins with, which is what's most likely wrong.
+        stop!(Fault::Unterminated, start &- 1)
+        return ""
+      end
+      b = byte_at(to)
+      if b == QUOTE
+        @at = to &+ 1
+        return String.from_bytes(out)
+      end
+      if b != BACKSLASH
+        stop!(Fault::Control, to)
+        return ""
+      end
+      from = after_escape!(mut out, to)
+      return "" if from < 0
+      to = plain_end(from)
+    end
+    ""
+  end
+
+  # Adds what the escape at byte `at` of the text stands for, and returns
+  # where the text goes on; or stops, and returns -1.
+  private def after_escape!(mut out : Array(UInt8), at : Int64) : Int64
+    letter = byte_at(at &+ 1)
+    if letter != SMALL_U
+      b = escaped_byte(letter)
+      if b.nil?
+        stop!(Fault::Escape, at)
+        return -1
+      end
+      out << b
+      return at &+ 2
+    end
+
+    code = hex_at(at &+ 2)
+    if code.nil?
+      stop!(Fault::Escape, at)
+      return -1
+    end
+    after = at &+ 6
+    if code >= 0xD800 && code <= 0xDFFF
+      # Characters past U+FFFF are written as two escapes: a high half,
+      # D800 to DBFF, and a low one, DC00 to DFFF, with ten bits each.
+      low = code < 0xDC00 && byte_at(after) == BACKSLASH && byte_at(after &+ 1) == SMALL_U ? hex_at(after &+ 2) : nil
+      if low.nil? || low < 0xDC00 || low > 0xDFFF
+        stop!(Fault::Surrogate, at)
+        return -1
+      end
+      code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+      after = after &+ 6
+    end
+    put_utf8(mut out, code)
+    after
+  end
+
+  # The number the four hexadecimal digits at byte `at` stand for, or nil if
+  # they aren't there.
+  private def hex_at(at : Int64) : Int64?
+    value = 0
+    i = at
+    while i < at + 4
+      digit = hex_value(byte_at(i))
+      return nil if digit > 15
+      value = value * 16 + digit
+      i += 1
+    end
+    value
+  end
+end
+
+# What a backslash and `letter` stand for, or nil.
+private def escaped_byte(letter : UInt8) : UInt8?
+  case letter
+  when QUOTE, BACKSLASH, SLASH then letter
+  when SMALL_N then LINE_FEED
+  when SMALL_T then TAB
+  when SMALL_R then CARRIAGE_RETURN
+  when SMALL_B then BACKSPACE
+  when SMALL_F then FORM_FEED
+  else
+    nil
+  end
+end
+
+# What a hexadecimal digit stands for, or 16 if `b` isn't one.
+private def hex_value(b : UInt8) : Int64
+  case b
+  when ZERO..NINE then (b - ZERO).to_i64
+  when 65_u8..70_u8 then b.to_i64 - 55
+  when 97_u8..102_u8 then b.to_i64 - 87
+  else
+    16
+  end
+end
+
+# Adds the character `code` as UTF-8.
+private def put_utf8(mut out : Array(UInt8), code : Int64)
+  if code < 0x80
+    out << code.to_u8
+  elsif code < 0x800
+    out << (0xC0 | code >> 6).to_u8
+    out << (0x80 | code & 63).to_u8
+  elsif code < 0x10000
+    out << (0xE0 | code >> 12).to_u8
+    out << (0x80 | code >> 6 & 63).to_u8
+    out << (0x80 | code & 63).to_u8
+  else
+    out << (0xF0 | code >> 18).to_u8
+    out << (0x80 | code >> 12 & 63).to_u8
+    out << (0x80 | code >> 6 & 63).to_u8
+    out << (0x80 | code & 63).to_u8
+  end
+end

@@ -1,0 +1,365 @@
+require "./errors"
+require "uri"
+
+# How TLS is used, by MySQL's own names for its `--ssl-mode`:
+#
+# - `Disabled`: never.
+# - `Preferred`: over TCP when the server offers it, else in the clear.
+#   Anyone between can take the offer away, so it protects nothing from
+#   an attacker who can change traffic.
+# - `Required`: always; the server's certificate isn't checked, so it
+#   protects from listening but not from someone posing as the server.
+# - `VerifyCa`: always, with a certificate a trusted authority signed.
+# - `VerifyIdentity`: always, and the certificate must also name the host.
+#
+# ```rain
+# require "mysql"
+#
+# Mysql::SslMode.parse("verify-ca") # => VerifyCa
+# ```
+enum SslMode
+  Disabled
+  Preferred
+  Required
+  VerifyCa
+  VerifyIdentity
+
+  # The mode MySQL calls `text`: DISABLED, PREFERRED, REQUIRED, VERIFY_CA
+  # or VERIFY_IDENTITY, in either case, with `-` or `_`. Nil for others.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::SslMode.parse("VERIFY_IDENTITY") # => VerifyIdentity
+  # Mysql::SslMode.parse("strict") # => nil
+  # ```
+  def self.parse(text : String) : SslMode?
+    case text.downcase.gsub("-", "_")
+    when "disabled" then SslMode::Disabled
+    when "preferred" then SslMode::Preferred
+    when "required" then SslMode::Required
+    when "verify_ca" then SslMode::VerifyCa
+    when "verify_identity" then SslMode::VerifyIdentity
+    else
+      nil
+    end
+  end
+
+  # MySQL's name for the mode, as a URL's `ssl-mode` has it.
+  private(drop) def option_name : String
+    case self
+    in SslMode::Disabled then "disabled"
+    in SslMode::Preferred then "preferred"
+    in SslMode::Required then "required"
+    in SslMode::VerifyCa then "verify-ca"
+    in SslMode::VerifyIdentity then "verify-identity"
+    end
+  end
+end
+
+# Where a server is and how to log in to it.
+#
+# With `socket`, a Unix socket's path, `host` and `port` aren't used to
+# connect. `ssl_ca` is a PEM file of the only authorities to trust (the
+# system's when nil); `ssl_cert` and `ssl_key` are the client's own
+# certificate, for accounts that ask for one. `server_public_key` is a PEM
+# file with the server's RSA key, for sending a password without TLS;
+# `get_server_public_key` accepts the key the server sends instead, which
+# someone between could replace with their own.
+#
+# `connect_timeout` is for all of connecting, `io_timeout` for any one
+# wait after it; nil is no limit. `max_packet` is the largest message
+# taken or sent, at most the protocol's 1 GiB.
+#
+# ```rain
+# require "mysql"
+#
+# o = Mysql::Options.new(user: "app", database: "shop")
+# o.host # => "localhost"
+# o.port # => 3306
+# o.tls_mode # => VerifyIdentity
+# ```
+@[Derive(Clone, Eq)]
+struct Options
+  # The server's host name or address.
+  property host : String = "localhost"
+  # The server's TCP port.
+  property port : Int64 = 3306
+  # The path of a Unix socket, used instead of host and port.
+  property socket : String? = nil
+  # The account's name.
+  property user : String = "root"
+  # The account's password; "" for none.
+  property password : String = ""
+  # The database to start in.
+  property database : String? = nil
+  # How to use TLS; `tls_mode` has the default.
+  property ssl_mode : SslMode? = nil
+  # A PEM file of the authorities to trust.
+  property ssl_ca : String? = nil
+  # A PEM file with the client's certificate.
+  property ssl_cert : String? = nil
+  # A PEM file with the client certificate's key.
+  property ssl_key : String? = nil
+  # A PEM file with the server's RSA key.
+  property server_public_key : String? = nil
+  # Whether to take the RSA key the server sends.
+  property get_server_public_key : Bool = false
+  # The limit on all of connecting.
+  property connect_timeout : Duration? = 10.seconds
+  # The limit on any one wait.
+  property io_timeout : Duration? = 30.seconds
+  # The largest message taken or sent, in bytes.
+  property max_packet : Int64 = 67_108_864
+
+  # The options in a URL,
+  # `mysql://USER:PASSWORD@HOST:PORT/DATABASE?FIELD=VALUE&...`. Each part
+  # may be left out, and is percent-decoded. The fields are `socket`,
+  # `ssl-mode`, `ssl-ca`, `ssl-cert`, `ssl-key`, `server-public-key`,
+  # `get-server-public-key` (`true` or `false`), `connect-timeout` and
+  # `io-timeout` (whole seconds, 0 for no limit) and `max-packet` (bytes).
+  # A field that's unknown or there twice is an error. Errors say which
+  # part is wrong but never quote the URL, since it holds the password.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # o = Mysql::Options.parse("mysql://app:p%40ss@db.example.com/shop?ssl-mode=required")
+  # if o.is_a?(Mysql::Options)
+  #   o.password # => "p@ss"
+  #   o.database # => "shop"
+  #   o.tls_mode # => Required
+  # end
+  # ```
+  def self.parse(url : String) : Options | MysqlError
+    colon = url.byte_index("://") || return bad_url("it must start with mysql://")
+    return bad_url("it must start with mysql://") if url.byte_slice(0, colon).downcase != "mysql"
+    rest = url.byte_slice(colon + 3)
+    return bad_url("a # must be written %23") if rest.includes?("#")
+    options = Options.new
+    query = ""
+    if q = rest.byte_index("?")
+      query = rest.byte_slice(q + 1)
+      rest = rest.byte_slice(0, q)
+    end
+    if slash = rest.byte_index("/")
+      name = rest.byte_slice(slash + 1)
+      return bad_url("the database name has a / in it, which must be written %2F") if name.includes?("/")
+      options.database = try percent_decode(name, "the database name") if !name.empty?
+      rest = rest.byte_slice(0, slash)
+    end
+    # A host never has an @, so the last one ends the user and password.
+    if at = rest.byte_rindex("@")
+      login = rest.byte_slice(0, at)
+      rest = rest.byte_slice(at + 1)
+      if sep = login.byte_index(":")
+        options.password = try percent_decode(login.byte_slice(sep + 1), "the password")
+        login = login.byte_slice(0, sep)
+      end
+      options.user = try percent_decode(login, "the user name") if !login.empty?
+    end
+    try options.read_address!(rest)
+    seen = [] of String
+    if !query.empty?
+      query.split("&").each do |pair|
+        eq = pair.byte_index("=") || return bad_url("a query field has no value")
+        name = pair.byte_slice(0, eq)
+        return bad_url("a query field is there twice") if seen.includes?(name)
+        value = try percent_decode(pair.byte_slice(eq + 1), "a query field")
+        try options.read_field!(name, value)
+        seen << name
+      end
+    end
+    options
+  end
+
+  # The `HOST:PORT` of a URL; an IPv6 address is in brackets.
+  private def read_address!(text : String) : Nil | MysqlError
+    host = text.clone
+    port : String? = nil
+    if text.starts_with?("[")
+      close = text.byte_index("]") || return bad_url("the address in [ ] doesn't end")
+      host = text.byte_slice(1, close - 1)
+      return bad_url("the address in [ ] isn't IPv6") if IpAddress.parse(host).nil? || !host.includes?(":")
+      after = text.byte_slice(close + 1)
+      if after.starts_with?(":")
+        port = after.byte_slice(1)
+      elsif !after.empty?
+        return bad_url("there's something after the address in [ ]")
+      end
+    elsif c = text.byte_index(":")
+      host = text.byte_slice(0, c)
+      port = text.byte_slice(c + 1)
+    end
+    @host = try percent_decode(host, "the host") if !host.empty?
+    if p = port
+      if !p.empty?
+        n = whole_number(p) || return bad_url("the port isn't a number from 1 to 65535")
+        return bad_url("the port isn't a number from 1 to 65535") if n < 1 || n > 65_535
+        @port = n
+      end
+    end
+    nil
+  end
+
+  private def read_field!(name : String, own value : String) : Nil | MysqlError
+    case name
+    when "socket" then @socket = value
+    when "ssl-ca" then @ssl_ca = value
+    when "ssl-cert" then @ssl_cert = value
+    when "ssl-key" then @ssl_key = value
+    when "server-public-key" then @server_public_key = value
+    when "ssl-mode"
+      mode = SslMode.parse(value) || return bad_url("ssl-mode must be disabled, preferred, required, verify-ca or verify-identity")
+      @ssl_mode = mode
+    when "get-server-public-key"
+      return bad_url("get-server-public-key must be true or false") if value != "true" && value != "false"
+      @get_server_public_key = value == "true"
+    when "connect-timeout" then @connect_timeout = try read_seconds(value)
+    when "io-timeout" then @io_timeout = try read_seconds(value)
+    when "max-packet"
+      n = whole_number(value) || return bad_url("max-packet must be a number of bytes")
+      return bad_url("max-packet must be at least 1") if n < 1
+      @max_packet = n
+    else
+      return bad_url("a query field isn't one of socket, ssl-mode, ssl-ca, ssl-cert, ssl-key, server-public-key, get-server-public-key, connect-timeout, io-timeout and max-packet")
+    end
+    nil
+  end
+
+  # The mode that applies: `ssl_mode` when set, else `VerifyIdentity` over
+  # TCP and `Disabled` over a Unix socket.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::Options.new.tls_mode # => VerifyIdentity
+  # Mysql::Options.new(socket: "/tmp/mysql.sock").tls_mode # => Disabled
+  # ```
+  def tls_mode : SslMode
+    @ssl_mode || (unix? ? SslMode::Disabled : SslMode::VerifyIdentity)
+  end
+
+  # Whether the connection is over a Unix socket.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::Options.new.unix? # => false
+  # ```
+  def unix? : Bool = !@socket.nil?
+
+  # The options as a URL that's safe to print: a password shows as `***`.
+  # Fields that have their default are left out, and so is the port with a
+  # Unix socket, which doesn't use it.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::Options.new(user: "app", password: "secret", database: "shop").to_s # => "mysql://app:***@localhost:3306/shop"
+  # Mysql::Options.new(socket: "/s").to_s # => "mysql://root@localhost/?socket=%2Fs"
+  # ```
+  def to_s : String
+    out = "mysql://" + Uri.encode_path_segment(@user)
+    out << ":***" if !@password.empty?
+    host = @host.includes?(":") ? "[#{@host}]" : Uri.encode_path_segment(@host)
+    out << "@#{host}"
+    out << ":#{@port}" if !unix?
+    out << "/"
+    if name = @database
+      out << Uri.encode_path_segment(name)
+    end
+    fields = [] of String
+    add_field(mut fields, "socket", @socket)
+    if mode = @ssl_mode
+      fields << "ssl-mode=" + mode.option_name
+    end
+    add_field(mut fields, "ssl-ca", @ssl_ca)
+    add_field(mut fields, "ssl-cert", @ssl_cert)
+    add_field(mut fields, "ssl-key", @ssl_key)
+    add_field(mut fields, "server-public-key", @server_public_key)
+    fields << "get-server-public-key=true" if @get_server_public_key
+    fields << "connect-timeout=#{seconds_text(@connect_timeout)}" if @connect_timeout != 10.seconds
+    fields << "io-timeout=#{seconds_text(@io_timeout)}" if @io_timeout != 30.seconds
+    fields << "max-packet=#{@max_packet}" if @max_packet != 67_108_864
+    out << "?" + fields.join("&") if !fields.empty?
+    out
+  end
+
+  # The same as `to_s`, so printing options while debugging doesn't show
+  # the password either.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::Options.new(password: "secret").inspect.includes?("secret") # => false
+  # ```
+  def inspect : String = to_s
+end
+
+private def add_field(mut fields : Array(String), name : String, value : String?) : Nil
+  if v = value
+    fields << "#{name}=#{Uri.encode_path_segment(v)}"
+  end
+end
+
+private def seconds_text(limit : Duration?) : String
+  # Rounded up, since 0 means no limit.
+  if d = limit
+    ((d.nanoseconds + 999_999_999) // 1_000_000_000).to_s
+  else
+    "0"
+  end
+end
+
+private def bad_url(why : String) : MysqlError = MysqlError.usage("the MySQL URL can't be used: #{why}")
+
+# Seconds in a URL: nil, for no limit, when 0.
+private def read_seconds(text : String) : Duration? | MysqlError
+  n = whole_number(text) || return bad_url("a timeout must be a whole number of seconds")
+  return bad_url("a timeout is too long") if n > 1_000_000_000
+  n == 0 ? nil : n.seconds
+end
+
+# The number `text` writes with only the digits 0 to 9.
+private def whole_number(text : String) : Int64?
+  return nil if text.empty? || text.bytes.any? { |b| b < 48_u8 || b > 57_u8 }
+  text.to_i64
+end
+
+private def hex_digit(b : UInt8) : Int64?
+  n = b.to_i64
+  if n >= 48 && n <= 57
+    n - 48
+  elsif n >= 65 && n <= 70
+    n - 55
+  elsif n >= 97 && n <= 102
+    n - 87
+  else
+    nil
+  end
+end
+
+# `text` with each %XX as the byte it stands for. Unlike a browser, it
+# refuses a % that isn't one, since a password would silently change.
+private def percent_decode(text : String, what : String) : String | MysqlError
+  source = text.bytes
+  out = [] of UInt8
+  i = 0
+  while i < source.size
+    if source[i] == 37_u8
+      hi = i + 2 < source.size ? hex_digit(source[i + 1]) : nil
+      lo = i + 2 < source.size ? hex_digit(source[i + 2]) : nil
+      return bad_url("#{what} has a % that isn't followed by two hexadecimal digits (write %25 for one)") if hi.nil? || lo.nil?
+      out << (hi * 16 + lo).to_u8
+      i += 3
+    else
+      out << source[i]
+      i += 1
+    end
+  end
+  decoded = String.from_bytes(out)
+  # Making a string replaces bytes that aren't UTF-8.
+  return bad_url("#{what} isn't UTF-8 text") if decoded.bytes != out
+  decoded
+end

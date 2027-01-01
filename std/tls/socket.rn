@@ -1,0 +1,584 @@
+# TLS over a TCP connection, for the fiber that uses it.
+
+require "./context"
+require "./engine"
+require "./client_hello"
+require "./error"
+require "./names"
+
+# A TLS connection over a `TcpStream`. Its calls wait like the TCP
+# connection's: the fiber parks, and the thread's others run. It's used by
+# one fiber at a time. Dropping it closes the connection, with TLS's close
+# message if everything written went out.
+#
+#     ctx = try Tls::Context.client
+#     tls = try Tls::Socket.connect("example.com", 443, ctx)
+#     try tls.write!("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+#     puts try tls.read!(65536)
+#
+# ```rain
+# require "tls"
+#
+# # Nothing listens there.
+# ctx = Tls::Context.client
+# if ctx.is_a?(Tls::Context)
+#   Tls::Socket.connect("127.0.0.1", 1, ctx).is_a?(IoError) # => true
+# end
+# ```
+struct Socket
+  private new
+
+  # The TCP connection under it: for its addresses. Reading or writing it
+  # directly breaks the TLS connection.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.tcp.fd >= 0 # => false
+  # end
+  # ```
+  getter tcp : TcpStream
+  # The context it was made from: its handle keeps what OpenSSL reads from
+  # it alive.
+  @origin : Context
+  # The same one, or the one picked for the name.
+  @context : Context
+  @engine : Engine
+  @name : String?
+  # Whether the handshake is done.
+  @open : Bool = false
+  # After a fatal error OpenSSL mustn't be called for this connection.
+  @failed : Bool = false
+  # A write was given up: part of a record may be on its way, and nothing
+  # may follow it.
+  @write_failed : Bool = false
+  # The start of a character whose rest hasn't come: at most 3 bytes.
+  @split : Array(UInt8) = [] of UInt8
+  # An error that `read!` has yet to give, after the text before it.
+  @held : IoError? = nil
+
+  # The most encrypted at a time. Between pieces a write looks at the
+  # clock: a fast connection may never have it wait.
+  private PIECE = 262_144_i64
+  # The most a UTF-8 character has.
+  private LONGEST_CHAR = 4_i64
+
+  # Makes a TLS connection to a server over `tcp`, which may have spoken
+  # plain text before. `hostname` is the server's name or address: the
+  # name is sent, so that the server can pick its certificate, and either
+  # is what the certificate must be for. An address is never sent.
+  #
+  # When `context` checks certificates (as `Context.client` does), a nil
+  # `hostname` is an error: any certificate for any site would do. With
+  # `verify_name: false` the certificate only has to be trusted.
+  #
+  # Without a `deadline` (a time on `Time.monotonic`'s clock), a server that
+  # says nothing holds the fiber for good.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # ctx = Tls::Context.client
+  # if listener.is_a?(TcpListener) && ctx.is_a?(Tls::Context)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     r = Tls::Socket.client(tcp, ctx, "two words")
+  #     r.is_a?(Tls::TlsError) && r.message == "Invalid hostname for TLS: \"two words\"" # => true
+  #   end
+  # end
+  # ```
+  def self.client(own tcp : TcpStream, context : Context, hostname : String?, verify_name : Bool = true, deadline : Duration? = nil) : Socket | TlsError | Cancelled
+    return TlsError.new("TLS needs a client's context to connect to a server, not a server's") if context.server?
+    peer = hostname ? try PeerName.parse(hostname) : nil
+    engine = Engine.new(try context.connection)
+    checking = engine.checking?
+    if checking && verify_name && peer.nil?
+      return TlsError.new("TLS needs the server's host name to check its certificate: pass the host, or verify_name: false to check only that the certificate is trusted")
+    end
+    good = engine.attach!(tcp.fd)
+    name : String? = nil
+    if peer
+      if !peer.host.empty?
+        good = engine.ask_for!(peer.host) if good
+        name = peer.host
+      end
+      good = engine.check_for!(peer) if good && checking && verify_name
+    end
+    return TlsError.from_queue("Making a TLS connection") unless good
+    socket = Socket.new(tcp: tcp, origin: context.share, context: context.share, engine: engine, name: name)
+    try socket.handshake!(deadline)
+    try socket.confirm_server!(verify_name ? peer : nil) if checking
+    socket
+  end
+
+  # Answers a client's handshake on `tcp`, by `deadline` (a time on
+  # `Time.monotonic`'s clock) if there's one: without, a client that sends
+  # nothing holds the fiber for good. If the client asks for a name, the
+  # proc of `Context#on_server_name!` may pick another context for it. (The
+  # deadline doesn't stop that proc.)
+  #
+  # ```rain
+  # require "tls"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # ctx = Tls::Context.server
+  # if listener.is_a?(TcpListener) && ctx.is_a?(Tls::Context)
+  #   client = TcpStream.connect("127.0.0.1", listener.port)
+  #   tcp = listener.accept
+  #   if tcp.is_a?(TcpStream)
+  #     # The client is connected, and says nothing.
+  #     r = Tls::Socket.server(tcp, ctx, deadline: Time.monotonic + 10.milliseconds)
+  #     r.is_a?(Tls::TlsError) && r.message == "TLS handshake timed out" # => true
+  #   end
+  # end
+  # ```
+  def self.server(own tcp : TcpStream, context : Context, deadline : Duration? = nil) : Socket | TlsError | Cancelled
+    return TlsError.new("TLS needs a server's context to accept a client, not a client's") unless context.server?
+    hello = ClientHello.new
+    while hello.state == Reading::Unfinished
+      return Socket.timed_out if Socket.past?(deadline)
+      bytes = tcp.read_bytes(4096, deadline: deadline)
+      case bytes
+      in Array(UInt8)
+        return Socket.handshake_failed("the connection closed") if bytes.empty?
+        hello.feed!(bytes)
+      in IoError then return bytes.kind == IoError::Kind::TimedOut ? Socket.timed_out : Socket.handshake_failed("the connection closed")
+      in Cancelled then return bytes
+      end
+    end
+    if hello.state == Reading::Malformed
+      # An alert, for whoever is trying to find out why: fatal, "decode error"
+      # (RFC 8446 §6). If it can't go now, it isn't worth waiting for.
+      _ = Net.write_bytes(tcp.fd, [21_u8, 3_u8, 3_u8, 0_u8, 2_u8, 2_u8, 50_u8], 0)
+      return Socket.handshake_failed("the client's first message is malformed")
+    end
+    picked = context.share
+    if asked = hello.name
+      if other = try context.context_for_client(asked)
+        return TlsError.new("TLS needs a server's context for the name a client asks for, not a client's") unless other.server?
+        picked = other
+      end
+    end
+    engine = Engine.new(try context.connection)
+    try engine.take_over!(picked) if picked.id != context.id
+    name = hello.name.clone
+    known = hello.state == Reading::Good
+    first = hello.into_raw
+    good = engine.attach_after!(mut first, tcp.fd) && engine.tickets_for!(picked, name)
+    # The picked one may ask for a newer version than the one that listens.
+    oldest = picked.oldest_version
+    good = engine.at_least!(oldest) if good && oldest > context.oldest_version
+    # A ticket stands for a full handshake, with the client's certificate
+    # as it was judged then. So it's no use where clients are checked.
+    full = engine.checking?
+    good = engine.no_tickets! if good && full
+    return TlsError.from_queue("Making a TLS connection") unless good
+    socket = Socket.new(tcp: tcp, origin: context.share, context: picked, engine: engine, name: name)
+    try socket.handshake!(deadline)
+    try socket.confirm_client!(known, full)
+    socket
+  end
+
+  # Connects to a port of a host and makes the TLS connection, checking
+  # that the server's certificate is for that host. It takes as long as the
+  # server does: to limit that, call it in a `scope` with a timeout.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   Tls::Socket.connect("not a host", 443, ctx).is_a?(Tls::TlsError) # => true
+  # end
+  # ```
+  def self.connect(host : String, port : Int64, context : Context) : Socket | TlsError | IoError | Cancelled
+    # Nobody is bothered for a name that can't be checked.
+    try PeerName.parse(host)
+    # A URL has brackets around an IPv6 address, and a socket address none.
+    bare = host.starts_with?("[") && host.ends_with?("]") ? host.byte_slice(1, host.bytesize - 2) : host.clone
+    Socket.client(try TcpStream.connect(bare, port), context, host)
+  end
+
+  # Waits until something comes and returns it, at most `max` bytes (at
+  # least 1) and at most one record (16 KiB). Empty means that the other
+  # side said it's done: its close message came, and every read after this
+  # one is empty too.
+  #
+  # A connection that ends without that message is an `IoError` of kind
+  # `EndOfFile`, since anyone on the way can end a TCP connection and what
+  # came may lack its end. One of kind `TimedOut` past `deadline`: nothing
+  # is lost then, and reading can go on.
+  #
+  #     data = try tls.read_bytes!(4096, deadline: Time.monotonic + 5.seconds)
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   if tls.is_a?(Tls::Socket)
+  #     _ = tls.read_bytes!(4096)
+  #   end
+  #   tls.is_a?(IoError) # => true
+  # end
+  # ```
+  def read_bytes!(max : Int64, deadline : Duration? = nil) : Array(UInt8) | IoError | Cancelled
+    if !@split.empty?
+      # What `read!` kept back comes first.
+      count = max < 1 ? 1_i64 : max
+      data = @split.first(count)
+      @split = @split.skip(count)
+      return data
+    end
+    if held = @held.take!
+      return held
+    end
+    receive!(max, deadline)
+  end
+
+  # As `read_bytes!`, for text. A character that comes in two pieces is
+  # returned whole, so `max` counts as at least 4, the most bytes one has.
+  # Bytes that aren't UTF-8 become U+FFFD, and so does a character the
+  # connection ends in the middle of: the end, or the error, is what the
+  # next read gives.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   if tls.is_a?(Tls::Socket)
+  #     _ = tls.read!(4096)
+  #   end
+  #   tls.is_a?(IoError) # => true
+  # end
+  # ```
+  def read!(max : Int64, deadline : Duration? = nil) : String | IoError | Cancelled
+    if held = @held.take!
+      return held
+    end
+    room = max < LONGEST_CHAR ? LONGEST_CHAR : max
+    while true
+      got = receive!(room - @split.size, deadline)
+      case got
+      in Array(UInt8)
+        data = replace(mut @split, [] of UInt8)
+        ended = got.empty?
+        data.concat!(got)
+        return String.from_bytes(data) if ended
+        whole = data.size - Socket.unfinished(data)
+        @split = data.skip(whole)
+        return String.from_bytes(data, 0, whole) if whole > 0
+      in IoError
+        # Past a deadline the rest may still come.
+        return got if @split.empty? || !@failed
+        @held = got
+        return String.from_bytes(replace(mut @split, [] of UInt8))
+      in Cancelled then return got
+      end
+    end
+    ""
+  end
+
+  # Sends all of the text, waiting while the connection can't take more.
+  # Returning nil means it was handed to the system, not that it arrived.
+  # An `IoError` if the connection fails, of kind `TimedOut` past
+  # `deadline`. A write that's given up may have sent a part, so nothing
+  # can be written after it, and the other side never gets the close
+  # message that would say it has everything. Reading goes on.
+  #
+  #     try tls.write!("hello\n")
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   if tls.is_a?(Tls::Socket)
+  #     _ = tls.write!("hello\n")
+  #   end
+  #   tls.is_a?(IoError) # => true
+  # end
+  # ```
+  def write!(data : String, deadline : Duration? = nil) : Nil | IoError | Cancelled
+    bytes = data.bytes
+    return write_bytes!(bytes, deadline) if bytes.empty? || bytes.size > PIECE
+    return Socket.failed_before("write") if @failed || @write_failed
+    send_piece!(mut bytes, deadline)
+  end
+
+  # As `write!`, for bytes.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   if tls.is_a?(Tls::Socket)
+  #     _ = tls.write_bytes!([1_u8, 2_u8])
+  #   end
+  #   tls.is_a?(IoError) # => true
+  # end
+  # ```
+  def write_bytes!(data : Array(UInt8), deadline : Duration? = nil) : Nil | IoError | Cancelled
+    return Socket.failed_before("write") if @failed || @write_failed
+    # Nothing to write is no loop at all: OpenSSL has no answer to it.
+    at = 0
+    while at < data.size
+      if at > 0 && Socket.past?(deadline)
+        @write_failed = true
+        return IoError.timed_out
+      end
+      piece = data[at, PIECE]
+      try send_piece!(mut piece, deadline)
+      at += PIECE
+    end
+    nil
+  end
+
+  # The name the client asks the server for, in lower case and without a
+  # final dot, on both sides; nil when it asks for none (an address isn't
+  # sent).
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.hostname == "example.com" # => false
+  # end
+  # ```
+  def hostname : String? = @name.clone
+
+  # The `Context#handle` of the context the connection was made with: on a
+  # server, the one picked for the name.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.context_handle == ctx.handle # => false
+  # end
+  # ```
+  def context_handle : UInt64 = @context.handle
+
+  # The protocol the two sides settled on (ALPN), such as `"h2"`; nil for
+  # none.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.alpn_protocol == "h2" # => false
+  # end
+  # ```
+  def alpn_protocol : String? = @engine.protocol
+
+  # The version spoken: `"TLSv1.3"` or `"TLSv1.2"`.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.tls_version == "TLSv1.3" # => false
+  # end
+  # ```
+  def tls_version : String = @engine.version
+
+  # The cipher's name as OpenSSL has it: `"TLS_AES_256_GCM_SHA384"`.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.cipher.empty? # => false
+  # end
+  # ```
+  def cipher : String = @engine.cipher
+
+  # What ties a login inside this connection to it (channel binding of the
+  # type `tls-server-end-point`, RFC 5929): the hash of the server's
+  # certificate, by the hash its signature uses, or SHA-256 for MD5 and
+  # SHA-1. Nil on the server's side, and for a certificate whose signature
+  # has no hash of its own (Ed25519), for which the RFC has none.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("127.0.0.1", 1, ctx)
+  #   tls.is_a?(Tls::Socket) && tls.server_end_point.nil? # => false
+  # end
+  # ```
+  def server_end_point : Array(UInt8)?
+    return nil if @context.server?
+    hash = @engine.end_point
+    hash.empty? ? nil : hash
+  end
+
+  # Ends the connection: the close message, if it's true that everything
+  # written went out and the message can go without waiting.
+  def finalize
+    @engine.close! if @open && !@failed && !@write_failed
+    # A connection closed with something unread is reset, and a reset can
+    # overtake what was just sent. A client that reads no answer has the
+    # server's tickets unread, without knowing.
+    _ = Net.read_bytes(@tcp.fd, 16_384)
+  end
+
+  # ----- The drop's own -----
+
+  # Does the whole handshake.
+  private def handshake!(deadline : Duration?) : Nil | TlsError | Cancelled
+    server = @context.server?
+    while true
+      # Also when there's always something to read, for a peer that never
+      # comes to an end.
+      return Socket.timed_out if Socket.past?(deadline)
+      step = @engine.handshake!(server)
+      case step
+      in Step::Done
+        @open = true
+        return nil
+      in Step::WantRead, Step::WantWrite
+        next if step == Step::WantRead && @engine.past_first_bytes!(@tcp.fd)
+        case Net.wait_for(@tcp.fd, write: step == Step::WantWrite, deadline: deadline)
+        in Nil then nil
+        in IoError then return Socket.timed_out
+        in Cancelled then return Cancelled.new
+        end
+      in Step::Closed, Step::Cut
+        @failed = true
+        return Socket.handshake_failed("the connection closed")
+      in Step::Failed
+        @failed = true
+        reason = @engine.reason
+        refusal = reason == "certificate verify failed" ? @engine.refusal : ""
+        reason = "#{reason} (#{refusal})" unless refusal.empty?
+        return Socket.handshake_failed(reason.empty? ? "OpenSSL gave no reason" : reason)
+      end
+    end
+  end
+
+  # Makes sure that the server's certificate was checked, and for `peer`
+  # if there's one. OpenSSL has done so if all is well; but what follows is
+  # trust, so it takes a yes, not the absence of a no.
+  private def confirm_server!(peer : PeerName?) : Nil | TlsError
+    return nil if @engine.peer_verified? && (peer.nil? || @engine.peer_is?(peer))
+    refuse!("the server's certificate wasn't checked")
+  end
+
+  # Makes sure that a server's handshake was about what its context was
+  # picked for: `known` says that the first message was read here, `full`
+  # that it must have been a full one.
+  private def confirm_client!(known : Bool, full : Bool) : Nil | TlsError
+    return refuse!("OpenSSL answered what isn't TLS") if !known || @engine.replaying?
+    # A client asked to start over (RFC 8446 §4.1.2) sends a second first
+    # message, which must have the same name in it.
+    seen = @engine.server_name
+    if seen
+      return refuse!("the client changed the name it asks for") if comparable_name(seen) != @name
+    elsif @name && !@engine.resumed?
+      return refuse!("the client changed the name it asks for")
+    end
+    return refuse!("a session came back where clients are checked") if full && @engine.resumed?
+    if @engine.checking? && (@engine.peer_certificate? || @context.verify_mode == VerifyMode::ForcePeer)
+      return refuse!("the client's certificate wasn't checked") unless @engine.peer_verified?
+    end
+    nil
+  end
+
+  # Fails a handshake OpenSSL was happy with. No close message follows.
+  private def refuse!(reason : String) : TlsError
+    @failed = true
+    Socket.handshake_failed(reason)
+  end
+
+  # The next bytes, as `read_bytes!` without what `read!` kept.
+  private def receive!(max : Int64, deadline : Duration?) : Array(UInt8) | IoError | Cancelled
+    return Socket.failed_before("read") if @failed
+    while true
+      ready = @engine.available!
+      # A record's size is known now, so nothing bigger is asked for.
+      found : Array(UInt8) | Step = ready.is_a?(Int64) ? @engine.take!(max < 1 ? 1_i64 : (max < ready ? max : ready)) : ready
+      case found
+      in Array(UInt8) then return found
+      in Step
+        return [] of UInt8 if found == Step::Closed
+        try go_on!(found, "read", deadline)
+        # Records without data for the program could come for ever.
+        return IoError.timed_out if Socket.past?(deadline)
+      end
+    end
+    [] of UInt8
+  end
+
+  # Sends one piece of a write.
+  private def send_piece!(mut piece : Array(UInt8), deadline : Duration?) : Nil | IoError | Cancelled
+    while true
+      step = @engine.send!(mut piece)
+      return nil if step == Step::Done
+      gone = go_on!(step, "write", deadline)
+      if !gone.nil?
+        @write_failed = true
+        return gone
+      end
+    end
+  end
+
+  # After a step that didn't finish a `what`: waits for what it wants, or
+  # gives the error it is.
+  private def go_on!(step : Step, what : String, deadline : Duration?) : Nil | IoError | Cancelled
+    if step == Step::WantRead || step == Step::WantWrite
+      return Net.wait_for(@tcp.fd, write: step == Step::WantWrite, deadline: deadline)
+    end
+    # What the other side sent before it was gone can still be read: a server
+    # may answer a large upload before it has read it all, and close.
+    @failed = true unless step == Step::Cut && what == "write"
+    return IoError.other("TLS #{what} failed: #{@engine.reason.empty? ? "OpenSSL gave no reason" : @engine.reason}") if step == Step::Failed
+    return IoError.other("TLS #{what} failed: the connection closed") if what == "write"
+    IoError.new(kind: IoError::Kind::EndOfFile, message: "TLS read failed: the connection ended without TLS's close message, so what came may be cut short", path: "")
+  end
+
+  # How many bytes at the end are the start of a character that isn't all
+  # there.
+  private def self.unfinished(data : Array(UInt8)) : Int64
+    back = 1
+    while back < LONGEST_CHAR && back <= data.size
+      b = data[data.size - back]
+      # 10xxxxxx goes on; the lead byte before it says how many there are.
+      if b < 0x80_u8 || b >= 0xC0_u8
+        needs = b >= 0xF0_u8 ? 4_i64 : (b >= 0xE0_u8 ? 3_i64 : (b >= 0xC0_u8 ? 2_i64 : 1_i64))
+        return needs > back ? back : 0_i64
+      end
+      back += 1
+    end
+    0
+  end
+
+  private def self.past?(deadline : Duration?) : Bool = deadline ? Time.monotonic >= deadline : false
+
+  private def self.timed_out : TlsError = TlsError.new("TLS handshake timed out")
+
+  private def self.handshake_failed(reason : String) : TlsError = TlsError.new("TLS handshake failed: #{reason}")
+
+  private def self.failed_before(what : String) : IoError = IoError.other("TLS #{what} failed: the connection failed before")
+end

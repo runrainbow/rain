@@ -1,0 +1,329 @@
+# Rust's `std::path::Path` and `std::fs` as the driver uses them (no Rust
+# file of its own: the helpers drop.rs, embed.rs and main.rs call). The
+# port's paths are `String`s; these give them `Path`'s semantics: joining,
+# a parent that is "" for `a.rn` (Rust's `Some("")`), components (a
+# leading `/` and `.` are components; `.` elsewhere and empty segments
+# aren't), comparing component by component as `PathBuf`'s `Ord` does,
+# and drop.rs's `normalize` and `display`. `read_text` is
+# `std::fs::read_to_string` with `io_reason`'s wording of its errors.
+
+# Why a file couldn't be read, worded as drop.rs's `io_reason` words an
+# `io::Error`.
+struct ReadFail
+  # `no such file`, `permission denied`, `not valid UTF-8`, or the
+  # system's message and error number.
+  getter reason : String
+end
+
+# Path helpers with Rust's semantics.
+#
+# ```rain
+# Paths.normalize("./a/../b/./c.rn") # => "b/c.rn"
+# Paths.parent("a.rn") # => ""
+# Paths.file_stem("src/main.rn") # => "main"
+# ```
+module Paths
+  # `base` joined with `name` (`name` alone when `base` is empty or `name`
+  # is absolute), as Rust's `Path::join` prints it.
+  #
+  # ```rain
+  # Paths.join(".", "rain.lock") # => "./rain.lock"
+  # Paths.join("a/", "b") # => "a/b"
+  # Paths.join("a", "/b") # => "/b"
+  # ```
+  def self.join(base : String, name : String) : String
+    return name.clone if base.empty? || name.starts_with?("/")
+    return "#{base}#{name}" if base.ends_with?("/")
+    "#{base}/#{name}"
+  end
+
+  # `path` without trailing `/` and `/.` (what Rust's `Components`
+  # ignores at the end).
+  private def self.trim_end(path : String) : String
+    p = path.clone
+    changed = true
+    while changed
+      changed = false
+      if p.bytesize > 1 && p.ends_with?("/")
+        p = p.byte_slice(0, p.bytesize - 1)
+        changed = true
+      elsif p.bytesize > 2 && p.ends_with?("/.")
+        p = p.byte_slice(0, p.bytesize - 2)
+        changed = true
+      end
+    end
+    p
+  end
+
+  # Rust's `Path::parent`: nil for "" and "/", "" for a path of one
+  # component (`a.rn`).
+  #
+  # ```rain
+  # Paths.parent("a/b/c") # => "a/b"
+  # Paths.parent("/c") # => "/"
+  # Paths.parent("/").nil? # => true
+  # ```
+  def self.parent(path : String) : String?
+    p = Paths.trim_end(path)
+    return nil if p.empty? || p == "/"
+    if k = p.byte_rindex("/")
+      return "/" if k == 0
+      return Paths.trim_end(p.byte_slice(0, k))
+    end
+    ""
+  end
+
+  # `parent`, with "." for none or "" (Rust's
+  # `parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".")`).
+  #
+  # ```rain
+  # Paths.dir_of("a.rn") # => "."
+  # Paths.dir_of("x/a.rn") # => "x"
+  # ```
+  def self.dir_of(path : String) : String
+    if p = Paths.parent(path)
+      return p if !p.empty?
+    end
+    "."
+  end
+
+  # Rust's `Path::file_name`: the last component, nil when it's `..` or
+  # there's none.
+  #
+  # ```rain
+  # Paths.file_name("a/b.rn") # => "b.rn"
+  # Paths.file_name("a/..").nil? # => true
+  # ```
+  def self.file_name(path : String) : String?
+    p = Paths.trim_end(path)
+    return nil if p.empty? || p == "/" || p == "."
+    name = p
+    if k = p.byte_rindex("/")
+      name = p.byte_slice(k + 1, p.bytesize - k - 1)
+    end
+    return nil if name == ".." || name == "."
+    name
+  end
+
+  # Rust's `Path::file_stem`.
+  #
+  # ```rain
+  # Paths.file_stem("a/b.tar.gz") # => "b.tar"
+  # Paths.file_stem(".hidden") # => ".hidden"
+  # ```
+  def self.file_stem(path : String) : String?
+    if name = Paths.file_name(path)
+      if k = name.byte_rindex(".")
+        return name.byte_slice(0, k) if k > 0
+      end
+      return name
+    end
+    nil
+  end
+
+  # Rust's `Path::extension`.
+  #
+  # ```rain
+  # Paths.extension("a/b.rn") # => "rn"
+  # Paths.extension("a/b").nil? # => true
+  # ```
+  def self.extension(path : String) : String?
+    if name = Paths.file_name(path)
+      if k = name.byte_rindex(".")
+        return name.byte_slice(k + 1, name.bytesize - k - 1) if k > 0
+      end
+    end
+    nil
+  end
+
+  # Whether `path` has the extension `ext`.
+  def self.has_extension?(path : String, ext : String) : Bool
+    if e = Paths.extension(path)
+      return e == ext
+    end
+    false
+  end
+
+  # Rust's `Path::components`, each as its text: `/` for the root, `.`
+  # only at the start, empty segments and later `.`s left out.
+  #
+  # ```rain
+  # Paths.components("./a//b/./c/") # => [".", "a", "b", "c"]
+  # Paths.components("/x") # => ["/", "x"]
+  # ```
+  def self.components(path : String) : Array(String)
+    out = [] of String
+    rest = path
+    if path.starts_with?("/")
+      out << "/"
+    elsif path == "." || path.starts_with?("./")
+      out << "."
+    end
+    rest.split("/").each do |s|
+      out << s if !s.empty? && s != "."
+    end
+    out
+  end
+
+  # Rust's `Path::starts_with`: whole components.
+  #
+  # ```rain
+  # Paths.starts_with?("src/a.rn", "src") # => true
+  # Paths.starts_with?("srcx/a.rn", "src") # => false
+  # ```
+  def self.starts_with?(path : String, base : String) : Bool
+    a = Paths.components(path)
+    b = Paths.components(base)
+    return false if b.size > a.size
+    i = 0
+    while i < b.size
+      return false if a[i] != b[i]
+      i += 1
+    end
+    true
+  end
+
+  # A component's place in Rust's derived `Component` order.
+  private def self.rank(c : String) : Int64
+    return 0 if c == "/"
+    return 1 if c == "."
+    return 2 if c == ".."
+    3
+  end
+
+  # Orders paths as Rust's `PathBuf` does: component by component.
+  #
+  # ```rain
+  # Paths.compare("a/b.rn", "a-b/c.rn") # => -1
+  # ```
+  def self.compare(a : String, b : String) : Int32
+    x = Paths.components(a)
+    y = Paths.components(b)
+    i = 0
+    while i < x.size && i < y.size
+      rx = Paths.rank(x[i])
+      ry = Paths.rank(y[i])
+      return rx < ry ? -1 : 1 if rx != ry
+      c = x[i] <=> y[i]
+      return c if c != 0
+      i += 1
+    end
+    x.size <=> y.size
+  end
+
+  # drop.rs's `normalize`: removes `.` components and resolves `..`
+  # lexically (`..` past the start stays, and past `/` stays at `/`).
+  #
+  # ```rain
+  # Paths.normalize("a/..") # => "."
+  # Paths.normalize("../x/./y") # => "../x/y"
+  # Paths.normalize("/../a") # => "/a"
+  # ```
+  def self.normalize(path : String) : String
+    rooted = false
+    parts = [] of String
+    Paths.components(path).each do |c|
+      if c == "/"
+        rooted = true
+      elsif c == "."
+        nil
+      elsif c == ".."
+        if (parts.empty? && !rooted) || (!parts.empty? && parts[parts.size - 1] == "..")
+          parts << ".."
+        elsif !parts.empty?
+          parts.pop!
+        end
+      else
+        parts << c
+      end
+    end
+    if rooted
+      return "/#{parts.join("/")}"
+    end
+    return "." if parts.empty?
+    parts.join("/")
+  end
+
+  # drop.rs's `display`: the normalized path.
+  def self.display(path : String) : String = Paths.normalize(path)
+
+  # main.rs's `display`: the components but `.`, joined by `/` (an
+  # absolute path starts `//`, as Rust prints it), or `.`.
+  #
+  # ```rain
+  # Paths.shown("./a/b") # => "a/b"
+  # Paths.shown("/a") # => "//a"
+  # ```
+  def self.shown(path : String) : String
+    parts = Paths.components(path).reject { |c| c == "." }
+    return "." if parts.empty?
+    parts.join("/")
+  end
+
+  # `std::path::absolute` then `normalize`: the current folder joined with
+  # a relative path, resolved lexically.
+  def self.absolute(path : String) : String
+    return Paths.normalize(path) if path.starts_with?("/")
+    cwd = Dir.current
+    if cwd.is_a?(String)
+      return Paths.normalize(Paths.join(cwd, path))
+    end
+    Paths.normalize(path)
+  end
+
+  # `std::fs::canonicalize`: the real path, or nil.
+  def self.canonicalize(path : String) : String?
+    r = File.realpath(path)
+    return r if r.is_a?(String)
+    nil
+  end
+
+  # A regular file (following symlinks), as Rust's `is_file`.
+  def self.file?(path : String) : Bool = File.file?(path)
+
+  # A folder (following symlinks), as Rust's `is_dir`.
+  def self.dir?(path : String) : Bool = File.directory?(path)
+
+  # `std::fs::read_to_string`: the text, or why it couldn't be read.
+  def self.read_text(path : String) : String | ReadFail
+    bytes = Os.read_bytes(path)
+    e = Os.error
+    return ReadFail.new(reason: Paths.errno_reason(e)) if e != 0
+    s = String.from_bytes(bytes)
+    if s.bytesize != bytes.size || s.bytes != bytes
+      return ReadFail.new(reason: "not valid UTF-8")
+    end
+    s
+  end
+
+  # `io_reason` of an error number.
+  def self.errno_reason(e : Int64) : String
+    k = Os.error_kind(e)
+    return "no such file" if k == 1
+    return "permission denied" if k == 2
+    "#{Os.error_message(e)} (os error #{e})"
+  end
+
+  # `io_reason` of a Rain `IoError` (its own message for other kinds,
+  # since it keeps no error number).
+  def self.io_reason(e : IoError) : String
+    case e.kind
+    when IoError::Kind::NotFound then "no such file"
+    when IoError::Kind::PermissionDenied then "permission denied"
+    when IoError::Kind::InvalidData then "not valid UTF-8"
+    else
+      m = e.message.clone
+      if k = m.byte_rindex(": ")
+        return m.byte_slice(k + 2, m.bytesize - k - 2)
+      end
+      m
+    end
+  end
+
+  # A folder's entries' names, or nil when it can't be read.
+  def self.children(dir : String) : Array(String)?
+    r = Dir.children(dir)
+    return r if r.is_a?(Array(String))
+    nil
+  end
+end

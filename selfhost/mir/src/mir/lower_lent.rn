@@ -1,0 +1,559 @@
+# crates/mir/src/lower.rs, names for lent values and copied Strings (SPEC
+# §1, §4): which locals can name a lent value without a copy
+# (Rust's free `views` and `apart`), how an expression's value is held
+# where it's read (`loan`), and what's copied where it's kept.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./lower_call"
+require "./lower_place"
+require "./stored"
+
+# How a value is held where an expression reads it (`Lowerer#loan`).
+@[Derive(Eq, Clone)]
+enum Loan
+  # Owned here, or not a place this code can name.
+  No
+  # A borrowed parameter itself, or a proc's or fiber's capture.
+  Param
+  # A part of something: an element, a getter's value, a field of a
+  # borrowed `self`, or a name for one.
+  Part
+end
+
+# Rust's free functions about lent names.
+module LowerLent
+  # The local a place expression starts from.
+  private def self.root(hir : Hir::Program, e : Hir::Expr) : Int64?
+    case e.kind
+    in Hir::ExprKind::Local(id) then id.index
+    in Hir::ExprKind::Field(recv, _) then LowerLent.root(hir, recv.value)
+    in Hir::ExprKind::Call(func, recv, _, _, _)
+      lends = hir.funcs[func.index].name == "[]"
+      case hir.funcs[func.index].body
+      in Hir::FuncBody::Getter(_) then lends = true
+      else
+      end
+      if r = recv
+        return LowerLent.root(hir, r.value) if lends
+      end
+      nil
+    else
+      nil
+    end
+  end
+
+  # Marks the local `e` starts from as changed.
+  private def self.change(hir : Hir::Program, e : Hir::Expr, mut changed : Array(Bool)) : Nil
+    if i = LowerLent.root(hir, e)
+      changed[i] = true
+    end
+  end
+
+  # Marks what `args` lend `mut`, as `muts` says.
+  private def self.change_marked(hir : Hir::Program, args : Array(Hir::Expr), muts : Array(Bool), mut changed : Array(Bool)) : Nil
+    args.each_with_index { |a, i| LowerLent.change(hir, a, mut changed) if muts[i] }
+  end
+
+  # Counts where each local is given a value, and which are changed or
+  # captured.
+  private def self.walk(hir : Hir::Program, e : Hir::Expr, mut given : Array(Int64), mut changed : Array(Bool)) : Nil
+    case e.kind
+    in Hir::ExprKind::Assign(id, _) then given[id.index] += 1
+    in Hir::ExprKind::SetField(recv, _, _) then LowerLent.change(hir, recv.value, mut changed)
+    in Hir::ExprKind::Proc(_, _, captures, _, _, _, _)
+      # What captures a value keeps it.
+      captures.each { |c| changed[c.index] = true }
+    in Hir::ExprKind::Detach(captures, _, _) then captures.each { |c| changed[c.index] = true }
+    in Hir::ExprKind::PointerOf(id) then changed[id.index] = true
+    in Hir::ExprKind::Yield(args, muts) then LowerLent.change_marked(hir, args, muts, mut changed)
+    in Hir::ExprKind::ProcCall(recv, args, _)
+      case recv.value.ty
+      in Hir::Ty::Proc(p) then LowerLent.change_marked(hir, args, hir.procs[p.index].muts, mut changed)
+      else
+      end
+    in Hir::ExprKind::Call(func, recv, args, _, block)
+      if r = recv
+        LowerLent.change(hir, r.value, mut changed) if Lower.self_kind_of(hir, func) == ParamKind::Mut
+      end
+      i = 0
+      while i < args.size && i < hir.funcs[func.index].params.size
+        if a = args[i]
+          LowerLent.change(hir, a, mut changed) if Lower.param_kind(hir.funcs[func.index].params[i].mode) == ParamKind::Mut
+        end
+        i += 1
+      end
+      # A block's `mut` parameter is the place it's lent: giving it a value
+      # changes that place.
+      if b = block
+        b.value.params.each_with_index { |q, k| changed[q.index] = true if b.value.uses[k] == Hir::BlockUse::Mut }
+      end
+    else
+    end
+    e.each_child { |c| LowerLent.walk(hir, c, mut given, mut changed) }
+  end
+
+  # Which of a body's locals can keep a lent value as a view of it (SPEC
+  # §4): those never changed, and given a value in one place, or in
+  # several that never meet (`key = w[1]` in two branches, each using its
+  # own; see `apart`). Any other needs a value of its own.
+  def self.views(hir : Hir::Program, locals : Int64, body : Hir::Expr, params : Int64) : Array(Bool)
+    given = [] of Int64
+    changed = [] of Bool
+    locals.times do
+      given << 0
+      changed << false
+    end
+    LowerLent.walk(hir, body, mut given, mut changed)
+    out = [] of Bool
+    i = 0
+    while i < locals
+      ok = i >= params && !changed[i] && given[i] > 0
+      ok = LowerLent.apart(body, i) if ok && given[i] > 1
+      out << ok
+      i += 1
+    end
+    out
+  end
+
+  # Whether each value local `i` is given is used only by the statements
+  # after it in the same block, none of which gives it another: then no
+  # two of its values meet, and each can be a view of its own.
+  private def self.apart(body : Hir::Expr, i : Int64) : Bool = LowerLent.own_uses(body, i) == LowerLent.uses(body, i)
+
+  # How many times `e` reads the local and gives it a value.
+  private def self.uses(e : Hir::Expr, i : Int64) : {Int64, Int64}
+    r = 0
+    g = 0
+    case e.kind
+    in Hir::ExprKind::Local(id)
+      r = 1 if id.index == i
+    in Hir::ExprKind::Assign(id, _)
+      g = 1 if id.index == i
+    else
+    end
+    e.each_child do |c|
+      n = LowerLent.uses(c, i)
+      r += n[0]
+      g += n[1]
+    end
+    {r, g}
+  end
+
+  # The same, counting only values given by a statement of a block with no
+  # other after it, and the reads after those. A block that has one is
+  # counted here whole; what's outside it is missed on purpose.
+  private def self.own_uses(e : Hir::Expr, i : Int64) : {Int64, Int64}
+    case e.kind
+    in Hir::ExprKind::Block(stmts)
+      at = -1_i64
+      stmts.each_with_index do |s, k|
+        case s.kind
+        in Hir::ExprKind::Assign(id, _)
+          at = k if at < 0 && id.index == i
+        else
+        end
+      end
+      if at >= 0
+        r = 0
+        g = 1
+        k = at + 1
+        while k < stmts.size
+          n = LowerLent.uses(stmts[k], i)
+          r += n[0]
+          # Another value given after it: never equal to the total.
+          g += 1_000_000_000 if n[1] > 0
+          k += 1
+        end
+        return {r, g}
+      end
+    else
+    end
+    r = 0
+    g = 0
+    e.each_child do |c|
+      n = LowerLent.own_uses(c, i)
+      r += n[0]
+      g += n[1]
+    end
+    {r, g}
+  end
+
+  # Whether a block's statements are `a || return` (or `next`, `break` or
+  # `panic`), as the type checker writes it: `a` kept in a temporary, then
+  # the test for a value, the value, and what leaves without one.
+  def self.is_or_leave(items : Array(Hir::Expr)) : Bool
+    return false if items.size != 2
+    case items[1].kind
+    in Hir::ExprKind::If(cond, then_expr, els)
+      case cond.value.kind
+      in Hir::ExprKind::IsMember(_, _)
+      else
+        return false
+      end
+      case then_expr.value.kind
+      in Hir::ExprKind::Field(recv, _)
+        case recv.value.kind
+        in Hir::ExprKind::Local(_)
+        else
+          return false
+        end
+      else
+        return false
+      end
+      if x = els
+        return LowerLent.leaves(x.value)
+      end
+      false
+    else
+      false
+    end
+  end
+
+  # Whether `e` never ends: it leaves the block, the method or the program.
+  private def self.leaves(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Return(_), Hir::ExprKind::Next(_, _), Hir::ExprKind::Break(_, _), Hir::ExprKind::Panic(_) then true
+    in Hir::ExprKind::Block(items) then !items.empty? && LowerLent.leaves(items[items.size - 1])
+    in Hir::ExprKind::Convert(x) then LowerLent.leaves(x.value)
+    else
+      false
+    end
+  end
+
+  # A key for an expression a function returns (Rust keys it by its
+  # address): where it is and what it is.
+  def self.key(e : Hir::Expr) : String
+    tag = "x"
+    case e.kind
+    in Hir::ExprKind::Local(id) then tag = "l#{id.index}"
+    in Hir::ExprKind::SelfRef then tag = "s"
+    in Hir::ExprKind::Field(_, i) then tag = "f#{i}"
+    in Hir::ExprKind::Call(func, _, _, _, _) then tag = "c#{func.index}"
+    else
+    end
+    "#{e.span.file} #{e.span.start} #{e.span.finish} #{tag}"
+  end
+end
+
+struct Lowerer
+  # `LowerLent.views` of function `func`'s body.
+  def body_views!(func : Hir::FuncId, body : Hir::Body) : Array(Bool)
+    if known = @views[func.index]?
+      return known.clone
+    end
+    v = LowerLent.views(@hir, body.locals.size, body.expr, @hir.funcs[func.index].params.size)
+    @views[func.index] = v.clone
+    v
+  end
+
+  # Copies each stored `String` that's used again, where it's stored
+  # (`Stored`): the last step of lowering a function.
+  def store_copies! : Nil
+    stored = replace(mut @b.stored, [] of Stored)
+    Stored.copies!(mut @b.locals, mut @b.blocks, stored).each { |at| @out.copies << {at, nil} }
+  end
+
+  # Whether local `i` of the code being lowered may name a lent value.
+  private def may_view(i : Int64) : Bool = i < @b.scopes[@b.lex].views.size && @b.scopes[@b.lex].views[i]
+
+  # The variable `e` reads, through narrowed unions.
+  private def stored_local(e : Hir::Expr) : Hir::LocalId?
+    case e.kind
+    in Hir::ExprKind::Local(id) then id
+    in Hir::ExprKind::Field(recv, _) then @hir.is_union(recv.value.ty) ? stored_local(recv.value) : nil
+    else
+      nil
+    end
+  end
+
+  # Whether `e`, moved out of place `p`, is a `String` that one of this
+  # code's own variables owns. What a proc captures doesn't come here:
+  # using it again stays E0301.
+  def is_stored(e : Hir::Expr, p : Place) : Bool
+    return false if p.lent || e.ty != @hir.prim(Hir::Prim::String)
+    id = stored_local(e) || return false
+    lex = @b.lex
+    ok = false
+    case @b.locals[p.local.index].kind
+    in LocalKind::Var then ok = true
+    in LocalKind::Param(k) then ok = k == ParamKind::Own
+    in LocalKind::Temp
+      # An inlined method's `own` parameter holds the argument.
+      if k = @b.scopes[lex].params[id.index]?
+        ok = k == ParamKind::Own
+      end
+    else
+    end
+    return false if !ok || id.index >= @b.scopes[lex].hir_locals.size
+    return false if @b.scopes[lex].hir_locals[id.index].name.starts_with?("%")
+    loan(e)[0] == Loan::No
+  end
+
+  # Whether `v`, the value of `e` that something is about to keep, is a
+  # `String` that's only lent here, so that a copy is kept instead: an
+  # element, a getter's value, a part of `self` or of a parameter, or a
+  # name for one. Not a borrowed parameter itself (`own` would move it), a
+  # proc's capture, or a value being returned: those stay errors (SPEC
+  # §1). Generic code is judged by its own types, so a `T` that happens to
+  # be `String` isn't copied.
+  def copied_where_kept(e : Hir::Expr, v : Val) : Bool
+    return false if e.ty != @hir.prim(Hir::Prim::String)
+    case v
+    in Val::Place(p)
+      return false if !@b.returns.empty? && @b.returns.includes?(LowerLent.key(e))
+      case loan(e)[0]
+      in Loan::Part then true
+      in Loan::Param then false
+      in Loan::No then p.lent
+      end
+    in Val::Const then false
+    end
+  end
+
+  # How `e` is held where it's read, and whether a name can keep it as a
+  # view: it's lent from something that lives past this expression, so not
+  # from a call's result or through `borrow`.
+  def loan(e : Hir::Expr) : {Loan, Bool} = loan_of(e, part: false)
+
+  private def loan_of(e : Hir::Expr, part : Bool) : {Loan, Bool}
+    lex = @b.lex
+    case e.kind
+    in Hir::ExprKind::Local(id)
+      if p = @b.scopes[lex].map[id.index]?
+        return place_loan(p, @b.scopes[lex].params[id.index]?, part)
+      end
+    in Hir::ExprKind::SelfRef
+      if p = @b.scopes[lex].self_place
+        return place_loan(p, @b.scopes[lex].self_kind, part)
+      end
+    in Hir::ExprKind::Field(recv, _)
+      # A narrowed union is the same value; a field is a part.
+      if abstract_class(recv.value.ty).nil?
+        return loan_of(recv.value, part: part || !@hir.is_union(recv.value.ty))
+      end
+    in Hir::ExprKind::Call(_, recv, _, _, _)
+      if r = recv
+        if lends(e)
+          # A getter lends even from what's owned here, if that outlives
+          # the expression.
+          l = loan(r.value)
+          named = l[0] != Loan::No || owned_here(r.value)
+          return {Loan::Part, named && (l[1] || l[0] == Loan::No)}
+        end
+      end
+    else
+    end
+    {Loan::No, false}
+  end
+
+  # `loan` of the value at `p`, the place of a parameter taken as `kind`,
+  # or of any other local, or `part` of it.
+  private def place_loan(p : Place, kind : ParamKind?, part : Bool) : {Loan, Bool}
+    view = !p.fields.includes?(DEREF)
+    l = p.local.index
+    whole = part ? Loan::Part : Loan::Param
+    return {whole, view} if @b.param_names.includes?(l)
+    return {Loan::Part, view} if p.lent || @b.locals[l].kind == LocalKind::Lent
+    lent = borrowed(p.local)
+    if k = kind
+      lent = k != ParamKind::Own
+    end
+    return {Loan::No, false} if !lent
+    {whole, view}
+  end
+
+  # Whether `func` is `[]?` of an `Array`, `StaticArray`, `Hash` or
+  # `Deque`, which lends as `[]` does.
+  private def is_lookup(func : Hir::FuncId) : Bool
+    core_intrinsic(func, "Array", "[]?") || core_intrinsic(func, "StaticArray", "[]?") || core_intrinsic(func, "Hash", "[]?") || core_intrinsic(func, "Deque", "[]?")
+  end
+
+  # Whether `e` is a variable, parameter or `self` of the code being
+  # lowered, or a field of one, that owns its value.
+  private def owned_here(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Local(id) then id.index < @b.scopes[@b.lex].hir_locals.size && !@b.scopes[@b.lex].hir_locals[id.index].name.starts_with?("%")
+    in Hir::ExprKind::SelfRef then true
+    in Hir::ExprKind::Field(recv, _) then abstract_class(recv.value.ty).nil? && owned_here(recv.value)
+    else
+      false
+    end
+  end
+
+  # Local `id`, at `place`, moved into what captures it: a copy, if it's a
+  # `String` that's only lent (a block's parameter, say), as anywhere one
+  # is kept.
+  def capture!(id : Hir::LocalId, place : Place, span : Diagnostics::Span) : Operand
+    ty = @b.scopes[@b.lex].hir_locals[id.index].ty
+    l = place.local.index
+    lent = place.lent || @b.locals[l].kind == LocalKind::Lent
+    v = Val::Place(place.clone)
+    if lent && ty == @hir.prim(Hir::Prim::String) && !@b.param_names.includes?(l)
+      name = @b.scopes[@b.lex].hir_locals[id.index].name
+      @out.copies << {span, name}
+      v = owned_copy!(v, ty, span)
+    end
+    adapt(v, Use::Consume, span)
+  end
+
+  # Notes the expressions whose value `e`, a body or a `return`'s value,
+  # returns: they aren't copied to be returned.
+  def returned!(e : Hir::Expr) : Nil
+    @b.returns << LowerLent.key(e)
+    case e.kind
+    in Hir::ExprKind::Block(items)
+      returned!(items[items.size - 1]) if !items.empty?
+    in Hir::ExprKind::If(_, then_expr, els)
+      returned!(then_expr.value)
+      if x = els
+        returned!(x.value)
+      end
+    in Hir::ExprKind::Convert(x) then returned!(x.value)
+    else
+    end
+  end
+
+  # The view local `id` becomes when it's given `v`, if it does: its scope
+  # allows one (`LowerLent.views`) and `v` is a value that's only lent (an
+  # element, a getter's value, another view), a borrowed parameter or a
+  # part of one. Nothing is copied; the checker keeps what it's lent from
+  # unchanged while the name is used (E0313), as for a name bound in a
+  # condition. Nil, adding nothing, leaves `v` to be moved or copied as
+  # any value is.
+  def lent_view!(id : Hir::LocalId, v : Hir::Expr, span : Diagnostics::Span) : Place?
+    return nil if !may_view(id.index)
+    ty = bty!(v.ty)
+    return nil if is_copy(ty)
+    case v.kind
+    in Hir::ExprKind::Block(items)
+      if LowerLent.is_or_leave(items)
+        case items[0].kind
+        in Hir::ExprKind::Assign(tmp, from)
+          if may_view(tmp.index) && loan(from.value)[1]
+            return or_leave_view!(id, items[0], items[1], span)
+          end
+        else
+        end
+      end
+    else
+    end
+    view_of!(id, v, span)
+  end
+
+  # `u = users[id]? || return nil`: a view of what's there.
+  private def or_leave_view!(id : Hir::LocalId, setup : Hir::Expr, pick : Hir::Expr, span : Diagnostics::Span) : Place?
+    statement!(setup)
+    case pick.kind
+    in Hir::ExprKind::If(cond, some, els)
+      c = operand!(cond.value, Use::Borrow)
+      some_b = new_block!(span)
+      none_b = new_block!(span)
+      set_term!(Terminator::If(c, some_b, none_b), span)
+      switch_to!(none_b)
+      if l = els
+        statement!(l.value)
+      end
+      set_term!(Terminator::Unreachable, span)
+      switch_to!(some_b)
+      view_of!(id, some.value, span)
+    else
+      panic("an `if`")
+    end
+  end
+
+  # `lent_view!`, for a value with no `|| return` after it.
+  private def view_of!(id : Hir::LocalId, v : Hir::Expr, span : Diagnostics::Span) : Place?
+    l = loan(v)
+    return nil if l[0] == Loan::No || !l[1]
+    p = lend_name!(id, v, span)
+    @b.param_names << p.local.index if l[0] == Loan::Param
+    p
+  end
+
+  # Makes local `id` a view of `v`, which is lent.
+  def lend_name!(id : Hir::LocalId, v : Hir::Expr, span : Diagnostics::Span) : Place
+    i = id.index
+    lex = @b.lex
+    name : String? = nil
+    name = @b.scopes[lex].hir_locals[i].name if !@b.scopes[lex].hir_locals[i].name.starts_with?("%")
+    from = Place.local(Local.new(0))
+    if is_index(v)
+      from = index_snapshot!(v)
+    elsif q = place_of!(v)
+      from = q
+    else
+      # `[]?`: its value, lent.
+      case value!(v)
+      in Val::Place(q) then from = q.clone
+      in Val::Const then panic("a lookup is a place")
+      end
+    end
+    p = lend_binding!(from, name.clone, span)
+    li = p.local.index
+    # Where the value it names was read, for a fix that copies it.
+    @b.locals[li].span = LowerCall.value_span(v) if @b.locals[li].span.nil?
+    @b.locals[li].name = name if @b.locals[li].name.nil?
+    own = replace(mut @b.scopes[lex].map[i], p.clone)
+    @b.scopes[lex].storage[i] = own if !@b.scopes[lex].storage.has_key?(i)
+    p
+  end
+
+  # Whether `e` is a call that lends a part of its receiver: a getter,
+  # `[]` or `[]?`.
+  def lends(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Call(func, recv, _, _, _)
+      r = recv || return false
+      return true if is_index(e) || is_lookup(func)
+      case @hir.funcs[func.index].body
+      in Hir::FuncBody::Getter(_) then abstract_class(r.value.ty).nil?
+      else
+        false
+      end
+    else
+      false
+    end
+  end
+
+  # Whether `e` is lent from a call's result (`line.split(" ")[1]?`),
+  # which lives to the end of the statement.
+  def lent_by_call(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Call(func, recv, _, _, _)
+      r = recv || return false
+      # The call itself: not `borrow`, whose value is held only as long as
+      # its guard.
+      return !core_intrinsic(func, "Shared", "borrow") && !core_intrinsic(func, "Shared", "borrow_mut") if !lends(e)
+      lent_by_call(r.value)
+    else
+      false
+    end
+  end
+
+  # `line.split(" ")[1]? || ""`: the value is copied while the call's
+  # result it's lent from is still there, so that result is dropped with
+  # the statement this is part of. Nil if these statements aren't that.
+  def copied_default!(stmts : Array(Hir::Expr)) : Val?
+    return nil if stmts.size != 2
+    case stmts[1].kind
+    in Hir::ExprKind::If(_, then_expr, _)
+      return nil if then_expr.value.ty != @hir.prim(Hir::Prim::String)
+    else
+      return nil
+    end
+    case stmts[0].kind
+    in Hir::ExprKind::Assign(tmp, from)
+      return nil if !@b.scopes[@b.lex].hir_locals[tmp.index].name.starts_with?("%")
+      return nil if !may_view(tmp.index) || !lends(from.value) || !lent_by_call(from.value)
+      _ = lend_name!(tmp, from.value, stmts[0].span)
+      value!(stmts[1])
+    else
+      nil
+    end
+  end
+end

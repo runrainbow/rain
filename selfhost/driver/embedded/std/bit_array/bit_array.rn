@@ -1,0 +1,851 @@
+# A fixed number of bits, packed 64 to a word: a set of small numbers, a
+# sieve, flags for each of many things. It takes an eighth of the memory of
+# an `Array(Bool)`, and most methods work on whole words at a time.
+#
+# Indices start at 0. One out of range panics; `[]?` gives nil. The size
+# never changes.
+#
+# ```rain
+# require "bit_array"
+#
+# seen = BitArray.filled(8)
+# seen[1] = true
+# seen[6] = true
+# seen.count(true) # => 2
+# seen.index(true, 2) # => 6
+# seen # => BitArray[01000010]
+# ```
+struct BitArray
+  include Hashable
+  include Printable
+  include Inspectable
+  include Equatable
+  include Clone
+  private new
+
+  private EVERY_BIT = 0xffff_ffff_ffff_ffff_u64
+
+  # Bit `i` is bit `i % 64` of word `i / 64`, the lowest being bit 0. The
+  # bits of the last word past `size` are always 0, so that whole words can
+  # be compared, hashed and counted.
+  @words : Array(UInt64)
+  @size : Int64
+
+  # How many bits it holds.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(100).size # => 100
+  # ```
+  def size : Int64 = @size
+
+  # An array of `size` bits, all `value`. Panics if `size` is negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(4) # => BitArray[0000]
+  # BitArray.filled(4, value: true) # => BitArray[1111]
+  # ```
+  def self.filled(size : Int64, value : Bool = false) : BitArray
+    panic("negative bit array size: #{size}") if size < 0
+    words = [] of UInt64
+    words.resize!(words_for(size), value ? EVERY_BIT : 0_u64)
+    bits = BitArray.new(words: words, size: size)
+    bits.clear_past_end!
+    bits
+  end
+
+  # An array of the block's values for the indices from 0 up to `size`.
+  # Panics if `size` is negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.build(6) { |i| i % 3 == 0 } # => BitArray[100100]
+  # ```
+  def self.build(size : Int64, & : Int64 -> Bool) : BitArray
+    bits = filled(size)
+    i = 0
+    while i < size
+      stop = size - i < 64 ? size : i + 64
+      at = i >> 6
+      word = 0_u64
+      mask = 1_u64
+      while i < stop
+        word |= mask if yield(i)
+        mask <<= 1_u64
+        i += 1
+      end
+      bits.@words[at] = word
+    end
+    bits
+  end
+
+  # `size` bits read from bytes, bit 0 being the lowest of the first byte.
+  # Bits past the last byte are 0, and bytes past the last bit are ignored.
+  # Panics if `size` is negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([5_u8, 1_u8], 10) # => BitArray[1010000010]
+  # ```
+  def self.from_bytes(bytes : Array(UInt8), size : Int64) : BitArray
+    bits = filled(size)
+    given = bytes.size
+    word = 0
+    from = 0
+    while word < bits.@words.size && from < given
+      stop = given - from < 8 ? given : from + 8
+      value = 0_u64
+      shift = 0_u64
+      while from < stop
+        value |= bytes[from].to_u64 << shift
+        shift += 8_u64
+        from += 1
+      end
+      bits.@words[word] = value
+      word += 1
+    end
+    bits.clear_past_end!
+    bits
+  end
+
+  # How many bits of a word are 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.popcount(0b1011_u64) # => 3
+  # ```
+  def self.popcount(word : UInt64) : Int64
+    # Counts within each pair of bits, then each 4, then each byte. The
+    # multiplication adds the bytes up in the highest one. Wrapping
+    # arithmetic lets the compiler see it's the processor's bit count.
+    pairs = word &- ((word >> 1_u64) & 0x5555_5555_5555_5555_u64)
+    fours = (pairs & 0x3333_3333_3333_3333_u64) &+ ((pairs >> 2_u64) & 0x3333_3333_3333_3333_u64)
+    bytes = (fours &+ (fours >> 4_u64)) & 0x0f0f_0f0f_0f0f_0f0f_u64
+    ((bytes &* 0x0101_0101_0101_0101_u64) >> 56_u64).to_i64
+  end
+
+  # How many 0 bits a word has below its lowest 1; 64 if it has no 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.trailing_zeros(0b1000_u64) # => 3
+  # BitArray.trailing_zeros(0_u64) # => 64
+  # ```
+  def self.trailing_zeros(word : UInt64) : Int64
+    # Taking 1 away turns exactly the zeros below the lowest 1 into ones.
+    popcount((word &- 1_u64) & (word ^ EVERY_BIT))
+  end
+
+  # How many 0 bits a word has above its highest 1; 64 if it has no 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.leading_zeros(1_u64) # => 63
+  # BitArray.leading_zeros(0_u64) # => 64
+  # ```
+  def self.leading_zeros(word : UInt64) : Int64
+    # Every bit below the highest 1 is set as well: what's left are the
+    # zeros above it.
+    filled = word | (word >> 1_u64)
+    filled |= filled >> 2_u64
+    filled |= filled >> 4_u64
+    filled |= filled >> 8_u64
+    filled |= filled >> 16_u64
+    filled |= filled >> 32_u64
+    popcount(filled ^ EVERY_BIT)
+  end
+
+  # Whether it holds no bits.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(0).empty? # => true
+  # ```
+  def empty? : Bool = @size == 0
+
+  # The bit at `index`. Panics if it's out of range.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([2_u8], 3)[1] # => true
+  # ```
+  def [](index : Int64) : Bool
+    check_index(index)
+    @words[index >> 6] & mask_of(index) != 0_u64
+  end
+
+  # The bit at `index`, or nil if it's out of range.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3)[3]?.nil? # => true
+  # ```
+  def []?(index : Int64) : Bool?
+    index < 0 || index >= @size ? nil : self[index]
+  end
+
+  # Sets the bit at `index`. Panics if it's out of range.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(3)
+  # bits[1] = true
+  # bits # => BitArray[010]
+  # ```
+  def []=(index : Int64, value : Bool)
+    check_index(index)
+    word = @words[index >> 6]
+    mask = mask_of(index)
+    @words[index >> 6] = value ? word | mask : word & (mask ^ EVERY_BIT)
+  end
+
+  # `count` bits from `start`, copied; a count past the end stops at the
+  # end. Panics if `start` is outside (it may be the size) or `count` is
+  # negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([0b0110_u8], 5)[1, 3] # => BitArray[110]
+  # ```
+  def [](start : Int64, count : Int64) : BitArray
+    size = count_within(start, count)
+    out = BitArray.filled(size)
+    i = 0
+    while i < out.@words.size
+      out.@words[i] = word_from(start + (i << 6))
+      i += 1
+    end
+    out.clear_past_end!
+    out
+  end
+
+  # The bits at the indices in `range`, copied (`bits[1..3]` calls this). A
+  # negative index counts from the end, and an end past the size stops
+  # there. Panics if the range starts outside.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0110_u8], 5)
+  # bits[1..2] # => BitArray[11]
+  # bits[-3..] # => BitArray[100]
+  # ```
+  def slice(range : Range(Int64)) : BitArray
+    from = range.begin < 0 ? range.begin + @size : range.begin
+    panic("range #{range} starts outside a bit array of size #{@size}") if from < 0 || from > @size
+    last = range.end < 0 ? range.end + @size : range.end
+    # Everything to the end is the case where counting an end near
+    # `Int64::MAX` in would overflow.
+    return self[from, @size] if last >= @size
+    past = range.exclusive? ? last : last + 1
+    self[from, past > from ? past - from : 0]
+  end
+
+  # Whether every bit is 1; true if there are none.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3, value: true).all? # => true
+  # ```
+  def all? : Bool = !includes?(bit: false)
+
+  # Whether any bit is 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3).any? # => false
+  # ```
+  def any? : Bool = includes?(bit: true)
+
+  # Whether no bit is 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3).none? # => true
+  # ```
+  def none? : Bool = !includes?(bit: true)
+
+  # Whether exactly one bit is 1.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([4_u8], 3).one? # => true
+  # ```
+  def one? : Bool = count(bit: true) == 1
+
+  # Whether any bit is `bit`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3).includes?(false) # => true
+  # ```
+  def includes?(bit : Bool) : Bool = !index(bit).nil?
+
+  # How many bits are `bit`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([5_u8], 8).count(true) # => 2
+  # ```
+  def count(bit : Bool) : Int64
+    ones = 0
+    @words.each { |word| ones += BitArray.popcount(word) }
+    bit ? ones : @size - ones
+  end
+
+  # How many bits the block is true for.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([5_u8], 8).count { |bit| !bit } # => 6
+  # ```
+  def count(& : Bool -> Bool) : Int64
+    n = 0
+    each { |bit| n += 1 if yield(bit) }
+    n
+  end
+
+  # How many bits there are of each value, the first bit's value first. A
+  # value there's none of is left out.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([1_u8], 4).tally # => {true => 1, false => 3}
+  # ```
+  def tally : Hash(Bool, Int64)
+    out = {} of Bool => Int64
+    return out if empty?
+    first = self[0]
+    same = count(first)
+    out[first] = same
+    out[!first] = @size - same if same < @size
+    out
+  end
+
+  # The index of the first bit that is `bit`, at `offset` or after it, or
+  # nil. A negative offset counts from the end; one outside gives nil.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b1001_u8], 6)
+  # bits.index(true) # => 0
+  # bits.index(true, 1) # => 3
+  # bits.index(true, -2).nil? # => true
+  # ```
+  def index(bit : Bool, offset : Int64 = 0) : Int64?
+    from = offset < 0 ? offset + @size : offset
+    return nil if from < 0 || from >= @size
+    # Looking for a 0 is looking for a 1 among the opposite bits. Those
+    # past the end are then 1: `found` is past the end if it's one of them.
+    flip = bit ? 0_u64 : EVERY_BIT
+    at = from >> 6
+    word = (@words[at] ^ flip) & (EVERY_BIT << (from & 63).to_u64)
+    while word == 0_u64
+      at += 1
+      return nil if at == @words.size
+      word = @words[at] ^ flip
+    end
+    found = (at << 6) + BitArray.trailing_zeros(word)
+    found < @size ? found : nil
+  end
+
+  # The index of the last bit that is `bit`, at `offset` or before it, or
+  # nil. A negative offset counts from the end; one outside gives nil.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b1001_u8], 6)
+  # bits.rindex(true) # => 3
+  # bits.rindex(true, 2) # => 0
+  # bits.rindex(false, 0).nil? # => true
+  # ```
+  def rindex(bit : Bool, offset : Int64 = -1) : Int64?
+    from = offset < 0 ? offset + @size : offset
+    return nil if from < 0 || from >= @size
+    flip = bit ? 0_u64 : EVERY_BIT
+    at = from >> 6
+    word = (@words[at] ^ flip) & (EVERY_BIT >> (63 - (from & 63)).to_u64)
+    while word == 0_u64
+      return nil if at == 0
+      at -= 1
+      word = @words[at] ^ flip
+    end
+    (at << 6) + 63 - BitArray.leading_zeros(word)
+  end
+
+  # Sets every bit to `value`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(3)
+  # bits.fill!(true)
+  # bits # => BitArray[111]
+  # ```
+  def fill!(value : Bool)
+    fill!(value, 0, @size)
+  end
+
+  # Sets `count` bits from `start` to `value`; a count past the end stops
+  # at the end. Panics if `start` is outside (it may be the size) or
+  # `count` is negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(6)
+  # bits.fill!(true, 1, 3)
+  # bits # => BitArray[011100]
+  # ```
+  def fill!(value : Bool, start : Int64, count : Int64)
+    if value
+      change!(start, count) { |word, mask| word | mask }
+    else
+      change!(start, count) { |word, mask| word & (mask ^ EVERY_BIT) }
+    end
+  end
+
+  # Turns the bit at `index` over. Panics if it's out of range.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(3)
+  # bits.toggle!(1)
+  # bits # => BitArray[010]
+  # ```
+  def toggle!(index : Int64)
+    check_index(index)
+    @words[index >> 6] = @words[index >> 6] ^ mask_of(index)
+  end
+
+  # Turns `count` bits from `start` over; a count past the end stops at the
+  # end. Panics if `start` is outside (it may be the size) or `count` is
+  # negative.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(4)
+  # bits.toggle!(2, 2)
+  # bits # => BitArray[0011]
+  # ```
+  def toggle!(start : Int64, count : Int64)
+    change!(start, count) { |word, mask| word ^ mask }
+  end
+
+  # Turns every bit over.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([5_u8], 4)
+  # bits.invert!
+  # bits # => BitArray[0101]
+  # ```
+  def invert!
+    toggle!(0, @size)
+  end
+
+  # Puts the bits in the opposite order.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0011_u8], 5)
+  # bits.reverse!
+  # bits # => BitArray[00011]
+  # ```
+  def reverse!
+    # With the words in the opposite order and each word's bits too, the
+    # unused bits of the last word come first. Moving everything down by
+    # their number puts them back at the end.
+    return if empty?
+    @words.reverse!
+    unused = ((@words.size << 6) - @size).to_u64
+    word = reversed(@words[0])
+    i = 0
+    while i < @words.size
+      above = i + 1 < @words.size ? reversed(@words[i + 1]) : 0_u64
+      # A shift by 64 gives 0.
+      @words[i] = (word >> unused) | (above << (64_u64 - unused))
+      word = above
+      i += 1
+    end
+  end
+
+  # Moves the first `count` bits to the end, in order; a negative count
+  # moves that many from the end to the start. It may be larger than the
+  # size: turning by the size changes nothing.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0011_u8], 5)
+  # bits.rotate!
+  # bits # => BitArray[10001]
+  # bits.rotate!(-1)
+  # bits # => BitArray[11000]
+  # ```
+  def rotate!(count : Int64 = 1)
+    return if empty?
+    moved = count % @size
+    return if moved == 0
+    # Where the first bits go, after all the others.
+    seam = @size - moved
+    words = [] of UInt64
+    to = 0
+    while to < @size
+      if to < seam
+        # Past the end `word_from` gives zeros, so the first bits can be
+        # put in from the seam on.
+        word = word_from(to + moved)
+        word |= @words[0] << (seam - to).to_u64 if seam - to < 64
+      else
+        word = word_from(to - seam)
+      end
+      words << word
+      to += 64
+    end
+    @words = words
+    clear_past_end!
+  end
+
+  # Sets the bits that are set in `other`. Panics if the sizes differ.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0011_u8], 4)
+  # bits.union!(BitArray.from_bytes([0b0110_u8], 4))
+  # bits # => BitArray[1110]
+  # ```
+  def union!(other : BitArray)
+    combine!(other) { |mine, theirs| mine | theirs }
+  end
+
+  # Clears the bits that aren't set in `other`. Panics if the sizes differ.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0011_u8], 4)
+  # bits.intersect!(BitArray.from_bytes([0b0110_u8], 4))
+  # bits # => BitArray[0100]
+  # ```
+  def intersect!(other : BitArray)
+    combine!(other) { |mine, theirs| mine & theirs }
+  end
+
+  # Clears the bits that are set in `other`. Panics if the sizes differ.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.from_bytes([0b0011_u8], 4)
+  # bits.subtract!(BitArray.from_bytes([0b0110_u8], 4))
+  # bits # => BitArray[1000]
+  # ```
+  def subtract!(other : BitArray)
+    combine!(other) { |mine, theirs| mine & (theirs ^ EVERY_BIT) }
+  end
+
+  # Runs the block with each bit, from the first to the last.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # out = ""
+  # BitArray.from_bytes([1_u8], 3).each { |bit| out << (bit ? "x" : "-") }
+  # out # => "x--"
+  # ```
+  def each(& : Bool -> Nil)
+    left = @size
+    @words.each do |word|
+      rest = word
+      n = left < 64 ? left : 64
+      left -= n
+      while n > 0
+        yield(rest & 1_u64 != 0_u64)
+        rest >>= 1_u64
+        n -= 1
+      end
+    end
+  end
+
+  # Runs the block with each bit and its index.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # out = [] of Int64
+  # BitArray.from_bytes([6_u8], 4).each_with_index { |bit, i| out << i if bit }
+  # out # => [1, 2]
+  # ```
+  def each_with_index(& : (Bool, Int64) -> Nil)
+    i = 0
+    each do |bit|
+      at = i
+      i += 1
+      yield(bit, at)
+    end
+  end
+
+  # Runs the block with each index, from 0.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # out = [] of Int64
+  # BitArray.filled(3).each_index { |i| out << i }
+  # out # => [0, 1, 2]
+  # ```
+  def each_index(& : Int64 -> Nil)
+    i = 0
+    while i < @size
+      yield i
+      i += 1
+    end
+  end
+
+  # Runs the block with each bit, from the last to the first.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # out = ""
+  # BitArray.from_bytes([1_u8], 3).reverse_each { |bit| out << (bit ? "x" : "-") }
+  # out # => "--x"
+  # ```
+  def reverse_each(& : Bool -> Nil)
+    i = @size - 1
+    while i >= 0
+      yield self[i]
+      i -= 1
+    end
+  end
+
+  # The bits, each as a `Bool`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([1_u8], 3).to_a # => [true, false, false]
+  # ```
+  def to_a : Array(Bool)
+    out = [] of Bool
+    each { |bit| out << bit }
+    out
+  end
+
+  # The bits as bytes, bit 0 being the lowest of the first byte: what
+  # `from_bytes` reads. Bits of the last byte past the size are 0.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(10)
+  # bits[0] = true
+  # bits[9] = true
+  # bits.to_bytes # => [1, 2]
+  # ```
+  def to_bytes : Array(UInt8)
+    out = [] of UInt8
+    left = (@size >> 3) + (@size & 7 == 0 ? 0 : 1)
+    @words.each do |word|
+      rest = word
+      n = left < 8 ? left : 8
+      left -= n
+      while n > 0
+        out << (rest & 0xff_u64).to_u8
+        rest >>= 8_u64
+        n -= 1
+      end
+    end
+    out
+  end
+
+  # Whether both have the same size and the same bits.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3) == BitArray.filled(3) # => true
+  # BitArray.filled(3) == BitArray.filled(4) # => false
+  # ```
+  def ==(other : BitArray) : Bool
+    @size == other.size && @words == other.@words
+  end
+
+  # Whether they differ in size or in any bit.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3) != BitArray.filled(4) # => true
+  # ```
+  def !=(other : BitArray) : Bool
+    !(self == other)
+  end
+
+  # Adds the size and the bits to `h`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.filled(3).hash == BitArray.filled(3).hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    h.write!(@size)
+    @words.each { |word| word.hash(mut h) }
+  end
+
+  # A copy.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # bits = BitArray.filled(3)
+  # copy = bits.clone
+  # copy[0] = true
+  # bits # => BitArray[000]
+  # ```
+  def clone : BitArray
+    BitArray.new(words: @words.clone, size: @size)
+  end
+
+  # The bits as 0s and 1s, the first one first.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([0b0110_u8], 4).to_s # => "BitArray[0110]"
+  # ```
+  def to_s : String
+    digits = [] of UInt8
+    each { |bit| digits << (bit ? '1' : '0').ord.to_u8 }
+    out = "BitArray["
+    out << String.from_bytes(digits)
+    out << "]"
+    out
+  end
+
+  # The same as `to_s`.
+  #
+  # ```rain
+  # require "bit_array"
+  #
+  # BitArray.from_bytes([0b0110_u8], 4).inspect # => "BitArray[0110]"
+  # ```
+  def inspect : String = to_s
+
+  # How many words hold `size` bits. Rounding up by adding 63 first could
+  # overflow.
+  private def self.words_for(size : Int64) : Int64
+    (size >> 6) + (size & 63 == 0 ? 0 : 1)
+  end
+
+  private def check_index(index : Int64) : Nil
+    out_of_range(index) if index < 0 || index >= @size
+  end
+
+  private def out_of_range(index : Int64)
+    panic("index #{index} is out of range for a bit array of size #{@size}")
+  end
+
+  # The bit at `index` alone, in its word.
+  private def mask_of(index : Int64) : UInt64
+    1_u64 << (index & 63).to_u64
+  end
+
+  # The lowest `count` bits of a word, for a count from 1 to 64.
+  private def lowest(count : Int64) : UInt64
+    EVERY_BIT >> (64 - count).to_u64
+  end
+
+  # How many of `count` bits from `start` there are. Panics if `start` is
+  # outside or `count` is negative.
+  private def count_within(start : Int64, count : Int64) : Int64
+    out_of_range(start) if start < 0 || start > @size
+    panic("negative count of bits: #{count}") if count < 0
+    count < @size - start ? count : @size - start
+  end
+
+  # The 64 bits from `start`, which is below the size, on; zeros past the
+  # end.
+  private def word_from(start : Int64) : UInt64
+    at = start >> 6
+    shift = (start & 63).to_u64
+    above = at + 1 < @words.size ? @words[at + 1] : 0_u64
+    # A shift by 64 gives 0.
+    (@words[at] >> shift) | (above << (64_u64 - shift))
+  end
+
+  # A word's bits in the opposite order: neighbours exchanged, then pairs,
+  # and so on up to its halves.
+  private def reversed(word : UInt64) : UInt64
+    x = ((word >> 1_u64) & 0x5555_5555_5555_5555_u64) | ((word & 0x5555_5555_5555_5555_u64) << 1_u64)
+    x = ((x >> 2_u64) & 0x3333_3333_3333_3333_u64) | ((x & 0x3333_3333_3333_3333_u64) << 2_u64)
+    x = ((x >> 4_u64) & 0x0f0f_0f0f_0f0f_0f0f_u64) | ((x & 0x0f0f_0f0f_0f0f_0f0f_u64) << 4_u64)
+    x = ((x >> 8_u64) & 0x00ff_00ff_00ff_00ff_u64) | ((x & 0x00ff_00ff_00ff_00ff_u64) << 8_u64)
+    x = ((x >> 16_u64) & 0x0000_ffff_0000_ffff_u64) | ((x & 0x0000_ffff_0000_ffff_u64) << 16_u64)
+    (x >> 32_u64) | (x << 32_u64)
+  end
+
+  # Replaces each word that has some of `count` bits from `start` by the
+  # block's value for it and a mask of those bits.
+  private def change!(start : Int64, count : Int64, & : (UInt64, UInt64) -> UInt64)
+    left = count_within(start, count)
+    at = start >> 6
+    skip = start & 63
+    while left > 0
+      n = left < 64 - skip ? left : 64 - skip
+      @words[at] = yield(@words[at], lowest(n) << skip.to_u64)
+      left -= n
+      at += 1
+      skip = 0
+    end
+  end
+
+  # Replaces each word by the block's value for it and `other`'s. Panics if
+  # the sizes differ.
+  private def combine!(other : BitArray, & : (UInt64, UInt64) -> UInt64)
+    panic("bit arrays of sizes #{@size} and #{other.size} can't be combined") if @size != other.size
+    i = 0
+    while i < @words.size
+      @words[i] = yield(@words[i], other.@words[i])
+      i += 1
+    end
+  end
+
+  # Clears the bits of the last word past the size.
+  private def clear_past_end! : Nil
+    used = @size & 63
+    return if used == 0
+    last = @words.size - 1
+    @words[last] = @words[last] & lowest(used)
+  end
+end

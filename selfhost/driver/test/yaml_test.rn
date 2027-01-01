@@ -1,0 +1,129 @@
+# crates/driver/src/yaml.rs's unit tests.
+require "diagnostics"
+
+private def yaml_p(text : String) : Driver::YamlNode
+  r = Driver::YamlParse.parse_doc(0, text)
+  case r
+  in Driver::YamlError then panic(r.message)
+  in Driver::YamlNode then r.clone
+  end
+end
+
+private def yaml_err(text : String) : String
+  r = Driver::YamlParse.parse_doc(0, text)
+  case r
+  in Driver::YamlError then r.message
+  in Driver::YamlNode then panic("expected an error for #{text}")
+  end
+end
+
+private def yaml_scalar(n : Driver::YamlNode) : String
+  case n.value
+  in Scalar(s) then s.clone
+  else
+    panic("expected scalar, got #{n.value.kind}")
+  end
+end
+
+private def yaml_entries(n : Driver::YamlNode) : Array(Driver::YamlEntry)
+  case n.value
+  in Map(e) then e.clone
+  else
+    panic("expected map, got #{n.value.kind}")
+  end
+end
+
+private def yaml_items(n : Driver::YamlNode) : Array(Driver::YamlNode)
+  case n.value
+  in Seq(i) then i.clone
+  else
+    panic("expected seq, got #{n.value.kind}")
+  end
+end
+
+private def yaml_is_null(n : Driver::YamlNode) : Bool
+  case n.value
+  in Null then true
+  else
+    false
+  end
+end
+
+private def yaml_span(text : String, s : Diagnostics::Span) : String = text.byte_slice(s.start, s.finish - s.start)
+
+test "yaml: manifest shape" do
+  text = "---\n# comment\nname: app  # trailing\nedition: \"2026\"\ncapabilities: [net, 'fs.read',]\ndependencies:\n  json:\n    path: ../json\n    capabilities: []\n  http:\n    git: https://x.test/h#frag\nlist:\n- a\n- \"b\"\nempty: {}\nnothing:\n"
+  root = yaml_p(text)
+  e = yaml_entries(root)
+  assert_eq(e.map { |x| x.key }, ["name", "edition", "capabilities", "dependencies", "list", "empty", "nothing"])
+  assert_eq(yaml_scalar(e[0].value), "app")
+  assert_eq(yaml_scalar(e[1].value), "2026")
+  assert_eq(yaml_items(e[2].value).map { |x| yaml_scalar(x) }, ["net", "fs.read"])
+  deps = yaml_entries(e[3].value)
+  assert_eq(deps[0].key, "json")
+  assert_eq(yaml_scalar(yaml_entries(deps[0].value)[0].value), "../json")
+  assert yaml_items(yaml_entries(deps[0].value)[1].value).empty?
+  # `#` without a space before it isn't a comment.
+  assert_eq(yaml_scalar(yaml_entries(deps[1].value)[0].value), "https://x.test/h#frag")
+  assert_eq(yaml_items(e[4].value).map { |x| yaml_scalar(x) }, ["a", "b"])
+  assert yaml_entries(e[5].value).empty?
+  assert yaml_is_null(e[6].value)
+end
+
+test "yaml: spans point at source" do
+  text = "name: app\ncapabilities: [net, fs.read]\n"
+  root = yaml_p(text)
+  e = yaml_entries(root)
+  assert_eq(yaml_span(text, e[0].key_span), "name")
+  assert_eq(yaml_span(text, e[0].value.span), "app")
+  caps = yaml_items(e[1].value)
+  assert_eq(yaml_span(text, caps[1].span), "fs.read")
+end
+
+test "yaml: quoting" do
+  root = yaml_p("a: \"x\\\"y # not a comment\"\nb: 'it''s'\n\"c d\": e\nf: [\"a\\\",b\", c]\n")
+  e = yaml_entries(root)
+  assert_eq(yaml_scalar(e[0].value), "x\"y # not a comment")
+  assert_eq(yaml_scalar(e[1].value), "it's")
+  assert_eq(e[2].key, "c d")
+  assert_eq(yaml_items(e[3].value).map { |x| yaml_scalar(x) }, ["a\",b", "c"])
+end
+
+test "yaml: empty document" do
+  assert yaml_is_null(yaml_p("# only a comment\n\n"))
+end
+
+test "yaml: rejects unsupported yaml" do
+  assert_eq(yaml_err("a:\n\tb: c\n"), "tab in indentation")
+  assert_eq(yaml_err("a: 1\na: 2\n"), "duplicate key `a`")
+  assert_eq(yaml_err("a: &x 1\n"), "anchors aren't supported in rain.yml")
+  assert_eq(yaml_err("a: *x\n"), "aliases aren't supported in rain.yml")
+  assert_eq(yaml_err("a: |\n  text\n"), "block scalars aren't supported in rain.yml")
+  assert_eq(yaml_err("a: {b: c}\n"), "flow mappings aren't supported in rain.yml")
+  assert_eq(yaml_err("a: [b, [c]]\n"), "nested collections in flow lists aren't supported in rain.yml")
+  assert_eq(yaml_err("a: [b\n"), "unclosed `[`")
+  assert_eq(yaml_err("a: [b,,c]\n"), "empty item in list")
+  assert_eq(yaml_err("a: \"b\n"), "unterminated string")
+  assert_eq(yaml_err("a: b: c\n"), "unexpected `:` in a value")
+  assert_eq(yaml_err("a: 1\n  b: 2\n"), "unexpected indentation")
+  assert_eq(yaml_err("a:\n  - x: 1\n"), "mappings inside list items aren't supported in rain.yml")
+  assert_eq(yaml_err("just text\n"), "expected `key: value`")
+  assert_eq(yaml_err("a: 1\n---\nb: 2\n"), "rain.yml must hold a single YAML document")
+  assert_eq(yaml_err("a: \"\\q\"\n"), "unknown escape `\\q`")
+end
+
+test "yaml: error spans and labels match the Rust parser's" do
+  r = Driver::YamlParse.parse(3, "a: 1\nb: [x, é,,]\n")
+  case r
+  in Diagnostics::Diagnostic
+    assert_eq(r.code, "E0801")
+    if s = r.span
+      assert_eq(s.file, 3)
+      assert_eq(s.start, 15)
+      assert_eq(s.finish, 16)
+    else
+      assert false
+    end
+  in Driver::YamlNode then assert false
+  end
+end

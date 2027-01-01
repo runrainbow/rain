@@ -1,0 +1,138 @@
+# The lexer's tests: the `#[cfg(test)]` module of
+# crates/syntax/src/lexer.rs, ported.
+
+private def kinds(src : String) : Array(String)
+  l = Syntax::Lexer.lex(0, src)
+  if !l.errors.empty?
+    panic("unexpected errors: #{l.errors.map { |e| e.message }.join("; ")}")
+  end
+  l.tokens.map do |t|
+    case t.tok
+    in Ident(s) then "id:#{s}"
+    in Const(s) then "const:#{s}"
+    in Field(s) then "@#{s}"
+    in Label(s) then "#{s}:"
+    in Kw(k) then "kw:#{k}"
+    in Int(s) then "int:#{s}"
+    in Float(s) then "float:#{s}"
+    in CharTok(c) then "char:#{Syntax::RustDebug.char(c)}"
+    in Str(p) then "str:#{p.size}"
+    in Heredoc(parts, _) then "heredoc:#{parts.size}"
+    in Symbol(s) then ":#{s}"
+    in RegexTok(source, flags) then "regex:/#{source}/#{flags}"
+    in Magic(s) then s
+    in AnnotationStart then "@["
+    in Op(o) then o
+    in Newline then "NL"
+    in Eof then "EOF"
+    end
+  end
+end
+
+test "a_flood_of_errors_stops_at_the_cap" do
+  l = Syntax::Lexer.lex(0, "{{" * 100_000)
+  assert_eq(l.errors.size, Syntax::Lexer::MAX_ERRORS + 1)
+  assert_eq(l.errors[Syntax::Lexer::MAX_ERRORS].message, "more lexical errors follow; fix these first")
+  l = Syntax::Lexer.lex(0, "\u{1}" * 150)
+  assert_eq(l.errors.size, Syntax::Lexer::MAX_ERRORS + 1)
+  assert_eq(Syntax::Lexer.lex(0, "$a " * Syntax::Lexer::MAX_ERRORS).errors.size, Syntax::Lexer::MAX_ERRORS)
+end
+
+test "identifiers_and_suffixes" do
+  assert_eq(kinds("list.empty? a!=b push!(x) x.end"), ["id:list", ".", "id:empty?", "id:a", "!=", "id:b", "id:push!", "(", "id:x", ")", "id:x", ".", "id:end", "EOF"])
+end
+
+test "labels_symbols_and_colons" do
+  assert_eq(kinds("f(a: 1) x : Int64 A::B render(:debug) c ? d : e"), ["id:f", "(", "a:", "int:1", ")", "id:x", ":", "const:Int64", "const:A", "::", "const:B", "id:render", "(", ":debug", ")", "id:c", "?", "id:d", ":", "id:e", "EOF"])
+end
+
+test "numbers" do
+  assert_eq(kinds("1_000 0xff 7_i32 3.14 1e9 2.5_f32 0b1010_u8 1..2 1.abs"), ["int:1_000", "int:0xff", "int:7_i32", "float:3.14", "float:1e9", "float:2.5_f32", "int:0b1010_u8", "int:1", "..", "int:2", "int:1", ".", "id:abs", "EOF"])
+  l = Syntax::Lexer.lex(0, "1_x 1__0")
+  assert_eq(l.errors.size, 2)
+end
+
+test "strings_and_interpolation" do
+  l = Syntax::Lexer.lex(0, "\"a \#{b + \"c\#{d}\"} e\\n\"")
+  assert(l.errors.empty?)
+  n = 0
+  last_eof = false
+  text = ""
+  case l.tokens[0].tok
+  in Str(parts)
+    n = parts.size
+    case parts[1]
+    in Interp(inner)
+      case inner[inner.size - 1].tok
+      in Eof then last_eof = true
+      else
+        nil
+      end
+    else
+      nil
+    end
+    case parts[2]
+    in Text(t) then text = t
+    else
+      nil
+    end
+  else
+    nil
+  end
+  assert_eq(n, 3)
+  assert(last_eof)
+  assert_eq(text, " e\n")
+end
+
+test "heredoc" do
+  src = "x = <<-TEXT\n  Hi \#{name},\n\n    bye\n  TEXT\nputs x\n"
+  l = Syntax::Lexer.lex(0, src)
+  assert(l.errors.empty?)
+  text = ""
+  body_text = ""
+  case l.tokens[2].tok
+  in Heredoc(parts, body)
+    parts.each do |p|
+      case p
+      in Text(t) then text << t
+      in Interp then text << "{}"
+      end
+    end
+    body_text = src.byte_slice(body.start, body.finish - body.start)
+  else
+    nil
+  end
+  assert_eq(text, "Hi {},\n\n  bye")
+  assert(body_text.ends_with?("TEXT"))
+  k = kinds(src)
+  assert_eq(k[3, k.size - 3], ["NL", "id:puts", "id:x", "NL", "EOF"])
+end
+
+test "comments_are_collected" do
+  l = Syntax::Lexer.lex(0, "a # one\n# two\nb")
+  assert_eq(l.comments.size, 2)
+  assert_eq(kinds("a # one\n# two\nb"), ["id:a", "NL", "id:b", "EOF"])
+end
+
+test "rain_rejects" do
+  ["@@count", "$stdout", "{{ x }}", "x = é"].each do |src|
+    assert(!Syntax::Lexer.lex(0, src).errors.empty?)
+  end
+  assert(!Syntax::Lexer.lex(0, "\"\\q\"").errors.empty?)
+  assert(!Syntax::Lexer.lex(0, "\"open").errors.empty?)
+end
+
+test "regex_or_division" do
+  assert_eq(kinds("x = /a+/i"), ["id:x", "=", "regex:/a+/i", "EOF"])
+  assert_eq(kinds("a / b"), ["id:a", "/", "id:b", "EOF"])
+  assert_eq(kinds("n // 2"), ["id:n", "//", "int:2", "EOF"])
+  assert_eq(kinds("f(//)"), ["id:f", "(", "regex://", ")", "EOF"])
+  assert_eq(kinds("split /,/"), ["id:split", "regex:/,/", "EOF"])
+  assert_eq(kinds("x./(y)"), ["id:x", ".", "/", "(", "id:y", ")", "EOF"])
+  assert_eq(kinds("def /(o)"), ["kw:def", "/", "(", "id:o", ")", "EOF"])
+  assert_eq(kinds("(a) / 2"), ["(", "id:a", ")", "/", "int:2", "EOF"])
+  assert_eq(kinds("%r{a/b}m"), ["regex:/a/b/m", "EOF"])
+  assert_eq(kinds("%r{a{2}}"), ["regex:/a{2}/", "EOF"])
+  assert_eq(kinds("/a\\/b/"), ["regex:/a/b/", "EOF"])
+  assert_eq(kinds("/\\d+/"), ["regex:/\\d+/", "EOF"])
+end

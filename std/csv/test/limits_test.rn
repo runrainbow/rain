@@ -1,0 +1,176 @@
+# Text made to be slow takes time in proportion to its size. If something
+# took the square of it, these would run for minutes.
+
+require "csv"
+require "./drip"
+require "./panic_of"
+
+private def soon(what : String, code : () -> Nil)
+  start = Time.monotonic
+  code.call
+  took = (Time.monotonic - start).total_seconds
+  puts "#{what}: #{took.round(2)} s"
+  assert(took < 30.0)
+end
+
+private def sizes(rows : IoError | Csv::MalformedCsvError | Array(Array(String))) : {Int64, Int64, Int64}
+  return {-1, -1, -1} if !rows.is_a?(Array(Array(String)))
+  cells = 0
+  bytes = 0
+  rows.each do |row|
+    cells += row.size
+    row.each { |cell| bytes += cell.bytesize }
+  end
+  {rows.size, cells, bytes}
+end
+
+test "one huge cell" do
+  soon("plain", ->{ assert_eq(sizes(Csv.parse("x" * 8_000_000)), {1, 1, 8_000_000}) })
+  soon("quoted", ->{ assert_eq(sizes(Csv.parse("\"" + "x,\n" * 2_000_000 + "\"")), {1, 1, 6_000_000}) })
+  soon("in pieces", ->{ assert_eq(sizes(Csv.parse_io(Drip.of(("x" * 8_000_000).bytes, 100_000))), {1, 1, 8_000_000}) })
+  soon("written", ->{ assert_eq(Csv.build([["\"" * 1_000_000]]).bytesize, 2_000_003) })
+end
+
+test "millions of quotes" do
+  soon("doubled", ->{ assert_eq(sizes(Csv.parse("\"" * 2_000_000)), {1, 1, 999_999}) })
+  soon("empty cells", ->{ assert_eq(sizes(Csv.parse("\"\"," * 700_000)), {1, 700_001, 0}) })
+  soon("never closed", ->{ assert(Csv.parse("\"" * 2_000_001).is_a?(Csv::MalformedCsvError)) })
+end
+
+test "millions of rows" do
+  soon("empty", ->{ assert_eq(sizes(Csv.parse("\n" * 2_000_000)), {2_000_000, 0, 0}) })
+  soon("tiny", ->{ assert_eq(sizes(Csv.parse("a\r\n" * 700_000)), {700_000, 700_000, 700_000}) })
+  soon("a problem at the end", ->{
+    e = Csv.parse("a\r\n" * 700_000 + "b\"")
+    assert(e.is_a?(Csv::MalformedCsvError) && e.line_number == 700_001 && e.column_number == 2)
+    nil
+  })
+  soon("tokens", ->{
+    lexer = Csv::Lexer.from("a," * 300_000)
+    count = 0
+    while true
+      token = lexer.next_token!
+      break if !token.is_a?(Csv::Token) || token.kind == Csv::Token::Kind::Eof
+      count += 1
+    end
+    assert_eq(count, 300_001)
+  })
+end
+
+test "a byte at a time" do
+  soon("a cell", ->{ assert_eq(sizes(Csv.parse_io(Drip.of(("\"" + "x\"\"" * 100_000 + "\"").bytes, 1))), {1, 1, 200_000}) })
+  soon("rows", ->{ assert_eq(sizes(Csv.parse_io(Drip.of(("\"a\",b\r\n" * 40_000).bytes, 1))), {40_000, 80_000, 80_000}) })
+end
+
+# Gives `start`, then `block` again and again without end. It panics when
+# more is read than `allowed` bytes.
+private struct Endless
+  include Io
+  @start : Array(UInt8)
+  @block : Array(UInt8)
+  @allowed : Int64
+  @given : Shared(Atomic(Int64))
+
+  def self.of(start : String, block : String, allowed : Int64) : Endless
+    Endless.new(start: start.bytes, block: block.bytes, allowed: allowed, given: Shared.new(Atomic.new(0)))
+  end
+
+  def read_bytes(max : Int64) : IoError | Array(UInt8)
+    first = @given.borrow.get == 0
+    bytes = first ? @start.clone : @block[0, Math.min(max, @block.size)]
+    _ = @given.borrow.add(bytes.size)
+    panic("read #{@given.borrow.get} bytes") if @given.borrow.get > @allowed
+    bytes
+  end
+
+  def write(bytes : Array(UInt8)) : IoError? = IoError.other("read only")
+
+  def unread(count : Int64) : IoError? = IoError.other("read only")
+end
+
+private def problem_of(value : IoError | Csv::MalformedCsvError | Array(Array(String)) | Nil) : String
+  value.is_a?(Csv::MalformedCsvError) ? value.message.clone : "none"
+end
+
+test "a stream whose row never ends" do
+  over = "Row over the limit of 16777216 bytes at line 3, column 1"
+  # Not much is read past the limit.
+  allowed = Csv::MAX_ROW + 2 * Csv::Lexer::CHUNK
+  block = "x,\n" * 20_000
+  assert_eq(problem_of(Csv.parse_io(Endless.of("a\r\nb\nc,\"", block, allowed))), over)
+  assert_eq(problem_of(Csv.parse_io(Endless.of("a\r\nb\nc,\"", "\"" * 60_000, allowed))), over)
+  assert_eq(problem_of(Csv.parse_io(Endless.of("a\n\n", "x" * 60_000, allowed))), over)
+  rows = 0
+  e = Csv.each_row_io(Endless.of("a\nb\n\"", block, 200_000), max_row: 50) { |row| rows += row.size }
+  assert_eq(rows, 2)
+  assert_eq(problem_of(e), "Row over the limit of 50 bytes at line 3, column 1")
+  # The headers are a row too.
+  csv = Csv.from_io(Endless.of("\"", block, 200_000), headers: true, max_row: 1000)
+  moved = csv.next!
+  assert(moved.is_a?(Csv::MalformedCsvError) && moved.line_number == 1 && moved.column_number == 1)
+  assert_eq(csv.next!, false)
+end
+
+test "a row at the limit" do
+  # The line end isn't part of it.
+  text = "a,\"b\"\r\n" * 3
+  assert_eq(sizes(Csv.parse_io(Drip.of(text.bytes, 4), max_row: 5)), {3, 6, 6})
+  assert_eq(problem_of(Csv.parse_io(Drip.of(text.bytes, 4), max_row: 4)), "Row over the limit of 4 bytes at line 1, column 1")
+  # Bytes, not characters.
+  assert_eq(sizes(Csv.parse_io(Drip.of("\u{e9}\u{e9}".bytes, 1), max_row: 4)), {1, 1, 4})
+  assert_eq(problem_of(Csv.parse_io(Drip.of("\u{e9}\u{e9}".bytes, 1), max_row: 3)), "Row over the limit of 3 bytes at line 1, column 1")
+end
+
+test "text in memory has no limit" do
+  size = Csv::MAX_ROW + 10
+  assert_eq(sizes(Csv.parse("x" * size)), {1, 1, size})
+end
+
+test "a limit that isn't more than 0 panics" do
+  [0, -1, Int64::MIN].each do |max_row|
+    message = "a CSV row's limit must be more than 0 bytes, not #{max_row}"
+    assert_eq(
+      panic_of(->{
+        _ = Csv.parse_io(Io::Memory.from("a"), max_row: max_row)
+        nil
+      }),
+      message,
+    )
+    assert_eq(
+      panic_of(->{
+        _ = Csv.each_row_io(Io::Memory.from("a"), max_row: max_row) { |row| _ = row.size }
+        nil
+      }),
+      message,
+    )
+    assert_eq(
+      panic_of(->{
+        _ = Csv.from_io(Io::Memory.from("a"), max_row: max_row)
+        nil
+      }),
+      message,
+    )
+    assert_eq(
+      panic_of(->{
+        _ = Csv::Parser.from_io(Io::Memory.from("a"), max_row: max_row)
+        nil
+      }),
+      message,
+    )
+    assert_eq(
+      panic_of(->{
+        _ = Csv::Lexer.from_io(Io::Memory.from("a"), max_row: max_row)
+        nil
+      }),
+      message,
+    )
+  end
+end
+
+test "a row is given before the rest of the text comes" do
+  # The read after the first row's line end fails, but the row is there.
+  csv = Csv.from_io(Drip.of("a,b\n".bytes, 4, fails: true))
+  assert_eq(csv.next!, true)
+  assert_eq(csv.row, ["a", "b"])
+  assert(csv.next!.is_a?(IoError))
+end

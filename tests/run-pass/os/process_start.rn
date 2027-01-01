@@ -1,0 +1,158 @@
+# Streaming processes (`Process.start`): pipes read and written while the
+# child runs, waiting without blocking other fibers, signals, files as
+# redirects, a detached child, and `Process.run(tee: true)`. Dev mode and
+# native give the same output.
+def text(r : String | IoError) : String
+  case r
+  in String then r.clone
+  in IoError then "error: #{r.message}"
+  end
+end
+
+dir = "#{Dir.tempdir}/rain-run-pass-process-#{Os.pid}"
+_ = Dir.mkdir_p(dir)
+
+# A conversation: each line written gets an answer before the next.
+p = Process.start("sh", ["-c", "while read x; do echo \"got $x\"; done; echo bye >&2"], input: :pipe, output: :pipe, error: :pipe)
+if p.is_a?(Process)
+  ["one", "two", "three"].each do |w|
+    _ = p.input.puts(w)
+    puts p.output.gets
+  end
+  p.input.close
+  puts p.output.gets.nil?
+  puts p.error.read
+  s = p.wait
+  puts s.inspect if s.is_a?(Process::Status)
+  again = p.wait
+  puts again.inspect if again.is_a?(Process::Status)
+  puts p.exists?
+end
+
+# Status of a signal, and exit codes.
+p2 = Process.start("sleep", ["30"])
+if p2.is_a?(Process)
+  puts p2.exists?
+  puts p2.terminate.nil?
+  s = p2.wait
+  if s.is_a?(Process::Status)
+    puts s.signal_exit?
+    puts s.exit_signal == Signal::TERM
+    puts s.exit_code
+    puts s.success?
+  end
+end
+p3 = Process.start("sh", ["-c", "exit 7"])
+if p3.is_a?(Process)
+  s = p3.wait
+  if s.is_a?(Process::Status)
+    puts s.exit_code
+    puts s.normal_exit?
+  end
+end
+
+# Other fibers run while one waits on a child's output.
+p4 = Process.start("sh", ["-c", "sleep 0.3; echo late"], output: :pipe)
+if p4.is_a?(Process)
+  got = scope do |s|
+    reader = s.spawn { p4.output.gets }
+    ticker = s.spawn do
+      n = 0
+      while n < 3
+        _ = sleep(20.milliseconds)
+        n += 1
+      end
+      "ticked #{n}"
+    end
+    {ticker.wait, reader.wait}
+  end
+  if got.is_a?(Tuple2(String, String | Cancelled | Nil))
+    puts got[0]
+    case got[1]
+    in String then puts got[1]
+    else
+      puts "no line"
+    end
+  end
+  _ = p4.wait
+end
+
+# A large amount through both pipes at once: no deadlock.
+p5 = Process.start("cat", input: :pipe, output: :pipe)
+if p5.is_a?(Process)
+  data = "0123456789abcdef" * 20000
+  echoed = scope do |s|
+    s.spawn do
+      _ = p5.input.print(data)
+      p5.input.close
+    end
+    r = s.spawn { p5.output.read }
+    r.wait
+  end
+  puts echoed.is_a?(String) && echoed == data
+  _ = p5.wait
+end
+
+# Files as redirects, and the environment and working directory.
+log = dir + "/log.txt"
+out = File.open(log, "a")
+err = File.open(log, "a")
+if out.is_a?(File) && err.is_a?(File)
+  p6 = Process.start("sh", ["-c", "echo out; echo err >&2; echo $RAIN_X; pwd"], env: {"RAIN_X" => "set"}, chdir: dir, output: out, error: err)
+  if p6.is_a?(Process)
+    _ = p6.wait
+  end
+end
+lines = File.read_lines(log)
+if lines.is_a?(Array(String))
+  puts lines.size
+  puts lines.includes?("out") && lines.includes?("err") && lines.includes?("set")
+  real = File.realpath(dir)
+  puts real.is_a?(String) && lines.includes?(real)
+end
+
+# Input from a file, and clear_env.
+_ = File.write(dir + "/in.txt", "from a file\n")
+inp = File.open(dir + "/in.txt")
+if inp.is_a?(File)
+  p7 = Process.start("/bin/sh", ["-c", "cat; echo \"[$HOME]\""], clear_env: true, input: inp, output: :pipe)
+  if p7.is_a?(Process)
+    print text(p7.output.read)
+    _ = p7.wait
+  end
+end
+
+# A child that can't start, and a closed stream.
+bad = Process.start("rain-no-such-program")
+if bad.is_a?(IoError)
+  puts bad.not_found?
+  puts bad.message
+end
+p8 = Process.start("true")
+if p8.is_a?(Process)
+  closed = p8.output.read
+  puts closed.is_a?(IoError)
+  _ = p8.wait
+end
+
+# A detached child is in a session of its own.
+p9 = Process.start("sh", ["-c", "ps -o sess= -p $$ > /dev/null; [ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader"], output: :pipe, detach: true)
+if p9.is_a?(Process)
+  print text(p9.output.read)
+  _ = p9.wait
+end
+
+# Tee: shown here and kept.
+r = Process.run("sh", ["-c", "echo shown; printf 'é' ; echo; echo also >&2; exit 2"], tee: true)
+if r.is_a?(ProcessResult)
+  puts r.status
+  puts r.output.inspect
+  puts r.error.inspect
+end
+r2 = Process.run("cat", input: "piped in\n", tee: true)
+puts r2.output.inspect if r2.is_a?(ProcessResult)
+
+_ = File.delete(log)
+_ = File.delete(dir + "/in.txt")
+_ = Dir.delete(dir)
+puts "done"

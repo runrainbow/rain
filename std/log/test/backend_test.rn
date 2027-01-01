@@ -1,0 +1,208 @@
+require "log"
+require "./helper"
+
+def forwards(backend : Log::Backend, level : Log::Severity) : Log::Backend
+  broadcast = Log::Backend.broadcast
+  broadcast.append(backend.share, level)
+  broadcast
+end
+
+test "memory keeps copies, shared by its handles" do
+  memory = Log::Backend.memory
+  other = memory.share
+  memory.write(entry("one"))
+  other.write(entry("two"), Log::Severity::None)
+  kept = memory.entries
+  assert_eq(messages(memory), ["one", "two"])
+  memory.clear
+  assert_eq(other.entries.size, 0)
+  assert_eq(kept.size, 2)
+end
+
+test "a file gets a line for each entry" do
+  File.delete?("/tmp/log")
+  backend = Log::Backend.file(open("/tmp/log"))
+  backend.write(entry("one\ntwo"))
+  backend.write(entry("three", Log::Metadata.new.extend("n", 1), "bad\nworse\n"))
+  assert_eq(read("/tmp/log"), "2024-05-06T07:08:09.123456Z   INFO - app: one\\ntwo\n2024-05-06T07:08:09.123456Z   INFO - app: three -- n: 1\n  error: bad\\nworse\\n\n")
+end
+
+test "a file with a format" do
+  File.delete?("/tmp/log")
+  backend = Log::Backend.file(open("/tmp/log")) { |e| e.message == "none" ? "" : e.message + (e.message == "ends" ? "\n" : "") }
+  ["one", "ends", "none", "two"].each { |m| backend.write(entry(m)) }
+  # As `puts` writes text: with a line ending unless it has one.
+  assert_eq(read("/tmp/log"), "one\nends\n\ntwo\n")
+end
+
+test "a line that can't be written is dropped" do
+  _ = File.write("/tmp/log", "before\n")
+  log = Log.new("app", Log::Backend.file(open("/tmp/log", "r")), Log::Severity::Info)
+  log.info("one")
+  log.info { "two" }
+  Log::Backend.file(open("/tmp/log", "r")).write(entry("three"))
+  assert_eq(read("/tmp/log"), "before\n")
+end
+
+test "a broadcast sends what reaches each target's level" do
+  all = Log::Backend.memory
+  some = Log::Backend.memory
+  none = Log::Backend.memory
+  both = Log::Backend.broadcast
+  assert_eq(both.min_level, Log::Severity::None)
+  both.write(entry("to nobody"))
+  both.append(all.share, Log::Severity::Trace)
+  both.append(some.share, Log::Severity::Warn)
+  both.append(none.share, Log::Severity::None)
+  both.write(entry("info"))
+  assert_eq(messages(all), ["info"])
+  assert_eq(messages(some), [] of String)
+  both.write(entry("raised"), Log::Severity::Info)
+  assert_eq(messages(some), ["raised"])
+  assert_eq(messages(none), ["raised"])
+  both.write(entry("lowered"), Log::Severity::Warn)
+  both.write(entry("off"), Log::Severity::None)
+  assert_eq(messages(all), ["info", "raised"])
+  assert_eq(both.min_level, Log::Severity::Trace)
+end
+
+test "a level given reaches the targets of targets" do
+  memory = Log::Backend.memory
+  outer = forwards(forwards(memory, Log::Severity::Error), Log::Severity::Error)
+  outer.write(entry("one"))
+  outer.write(entry("two"), Log::Severity::Info)
+  assert_eq(messages(memory), ["two"])
+end
+
+test "appending again changes the level, removing takes out" do
+  a = Log::Backend.memory
+  b = Log::Backend.memory
+  both = Log::Backend.broadcast
+  both.append(a.share, Log::Severity::Info)
+  both.append(b.share, Log::Severity::Error)
+  both.append(a.share, Log::Severity::Fatal)
+  assert_eq(both.targets.map { |t| t.level.label }, ["FATAL", "ERROR"])
+  assert(both.targets[0].backend.same?(a))
+  assert_eq(both.min_level, Log::Severity::Error)
+  both.remove(a)
+  both.remove(a)
+  assert_eq(both.targets.size, 1)
+  assert(both.targets[0].backend.same?(b))
+end
+
+test "only a broadcast has targets, only memory has entries" do
+  memory = Log::Backend.memory
+  assert_eq(memory.targets.size, 0)
+  assert_eq(memory.min_level, Log::Severity::None)
+  assert_eq(Log::Backend.stdout.entries.size, 0)
+  assert_eq(Log::Backend.broadcast.entries.size, 0)
+  Log::Backend.broadcast.clear
+  assert_eq(panic_of(->{ Log::Backend.memory.append(Log::Backend.memory, Log::Severity::Info) }), "append works on a broadcast backend")
+  assert_eq(panic_of(->{ Log::Backend.stderr.remove(Log::Backend.memory) }), "remove works on a broadcast backend")
+end
+
+test "a broadcast can't be appended to itself" do
+  a = Log::Backend.broadcast
+  b = forwards(a, Log::Severity::Info)
+  c = forwards(b, Log::Severity::Info)
+  memory = Log::Backend.memory
+  a.append(memory.share, Log::Severity::Info)
+  a1 = a.share
+  message = "a broadcast backend can't be appended to itself"
+  assert_eq(panic_of(->{ a1.append(a1.share, Log::Severity::Info) }), message)
+  a2 = a.share
+  c2 = c.share
+  assert_eq(panic_of(->{ a2.append(c2.share, Log::Severity::Info) }), message)
+  # Refused, so nothing has changed and entries still go through.
+  assert_eq(a.targets.size, 1)
+  c.write(entry("one"))
+  assert_eq(messages(memory), ["one"])
+end
+
+test "many ways to one broadcast are looked at once" do
+  # 2^40 ways lead from the last to the first; none leads back.
+  first = Log::Backend.broadcast
+  last = first.share
+  i = 0
+  while i < 40
+    joined = Log::Backend.broadcast
+    joined.append(forwards(last, Log::Severity::Info), Log::Severity::Info)
+    joined.append(forwards(last, Log::Severity::Info), Log::Severity::Info)
+    last = joined
+    i += 1
+  end
+  end_of_it = last.share
+  start = first.share
+  assert(panic_of(->{ start.append(end_of_it.share, Log::Severity::Info) }) != "")
+end
+
+test "the same backend" do
+  memory = Log::Backend.memory
+  assert(memory.same?(memory.share))
+  assert(!memory.same?(Log::Backend.memory))
+  assert(!memory.same?(Log::Backend.broadcast))
+  assert(Log::Backend.stdout.same?(Log::Backend.stdout))
+  assert(!Log::Backend.stdout.same?(Log::Backend.stderr))
+  assert(!Log::Backend.stdout.same?(Log::Backend.stdout { |e| e.message.clone }))
+  file = Log::Backend.file(open("/dev/null"))
+  assert(file.same?(file.share))
+  assert(!file.same?(Log::Backend.file(open("/dev/null"))))
+end
+
+test "backends as text" do
+  assert_eq(Log::Backend.memory.inspect, "#<Log::Backend memory>")
+  assert_eq(Log::Backend.stdout.inspect, "#<Log::Backend stdout>")
+  assert_eq(Log::Backend.stderr.inspect, "#<Log::Backend stderr>")
+  assert_eq(Log::Backend.file(open("/dev/null")).inspect, "#<Log::Backend file>")
+  assert_eq(Log::Backend.broadcast.inspect, "#<Log::Backend broadcast>")
+  assert(Log::Backend.broadcast.broadcast? && !Log::Backend.memory.broadcast?)
+end
+
+test "a format may change the broadcast it's called from" do
+  both = Log::Backend.broadcast
+  handle = both.share
+  both.append(
+    Log::Backend.file(open("/dev/null"), ->(e : Log::Entry) {
+      handle.append(Log::Backend.memory, Log::Severity::Info)
+      e.message.clone
+    }),
+    Log::Severity::Info,
+  )
+  both.write(entry("one"))
+  assert_eq(both.targets.size, 2)
+  # The handle inside the format keeps the broadcast alive; let go of both.
+  both.targets.each { |t| both.remove(t.backend) }
+end
+
+test "lines and entries of many fibers stay whole" do
+  File.delete?("/tmp/log")
+  memory = Log::Backend.memory
+  both = Log::Backend.broadcast
+  both.append(memory.share, Log::Severity::Info)
+  both.append(Log::Backend.file(open("/tmp/log")), Log::Severity::Info)
+  log = Log.new("app", both, Log::Severity::Info)
+  text = "x" * 500
+  scope(parallel: true) do |s|
+    8.times do
+      s.spawn { 100.times { log.info(text) } }
+    end
+  end
+  assert_eq(memory.entries.size, 800)
+  lines = read("/tmp/log").lines
+  assert_eq(lines.size, 800)
+  assert(lines.all? { |line| line.ends_with?(" - app: " + text) && line.bytesize == 542 })
+end
+
+test "a refused circle leaves the broadcast as it was" do
+  a = Log::Backend.broadcast
+  b = Log::Backend.broadcast
+  a.append(b.share, Log::Severity::Info)
+  from = b.share
+  to = a.share
+  assert(panic_of(->{ from.append(to.share, Log::Severity::Info) }) != "")
+  assert_eq(b.targets.size, 0)
+  c = Log::Backend.memory
+  b.append(c.share, Log::Severity::Info)
+  Log.new("x", a, Log::Severity::Info).info("once")
+  assert_eq(c.entries.size, 1)
+end

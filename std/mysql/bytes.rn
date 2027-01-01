@@ -1,0 +1,162 @@
+# Reading and writing the protocol's numbers and runs of bytes.
+
+# Copies `count` bytes of `source` from `from` into `target` at `to`. Both
+# ranges are checked once, up front, so the loop has nothing left that can
+# fail and compiles to a block copy (32 MiB in about a millisecond).
+private def copy_run(source : Array(UInt8), from : Int64, count : Int64, mut target : Array(UInt8), to : Int64)
+  return if count <= 0
+  panic("copy out of range") if from < 0 || to < 0 || from > source.size - count || to > target.size - count
+  i = 0
+  while i < count
+    target[to &+ i] = source[from &+ i]
+    i = i &+ 1
+  end
+end
+
+# Adds `count` bytes of `source`, from `from`, to the end of `target`.
+private def append_run(source : Array(UInt8), from : Int64, count : Int64, mut target : Array(UInt8))
+  to = target.size
+  target.resize!(to + count, 0_u8)
+  copy_run(source, from, count, mut target, to)
+end
+
+# A copy of `count` bytes of `source`, from `from`.
+private def slice_run(source : Array(UInt8), from : Int64, count : Int64) : Array(UInt8)
+  out = [] of UInt8
+  append_run(source, from, count, mut out)
+  out
+end
+
+# Whether `count` bytes of `data`, from `from`, are all ASCII.
+private def ascii_run?(data : Array(UInt8), from : Int64, count : Int64) : Bool
+  panic("run out of range") if from < 0 || count < 0 || from > data.size - count
+  seen = 0_u8
+  i = 0
+  while i < count
+    seen = seen | data[from &+ i]
+    i = i &+ 1
+  end
+  seen < 128_u8
+end
+
+# The little-endian number in `width` bytes (at most 8) of `data` at `at`,
+# which the caller has checked are there.
+private def little(data : Array(UInt8), at : Int64, width : Int64) : UInt64
+  v = 0_u64
+  i = width
+  while i > 0
+    i -= 1
+    v = (v << 8) | data[at + i].to_u64
+  end
+  v
+end
+
+# How many bytes a length-encoded number takes.
+private def lenenc_width(n : Int64) : Int64
+  if n < 251
+    1
+  elsif n < 65_536
+    3
+  elsif n < 16_777_216
+    4
+  else
+    9
+  end
+end
+
+# A walk through one packet's bytes, `at` up to `stop`. Reading past the
+# end, or a length that says more than is there, sets `failed` and gives 0
+# or "" from then on, so a parser reads all its fields and checks once.
+# It holds no bytes itself: each call is given the array the packet is in.
+private struct Scan
+  getter at : Int64
+  getter stop : Int64
+  getter failed : Bool = false
+
+  def rest : Int64 = @stop - @at
+
+  def fail!
+    @failed = true
+    @at = @stop
+  end
+
+  def int!(data : Array(UInt8), width : Int64) : Int64
+    if rest < width
+      fail!
+      return 0
+    end
+    v = little(data, @at, width)
+    @at += width
+    # Only asked for up to 4 bytes, so it always fits.
+    v.to_i64
+  end
+
+  def skip!(count : Int64)
+    if count > rest
+      fail!
+    else
+      @at += count
+    end
+  end
+
+  # A length-encoded number; one that starts with 0xFB (NULL's mark) or
+  # 0xFF (an error's) isn't a number.
+  def lenenc!(data : Array(UInt8)) : UInt64
+    first = int!(data, 1)
+    return first.to_u64 if first < 251
+    width = case first
+            when 252 then 2
+            when 253 then 3
+            when 254 then 8
+            else
+              0
+            end
+    if width == 0 || rest < width
+      fail!
+      return 0_u64
+    end
+    v = little(data, @at, width)
+    @at += width
+    v
+  end
+
+  # A length-encoded length, checked against what's left in the packet.
+  def length!(data : Array(UInt8)) : Int64
+    n = lenenc!(data)
+    if n > rest.to_u64
+      fail!
+      return 0
+    end
+    n.to_i64
+  end
+
+  # Text whose length comes first.
+  def text!(data : Array(UInt8)) : String
+    n = length!(data)
+    from = @at
+    @at += n
+    String.from_bytes(data, from, n)
+  end
+
+  # Bytes up to a zero byte, which is passed over; one must come.
+  def until_zero!(data : Array(UInt8)) : Array(UInt8)
+    from = @at
+    i = from
+    while i < @stop && data[i] != 0_u8
+      i += 1
+    end
+    if i >= @stop
+      fail!
+      return [] of UInt8
+    end
+    @at = i + 1
+    slice_run(data, from, i - from)
+  end
+
+  # Everything left.
+  def rest!(data : Array(UInt8)) : Array(UInt8)
+    from = @at
+    @at = @stop
+    slice_run(data, from, @stop - from)
+  end
+end

@@ -1,0 +1,429 @@
+require "../core/hash"
+require "./array"
+
+# Keys to values, iterated in insertion order (SPEC §4). `h[key]` lends the
+# value and panics if the key is missing (R0108); `h[key]?` returns nil.
+#
+# ```rain
+# h = {"a" => 1}
+# h["b"] = 2
+# h.size # => 2
+# ```
+struct Hash(K : Hashable, V)
+  # Each key with its value, in one array (one allocation, not one for the
+  # keys and one for the values). `Hash#[]` reads `@entries` by name
+  # (crates/mir/src/lower.rs, `hash_index`).
+  @entries : Array(HashEntry(K, V)) = [] of HashEntry(K, V)
+  # Open addressing: each slot holds an index into @entries, or -1. A hash
+  # of up to 8 entries has none and is searched in order instead, which is
+  # quicker at that size and saves the table's allocation (most hashes,
+  # such as a request's headers, are that small).
+  @slots : Array(Int64) = [] of Int64
+  # The order the keys were added in, once it isn't the entries' own:
+  # empty until a key that isn't the last is deleted, so most hashes never
+  # have it. Then entry `i`'s neighbours are at `i + 1`, and `@links[0]` is
+  # the ring's start and end (`next` the first entry, `prev` the last).
+  @links : Array(HashLink) = [] of HashLink
+
+  # How many entries it has.
+  #
+  # ```rain
+  # {"a" => 1}.size # => 1
+  # ```
+  def size : Int64 = @entries.size
+
+  # Whether it has no entries.
+  #
+  # ```rain
+  # ({} of String => Int64).empty? # => true
+  # ```
+  def empty? : Bool = @entries.empty?
+
+  # The value for `key`, lent; panics if it's missing.
+  #
+  # ```rain
+  # {"a" => 1}["a"] # => 1
+  # ```
+  @[Intrinsic]
+  def [](key : K) : V
+  end
+
+  # The value for `key`, lent, or nil.
+  #
+  # ```rain
+  # {"a" => 1}["b"]?.nil? # => true
+  # ```
+  @[Intrinsic]
+  def []?(key : K) : V?
+  end
+
+  # Whether `key` has an entry.
+  #
+  # ```rain
+  # {"a" => 1}.has_key?("a") # => true
+  # ```
+  def has_key?(key : K) : Bool = index(key) >= 0
+
+  # Sets the value for `key`, replacing (and dropping) any old one.
+  #
+  # ```rain
+  # h = {"a" => 1}
+  # h["a"] = 5
+  # h["a"] # => 5
+  # ```
+  def []=(own key : K, own value : V)
+    i = index(key)
+    if i >= 0
+      @entries[i].value = value
+      return
+    end
+    @entries << HashEntry.new(key, value)
+    link_last! unless @links.empty?
+    return if @slots.empty? && @entries.size <= 8
+    if @entries.size * 4 > @slots.size * 3
+      rebuild!
+    else
+      place!(@entries.size - 1)
+    end
+  end
+
+  # Removes `key` and returns its value, or nil if it wasn't there. The time
+  # it takes doesn't grow with the hash's size.
+  #
+  # ```rain
+  # h = {"a" => 1}
+  # h.delete!("a") # => 1
+  # h.empty? # => true
+  # ```
+  def delete!(key : K) : V?
+    i = index(key)
+    return nil if i < 0
+    return @entries.delete_at!(i).into_value if @slots.empty?
+    # The last entry takes the removed one's place, so no others move.
+    last = @entries.size - 1
+    free_slot!(slot_of(i))
+    if i < last
+      link! if @links.empty?
+      @slots[slot_of(last)] = i
+      unlink!(i)
+      @entries.swap!(i, last)
+      move_link!(last, i)
+    elsif !@links.empty?
+      unlink!(i)
+      @links.pop!
+    end
+    value = @entries.delete_at!(last).into_value
+    clear! if @entries.empty?
+    value
+  end
+
+  # Removes every entry.
+  #
+  # ```rain
+  # h = {"a" => 1}
+  # h.clear!
+  # h.size # => 0
+  # ```
+  def clear!
+    @entries.clear!
+    @slots.clear!
+    @links.clear!
+  end
+
+  # Yields each key and value, in the order the keys were added.
+  #
+  # ```rain
+  # total = 0
+  # {"a" => 1, "b" => 2}.each { |k, v| total += v }
+  # total # => 3
+  # ```
+  def each(& : (K, V) -> Nil)
+    i = first_entry
+    while i >= 0
+      yield(@entries[i].key, @entries[i].value)
+      i = entry_after(i)
+    end
+  end
+
+  # Written like Rain code: `{"a" => 1}`.
+  #
+  # ```rain
+  # {"a" => 1}.inspect # => "{\"a\" => 1}"
+  # ```
+  def inspect : String forall K : Inspectable, V : Inspectable
+    out = "{"
+    each do |k, v|
+      out << ", " if out.bytesize > 1
+      out << k.inspect + " => " + v.inspect
+    end
+    out << "}"
+    out
+  end
+
+  # Like `inspect`.
+  #
+  # ```rain
+  # {"a" => 1}.to_s # => "{\"a\" => 1}"
+  # ```
+  def to_s : String forall K : Inspectable, V : Inspectable
+    inspect
+  end
+
+  # The keys, copied, in insertion order.
+  #
+  # ```rain
+  # {"a" => 1, "b" => 2}.keys # => ["a", "b"]
+  # ```
+  def keys : Array(K) forall K : Clone
+    out = [] of K
+    each { |k, _| out << k.clone }
+    out
+  end
+
+  # The values, copied, in insertion order.
+  #
+  # ```rain
+  # {"a" => 1, "b" => 2}.values # => [1, 2]
+  # ```
+  def values : Array(V) forall V : Clone
+    out = [] of V
+    each { |_, v| out << v.clone }
+    out
+  end
+
+  # The entries as `{key, value}` pairs, copied, in insertion order.
+  #
+  # ```rain
+  # {"a" => 1, "b" => 2}.to_a # => [{"a", 1}, {"b", 2}]
+  # ```
+  def to_a : Array(Tuple(K, V)) forall K : Clone, V : Clone
+    out = [] of Tuple(K, V)
+    each { |k, v| out << {k.clone, v.clone} }
+    out
+  end
+
+  # Whether both have the same keys with equal values (in any order).
+  #
+  # ```rain
+  # {"a" => 1} == {"a" => 1} # => true
+  # ```
+  def ==(other : Hash(K, V)) : Bool forall V : Equatable
+    return false if size != other.size
+    i = 0
+    while i < @entries.size
+      return false unless other.has_key?(@entries[i].key) && other[@entries[i].key] == @entries[i].value
+      i += 1
+    end
+    true
+  end
+
+  # Whether they differ.
+  #
+  # ```rain
+  # {"a" => 1} != {"a" => 2} # => true
+  # ```
+  def !=(other : Hash(K, V)) : Bool forall V : Equatable
+    !(self == other)
+  end
+
+  # A copy with each key and value cloned.
+  #
+  # ```rain
+  # {"a" => 1}.clone.size # => 1
+  # ```
+  def clone : Hash(K, V) forall K : Clone, V : Clone
+    out = {} of K => V
+    each { |k, v| out.append!(k.clone, v.clone) }
+    out.rebuild! if out.size > 8
+    out
+  end
+
+  # Yields each key, in the order they were added.
+  #
+  # ```rain
+  # keys = [] of String
+  # {"a" => 1, "b" => 2}.each_key { |k| keys << k.clone }
+  # keys # => ["a", "b"]
+  # ```
+  def each_key(& : K -> Nil)
+    i = first_entry
+    while i >= 0
+      yield @entries[i].key
+      i = entry_after(i)
+    end
+  end
+
+  # Yields each value, in the order their keys were added.
+  #
+  # ```rain
+  # total = 0
+  # {"a" => 1, "b" => 2}.each_value { |v| total += v }
+  # total # => 3
+  # ```
+  def each_value(& : V -> Nil)
+    i = first_entry
+    while i >= 0
+      yield @entries[i].value
+      i = entry_after(i)
+    end
+  end
+
+  # Where `key` is in @entries, or -1.
+  private def index(key : K) : Int64
+    if @slots.empty?
+      i = 0
+      while i < @entries.size
+        return i if @entries[i].key == key
+        i += 1
+      end
+      return -1
+    end
+    mask = @slots.size - 1
+    s = slot_hash(key) & mask
+    while true
+      i = @slots[s]
+      return -1 if i < 0
+      return i if @entries[i].key == key
+      s = (s + 1) & mask
+    end
+    -1
+  end
+
+  # A key's hash for its slot: started from the process's random key
+  # rather than `key.hash`'s fixed seed, so keys can't be chosen to land in
+  # one slot (hash flooding).
+  private def slot_hash(key : K) : Int64
+    h = Hasher.new(value: String.hash_key)
+    key.hash(mut h)
+    h.value
+  end
+
+  # Records key `i` in the first free slot from its hash.
+  private def place!(i : Int64)
+    mask = @slots.size - 1
+    s = slot_hash(@entries[i].key) & mask
+    while @slots[s] >= 0
+      s = (s + 1) & mask
+    end
+    @slots[s] = i
+  end
+
+  # Adds an entry for a key it doesn't have, without a slot: `rebuild!`
+  # gives every entry its own.
+  private def append!(own key : K, own value : V)
+    @entries << HashEntry.new(key, value)
+  end
+
+  # Sizes the slots for the keys (at most 3/4 full) and records every key.
+  private def rebuild!
+    n = 8
+    while n * 3 < @entries.size * 4
+      n *= 2
+    end
+    @slots.clear!
+    while @slots.size < n
+      @slots << -1
+    end
+    i = 0
+    while i < @entries.size
+      place!(i)
+      i += 1
+    end
+  end
+
+  # Where the first key added is in @entries, or -1.
+  private def first_entry : Int64
+    return @links[0].next - 1 unless @links.empty?
+    @entries.empty? ? -1 : 0
+  end
+
+  # Where the key added after entry `i` is in @entries, or -1.
+  private def entry_after(i : Int64) : Int64
+    return @links[i + 1].next - 1 unless @links.empty?
+    i + 1 < @entries.size ? i + 1 : -1
+  end
+
+  # The slot that holds entry `i`.
+  private def slot_of(i : Int64) : Int64
+    mask = @slots.size - 1
+    s = slot_hash(@entries[i].key) & mask
+    while @slots[s] != i
+      s = (s + 1) & mask
+    end
+    s
+  end
+
+  # Empties a slot, moving back the ones after it that are only there
+  # because it was taken, so a search never stops short of a key.
+  private def free_slot!(slot : Int64)
+    mask = @slots.size - 1
+    hole = slot
+    s = (hole + 1) & mask
+    while @slots[s] >= 0
+      home = slot_hash(@entries[@slots[s]].key) & mask
+      # Whether the hole is between the key's own slot and where it is.
+      if ((s - home) & mask) >= ((s - hole) & mask)
+        @slots[hole] = @slots[s]
+        hole = s
+      end
+      s = (s + 1) & mask
+    end
+    @slots[hole] = -1
+  end
+
+  # Starts tracking the order: so far, it's the entries' own.
+  private def link!
+    n = @entries.size
+    i = 0
+    while i <= n
+      @links << HashLink.new(prev: i == 0 ? n : i - 1, next: i == n ? 0 : i + 1)
+      i += 1
+    end
+  end
+
+  # Links the entry just added as the last.
+  private def link_last!
+    at = @links.size
+    last = @links[0].prev
+    @links << HashLink.new(prev: last, next: 0)
+    @links[last].next = at
+    @links[0].prev = at
+  end
+
+  # Takes entry `i` out of the order.
+  private def unlink!(i : Int64)
+    prev = @links[i + 1].prev
+    after = @links[i + 1].next
+    @links[prev].next = after
+    @links[after].prev = prev
+  end
+
+  # The last entry, `from`, is now at `to`: its place in the order goes with
+  # it.
+  private def move_link!(from : Int64, to : Int64)
+    prev = @links[from + 1].prev
+    after = @links[from + 1].next
+    @links[prev].next = to + 1
+    @links[after].prev = to + 1
+    @links.swap!(from + 1, to + 1)
+    @links.pop!
+  end
+end
+
+# A key and its value, as `Hash` keeps them.
+private struct HashEntry(K, V)
+  getter key : K
+  property value : V
+
+  # The value, moved out (for `Hash#delete!`).
+  def into_value : V
+    @value
+  end
+end
+
+# An entry's neighbours in the order the keys were added, as places in
+# `Hash`'s `@links`.
+private struct HashLink
+  property prev : Int64
+  property next : Int64
+end

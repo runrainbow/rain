@@ -1,0 +1,105 @@
+# `Http::Client` against hand-written servers: a chunked body with a
+# trailer, a 100 Continue before the response, two requests on one kept
+# connection, a kept connection the server closed (the client connects
+# again), a body that runs until the connection ends, HTTP/1.0, a response
+# that isn't HTTP, and a timeout.
+# timeout: 120
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} [#{r.body}] #{r.bytes.size} bytes, x-a: #{r.headers.has_key?("x-a") ? r.headers["x-a"].clone : "-"}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# Reads one request's head (and nothing more) from `conn`.
+def request(conn : TcpStream) : String | IoError | Cancelled
+  text = ""
+  while !text.includes?("\r\n\r\n")
+    chunk = try conn.read(1)
+    return text if chunk.empty?
+    text << chunk
+  end
+  text.split("\r\n")[0].clone
+end
+
+# Each connection gets the next answers in `script`, one per request,
+# and is closed after them.
+def serve(listener : TcpListener, script : Array(Array(String))) : Nil | IoError | Cancelled
+  script.each { |answers| try serve_one(listener, answers) }
+  nil
+end
+
+def serve_one(listener : TcpListener, answers : Array(String)) : Nil | IoError | Cancelled
+  conn = try listener.accept
+  answers.each do |a|
+    line = try request(conn)
+    puts "  server: #{line}"
+    if a == "silence"
+      try sleep(2.seconds)
+    else
+      try conn.write(a)
+    end
+  end
+  nil
+end
+
+def run(port : Int64) : Stop | IoError | Cancelled
+  c = Http::Client.new("127.0.0.1", port)
+  puts "chunked, with a trailer:"
+  puts show(c.get!("/chunked"))
+  puts "100 Continue first, on the same connection:"
+  puts show(c.post!("/form", "a=1"))
+  puts "the server closed the kept connection; a new one:"
+  puts show(c.get!("/again"))
+  puts "a body until the end of the connection:"
+  puts show(c.get!("/stream"))
+  puts "HTTP/1.0 without keep-alive:"
+  puts show(c.get!("/old"))
+  puts "not HTTP:"
+  puts show(c.get!("/junk"))
+  puts "a server that doesn't answer, with a timeout:"
+  slow = Http::Client.new("127.0.0.1", port, timeout: 300.milliseconds)
+  puts show(slow.get!("/slow"))
+  Stop.new
+end
+
+script = [
+  [
+    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nx-a: 1\r\nx-a: 2\r\n\r\n5;ext=1\r\nhello\r\n7\r\n, world\r\n0\r\nx-trailer: t\r\n\r\n",
+    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nok",
+  ],
+  ["HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nagain"],
+  ["HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nall of it"],
+  ["HTTP/1.0 200 OK\r\ncontent-length: 3\r\n\r\nold"],
+  ["SMTP ready\r\n\r\n"],
+  ["silence"],
+]
+listener = TcpListener.bind("127.0.0.1", 0)
+if listener.is_a?(TcpListener)
+  port = listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { serve(listener, script) }
+    s.spawn(port) { |p| run(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  in Cancelled then puts "cancelled"
+  end
+end

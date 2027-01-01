@@ -1,0 +1,425 @@
+# The state behind a `Context`, and reading PEM into OpenSSL's own objects.
+
+require "./lib"
+require "./error"
+require "./context"
+
+# What loading each kind of certificate is called in errors.
+private CHAIN = "Loading the certificate chain"
+private TRUSTED = "Loading trusted certificates"
+
+# An `SSL_CTX` and what belongs to it. It sits in a `Shared`, so its
+# methods that change something (`!`) run alone, and none of them waits.
+#
+# OpenSSL's rule is that an `SSL_CTX` isn't changed while another thread
+# reads it, and a running handshake reads some of it long after `SSL_new`.
+# So what a handshake reads late is either never changed (the ALPN
+# callback), kept until the end (the ALPN lists), or pinned to the
+# connection (`connection`).
+private struct Settings
+  private new
+
+  # OpenSSL's names for the numbers below are in <openssl/ssl.h>.
+  private CTRL_SET_MODE = 33_i32
+  private CTRL_CLEAR_MODE = 78_i32
+  private CTRL_SET_SESSION_CACHE = 44_i32
+  private CTRL_SET_MIN_VERSION = 123_i32
+  private CTRL_SET_VERIFY_STORE = 106_i32
+
+  # C's `long` is 32 bits on Windows, and a constant can't be given a type:
+  # so the values passed as one are methods here.
+
+  # What every context refuses: renegotiation, compression, and compressed
+  # certificates (a small message that unpacks into a big one; the last
+  # two bits mean nothing before OpenSSL 3.2).
+  private OPTIONS = (1_u64 << 30_u64) | (1_u64 << 17_u64) | (1_u64 << 32_u64) | (1_u64 << 33_u64)
+  # Gives back a connection's buffers while it's idle, and sends the chain
+  # as it was given instead of looking for one among the trusted.
+  private def self.modes : LibC::Long = 0x18
+  # Off, so that a read comes back after each record that has no data for
+  # the program: else a stream of those would hold it past its deadline.
+  private def self.auto_retry : LibC::Long = 0x4
+  # SSL_SESS_CACHE_OFF.
+  private def self.no_sessions : LibC::Long = 0
+  # With this, OpenSSL counts itself as one more owner of what it's given.
+  private def self.shared : LibC::Long = 1
+  # OpenSSL's choice (forward secrecy, no RC4 or 3DES), without RSA key
+  # exchange: no forward secrecy, and Bleichenbacher's attack comes back
+  # every few years. RFC 9325 §4.1 says not to use it. This is for TLS
+  # 1.2; every TLS 1.3 cipher is good.
+  private CIPHERS = "DEFAULT:!kRSA"
+  # RSA from 2,048 bits, no SHA-1 signatures: the default since OpenSSL
+  # 3.2, where 3.0's own is 1.
+  private SECURITY_LEVEL = 2_i32
+
+  # TLS1_2_VERSION and TLS1_3_VERSION.
+  private def self.tls_1_2 : LibC::Long = 0x0303
+  private def self.tls_1_3 : LibC::Long = 0x0304
+
+  # How many contexts this program has made, to number them by.
+  private MADE = Atomic(Int64).new(0)
+
+  getter handle : UInt64
+  getter server : Bool
+  # Its own number: an address may be another context's later.
+  getter id : Int64
+  getter verify_mode : VerifyMode = VerifyMode::None
+  # The oldest version spoken, as OpenSSL numbers them.
+  getter oldest : LibC::Long = 0x0303
+  # This side's certificate with its chain, and its key: given to OpenSSL
+  # only when both are here and belong together.
+  @certificates : Certificates? = nil
+  @key : PrivateKeyHandle? = nil
+  # Every ALPN list given to OpenSSL, for `finalize` to free.
+  @protocols : Array(UInt64) = [] of UInt64
+  @names : Shared(ServerNames)? = nil
+
+  def self.open(server : Bool) : Settings | TlsError
+    handle = 0_u64
+    unsafe do
+      LibCrypto.err_clear_error
+      handle = LibSsl.ctx_new(server ? LibSsl.tls_server_method : LibSsl.tls_client_method)
+    end
+    return TlsError.from_queue("Making a TLS context") if handle == 0
+    settings = Settings.new(handle: handle, server: server, id: MADE.add(1))
+    ready = false
+    unsafe do
+      LibSsl.ctx_set_options(handle, OPTIONS)
+      LibSsl.ctx_ctrl(handle, CTRL_SET_MODE, Settings.modes, 0_u64)
+      LibSsl.ctx_ctrl(handle, CTRL_CLEAR_MODE, Settings.auto_retry, 0_u64)
+      # Tickets bring a client back without the server keeping anything.
+      LibSsl.ctx_ctrl(handle, CTRL_SET_SESSION_CACHE, Settings.no_sessions, 0_u64)
+      LibSsl.ctx_set_security_level(handle, SECURITY_LEVEL) if LibSsl.ctx_get_security_level(handle) < SECURITY_LEVEL
+      ready = LibSsl.ctx_set_cipher_list(handle, CIPHERS) == 1
+      ready = LibSsl.ctx_ctrl(handle, CTRL_SET_MIN_VERSION, Settings.tls_1_2, 0_u64) == 1 if ready
+      # The purpose the other side's certificate must be good for.
+      purpose = LibCrypto.x509_verify_param_lookup(server ? "ssl_client" : "ssl_server")
+      ready = purpose != 0 && LibSsl.ctx_set1_param(handle, purpose) == 1 if ready
+    end
+    return TlsError.from_queue("Making a TLS context") unless ready
+    # A server's ALPN callback is there from the start, with nothing to
+    # pick from: a handshake that runs while a list is set then sees the
+    # old list or the new one, and never half of the change.
+    if server
+      nothing = [] of UInt8
+      block = settings.keep_protocols!(nothing)
+      settings.use_protocols!(mut nothing, block)
+    end
+    settings
+  end
+
+  # Runs when the last handle is gone and every connection made from it is
+  # freed (each `Socket` has a handle), so nothing reads the lists now.
+  def finalize
+    unsafe do
+      LibSsl.ctx_free(@handle)
+      @protocols.each { |block| LibTlsC.free(block) }
+    end
+  end
+
+  def holding(& : UInt64 -> Nil)
+    yield @handle
+  end
+
+  # A new `SSL`. It keeps the store of trusted certificates as it is now:
+  # OpenSSL would look for the context's in the middle of the handshake,
+  # when `trust_nobody!` may be freeing it.
+  def connection : UInt64 | TlsError
+    ssl = 0_u64
+    unsafe do
+      LibCrypto.err_clear_error
+      ssl = LibSsl.ssl_new(@handle)
+      if ssl != 0 && LibSsl.ctrl(ssl, CTRL_SET_VERIFY_STORE, Settings.shared, LibSsl.ctx_get_cert_store(@handle)) != 1
+        LibSsl.ssl_free(ssl)
+        ssl = 0_u64
+      end
+    end
+    ssl == 0 ? TlsError.from_queue("Making a TLS connection") : ssl
+  end
+
+  def server_names : Shared(ServerNames)?
+    if names = @names
+      names.share
+    else
+      nil
+    end
+  end
+
+  def pick_with!(own names : Shared(ServerNames))
+    @names = names
+  end
+
+  def certificates!(own certificates : Certificates) : Nil | TlsError
+    if key = @key
+      try pair(certificates, key, CHAIN)
+    end
+    @certificates = certificates
+    nil
+  end
+
+  def key!(own key : PrivateKeyHandle) : Nil | TlsError
+    if certificates = @certificates
+      try pair(certificates, key, "Loading the private key")
+    end
+    @key = key
+    nil
+  end
+
+  # Gives the context a certificate with its chain and key as one, or
+  # changes nothing.
+  private def pair(certificates : Certificates, key : PrivateKeyHandle, what : String) : Nil | TlsError
+    good = false
+    unsafe do
+      LibCrypto.err_clear_error
+      good = LibCrypto.x509_check_private_key(certificates.handles[0], key.handle) == 1
+      if good
+        chain = certificates.chain
+        good = chain != 0 && LibSsl.ctx_use_cert_and_key(@handle, certificates.handles[0], key.handle, chain, 1_i32) == 1
+        LibCrypto.sk_free(chain)
+      end
+      LibCrypto.err_clear_error if good
+    end
+    good ? nil : TlsError.from_queue(what)
+  end
+
+  # Has a connection made from another context show this one's certificate,
+  # and check clients as this one does.
+  def take_over(ssl : UInt64) : Nil | TlsError
+    certificates = @certificates
+    key = @key
+    # Without one of its own the other context's would be shown, and
+    # nobody would notice.
+    if certificates.nil? || key.nil?
+      return TlsError.new("TLS handshake failed: the context for the name the client asks for has no certificate and key")
+    end
+    good = false
+    unsafe do
+      LibCrypto.err_clear_error
+      # Else the other context's stays beside this one if its key is of
+      # another kind, and a client that likes that kind better gets it.
+      LibSsl.certs_clear(ssl)
+      chain = certificates.chain
+      good = chain != 0 && LibSsl.use_cert_and_key(ssl, certificates.handles[0], key.handle, chain, 1_i32) == 1
+      LibCrypto.sk_free(chain)
+      good = LibSsl.ctrl(ssl, CTRL_SET_VERIFY_STORE, Settings.shared, LibSsl.ctx_get_cert_store(@handle)) == 1 if good
+      LibSsl.set_verify(ssl, Settings.verify_flags(@verify_mode), 0_u64)
+      LibCrypto.err_clear_error if good
+    end
+    good ? nil : TlsError.from_queue("Making a TLS connection")
+  end
+
+  def trust!(certificates : Certificates) : Nil | TlsError
+    good = true
+    unsafe do
+      LibCrypto.err_clear_error
+      store = LibSsl.ctx_get_cert_store(@handle)
+      certificates.handles.each { |x509| good = LibCrypto.x509_store_add_cert(store, x509) == 1 if good }
+      LibCrypto.err_clear_error if good
+    end
+    good ? nil : TlsError.from_queue(TRUSTED)
+  end
+
+  def trust_system! : Nil | TlsError
+    good = false
+    unsafe do
+      LibCrypto.err_clear_error
+      good = LibSsl.ctx_set_default_verify_paths(@handle) == 1
+      # A missing default file is no error, but may be in the queue.
+      LibCrypto.err_clear_error if good
+    end
+    good ? nil : TlsError.from_queue("Loading the system's trusted certificates")
+  end
+
+  def trust_nobody! : Nil | TlsError
+    good = false
+    unsafe do
+      LibCrypto.err_clear_error
+      store = LibCrypto.x509_store_new
+      good = store != 0
+      # The context owns the new store, and lets go of the old one.
+      LibSsl.ctx_set_cert_store(@handle, store) if good
+    end
+    good ? nil : TlsError.from_queue("Forgetting trusted certificates")
+  end
+
+  def verify!(mode : VerifyMode)
+    unsafe do
+      LibSsl.ctx_set_verify(@handle, Settings.verify_flags(mode), 0_u64)
+    end
+    @verify_mode = mode
+  end
+
+  # SSL_VERIFY_PEER is 1, and SSL_VERIFY_FAIL_IF_NO_PEER_CERT 2.
+  private def self.verify_flags(mode : VerifyMode) : Int32
+    case mode
+    in VerifyMode::None then 0_i32
+    in VerifyMode::Peer then 1_i32
+    in VerifyMode::ForcePeer then 3_i32
+    end
+  end
+
+  def min_version!(version : Version)
+    @oldest = version == Version::Tls13 ? Settings.tls_1_3 : Settings.tls_1_2
+    unsafe do
+      LibSsl.ctx_ctrl(@handle, CTRL_SET_MIN_VERSION, @oldest, 0_u64)
+    end
+  end
+
+  # Copies an ALPN list into C memory, for as long as the context lives: a
+  # handshake that began with the list before may still read that one. The
+  # runtime's callback wants the length in front, in two bytes.
+  #
+  # `use_protocols!` tells OpenSSL afterwards, under the lock again: giving
+  # the lock back in between makes sure that a thread that sees the new
+  # address sees what was written there.
+  def keep_protocols!(list : Array(UInt8)) : UInt64
+    bytes = [(list.size // 256).to_u8, (list.size % 256).to_u8]
+    bytes.concat!(list.clone)
+    block = 0_u64
+    unsafe do
+      block = LibTlsC.malloc(bytes.size.to_u64)
+      LibTlsC.memcpy(block, bytes.to_unsafe, bytes.size.to_u64) if block != 0
+    end
+    @protocols << block
+    block
+  end
+
+  # Offers or picks from a list `keep_protocols!` kept.
+  def use_protocols!(mut list : Array(UInt8), block : UInt64)
+    # Out of memory: rather the old list than none.
+    return if block == 0
+    unsafe do
+      if @server
+        LibSsl.ctx_set_alpn_select_cb(@handle, LibTlsC.rain_tls_callback(1), block)
+      else
+        # OpenSSL copies a client's list.
+        LibSsl.ctx_set_alpn_protos(@handle, list.to_unsafe, list.size.to_u32)
+      end
+      LibCrypto.err_clear_error
+    end
+  end
+end
+
+# Certificates read from PEM text, as `X509 *`s it frees.
+private struct Certificates
+  private new
+
+  # In the text's order, at least one.
+  getter handles : Array(UInt64)
+
+  # Whether the text looks like it has a certificate in it.
+  def self.in?(pem : String) : Bool = Certificates.marks(pem) > 0
+
+  # Every certificate in the text, or a `TlsError`, whose message starts
+  # with `what`, when there's none or one of them can't be read. Text
+  # around them, and keys, are passed over.
+  def self.read(pem : String, what : String) : Certificates | TlsError
+    certificates = Certificates.new([] of UInt64)
+    bytes = pem.bytes
+    bio = try pem_source(mut bytes, secret: false, what: what)
+    code : LibC::ULong = 0
+    unsafe do
+      while true
+        # The form with OpenSSL's own trust settings (`BEGIN TRUSTED
+        # CERTIFICATE`) is read with them, and the plain form as well.
+        x509 = LibCrypto.pem_read_x509_aux(bio, 0_u64, 0_u64, "")
+        break if x509 == 0
+        certificates.add!(x509)
+      end
+      LibCrypto.bio_free(bio)
+    end
+    code = TlsError.queue_code
+    # The one way to end that's no error: no further block in the text.
+    if code.to_u64 != NO_START_LINE
+      reason = TlsError.reason_for(code)
+      return TlsError.new(reason.empty? ? "#{what} failed" : "#{what} failed: #{reason}")
+    end
+    return TlsError.new("#{what} failed: no certificate found") if certificates.handles.empty?
+    # OpenSSL passes over a block whose first line is damaged.
+    if Certificates.marks(pem) != certificates.handles.size * 2
+      return TlsError.new("#{what} failed: a certificate's BEGIN or END line is damaged")
+    end
+    certificates
+  end
+
+  # A private key from PEM text.
+  def self.read_key(mut pem : Array(UInt8)) : PrivateKeyHandle | TlsError
+    what = "Loading the private key"
+    bio = try pem_source(mut pem, secret: true, what: what)
+    key = 0_u64
+    unsafe do
+      key = LibCrypto.pem_read_private_key(bio, 0_u64, 0_u64, "")
+      LibCrypto.bio_free(bio)
+      LibCrypto.err_clear_error if key != 0
+    end
+    key == 0 ? TlsError.from_queue(what) : PrivateKeyHandle.new(key)
+  end
+
+  # PEM_R_NO_START_LINE in ERR_LIB_PEM, as ERR_PACK packs them.
+  private NO_START_LINE = (9_u64 << 23_u64) | 108_u64
+
+  # How many lines begin or end a certificate.
+  private def self.marks(pem : String) : Int64
+    count = 0
+    pem.each_line do |line|
+      next unless line.starts_with?("--") && line.includes?("CERTIFICATE")
+      # A request for a certificate isn't one.
+      count += 1 unless line.includes?("REQUEST")
+    end
+    count
+  end
+
+  # The ones after the first, as OpenSSL wants a chain: for the caller to
+  # free (which leaves the certificates alone), 0 if there's no memory.
+  def chain : UInt64
+    stack = 0_u64
+    unsafe do
+      stack = LibCrypto.sk_new_null
+      good = stack != 0
+      @handles.each_with_index { |x509, i| good = LibCrypto.sk_push(stack, x509) > 0 if good && i > 0 }
+      if !good
+        LibCrypto.sk_free(stack)
+        stack = 0_u64
+      end
+    end
+    stack
+  end
+
+  def add!(x509 : UInt64)
+    @handles << x509
+  end
+
+  def finalize
+    unsafe do
+      @handles.each { |x509| LibCrypto.x509_free(x509) }
+    end
+  end
+end
+
+# An `EVP_PKEY *` with a private key, which it frees (OpenSSL wipes it).
+private struct PrivateKeyHandle
+  getter handle : UInt64
+
+  def finalize
+    unsafe do
+      LibCrypto.evp_pkey_free(@handle)
+    end
+  end
+end
+
+# A BIO to read PEM text from, for the caller to free. A `secret` one is
+# wiped then.
+private def pem_source(mut pem : Array(UInt8), secret : Bool, what : String) : UInt64 | TlsError
+  # The most BIO_write takes; no certificate file is near it.
+  return TlsError.new("#{what} failed: the text is too long") if pem.size > 2_147_483_647
+  bio = 0_u64
+  unsafe do
+    LibCrypto.err_clear_error
+    bio = LibCrypto.bio_new(secret ? LibCrypto.bio_s_secmem : LibCrypto.bio_s_mem)
+    if bio != 0 && !pem.empty? && LibCrypto.bio_write_bytes(bio, pem.to_unsafe, pem.size.to_i32) != pem.size.to_i32
+      LibCrypto.bio_free(bio)
+      bio = 0_u64
+    end
+  end
+  bio == 0 ? TlsError.from_queue(what) : bio
+end

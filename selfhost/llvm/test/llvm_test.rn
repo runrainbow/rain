@@ -1,0 +1,100 @@
+# Compiles LLVM IR with the bindings, links the object with the system C
+# compiler, and runs the program, as the bootstrap compiler's native builds
+# do (crates/codegen_llvm/src/emit.rs, crates/driver/src/native.rs).
+
+# A `main` that prints with `puts` and returns the sum of a loop, so the
+# optimizer has something to fold.
+PROGRAM = <<-IR
+  @greeting = private unnamed_addr constant [12 x i8] c"hello, llvm\\00"
+  @zeros = global [4 x i32] zeroinitializer
+
+  declare i32 @puts(ptr)
+
+  define i32 @sum(i32 %n) {
+  entry:
+    br label %loop
+  loop:
+    %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+    %acc = phi i32 [ 0, %entry ], [ %acc.next, %loop ]
+    %acc.next = add i32 %acc, %i
+    %next = add i32 %i, 1
+    %done = icmp eq i32 %next, %n
+    br i1 %done, label %exit, label %loop
+  exit:
+    ret i32 %acc.next
+  }
+
+  define i32 @main() {
+    call i32 @puts(ptr @greeting)
+    %s = call i32 @sum(i32 10)
+    ret i32 %s
+  }
+  IR
+
+private def scratch(name : String) : String = "#{Dir.tempdir}/rain-llvm-#{Os.pid}-#{name}"
+
+test "compiles IR, links it and runs it" do
+  object = scratch("program.o")
+  binary = scratch("program")
+  assert Llvm::Compiler.emit_object(PROGRAM, "program.ll", object).nil?
+  linked = Process.run("cc", [object, "-o", binary])
+  assert linked.is_a?(ProcessResult) && linked.success?
+  ran = Process.run(binary)
+  if ran.is_a?(ProcessResult)
+    assert_eq(ran.output, "hello, llvm\n")
+    # 0 + 1 + ... + 9.
+    assert_eq(ran.status, 45)
+  else
+    assert false
+  end
+  File.delete?(object)
+  File.delete?(binary)
+end
+
+test "reports IR that doesn't parse" do
+  r = Llvm::Compiler.emit_object("define i32 @f( {", "bad.ll", scratch("bad.o"))
+  if r.is_a?(Llvm::CompileError)
+    assert r.message.starts_with?("invalid IR for bad.ll: ")
+  else
+    assert false
+  end
+end
+
+test "reports IR that doesn't verify" do
+  # A block without a terminator parses but fails the verifier.
+  ir = "define i32 @f() {\nentry:\n  %x = add i32 1, 2\n}\n"
+  r = Llvm::Compiler.emit_object(ir, "unverified.ll", scratch("unverified.o"))
+  assert r.is_a?(Llvm::CompileError)
+end
+
+test "reports an unknown target" do
+  r = Llvm::Compiler.emit_object(PROGRAM, "program.ll", scratch("none.o"), triple: "nonsense-unknown-none")
+  if r.is_a?(Llvm::CompileError)
+    assert r.message.starts_with?("no LLVM target for nonsense-unknown-none")
+  else
+    assert false
+  end
+end
+
+test "builds for each registered target" do
+  ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "arm64-apple-macosx15.0.0", "wasm32-unknown-wasip1"].each do |t|
+    object = scratch("cross.o")
+    assert Llvm::Compiler.emit_object(PROGRAM, "program.ll", object, triple: t).nil?
+    assert File.exists?(object)
+    File.delete?(object)
+  end
+end
+
+test "sections on ELF are per symbol" do
+  object = scratch("elf.o")
+  assert Llvm::Compiler.emit_object(PROGRAM, "program.ll", object, triple: "aarch64-unknown-linux-gnu").nil?
+  bytes = File.read(object)
+  if bytes.is_a?(String)
+    [".text.sum", ".text.main", ".bss.zeros"].each do |s|
+      assert bytes.includes?(s)
+    end
+  else
+    assert false
+  end
+  File.delete?(object)
+end

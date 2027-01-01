@@ -1,0 +1,173 @@
+require "./date"
+require "./rule_text"
+require "./span"
+require "./transition"
+require "./yearly_changes"
+require "./zone"
+
+# What came of looking for the moment a clock shows a given time.
+private struct TimeWallMatch
+  # The first moment it does; nil when the clock jumps over the time.
+  getter shown : Int64?
+  # The first moment the clock is put forward over it, if there's one before
+  # the clock shows it, and the offset until then.
+  getter jump : Int64?
+  getter offset_before : Int64
+
+  # The first moment the clock has reached the time, by showing it or by a
+  # jump over it.
+  def reached : Int64? = @jump || @shown
+end
+
+# All that's known of a location's clocks. Locations share one, and it never
+# changes.
+private struct TimeZoneTable
+  getter name : String
+  getter zones : Array(Time::Location::Zone)
+  getter transitions : Array(Time::Location::ZoneTransition)
+  # After the last transition: the two changes of every year, or the one
+  # zone there is from then on.
+  @later : TimeYearlyChanges | Int64
+
+  # A location whose clocks were never changed.
+  def self.fixed(own name : String, own zone : Time::Location::Zone) : TimeZoneTable = TimeZoneTable.new(name, [zone], [], 0)
+
+  # One with a rule for the time after its transitions, whose zones are added
+  # to `zones` if they aren't there. Nil if the rule means nothing.
+  def self.with_rule(own name : String, own zones : Array(Time::Location::Zone), own transitions : Array(Time::Location::ZoneTransition), rule : TimeRuleText) : TimeZoneTable?
+    standard = TimeZoneTable.place!(mut zones, rule.standard)
+    later : TimeYearlyChanges | Int64 = standard
+    if summer = rule.summer
+      place = TimeZoneTable.place!(mut zones, summer.zone)
+      later = TimeYearlyChanges.of(summer.start, summer.finish, rule.standard.offset, standard, summer.zone.offset, place) || return nil
+    end
+    TimeZoneTable.new(name, zones, transitions, later)
+  end
+
+  # Where `zone` is among `zones`, at the end if it's new.
+  private(drop) def self.place!(mut zones : Array(Time::Location::Zone), zone : Time::Location::Zone) : Int64
+    if place = zones.index { |known| known.same?(zone) }
+      return place
+    end
+    zones << zone.clone
+    zones.size - 1
+  end
+
+  def zone_at(unix : Int64) : Time::Location::Zone = @zones[span(unix).index].clone
+
+  def offset_of(span : TimeZoneSpan) : Int64 = @zones[span.index].offset
+
+  def offset_at(unix : Int64) : Int64 = offset_of(span(unix))
+
+  # The stretch `unix` is in.
+  def span(unix : Int64) : TimeZoneSpan
+    count = @transitions.size
+    return later_span(unix) if count == 0
+    last = @transitions[count - 1]
+    if unix >= last.at
+      span = later_span(unix)
+      return span if span.from > last.at
+      # The last transition is into a zone the rule should give for then too,
+      # but files aren't always so: Nuuk went without the first summer its
+      # rule has. So that zone stays until the rule's next change.
+      index = @later.is_a?(Int64) ? span.index : last.index
+      return TimeZoneSpan.new(last.at, span.to, index)
+    end
+    # RFC 9636, section 3.2: before the first transition it's the first zone.
+    first = @transitions[0].at
+    return TimeZoneSpan.new(Int64::MIN, first, 0) if unix < first
+    # The last transition that isn't after `unix` is in low...high.
+    low = 0_i64
+    high = count - 1
+    while high - low > 1
+      middle = (low + high) // 2
+      if @transitions[middle].at <= unix
+        low = middle
+      else
+        high = middle
+      end
+    end
+    TimeZoneSpan.new(@transitions[low].at, @transitions[high].at, @transitions[low].index)
+  end
+
+  # The stretch by the rule alone.
+  private def later_span(unix : Int64) : TimeZoneSpan
+    later = @later
+    case later
+    in Int64 then TimeZoneSpan.new(Int64::MIN, Int64::MAX, later)
+    in TimeYearlyChanges then later.span(unix)
+    end
+  end
+
+  # Looks for the moment, not before `not_before`, at which the clock shows
+  # `wall` (seconds since 1970 on that clock). At `not_before` the clock must
+  # not be past it.
+  #
+  # Each stretch of time shows a time at most once, so they're looked through
+  # in order, from the furthest east a clock can be to the furthest west:
+  # nearly always within one stretch, or two.
+  def find(wall : Int64, not_before : Int64 = Int64::MIN) : TimeWallMatch
+    earliest = wall.saturating_sub(Time::Location::MAX_OFFSET)
+    latest = wall.saturating_sub(Time::Location::MIN_OFFSET)
+    span = span(earliest > not_before ? earliest : not_before)
+    offset = offset_of(span)
+    jump : Int64? = nil
+    offset_before = offset
+    shown = TimeZoneTable.shown_in(span, wall, offset)
+    while shown.nil? && span.to <= latest && span.to != Int64::MAX
+      span = span(span.to)
+      before = offset
+      offset = offset_of(span)
+      # Whether the clock had not reached it, and now is past it.
+      if jump.nil? && wall.saturating_sub(before) >= span.from && wall.saturating_sub(offset) < span.from
+        jump = span.from
+        offset_before = before
+      end
+      shown = TimeZoneTable.shown_in(span, wall, offset)
+    end
+    TimeWallMatch.new(shown, jump, offset_before)
+  end
+
+  # The moment in `span` when a clock `offset` seconds east of UTC shows
+  # `wall`.
+  private def self.shown_in(span : TimeZoneSpan, wall : Int64, offset : Int64) : Int64?
+    unix = wall.checked_sub(offset) || return nil
+    span.holds?(unix) ? unix : nil
+  end
+
+  # Whether every moment there is has the same zone.
+  def fixed? : Bool
+    later = @later
+    case later
+    in TimeYearlyChanges then false
+    in Int64
+      return true if @transitions.empty?
+      @zones[0].same?(@zones[later]) && @transitions.all? { |transition| transition.index == 0 || @zones[transition.index].same?(@zones[0]) }
+    end
+  end
+
+  # Whether it's UTC by another name, or its own.
+  def utc? : Bool
+    zone = @zones[span(0).index]
+    zone.offset == 0 && !zone.dst && zone.name == "UTC" && fixed?
+  end
+
+  # Whether there's nothing in it that `Location.utc` doesn't have.
+  def plain_utc? : Bool = @name == "UTC" && @zones.size == 1 && @transitions.empty? && utc?
+
+  def ==(other : TimeZoneTable) : Bool
+    return false if @name != other.@name || @later != other.@later
+    return false if @zones.size != other.@zones.size || @transitions.size != other.@transitions.size
+    i = 0_i64
+    while i < @zones.size
+      return false if !@zones[i].same?(other.@zones[i])
+      i += 1
+    end
+    i = 0
+    while i < @transitions.size
+      return false if !@transitions[i].same?(other.@transitions[i])
+      i += 1
+    end
+    true
+  end
+end

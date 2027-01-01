@@ -1,0 +1,387 @@
+# crates/driver/src/iface.rs, `rain interface` (docs/interfaces.md): its
+# `command`, `dump_file`, `sections_ok` and `render`.
+#
+# How the port differs: the JSON half is read with `McpJsonParser`
+# (mcp_json.rn: serde_json's numbers and error messages) and printed back
+# with serde_json's pretty printer (`InterfaceCmd.pretty`). The port keeps
+# its interface files under its own compiler identity (cache.rn), so the
+# file names it lists, and the `compiler` it reads back, are its own.
+require "diagnostics"
+require "hir"
+require "./drop"
+require "./iface"
+require "./paths"
+require "./mcp_json"
+require "./index"
+
+# `rain interface`.
+module InterfaceCmd
+  # `rain interface [DROP|FILE] [--path PATH] [--format json]`.
+  def self.command(what : String?, path : String?, json : Bool) : Int64
+    # A file named directly.
+    if w = what
+      if (w.ends_with?(".json") || w.ends_with?(".bin")) && Paths.file?(w)
+        stem = w.byte_slice(0, w.bytesize - (w.ends_with?(".json") ? 5 : 4))
+        got = InterfaceCmd.dump_file("#{stem}.json", json)
+        if got.is_a?(InterfaceFail)
+          STDERR.puts("error: #{got.message}")
+          return 1
+        end
+        print got
+        return 0
+      end
+    end
+    at = "."
+    if p = path
+      at = p.clone
+    end
+    project = Drops.load_with_interfaces(at)
+    g = DropGraph.of(project)
+    if what.nil?
+      return InterfaceCmd.list(project, g, json)
+    end
+    name = what
+    k = g.names.index(name)
+    if k.nil?
+      STDERR.puts("error: the project has no drop `#{name}` (its drops: #{g.names.join(", ")})")
+      return 1
+    end
+    place = InterfaceCmd.place(project, k)
+    if place.nil?
+      STDERR.puts("error: `#{name}` has no interface file: it's the drop being checked")
+      return 1
+    end
+    file = Iface.paths(name, place)[0]
+    got = InterfaceCmd.dump_file(file, json)
+    if got.is_a?(InterfaceFail)
+      STDERR.puts("error: `#{name}` has no interface file yet: `rain check` writes one once the drop checks cleanly")
+      return 1
+    end
+    if !InterfaceCmd.from_interface(project, k) && !json
+      puts "# note: written for other source than `#{name}`'s today; the next clean check writes it again"
+    end
+    print got
+    0
+  end
+
+  # The list of the project's drops and their interface files.
+  private def self.list(project : Project, g : DropGraph, json : Bool) : Int64
+    rows = [] of JsonValue
+    text = ""
+    i = 0
+    while i < g.size
+      ok = Iface.eligible(g, i)
+      state = ""
+      if !ok
+        state = "no interface file (the drop being checked, or its tests)"
+      elsif InterfaceCmd.from_interface(project, i)
+        state = "up to date"
+      elsif InterfaceCmd.has_interface(project, i)
+        state = "out of date (written for other source; the next check writes it again)"
+      else
+        state = "none yet (the next clean check writes it)"
+      end
+      file : String? = nil
+      if ok
+        if pl = InterfaceCmd.place(project, i)
+          file = Iface.paths(g.names[i], pl)[0]
+        end
+      end
+      rows << JsonValue::Obj([{"drop", JsonValue::Str(g.names[i])}, {"state", JsonValue::Str(state)}, {"file", JsonValue.opt(file)}])
+      text << "#{g.names[i]}: #{state}\n"
+      if f = file
+        text << "  #{f}\n"
+      end
+      i += 1
+    end
+    if json
+      puts JsonValue::Obj([{"version", JsonValue::Int(1)}, {"drops", JsonValue::Arr(rows)}]).to_s
+    else
+      print text
+    end
+    0
+  end
+
+  # Drop `k`'s `place` (the project's drops, then the core library).
+  private def self.place(project : Project, k : Int64) : String?
+    if k < project.drops.size
+      if pl = project.drops[k].place
+        return pl.clone
+      end
+      return nil
+    end
+    if c = project.core
+      if pl = c.place
+        return pl.clone
+      end
+    end
+    nil
+  end
+
+  # Whether drop `k`'s files came from its interface file.
+  private def self.from_interface(project : Project, k : Int64) : Bool
+    return project.drops[k].from_interface if k < project.drops.size
+    if c = project.core
+      return c.from_interface
+    end
+    false
+  end
+
+  # Whether drop `k` has an interface file, up to date or not.
+  private def self.has_interface(project : Project, k : Int64) : Bool
+    return !project.drops[k].interface.nil? if k < project.drops.size
+    if c = project.core
+      return !c.interface.nil?
+    end
+    false
+  end
+
+  # The JSON file at `path`, as text: itself with `json`, else rendered.
+  def self.dump_file(path : String, json : Bool) : String | InterfaceFail
+    text = File.read(path)
+    if text.is_a?(IoError)
+      return InterfaceFail.new(message: "can't read #{path}: #{DefIndex.io_text(text)}")
+    end
+    v = McpJsonParser.parse(text)
+    if v.is_a?(McpJsonError)
+      return InterfaceFail.new(message: "#{path} isn't JSON: #{v.message}")
+    end
+    if json
+      out = ""
+      InterfaceCmd.pretty(v, 0, mut out)
+      out << "\n"
+      return out
+    end
+    InterfaceCmd.render(v)
+  end
+
+  # serde_json's `to_string_pretty`: two spaces per level.
+  def self.pretty(v : McpJson, depth : Int64, mut out : String) : Nil
+    case v
+    in McpJson::Arr(items)
+      if items.empty?
+        out << "[]"
+        return
+      end
+      out << "["
+      k = 0
+      while k < items.size
+        out << "," if k > 0
+        out << "\n"
+        out << "  " * (depth + 1)
+        InterfaceCmd.pretty(items[k], depth + 1, mut out)
+        k += 1
+      end
+      out << "\n"
+      out << "  " * depth
+      out << "]"
+    in McpJson::Obj(entries)
+      if entries.empty?
+        out << "{}"
+        return
+      end
+      order = McpJson.sorted_keys(entries)
+      out << "{"
+      k = 0
+      while k < order.size
+        out << "," if k > 0
+        out << "\n"
+        out << "  " * (depth + 1)
+        out << Diagnostics::Render.json_string(entries[order[k]][0])
+        out << ": "
+        InterfaceCmd.pretty(entries[order[k]][1], depth + 1, mut out)
+        k += 1
+      end
+      out << "\n"
+      out << "  " * depth
+      out << "}"
+    else
+      # After `case`, `v` lost its methods (PORTING.md gap 31).
+      InterfaceCmd.compact(v, mut out)
+    end
+  end
+
+  private def self.compact(v : McpJson, mut out : String) : Nil = v.write(mut out)
+
+  # Member `key` of `v`, or null.
+  private def self.at(v : McpJson, key : String) : McpJson
+    if x = v.get(key)
+      return x
+    end
+    McpJson::Null
+  end
+
+  # A string member's text, or empty (Rust's `s`).
+  private def self.s(v : McpJson, key : String) : String
+    if x = InterfaceCmd.at(v, key).str
+      return x
+    end
+    ""
+  end
+
+  # The strings of an array member.
+  private def self.strs(v : McpJson, key : String) : Array(String)
+    out = [] of String
+    InterfaceCmd.at(v, key).items.each do |x|
+      if t = x.str
+        out << t
+      else
+        out << ""
+      end
+    end
+    out
+  end
+
+  # Whether each section of an interface file's JSON matches its
+  # checksum.
+  def self.sections_ok(v : McpJson) : Array({String, Bool})
+    out = [] of {String, Bool}
+    sums = InterfaceCmd.at(v, "checksums")
+    ["files", "dependencies", "types", "functions", "constants"].each do |s|
+      want = Hir::InterfaceFile.checksum(InterfaceCmd.at(v, s).to_s.bytes).to_s(16, precision: 16)
+      out << {s, InterfaceCmd.at(sums, s).str?(want)}
+    end
+    out
+  end
+
+  # The first line of a doc string, as a comment.
+  private def self.doc(d : McpJson, indent : String, mut out : String) : Nil
+    if t = d.str
+      if !t.empty?
+        first = t.split("\n")[0]
+        first = first.byte_slice(0, first.bytesize - 1) if first.ends_with?("\r")
+        out << "#{indent}# #{first}\n"
+      end
+    end
+  end
+
+  # Parameters as written.
+  private def self.params(ps : McpJson) : String
+    list = [] of String
+    ps.items.each do |p|
+      mode = ""
+      mode = "own " if InterfaceCmd.at(p, "mode").str?("own")
+      mode = "mut " if InterfaceCmd.at(p, "mode").str?("mut")
+      default = ""
+      d = InterfaceCmd.at(p, "default")
+      if t = d.str
+        default = " = #{t}"
+      elsif d.bool == true
+        default = " = ..."
+      end
+      list << "#{mode}#{InterfaceCmd.s(p, "name")} : #{InterfaceCmd.s(p, "type")}#{default}"
+    end
+    list.join(", ")
+  end
+
+  # A JSON number or value as serde_json prints it.
+  private def self.shown(v : McpJson) : String = v.to_s
+
+  # An interface file's JSON as text: header, hashes, then each type,
+  # function and constant as a signature, with its doc's first line.
+  def self.render(v : McpJson) : String
+    out = ""
+    out << "drop #{InterfaceCmd.s(v, "drop")} (#{InterfaceCmd.s(v, "namespace")})\n"
+    out << "format #{InterfaceCmd.shown(InterfaceCmd.at(v, "format"))} compiler #{InterfaceCmd.s(v, "compiler")}\n"
+    out << "source hash    #{InterfaceCmd.s(v, "source_hash")}\n"
+    out << "interface hash #{InterfaceCmd.s(v, "interface_hash")}\n"
+    out << "decl hash      #{InterfaceCmd.s(v, "decl_hash")}\n"
+    out << "body hash      #{InterfaceCmd.s(v, "body_hash")}\n"
+    bad = [] of String
+    InterfaceCmd.sections_ok(v).each { |x| bad << x[0] if !x[1] }
+    if bad.empty?
+      out << "checksums ok\n"
+    else
+      out << "checksums WRONG for: #{bad.join(", ")}\n"
+    end
+    out << "\nfiles:\n"
+    InterfaceCmd.at(v, "files").items.each { |f| out << "  #{InterfaceCmd.s(f, "path")} #{InterfaceCmd.s(f, "text_hash")}\n" }
+    out << "\nchecked against:\n"
+    InterfaceCmd.at(v, "dependencies").items.each { |d| out << "  #{InterfaceCmd.s(d, "name")} #{InterfaceCmd.s(d, "interface_hash")}\n" }
+    out << "\ntypes:\n"
+    InterfaceCmd.at(v, "types").items.each { |t| InterfaceCmd.render_type(t, mut out) }
+    out << "\nfunctions:\n"
+    InterfaceCmd.at(v, "functions").items.each { |f| InterfaceCmd.render_function(f, mut out) }
+    out << "\nconstants:\n"
+    InterfaceCmd.at(v, "constants").items.each do |c|
+      InterfaceCmd.doc(InterfaceCmd.at(c, "doc"), "  ", mut out)
+      out << "  #{InterfaceCmd.s(c, "name")} : #{InterfaceCmd.s(c, "type")}\n"
+    end
+    out
+  end
+
+  private def self.render_type(t : McpJson, mut out : String) : Nil
+    InterfaceCmd.doc(InterfaceCmd.at(t, "doc"), "  ", mut out)
+    ps = InterfaceCmd.strs(t, "params")
+    generic = ps.empty? ? "" : "(#{ps.join(", ")})"
+    notes = [] of String
+    notes << "copied" if InterfaceCmd.at(t, "copy").bool == true
+    notes << "finalize" if InterfaceCmd.at(t, "finalize").bool == true
+    if parent = InterfaceCmd.at(t, "parent").str
+      notes << "< #{parent}"
+    end
+    InterfaceCmd.strs(t, "includes").each { |i| notes << "include #{i}" }
+    shown = notes.empty? ? "" : "  [#{notes.join(", ")}]"
+    out << "  #{InterfaceCmd.s(t, "kind")} #{InterfaceCmd.s(t, "name")}#{generic}#{shown}\n"
+    InterfaceCmd.at(t, "fields").items.each do |f|
+      acc = "private"
+      if a = InterfaceCmd.at(f, "accessor").str
+        acc = a
+      end
+      default = ""
+      if d = InterfaceCmd.at(f, "default").str
+        default = " = #{d}"
+      end
+      out << "    #{acc} #{InterfaceCmd.s(f, "name")} : #{InterfaceCmd.s(f, "type")}#{default}\n"
+    end
+    n = InterfaceCmd.at(t, "new")
+    if n.object?
+      private_kw = InterfaceCmd.at(n, "private").bool == true ? "private " : ""
+      out << "    #{private_kw}new(#{InterfaceCmd.params(InterfaceCmd.at(n, "params"))})\n"
+    end
+    InterfaceCmd.strs(t, "variants").each { |vn| out << "    variant #{vn}\n" }
+  end
+
+  private def self.render_function(f : McpJson, mut out : String) : Nil
+    kind = InterfaceCmd.at(f, "kind")
+    return if kind.str?("getter") || kind.str?("setter") || kind.str?("constructor")
+    InterfaceCmd.doc(InterfaceCmd.at(f, "doc"), "  ", mut out)
+    block = ""
+    b = InterfaceCmd.at(f, "block")
+    has_block = b.object?
+    if has_block
+      block = ", & : #{InterfaceCmd.strs(b, "params").join(", ")} -> #{InterfaceCmd.s(b, "returns")}"
+    end
+    foralls = [] of String
+    InterfaceCmd.at(f, "forall").items.each do |g|
+      cs = InterfaceCmd.strs(g, "constraints")
+      if cs.empty?
+        foralls << InterfaceCmd.s(g, "name")
+      else
+        foralls << "#{InterfaceCmd.s(g, "name")} : #{cs.join(" & ")}"
+      end
+    end
+    forall_text = foralls.empty? ? "" : " forall #{foralls.join(", ")}"
+    ps = InterfaceCmd.params(InterfaceCmd.at(f, "params"))
+    if has_block
+      if ps.empty?
+        ps = block.byte_slice(2, block.bytesize - 2)
+      else
+        ps << block
+      end
+    end
+    caps = InterfaceCmd.strs(f, "capabilities")
+    caps_text = caps.empty? ? "" : "  [uses #{caps.join(", ")}]"
+    kind_text = ""
+    if k = kind.str
+      kind_text = "  (#{k})" if k != "code"
+    end
+    ps_text = ps.empty? ? "" : "(#{ps})"
+    out << "  def #{InterfaceCmd.s(f, "name")}#{ps_text} : #{InterfaceCmd.s(f, "returns")}#{forall_text}#{caps_text}#{kind_text}\n"
+  end
+end
+
+# Why an interface file couldn't be shown.
+struct InterfaceFail
+  property message : String
+end

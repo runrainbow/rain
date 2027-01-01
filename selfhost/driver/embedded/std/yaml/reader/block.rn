@@ -1,0 +1,273 @@
+require "../any"
+require "../bytes"
+require "../reader"
+require "./anchors"
+require "./block_scalar"
+require "./flow"
+require "./members"
+require "./places"
+require "./properties"
+require "./scalars"
+
+# How many collections may be inside each other.
+private MAX_DEPTH = 512
+
+# How deep it goes before it looks at how much stack is left.
+private FREE_DEPTH = 16
+
+private struct Reader
+  # Reads the value that's next in a block collection at column `parent`, or
+  # in a document, whose is -1. If there's nothing there it's null.
+  #
+  # `compact` says that a collection may begin on this line, as after a `-`,
+  # and `level` that a sequence may be at column `parent`, as after a key.
+  private(drop) def node!(parent : Int64, compact : Bool, level : Bool) : Any
+    b = next!
+    return Any::Null if b == 0 || @broke && !below!(b, parent, level)
+    open = @broke || compact
+    column = @at &- @line
+    tab = @tab
+    properties = properties!
+    return content!(b, parent, column, tab, open, Properties.new, properties) unless properties.any?
+
+    b = next!
+    # On its line they may belong to the key of a mapping.
+    return content!(b, parent, column, tab, open, Properties.new, properties) if b != 0 && !@broke
+    return nothing!(properties) if b == 0 || !below!(b, parent, level)
+    # Those on a line of their own belong to all that comes, which may be a
+    # mapping whose first key has its own.
+    column = @at &- @line
+    tab = @tab
+    own = properties!
+    if own.any?
+      b = next!
+      if b == 0 || @broke
+        stop!("found a second anchor or tag for one value", own.at)
+        return Any::Null
+      end
+    end
+    content!(b, parent, column, tab, open: true, outer: properties, own: own)
+  end
+
+  # Whether what `next!` found on a new line, `b`, is part of a value in the
+  # collection at `parent`.
+  private def below!(b : UInt8, parent : Int64, level : Bool) : Bool
+    spaces = indent
+    return true if spaces > parent
+    if @tab >= 0
+      stop!(TAB_INDENT, @tab)
+      return false
+    end
+    level && spaces == parent && indicator?(MINUS)
+  end
+
+  # Reads the value that begins with `b`, at `column`, with a tab before it
+  # at `tab` unless that's -1. A block collection may begin here if it's
+  # `open`. `outer` are its properties, and so are `own` unless it's the first
+  # key of a mapping, whose they are then.
+  private def content!(b : UInt8, parent : Int64, column : Int64, tab : Int64, open : Bool, outer : Properties, own : Properties) : Any
+    line = @line
+    if (b == MINUS || b == QUESTION || b == COLON) && indicator?(b)
+      if !open || own.any?
+        stop!(b == MINUS ? NO_SEQUENCE : NO_MAPPING, @at)
+        return Any::Null
+      end
+      value = b == MINUS ? sequence!(column) : mapping!(column, nil)
+      return collection!(value, outer)
+    end
+
+    if b == OPEN_BRACKET || b == OPEN_BRACE
+      value = flow!(b, parent)
+      stop!(NO_KEY, @at) if !@broke && byte_of(@text, white_end(@at)) == COLON
+      return collection!(value, only!(outer, own))
+    end
+
+    if b == BAR || b == GREATER
+      scalar = block_scalar!(parent)
+      return value_or_key!(scalar, only!(outer, own))
+    end
+
+    scalar = scalar!(b, parent, key: false)
+    return value_or_key!(scalar, only!(outer, own)) if @broke || !key_ends!
+    if !open || @line != line
+      stop!(NO_MAPPING, @at &- 1)
+      return Any::Null
+    end
+    if tab >= 0
+      stop!(TAB_INDENT, tab)
+      return Any::Null
+    end
+    first = scalar_key!(scalar, own)
+    collection!(mapping!(column, first), outer)
+  end
+
+  # A scalar that isn't the implicit key of a mapping.
+  private def value_or_key!(scalar : Scalar, properties : Properties) : Any
+    @as_key ? Any::String(scalar_key!(scalar, properties)) : scalar_value!(scalar, properties)
+  end
+
+  # The value of a scalar with nothing to it but properties.
+  private def nothing!(properties : Properties) : Any
+    value_or_key!(empty_scalar, properties)
+  end
+
+  private(drop) def empty_scalar : Scalar = Scalar.new(at: @at, from: @at, to: @at, plain: true)
+
+  # A collection with its properties.
+  private(drop) def collection!(own value : Any, properties : Properties) : Any
+    return value unless properties.any?
+    stop!("found a scalar's tag on a collection", properties.at) if properties.kind != Kind::Plain
+    name_value!(value, properties, nil)
+  end
+
+  # The properties of a value that can have some on the line before it or on
+  # its own, but not both.
+  private def only!(outer : Properties, own : Properties) : Properties
+    return outer unless own.any?
+    stop!("found a second anchor or tag for one value", own.at) if outer.any?
+    own
+  end
+
+  # Goes past the colon that ends the key just read, on the same line.
+  # False if there's none.
+  private def key_ends! : Bool
+    at = white_end(@at)
+    return false if byte_of(@text, at) != COLON || !blank?(byte_of(@text, at &+ 1))
+    took!(at &+ 1)
+    true
+  end
+
+  # Goes into the collection that begins at `at`. False, and it stops, if
+  # it's one too many.
+  private(drop) def enter!(at : Int64) : Bool
+    if @as_key
+      stop!(NO_KEY, at)
+    elsif @depth >= MAX_DEPTH
+      too_deep!(at)
+    elsif @depth >= FREE_DEPTH && Os.stack_low
+      stop!("Nesting is too deep to read", at)
+    end
+    @depth += 1
+    !failed?
+  end
+
+  private(drop) def leave! : Nil
+    @depth -= 1
+  end
+
+  private(drop) def too_deep!(at : Int64) : Nil
+    stop!("Nesting of #{MAX_DEPTH + 1} is too deep", at)
+  end
+
+  # Reads the sequence whose first `-` is at `@at`, at `column`.
+  private def sequence!(column : Int64) : Any
+    items = [] of Any
+    if no_tabs! && enter!(@line &+ column)
+      while true
+        took!(@at &+ 1)
+        items << node!(column, compact: true, level: false)
+        break unless entry!(column, BAD_SEQUENCE_INDENT) && indicator?(MINUS)
+      end
+    end
+    leave!
+    Any::Array(items)
+  end
+
+  # Reads the mapping at `column` that begins at `@at`, or whose first key
+  # was `first` and is read already, up to the colon after it.
+  private def mapping!(column : Int64, own first : String?) : Any
+    members = Mapping.new
+    if no_tabs! && enter!(@line &+ column)
+      if first.nil?
+        member!(mut members, column)
+      else
+        merge = @merge
+        add!(mut members, first, node!(column, compact: false, level: true), merge)
+      end
+      while entry!(column, BAD_MAPPING_INDENT)
+        member!(mut members, column)
+      end
+    end
+    leave!
+    members.into_any
+  end
+
+  # Goes to the next thing after an entry of the collection at `column`.
+  # Whether that's at `column` too. Stops if it's deeper, and so belongs to
+  # nothing.
+  private def entry!(column : Int64, deeper : String) : Bool
+    return false if next! == 0
+    if !@broke
+      after_value!
+      return false
+    end
+    at = @at &- @line
+    if at > column
+      stop!(deeper, @at) if no_tabs!
+      return false
+    end
+    at == column
+  end
+
+  # Stops if there's a tab before the collection that begins here, whose
+  # column nobody can tell then.
+  private def no_tabs! : Bool
+    stop!(TAB_INDENT, @tab) if @tab >= 0
+    !failed?
+  end
+
+  # Reads a member of the mapping at `column` whose key comes after a `?`.
+  private def explicit_member!(mut members : Mapping, column : Int64) : Nil
+    took!(@at &+ 1)
+    @as_key = true
+    @merge = false
+    key = node!(column, compact: true, level: true)
+    @as_key = false
+    merge = @merge
+    # Its value may be left out.
+    value = Any::Null
+    if entry!(column, BAD_MAPPING_INDENT) && indicator?(COLON)
+      took!(@at &+ 1)
+      value = node!(column, compact: true, level: true)
+    end
+    add!(mut members, key.as_s_or_nil || "", value, merge)
+  end
+
+  # Reads any member of the mapping at `column`.
+  private def member!(mut members : Mapping, column : Int64) : Nil
+    if indicator?(QUESTION)
+      explicit_member!(mut members, column)
+      return
+    end
+    key = ""
+    merge = false
+    if indicator?(COLON)
+      took!(@at &+ 1)
+    else
+      start = @at
+      if indicator?(MINUS)
+        stop!(NO_SEQUENCE, @at)
+        return
+      end
+      line = @line
+      properties = properties!
+      @at = white_end(@at)
+      b = byte_of(@text, @at)
+      if b == OPEN_BRACKET || b == OPEN_BRACE
+        stop!(NO_KEY, start)
+        return
+      end
+      scalar = scalar!(b, column, key: true)
+      if @line != line || !key_ends!
+        stop!("could not find expected ':'", start)
+        return
+      end
+      key = scalar_key!(scalar, properties)
+      merge = @merge
+    end
+    add!(mut members, key, node!(column, compact: false, level: true), merge)
+  end
+end
+
+private TAB_INDENT = "found a tab where spaces are expected"
+private NO_SEQUENCE = "block sequence entries are not allowed in this context"

@@ -1,0 +1,140 @@
+require "./calendar"
+
+# The time zone a text names.
+private enum TimeFoundZone
+  Missing
+  Utc
+  # Seconds east of UTC.
+  Offset(seconds : Int64)
+  # A name to look up, as its place in the text.
+  Named(from : Int64, size : Int64)
+end
+
+# What a text says about a time, before it's known whether that makes one.
+# Nil where it says nothing.
+private struct TimeFound
+  property year : Int64? = nil
+  property century : Int64? = nil
+  # The last two digits of the year.
+  property short_year : Int64? = nil
+  property month : Int64? = nil
+  property day : Int64? = nil
+  property day_of_year : Int64? = nil
+  property week_year : Int64? = nil
+  property week : Int64? = nil
+  # 0 for Monday to 6 for Sunday.
+  property weekday : Int64? = nil
+  property hour : Int64? = nil
+  # Whether the hour is one of a 12-hour clock, where 12 comes before 1.
+  property twelve_hour : Bool = false
+  property afternoon : Bool? = nil
+  property minute : Int64? = nil
+  property second : Int64? = nil
+  property nanosecond : Int64 = 0
+  # Seconds since 1970.
+  property unix : Int64? = nil
+  property zone : TimeFoundZone = TimeFoundZone::Missing
+
+  # The time, on `location`'s clock. Seconds since 1970 say it all by
+  # themselves: the other parts don't count then, not even a fraction.
+  def time(text : String, own location : Time::Location) : Time | Time::ParseError
+    if unix = @unix
+      return time_at(text, unix + Time::UNIX_EPOCH_SECONDS, location)
+    end
+    days = day_number || return invalid(text)
+    clock = clock_seconds || return invalid(text)
+    seconds = days * SECONDS_A_DAY + clock
+    # A clock time a change to summer time skips gets the offset before the
+    # change, which moves it later; one that comes twice is the first.
+    utc = seconds - offset_at(seconds, location)
+    # Without a year the date is only a stand-in, and a clock time has to read
+    # in every zone, also where year 1 hasn't begun in UTC.
+    return invalid(text) if !in_calendar?(seconds) || (!in_calendar?(utc) && year_given?)
+    Time.new(utc, @nanosecond, location)
+  end
+
+  # The time `utc` seconds after 0001-01-01.
+  private def time_at(text : String, utc : Int64, own location : Time::Location) : Time | Time::ParseError
+    return invalid(text) if !in_calendar?(utc)
+    time = Time.new(utc, 0, location)
+    in_calendar?(utc + time.offset) ? time : invalid(text)
+  end
+
+  # The time, in the zone the text gives. An error when it gives none, or a
+  # name to look up: that reads the system's zone files, so it's kept apart
+  # (`named_location`), and a program that reads only the fixed forms, which
+  # have no such names, needs no `fs.read`.
+  def zoned_time(text : String) : Time | Time::ParseError
+    case @zone
+    in Missing, Named then Time::ParseError.new(message: "Expected a time zone in #{shown(text)}")
+    in Utc then time(text, Time::Location.utc)
+    in Offset(seconds) then time(text, Time::Location.fixed(seconds))
+    end
+  end
+
+  private def offset_at(seconds : Int64, location : Time::Location) : Int64
+    case @zone
+    in Utc then 0
+    in Offset(offset) then offset
+    in Missing, Named then Time.zone_offset_at(seconds, location)
+    end
+  end
+
+  # The date's day, or nil when there's no such date.
+  private def day_number : Int64?
+    return nil if !within?(@year, 1, 9999) || !within?(@month, 1, 12) || !within?(@day, 1, 31) || !within?(@day_of_year, 1, 366)
+    return nil if !within?(@week, 1, 53) || !within?(@weekday, 0, 6)
+    if @month.nil? && @day.nil?
+      if index = @day_of_year
+        year = full_year
+        return ordinal_day(year, index) if !year.nil?
+      end
+      week = @week
+      week_year = @week_year
+      return week_day(week_year, week, @weekday || 0) if !week.nil? && !week_year.nil?
+    end
+    date_day(full_year || 1, @month || 1, @day || 1)
+  end
+
+  private def year_given? : Bool = !full_year.nil? || !@week_year.nil?
+
+  # The year, from the parts of it that were given; nil without any.
+  private def full_year : Int64?
+    return @year if !@year.nil?
+    short = @short_year
+    if century = @century
+      return century * 100 + (short || 0)
+    end
+    short.nil? ? nil : near_year(short)
+  end
+
+  # The time of day in seconds, 86,400 for 24:00:00; nil if no clock shows it.
+  private def clock_seconds : Int64?
+    return nil if !within?(@hour, 0, 24) || !within?(@minute, 0, 59) || !within?(@second, 0, 59)
+    hour = @hour || 0
+    minute = @minute || 0
+    second = @second || 0
+    # 24:00:00 is the end of the day; nothing comes after it.
+    return nil if hour == 24 && (minute > 0 || second > 0 || @nanosecond > 0)
+    if @twelve_hour
+      hour = 0 if hour == 12
+      hour += 12 if hour < 12 && @afternoon == true
+    end
+    hour * 3600 + minute * 60 + second
+  end
+
+  private def invalid(text : String) : Time::ParseError = Time::ParseError.new(message: "Invalid time: #{shown(text)}")
+end
+
+# The year from 1969 to 2068 with these last two digits.
+private def near_year(short : Int64) : Int64 = short >= 69 ? 1900 + short : 2000 + short
+
+# Whether a clock's seconds since 0001-01-01 are in the years 1 to 9999, the
+# only ones `Time`'s methods work in. A time read with its date has to be,
+# both on its own clock and on UTC's: a program may go on with either.
+private def in_calendar?(seconds : Int64) : Bool = seconds >= 0 && seconds <= Time::MAX_SECONDS
+
+private def within?(value : Int64?, low : Int64, high : Int64) : Bool = value.nil? || (value >= low && value <= high)
+
+# Text from outside for a message: quoted, and cut if it's long.
+private def shown(text : String) : String = text.bytesize > 100 ? text.byte_slice(0, 100).inspect + "..." : text.inspect

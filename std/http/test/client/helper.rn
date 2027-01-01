@@ -1,0 +1,114 @@
+# Servers for the tests: fibers on 127.0.0.1 that say what a test tells
+# them to, whatever was asked.
+require "http"
+require "tls"
+
+NO_HEADERS = {} of String => String
+# The head of an answer with a body of two bytes.
+YES = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n"
+
+# What ends a test's server when the test is done with it.
+struct Done
+  include Error
+
+  def message : String = "done"
+end
+
+alias Result = Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+
+# What came of a request, in a line.
+def show(r : Result) : String
+  case r
+  in Http::Response then "#{r.status} #{r.body.inspect}"
+  in Http::ClientError then "error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO #{r.kind}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# A request as it came: its head, and as much of a body as its
+# content-length says. Nil at the connection's end, and when nothing comes
+# for `patience` milliseconds.
+def take_request(conn : TcpStream, patience : Int64 = 10_000) : String?
+  deadline = Time.monotonic + patience.milliseconds
+  text = ""
+  while !text.includes?("\r\n\r\n")
+    more = conn.read(1, deadline: deadline)
+    return nil if !more.is_a?(String) || more.empty?
+    text << more
+  end
+  wanted = 0
+  text.split("\r\n").each do |line|
+    wanted = line.byte_slice(16).to_i64 || 0 if line.downcase.starts_with?("content-length: ")
+  end
+  while wanted > 0
+    more = conn.read(wanted, deadline: deadline)
+    return nil if !more.is_a?(String) || more.empty?
+    wanted -= more.bytesize
+    text << more
+  end
+  text
+end
+
+# Waits a while; a test that's over has no more waiting.
+def rest(milliseconds : Int64)
+  _ = sleep(milliseconds.milliseconds)
+end
+
+# The connection is closed when this returns.
+def serve_one(own conn : TcpStream, n : Int64, serve : (TcpStream, Int64) -> Nil)
+  serve.call(conn, n)
+end
+
+# Runs `ask` with the port of a server that gives each connection to
+# `serve`, with its number from 0 on, one after the other.
+def with_server(serve : (TcpStream, Int64) -> Nil, ask : Int64 -> Nil)
+  listener = TcpListener.bind("127.0.0.1", 0)
+  if listener.is_a?(TcpListener)
+    port = listener.port
+    r = scope(timeout: 20.seconds) do |s|
+      s.spawn do
+        n = 0
+        while true
+          conn = try listener.accept
+          serve_one(conn, n, serve)
+          n += 1
+        end
+        nil
+      end
+      s.spawn do
+        ask.call(port)
+        Done.new
+      end
+      nil
+    end
+    assert(r.is_a?(Done))
+  else
+    panic("can't listen: #{listener.message}")
+  end
+end
+
+# What a client makes of `raw`, sent in answer to a request of `method`
+# before the connection ends.
+def answer_to(raw : String, method : String = "GET", max_body : Int64? = 1_000_000) : String
+  seen = Channel(String).new(capacity: 1)
+  given = raw.clone
+  asked = method.clone
+  results = seen.share
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(given)
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 5.seconds, max_body: max_body)
+      _ = results.send(show(client.exec!(asked, asked == "CONNECT" ? "a.example:443" : "/", {} of String => String)))
+      nil
+    },
+  )
+  r = seen.receive
+  r.is_a?(String) ? r : "?"
+end

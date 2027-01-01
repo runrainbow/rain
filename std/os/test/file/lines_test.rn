@@ -1,0 +1,169 @@
+require "./support"
+
+# What `gets_until` should give, found the slow and simple way: the size of
+# the next line in `bytes` from `at` on.
+def expected_size(bytes : Array(UInt8), at : Int64, delimiter : Array(UInt8), limit : Int64) : Int64
+  size = 0
+  while at + size < bytes.size
+    if limit >= 0 && size >= limit
+      # On to the end of a character, if the next bytes are that.
+      break if !whole_with?(bytes[at, size], bytes[at + size, Math.min(3, bytes.size - at - size)])
+    end
+    size += 1
+    break if !delimiter.empty? && Io.ends_with?(bytes[at, size], delimiter) && (limit < 0 || size <= limit)
+  end
+  size
+end
+
+# Whether the first bytes of `after`, one more than now, still belong to a
+# character `line` ends inside.
+def whole_with?(line : Array(UInt8), after : Array(UInt8)) : Bool
+  return false if !Io.inside_char?(line) || after[0] & 0xC0_u8 != 0x80_u8
+  longer = line.clone
+  longer << after[0]
+  return true if Io.inside_char?(longer)
+  # Whole now: its last character decodes to one that isn't U+FFFD, or is
+  # U+FFFD as written.
+  [2, 3, 4].any? do |n|
+    n <= longer.size && one_char?(longer[longer.size - n, n])
+  end
+end
+
+def one_char?(bytes : Array(UInt8)) : Bool
+  text = String.from_bytes(bytes)
+  text.size == 1 && text.bytes == bytes
+end
+
+def check_lines(name : String, io : I, data : Array(UInt8), delimiter : String, chomp : Bool, limit : Int64) : Nil forall I : Io
+  at = 0
+  delim = delimiter.bytes
+  while at < data.size
+    size = expected_size(data, at, delim, limit)
+    kept = size
+    if chomp && Io.ends_with?(data[at, size], delim)
+      kept -= delim.size
+      kept -= 1 if delimiter == "\n" && kept > 0 && data[at + kept - 1] == 13_u8
+    end
+    want = String.from_bytes(data, at, kept)
+    got = line(io.gets_until(delimiter, chomp, limit))
+    if got != want
+      panic("#{name}: at #{at} of #{data} by #{delimiter.inspect}, limit #{limit}, chomp #{chomp}: #{got.inspect}, not #{want.inspect}")
+    end
+    at += size
+  end
+  assert_eq(line(io.gets_until(delimiter, chomp, limit)), nil)
+end
+
+# Few different bytes, so that delimiters come and nearly come often.
+SOUP = [97_u8, 97_u8, 97_u8, 98_u8, 10_u8, 13_u8, 0xC3_u8, 0xA9_u8, 0xF0_u8, 0x9F_u8, 0x98_u8, 0x80_u8, 0xE2_u8]
+DELIMITERS = ["\n", "", "a", "b", "aab", "aaab", "abab", "\r\n", "é", "😀", "ba"]
+
+property "lines are what the slow way finds, however the bytes come" do |picks : Array(UInt8), which : UInt8, most : UInt8, limit : UInt8, chomp : Bool|
+  data = picks.map { |n| SOUP[n.to_i64 % SOUP.size] }
+  delimiter = DELIMITERS[which.to_i64 % DELIMITERS.size]
+  # 1 to 9, or none.
+  limited = limit % 10_u8 == 0_u8 ? -1 : limit.to_i64 % 10
+  check_lines("drip", Drip.of(data, most.to_i64 % 5 + 1), data, delimiter, chomp, limited)
+  check_lines("memory", Io::Memory.from_bytes(data), data, delimiter, chomp, limited)
+  done(File.write_bytes("/tmp/lines", data))
+  check_lines("file", opened("/tmp/lines"), data, delimiter, chomp, limited)
+  lent = opened("/tmp/lines")
+  _ = lent.fd
+  check_lines("lent file", lent, data, delimiter, chomp, limited)
+  true
+end
+
+test "lines across the pieces a file is read in" do
+  # Line ends and characters fall everywhere around 64 KiB.
+  text = ""
+  n = 0
+  while text.bytesize < 300_000
+    text << "é" * (n % 97) + "x" * (n % 3)
+    text << (n % 5 == 0 ? "\r\n" : "\n")
+    n += 1
+  end
+  done(File.write("/tmp/pieces", text))
+  data = text.bytes
+  check_lines("file", opened("/tmp/pieces"), data, "\n", chomp: true, limit: -1)
+  check_lines("memory", Io::Memory.from(text), data, "\n", chomp: true, limit: -1)
+  check_lines("drip", Drip.of(data, 1_000_000), data, "\n", chomp: false, limit: -1)
+  check_lines("file", opened("/tmp/pieces"), data, "é\n", chomp: true, limit: 50)
+end
+
+test "chomp takes the delimiter, and a return before a newline" do
+  io = Io::Memory.from("a\r\nb\n\r\n\n\rc\r")
+  assert_eq(line(io.gets), "a")
+  assert_eq(line(io.gets), "b")
+  assert_eq(line(io.gets), "")
+  assert_eq(line(io.gets), "")
+  assert_eq(line(io.gets), "\rc\r")
+  assert_eq(line(io.gets), nil)
+  io = Io::Memory.from("a\r\nb;\r;")
+  assert_eq(line(io.gets(chomp: false)), "a\r\n")
+  assert_eq(line(io.gets_until(";", chomp: true)), "b")
+  assert_eq(line(io.gets_until(";", chomp: true)), "\r")
+end
+
+test "limits" do
+  io = Io::Memory.from("日本語\n")
+  assert_eq(line(io.gets(limit: 0)), "")
+  assert_eq(line(io.gets(limit: 1)), "日")
+  assert_eq(line(io.gets(limit: 4)), "本語")
+  assert_eq(line(io.gets(limit: 1)), "")
+  assert_eq(line(io.gets(limit: 0)), "")
+  assert_eq(line(io.gets(limit: 1)), nil)
+  assert_eq(line(Io::Memory.from("ab").gets(limit: Int64::MAX)), "ab")
+  [-2, Int64::MIN].each do |n|
+    r = ->(limit : Int64) { line(Io::Memory.from("a").gets(limit: limit)) }.call_catching(n)
+    assert(r.is_a?(Panic) && r.message.includes?("Negative limit"))
+    r = ->(limit : Int64) { line(Drip.of([97_u8], 1).gets(limit: limit)) }.call_catching(n)
+    assert(r.is_a?(Panic) && r.message.includes?("Negative limit"))
+  end
+end
+
+test "read_line has an error at the end" do
+  io = Io::Memory.from("a\nb;c")
+  assert_eq(text(io.read_line), "a")
+  assert_eq(text(io.read_line_until(";")), "b;")
+  assert_eq(text(io.read_line_until(";")), "c")
+  r = io.read_line
+  assert(r.is_a?(IoError) && r.kind == IoError::Kind::EndOfFile)
+  r = io.read_line_until("")
+  assert(r.is_a?(IoError) && r.kind == IoError::Kind::EndOfFile)
+end
+
+test "an error in a line gives back what came before it" do
+  drip = Drip.of("abc".bytes, 300, fails_at: 2)
+  r = drip.gets
+  assert(r.is_a?(IoError) && r.message == "the line went dead")
+  assert_eq(line(drip.gets), "abc")
+end
+
+test "finding a long delimiter that nearly comes stays linear" do
+  data = "a" * 4_000_000
+  delimiter = "a" * 2000 + "b"
+  took = Time.measure do
+    io = Io::Memory.from(data + delimiter + "c")
+    got = line(io.gets_until(delimiter))
+    assert_eq(got.nil? ? 0 : got.bytesize, 4_002_001)
+  end
+  # The slow way takes minutes.
+  assert(took < 5.seconds)
+end
+
+property "File.each_line gives what gets gives" do |picks : Array(UInt8)|
+  parts = ["\n".bytes, "\r\n".bytes, "\r".bytes, "é".bytes, [255_u8], [195_u8], [] of UInt8, ("x" * 40_000).bytes]
+  data = [] of UInt8
+  picks.each { |n| data.concat!(parts[n.to_i64 % 8].clone) }
+  done(File.write_bytes("/tmp/each", data))
+  file = opened("/tmp/each")
+  wanted = [] of String
+  while found = line(file.gets)
+    wanted << found
+  end
+  seen = [] of String
+  done(File.each_line("/tmp/each") { |l| seen << l })
+  assert_eq(seen, wanted)
+  assert_eq(names(File.read_lines("/tmp/each")), wanted)
+  true
+end

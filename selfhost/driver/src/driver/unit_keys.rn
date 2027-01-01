@@ -1,0 +1,376 @@
+# crates/driver/src/unit_keys.rs: codegen units known without their IR
+# (docs/native.md, "Units known without their IR").
+#
+# An object is keyed by its unit's IR, so a build would generate the IR of
+# every unit just to learn that most hadn't changed. Here each unit gets a
+# *pre-key* from what its IR is made from, and the cache remembers, per
+# pre-key, the IR key the unit's IR had (and, for the program's own units
+# in a release build, the symbols its IR mentions): a unit whose pre-key
+# is known, and whose object is still in the cache, needs no IR at all.
+#
+# The pre-key hashes everything the IR generator reads for the unit: the
+# compiler build, the code generation options and the unit itself; the
+# program-wide tables (struct layouts, interfaces and vtables, constants,
+# C functions, exports, `main`, tests, drops and embedded files); each of
+# its functions' whole MIR (Rust's `{:?}`, `Mir::MirDebug.function`), and
+# the name and text of every file its spans are in; for each function they
+# refer to, its whole MIR when the unit might copy it in for inlining,
+# followed in turn, else its signature.
+#
+# How the port differs: the program-wide tables are written by
+# `UnitKeyer.tables`, field by field, where Rust hashes their `{:?}` text
+# (the pre-keys are the port's own, in its own cache folder). Rust's
+# `OnceLock` memos are arrays the keyer fills (`key!`). With
+# `RAIN_VERIFY_UNIT_KEYS=1` every unit known this way has its IR made
+# anyway and a different IR key is an error (Rust also does that in debug
+# builds of the compiler; the port is a release build).
+
+require "diagnostics"
+require "mir"
+require "codegen"
+require "digest"
+require "json"
+require "./cache"
+require "./paths"
+require "./iface"
+require "./native"
+
+# What the cache remembers for a pre-key (Rust's `Record`): the symbols
+# the unit's IR mentions, and its IR key for each set of its functions
+# given internal linkage (`""` when none are).
+@[Derive(Clone)]
+struct UnitRecord
+  property mentions : Array(String) = [] of String
+  # IR key by hash of the internal set, in key order.
+  property objects : Array({String, String}) = [] of {String, String}
+
+  # The IR key for the internal set hashing to `ih`.
+  def object(ih : String) : String?
+    @objects.each { |o| return o[1].clone if o[0] == ih }
+    nil
+  end
+
+  # Records `key` for the internal set hashing to `ih`.
+  def set!(ih : String, key : String) : Nil
+    k = 0
+    while k < @objects.size
+      if @objects[k][0] == ih
+        @objects[k] = {ih.clone, key.clone}
+        return
+      end
+      k += 1
+    end
+    @objects << {ih.clone, key.clone}
+    @objects.sort! { |a, b| a[0] <=> b[0] }
+  end
+end
+
+# Pre-keys for a program's units (Rust's `Keyer`).
+struct UnitKeyer
+  # The hash of the program-wide tables.
+  property program : String = ""
+  property fn_refs : Mir::FnRefs
+  # Per function: its whole MIR's hash, what it refers to, its files.
+  property full_hash : Array(String?) = [] of String?
+  property full_refs : Array(Array(Int64)) = [] of Array(Int64)
+  property full_files : Array(Array(Int64)) = [] of Array(Int64)
+  # Per function: its signature's hash.
+  property sigs : Array(String?) = [] of String?
+  # Per file: the hash of its name and text.
+  property files : Array(String?) = [] of String?
+
+  # A keyer for `mir`.
+  def self.make(mir : Mir::Program, map : Diagnostics::SourceMap, keep_checks : Bool) : UnitKeyer
+    h = Digest::Sha256.new
+    h.update!(Cache.compiler_id)
+    h.update!(UnitKeyer.tables(mir))
+    # The test-only switch that keeps proven checks changes the code.
+    h.update!("keep checks\n") if keep_checks
+    mir.drops.each { |d| h.update!("drop #{d.name} #{d.files} #{d.deps} #{d.core}\n") }
+    mir.embeds.each do |e|
+      h.update!("embed #{e.id} #{e.path} ")
+      h.update_bytes!(Digest::Sha256.digest_bytes(e.bytes))
+    end
+    k = UnitKeyer.new(program: Cache.hex(h.final), fn_refs: mir.fn_refs)
+    mir.funcs.size.times do
+      k.full_hash << nil
+      k.full_refs << [] of Int64
+      k.full_files << [] of Int64
+      k.sigs << nil
+    end
+    map.size.times { k.files << nil }
+    k
+  end
+
+  # The program-wide tables the IR generator reads, as text.
+  def self.tables(mir : Mir::Program) : String
+    out = "abi #{Codegen::Codegen::ABI_VERSION}\n"
+    mir.structs.each do |s|
+      fin = "None"
+      if f = s.finalizer
+        fin = "Some(#{f.index})"
+      end
+      fields = [] of String
+      s.fields.each { |f2| fields << "#{Mir::MirDebug.str(f2[0])}: #{Mir::MirDebug.ty(f2[1])}" }
+      out << "struct #{Mir::MirDebug.str(s.name)} [#{fields.join(", ")}] copy=#{s.is_copy} fin=#{fin} drop=#{s.needs_drop} heap=#{s.heap}\n"
+    end
+    mir.dyns.each do |d|
+      slots = [] of String
+      d.slots.each do |sl|
+        ps = [] of String
+        sl.params.each { |p| ps << "#{Mir::MirDebug.ty(p[0])} #{Mir::MirDebug.param_kind(p[1])}" }
+        slots << "#{Mir::MirDebug.str(sl.name)} #{Mir::MirDebug.param_kind(sl.self_kind)} (#{ps.join(", ")}) #{Mir::MirDebug.ty(sl.ret)}"
+      end
+      out << "dyn #{Mir::MirDebug.str(d.name)} [#{slots.join("; ")}]\n"
+    end
+    mir.vtables.each do |v|
+      ms = [] of String
+      v.methods.each { |m| ms << m.index.to_s }
+      out << "vtable #{v.iface} #{Mir::MirDebug.ty(v.ty)} [#{ms.join(", ")}]\n"
+    end
+    mir.globals.each { |g| out << "global #{Mir::MirDebug.str(g[0])} #{g[1].index}\n" }
+    mir.externs.each do |e|
+      ps = [] of String
+      e.params.each { |p| ps << Mir::MirDebug.ty(p) }
+      out << "extern #{Mir::MirDebug.str(e.c_name)} (#{ps.join(", ")}) #{Mir::MirDebug.ty(e.ret)} #{Mir::MirDebug.span(e.span)}\n"
+    end
+    mir.exports.each { |x| out << "export #{x[0].index} #{Mir::MirDebug.str(x[1])}\n" }
+    if m = mir.main
+      out << "main #{m.index}\n"
+    else
+      out << "main none\n"
+    end
+    mir.tests.each { |t| out << "test #{Mir::MirDebug.str(t.name)} #{t.func.index} #{t.drop} #{Mir::MirDebug.span(t.span)}\n" }
+    mir.test_describe.each { |t| out << "describe #{t[0].index} #{t[1].index}\n" }
+    out
+  end
+
+  # The numbers after each `pat` in `text` (`FnId(12)` gives 12), sorted,
+  # each once.
+  def self.numbers_after(text : String, pat : String) : Array(Int64)
+    out = [] of Int64
+    at = 0_i64
+    while true
+      i = text.byte_index(pat, at)
+      break if i.nil?
+      k = i + pat.bytesize
+      if true
+        v = 0_i64
+        digits = 0
+        while k < text.bytesize && text.byte_at(k) >= 48_u8 && text.byte_at(k) <= 57_u8
+          v = v * 10 + (text.byte_at(k) - 48_u8).to_i64
+          digits += 1
+          k += 1
+        end
+        out << v if digits > 0
+        at = k
+      end
+    end
+    UnitKeyer.sorted_unique(out)
+  end
+
+  private def self.sorted_unique(own list : Array(Int64)) : Array(Int64)
+    list.sort!
+    out = [] of Int64
+    list.each { |x| out << x if out.empty? || out[out.size - 1] != x }
+    out
+  end
+
+  # Fills function `f`'s whole-MIR entry.
+  private def full!(mir : Mir::Program, f : Int64) : Nil
+    return if !@full_hash[f].nil?
+    text = Mir::MirDebug.function(mir.funcs[f])
+    refs = UnitKeyer.numbers_after(text, "FnId(")
+    @fn_refs.of(mir, f).each { |x| refs << x.index }
+    refs = UnitKeyer.sorted_unique(refs)
+    kept = [] of Int64
+    refs.each { |r| kept << r if r != f && r < mir.funcs.size }
+    @full_refs[f] = kept
+    @full_files[f] = UnitKeyer.numbers_after(text, "FileId(")
+    @full_hash[f] = Digest::Sha256.hexdigest(text)
+  end
+
+  # What a declaration of `f` reads: its symbol, parameters, result and
+  # size, and where it's from.
+  private def sig!(mir : Mir::Program, f : Int64) : String
+    if s = @sigs[f]
+      return s.clone
+    end
+    size = 0
+    mir.funcs[f].blocks.each { |b| size += b.stmts.size + 1 }
+    n = mir.funcs[f].params
+    n = mir.funcs[f].locals.size if n > mir.funcs[f].locals.size
+    params = [] of String
+    k = 0
+    while k < n
+      params << Mir::MirDebug.local_decl(mir.funcs[f].locals[k])
+      k += 1
+    end
+    parent = "None"
+    if pa = mir.funcs[f].parent
+      parent = "Some((FnId(#{pa[0].index}), #{pa[1]}))"
+    end
+    text = "#{mir.funcs[f].symbol} #{mir.funcs[f].params} #{Mir::MirDebug.ty(mir.funcs[f].ret)} [#{params.join(", ")}] #{mir.funcs[f].drop} #{mir.funcs[f].check_only} #{mir.funcs[f].instance} #{mir.funcs[f].skipped} #{size} #{parent} #{mir.quiet(Mir::FnId.new(f))}"
+    h = Digest::Sha256.hexdigest(text)
+    @sigs[f] = h
+    h
+  end
+
+  private def file!(map : Diagnostics::SourceMap, id : Int64) : String
+    return "" if id < 0 || id >= @files.size
+    if s = @files[id]
+      return s.clone
+    end
+    f = map.file(id)
+    h = Digest::Sha256.new
+    h.update!(f.name)
+    h.update_bytes!([0_u8])
+    h.update!(f.text)
+    hx = Cache.hex(h.final)
+    @files[id] = hx
+    hx
+  end
+
+  # The unit as text (Rust's `{unit:?}`): every field the IR depends on.
+  def self.unit_text(u : Codegen::Unit) : String
+    fs = [] of String
+    u.funcs.each { |f| fs << f.index.to_s }
+    ts = [] of String
+    u.tests.each do |t|
+      if x = t
+        ts << x.index.to_s
+      else
+        ts << "-"
+      end
+    end
+    patch = "None"
+    if p = u.patch
+      rs = [] of String
+      p.replaces.keys.each_with_index { |k, i| rs << "#{k}=#{p.replaces.values[i]}" }
+      patch = "Some(#{p.number} [#{rs.join(", ")}])"
+    end
+    eval = "None"
+    if e = u.eval_entry
+      eval = "Some(#{Mir::MirDebug.str(e.name)} #{e.func.index} #{e.slots})"
+    end
+    "Unit { name: #{Mir::MirDebug.str(u.name)}, drop: #{u.drop}, funcs: [#{fs.join(", ")}], tests: [#{ts.join(", ")}], ptr_size: #{u.ptr_size}, dev: #{u.dev}, relative_sites: #{u.relative_sites}, panic_abort: #{u.panic_abort}, patch: #{patch}, inspect: #{u.inspect}, eval_entry: #{eval}, embeds: #{u.embeds} }"
+  end
+
+  # The pre-key of `unit`.
+  def key!(mir : Mir::Program, map : Diagnostics::SourceMap, unit : Codegen::Unit, opts : Codegen::Options) : String
+    h = Digest::Sha256.new
+    h.update!(@program)
+    h.update!("#{UnitKeyer.unit_text(unit)}\n")
+    done = [] of Bool
+    sig = [] of Bool
+    mir.funcs.size.times do
+      done << false
+      sig << false
+    end
+    files = [] of Int64
+    todo = [] of Int64
+    unit.funcs.each { |f| todo << f.index }
+    unit.tests.each do |t|
+      if x = t
+        todo << x.index
+      end
+    end
+    if e = unit.eval_entry
+      todo << e.func.index
+    end
+    here = [] of Bool
+    mir.funcs.size.times { here << false }
+    todo.each { |f| here[f] = true }
+    while !todo.empty?
+      f = todo[todo.size - 1]
+      _ = todo.pop!
+      next if done[f]
+      done[f] = true
+      full!(mir, f)
+      @full_files[f].each { |x| files << x }
+      @full_refs[f].each do |r|
+        copied = !unit.dev && !mir.funcs[r].check_only && (mir.funcs[r].drop != unit.drop || mir.funcs[r].instance)
+        if here[r] || copied
+          todo << r
+        else
+          sig[r] = true
+        end
+      end
+    end
+    f2 = 0
+    while f2 < done.size
+      if done[f2]
+        if fh = @full_hash[f2]
+          h.update!("full #{f2} #{fh}\n")
+        end
+      end
+      f2 += 1
+    end
+    f2 = 0
+    while f2 < sig.size
+      h.update!("sig #{f2} #{sig!(mir, f2)}\n") if sig[f2] && !done[f2]
+      f2 += 1
+    end
+    UnitKeyer.sorted_unique(files).each { |id| h.update!("file #{id} #{file!(map, id)}\n") }
+    Native.key("prekey", Cache.hex(h.final), opts)
+  end
+end
+
+# unit_keys.rs's free functions.
+module UnitKeys
+  # Where the record for `prekey` is: `units/ID/PREKEY.json`.
+  def self.record_path(prekey : String) : String
+    Paths.join(Paths.join(Paths.join(Native.cache_dir, "units"), Cache.identity), "#{prekey}.json")
+  end
+
+  # The record for `prekey`, if any (marking it used).
+  def self.read(prekey : String) : UnitRecord?
+    p = UnitKeys.record_path(prekey)
+    text = File.read(p)
+    return nil if !text.is_a?(String)
+    v = Json.parse(text)
+    return nil if v.is_a?(Json::ParseError)
+    h = v.as_h_or_nil
+    return nil if h.nil?
+    r = UnitRecord.new
+    return nil if !h.has_key?("mentions") || !h.has_key?("objects")
+    ma = h["mentions"].as_a_or_nil
+    return nil if ma.nil?
+    ma.each do |m|
+      sm = m.as_s_or_nil
+      return nil if sm.nil?
+      r.mentions << sm
+    end
+    oh = h["objects"].as_h_or_nil
+    return nil if oh.nil?
+    oh.each do |k, o|
+      so = o.as_s_or_nil
+      return nil if so.nil?
+      r.set!(k, so)
+    end
+    Cache.used(p)
+    r
+  end
+
+  # Saves the record for `prekey`.
+  def self.write(prekey : String, r : UnitRecord) : Nil
+    objs = [] of {String, JsonValue}
+    r.objects.each { |o| objs << {o[0], JsonValue::Str(o[1])} }
+    v = JsonValue::Obj([{"mentions", JsonValue.strs(r.mentions)}, {"objects", JsonValue::Obj(objs)}])
+    _ = Cache.write_atomic(UnitKeys.record_path(prekey), v.to_s.bytes)
+  end
+
+  # The hash of an internal set (`""` for none).
+  #
+  # ```rain
+  # UnitKeys.internal_hash([] of String) # => ""
+  # ```
+  def self.internal_hash(syms : Array(String)) : String
+    return "" if syms.empty?
+    Digest::Sha256.hexdigest(syms.join("\n")).byte_slice(0, 32)
+  end
+
+  # Whether units known without IR are checked by generating it anyway
+  # (`RAIN_VERIFY_UNIT_KEYS`).
+  def self.verify : Bool = !ENV["RAIN_VERIFY_UNIT_KEYS"]?.nil?
+end

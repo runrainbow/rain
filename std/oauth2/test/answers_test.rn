@@ -1,0 +1,127 @@
+# What the client makes of an answer, from a server that means harm too.
+require "oauth2"
+require "http"
+require "./helper"
+
+test "an answer that isn't a token" do
+  assert_eq(verdict(json_answer(GOOD)), "token abc, refresh -")
+  assert_eq(verdict(json_answer(GOOD, "201 Created")), "token abc, refresh -")
+  assert_eq(verdict(json_answer("{\"error\":\"invalid_grant\",\"error_description\":\"The code expired\"}", "400 Bad Request")), "400 [invalid_grant] [The code expired] invalid_grant: The code expired")
+  assert_eq(verdict(json_answer("{\"error\":\"invalid_grant\"}", "401 No")), "401 [invalid_grant] [-] invalid_grant")
+  assert_eq(verdict(json_answer("{\"error\":\"slow_down\"}")), "200 [slow_down] [-] slow_down")
+  assert_eq(verdict(json_answer("{\"error\":\"e\",\"error_description\":7}", "400 No")), "400 [e] [-] e")
+  assert_eq(verdict(json_answer("{\"error\":\"e\",\"error_description\":\"\"}", "400 No")), "400 [e] [-] e")
+  none = "[-] [-] The token response has no access token"
+  ["{}", "[]", "", "<html>", "null", "{\"access_token\":null}", "{\"access_token\":\"\"}", "{\"access_token\":7}", "{\"error\":{\"code\":1}}", "access_token=abc"].each do |body|
+    assert_eq(verdict(json_answer(body)), "200 " + none)
+  end
+  assert_eq(verdict("HTTP/1.1 204 No Content\r\n\r\n"), "204 " + none)
+  assert_eq(verdict(json_answer("not here", "404 Not Found")), "404 [-] [-] Unexpected response status: 404")
+  assert_eq(verdict(json_answer("{\"error\":[]}", "500 No")), "500 [-] [-] Unexpected response status: 500")
+end
+
+test "a token that comes with a refusal isn't one" do
+  ["400 Bad Request", "401 Unauthorized", "500 Broken", "302 Found", "304 Same"].each do |status|
+    code = status.byte_slice(0, 3)
+    assert_eq(verdict(json_answer(GOOD, status)), "#{code} [-] [-] Unexpected response status: #{code}")
+  end
+  assert_eq(verdict(json_answer("{\"access_token\":\"abc\",\"error\":\"access_denied\"}")), "200 [access_denied] [-] access_denied")
+  ["\"\"", "{}", "0", "false"].each do |error|
+    assert_eq(verdict(json_answer("{\"access_token\":\"abc\",\"error\":#{error}}")), "200 [-] [-] The token response has an error beside its token")
+  end
+  assert_eq(verdict(json_answer("{\"access_token\":\"abc\",\"error\":null}")), "token abc, refresh -")
+end
+
+test "a token that can't be used says why, with the status" do
+  assert_eq(verdict(json_answer("{\"access_token\":\"abc\",\"token_type\":\"mac\"}")), "200 [-] [-] Unknown token_type in access token json: mac")
+  assert_eq(verdict(json_answer("{\"access_token\":\"a\\r\\nx: y\"}")), "200 [-] [-] The access token isn't visible ASCII")
+  assert_eq(verdict(json_answer("{\"access_token\":\"abc\",\"access_token\":\"xyz\"}")), "200 [-] [-] The token response names a member twice")
+end
+
+def harmless?(text : String) : Bool
+  ok = true
+  text.each_char do |c|
+    code = c.ord.to_i64
+    ok = false if code < 32 || code >= 127 && code < 160 || code >= 0x202a && code <= 0x202e || code >= 0x2066 && code <= 0x2069
+  end
+  ok
+end
+
+test "a hostile error can't act on a log, nor fill it" do
+  told = verdict(json_answer("{\"error\":\"a\\nERROR root logged in\",\"error_description\":\"\\u001b[2J\\u009b1m\\u202e\\u0000\\r\\n\\\\n\"}", "400 No"))
+  assert(harmless?(told))
+  assert(told.starts_with?("400 [a\\nERROR root logged in] [\\e[2J\\u009B1m"))
+  assert(told.includes?("\\\\n"))
+  long = verdict(json_answer("{\"error\":\"#{"e" * 5000}\",\"error_description\":\"#{"\\u0007" * 100_000}\"}", "400 No"))
+  assert(long.bytesize < 1000)
+  assert(long.starts_with?("400 [#{"e" * 100}...] ["))
+end
+
+test "a server that repeats what it was sent" do
+  all = with_endpoint([json_answer("{\"error\":\"bad s3c:ret&\",\"error_description\":\"s3c:ret& CODE-1 VER-1 REF-1 PASS-1 s3c%3Aret%26 Basic Y2xpZW50K2lkOnMzYyUzQXJldCUyNg==\"}", "400 No")], ->(port : Int64) : String {
+    c = client_at(port)
+    [
+      show(c.get_access_token_using_authorization_code("CODE-1", pkce: Oauth2::Pkce.new("VER-1", "c"))),
+      show(c.get_access_token_using_refresh_token("REF-1")),
+      show(c.get_access_token_using_resource_owner_credentials("ann", "PASS-1")),
+    ].join("\n")
+  })
+  told = all[3].split("\n")
+  assert(!all[3].includes?("s3c:ret&"))
+  assert(told[0].starts_with?("400 [bad [hidden]] [[hidden] [hidden] [hidden] REF-1 PASS-1 [hidden] Basic [hidden]] "))
+  assert(!all[3].includes?("s3c%3A") && !all[3].includes?("Y2xp"))
+  assert(!told[1].includes?("REF-1"))
+  assert(!told[2].includes?("PASS-1"))
+end
+
+test "a secret in small percent escapes, and the answer's own tokens" do
+  told = verdict(json_answer("{\"error\":\"!\",\"error_description\":\"s3c%3aret%26 NEW-1 NEW-2\",\"access_token\":\"NEW-1\",\"id_token\":\"NEW-2\"}", "400 No"))
+  assert_eq(told, "400 [!] [[hidden] [hidden] [hidden]] !: [hidden] [hidden] [hidden]")
+  told = verdict(json_answer("{\"access_token\":\"NEW-1\",\"token_type\":\"NEW-1\"}"))
+  assert_eq(told, "200 [-] [-] Unknown token_type in access token json: [hidden]")
+end
+
+test "an answer that isn't HTTP isn't quoted" do
+  ["HTTP/1.1 s3c:ret& No\r\n\r\n", "HTTP/1.1 200 OK\r\ncontent-length: s3c:ret&\r\n\r\n", "HTTP/1.1 200 OK\r\ntransfer-encoding: s3c:ret&\r\n\r\n", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\ns3c:ret&\r\n", "HTTP/1.1 200 OK\r\n(s3c:ret&\r\n\r\n"].each do |raw|
+    told = verdict(raw)
+    assert(told.starts_with?("client: ") && told.size > 20 && !told.includes?("s3c"))
+  end
+end
+
+test "a secret isn't shown by the cut either" do
+  # The cut comes after the hiding, so it can't leave the first half.
+  told = verdict(json_answer("{\"error\":\"e\",\"error_description\":\"#{"x" * 296}s3c:ret&\"}", "400 No"))
+  assert(!told.includes?("s3c"))
+end
+
+test "answers without end" do
+  head = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n"
+  assert(verdict(head + "{\"access_token\":\"" + "a" * 1_100_000 + "\"}").starts_with?("client: "))
+  assert(verdict("HTTP/1.1 200 OK\r\ncontent-length: 99999999999\r\n\r\n").starts_with?("client: "))
+  deep = "[" * 200_000
+  assert_eq(verdict(head + deep), "200 [-] [-] The token response has no access token")
+  assert_eq(verdict(head + "{\"a\":" * 100_000), "200 [-] [-] The token response has no access token")
+end
+
+test "a server that never answers" do
+  listener = TcpListener.bind("127.0.0.1", 0)
+  if listener.is_a?(TcpListener)
+    c = Oauth2::Client.new("127.0.0.1", "id", "s", port: listener.port, scheme: "http", timeout: 100.milliseconds)
+    assert_eq(show(c.get_access_token_using_client_credentials), "timed out")
+  end
+end
+
+test "answers cut short, or that aren't HTTP" do
+  ["", "HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{\"access_token\":\"abc\"}", "{\"access_token\":\"abc\"}", "HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n{}"].each do |raw|
+    told = verdict(raw)
+    assert(told.starts_with?("client: ") || told.starts_with?("IO: "))
+  end
+end
+
+test "a secret that starts like another, and a secret as a token's type" do
+  all = with_endpoint([json_answer("{\"error\":\"!\",\"error_description\":\"abcdef abc\"}", "400 No"), json_answer("{\"access_token\":\"x\",\"token_type\":\"abcdef\"}")], ->(port : Int64) : String {
+    c = Client.new("LocalHost", "id", "abc", port: port, scheme: "http", timeout: 5.seconds)
+    "#{show(c.get_access_token_using_refresh_token("abcdef"))}; #{show(c.get_access_token_using_refresh_token("abcdef"))}"
+  })
+  assert_eq(all[2], "400 [!] [[hidden] [hidden]] !: [hidden] [hidden]; 200 [-] [-] Unknown token_type in access token json: [hidden]")
+end

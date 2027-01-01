@@ -1,0 +1,187 @@
+# What `@[Derive(Yaml)]` writes, by hand: that calls the standard library's
+# `Yaml`, not this one.
+
+require "yaml"
+require "./helper"
+
+enum Mood
+  Calm
+  OnFire
+end
+
+private def mood_from(text : String) : Mood | Yaml::ParseError
+  case Yaml.enum_word(text)
+  when "calm" then Mood::Calm
+  when "onfire" then Mood::OnFire
+  else
+    Yaml.unknown_enum("Mood", text)
+  end
+end
+
+# A type that holds itself, with a field of each kind.
+@[Derive(Eq, Debug, Clone)]
+struct Part
+  getter id : Int64
+  getter name : String
+  getter small : Int32
+  getter weight : Float64
+  getter ok : Bool
+  getter mood : Mood
+  getter note : String?
+  getter tags : Array(String) = []
+  getter counts : Hash(String, Int64)
+  getter parts : Array(Part) = []
+
+  def to_yaml : String
+    b = Yaml::Builder.new
+    to_yaml(mut b)
+    b.to_s
+  end
+
+  def to_yaml(mut b : Yaml::Builder)
+    b.start_object!
+    b.field!("id")
+    b.int!(@id)
+    b.field!("name")
+    b.string!(@name)
+    b.field!("small")
+    b.int!(@small.to_i64)
+    b.field!("weight")
+    b.float!(@weight)
+    b.field!("ok")
+    b.bool!(@ok)
+    b.field!("mood")
+    b.string!(@mood.to_s)
+    b.field!("note")
+    if note = @note
+      b.string!(note)
+    else
+      b.null!
+    end
+    b.field!("tags")
+    b.start_array!
+    @tags.each { |x| b.string!(x) }
+    b.end_array!
+    b.field!("counts")
+    b.start_object!
+    @counts.each do |k, v|
+      b.field!(k)
+      b.int!(v)
+    end
+    b.end_object!
+    b.field!("parts")
+    b.start_array!
+    @parts.each { |x| x.to_yaml(mut b) }
+    b.end_array!
+    b.end_object!
+  end
+
+  def self.from_yaml(text : String) : Part | Yaml::ParseError
+    tree = try Yaml.parse(text)
+    Part.from_yaml_any(tree)
+  end
+
+  def self.from_yaml_any(any : Yaml::Any) : Part | Yaml::ParseError
+    return Yaml.too_deep("Part") if Os.stack_low
+    case any
+    in Hash(h)
+      id = try Yaml.read_int(try Yaml.present(h["id"]?, "id"), "id")
+      name = try Yaml.read_string(try Yaml.present(h["name"]?, "name"), "name")
+      small = try Yaml.read_int32(try Yaml.present(h["small"]?, "small"), "small")
+      weight = try Yaml.read_float(try Yaml.present(h["weight"]?, "weight"), "weight")
+      ok = try Yaml.read_bool(try Yaml.present(h["ok"]?, "ok"), "ok")
+      word = try Yaml.read_string(try Yaml.present(h["mood"]?, "mood"), "mood")
+      mood = try mood_from(word)
+      note : String? = nil
+      if v = h["note"]?
+        note = try Yaml.read_string(v, "note") unless v.null?
+      end
+      tags = [] of String
+      if v = h["tags"]?
+        unless v.null?
+          (try Yaml.read_array(v, "tags")).each do |x|
+            tags << (try Yaml.read_string(x, "tags"))
+          end
+        end
+      end
+      counts = {} of String => Int64
+      (try Yaml.read_object(try Yaml.present(h["counts"]?, "counts"), "counts")).each do |k, x|
+        counts[k] = try Yaml.read_int(x, "counts")
+      end
+      parts = [] of Part
+      if v = h["parts"]?
+        unless v.null?
+          (try Yaml.read_array(v, "parts")).each do |x|
+            parts << (try Part.from_yaml_any(x))
+          end
+        end
+      end
+      Part.new(id: id, name: name, small: small, weight: weight, ok: ok, mood: mood, note: note, tags: tags, counts: counts, parts: parts)
+    in _
+      Yaml.not_object(any, "Part")
+    end
+  end
+end
+
+def part_error(text : String) : String
+  found = Part.from_yaml(text)
+  found.is_a?(Yaml::ParseError) ? found.message.clone : ""
+end
+
+LEAF = "{id: 1, name: a, small: 2, weight: 3, ok: yes, mood: on_fire, counts: {x: 1}"
+
+test "a struct reads and writes" do
+  p = Part.from_yaml(LEAF + ", parts: [" + LEAF + "}]}")
+  case p
+  in Part
+    assert_eq(p.parts[0].name, "a")
+    assert_eq(p.weight, 3.0)
+    text = p.to_yaml
+    assert(text.starts_with?("---\nid: 1\nname: a\nsmall: 2\nweight: 3.0\nok: true\nmood: OnFire\nnote:\ntags: []\ncounts:\n  x: 1\nparts:\n- id: 1\n  name: a\n"))
+    assert(Part.from_yaml(text) == p)
+  in Yaml::ParseError then panic(p.message)
+  end
+end
+
+test "a struct's errors" do
+  assert_eq(part_error("[]"), "Expected Mapping for Part, not []")
+  assert_eq(part_error("{}"), "Missing YAML attribute: id")
+  assert_eq(part_error(LEAF.sub("name: a", "name: no") + "}"), "Expected String for name, not false (put it in quotes: \"no\" or \"false\")")
+  assert_eq(part_error(LEAF.sub("on_fire", "sad") + "}"), "Unknown enum Mood value: sad")
+  assert_eq(part_error(LEAF + ", tags: x}"), "Expected Array for tags, not x")
+  assert_eq(part_error("{"), "did not find expected ',' or '}' at line 1, column 2")
+end
+
+test "a struct in itself as deep as YAML may be is read or refused" do
+  [1, 40, 100, 255].each do |depth|
+    text = (LEAF + ", parts: [") * depth + LEAF + "}" + "]}" * depth
+    found = Part.from_yaml(text)
+    if found.is_a?(Part)
+      assert(Part.from_yaml(found.to_yaml) == found)
+    else
+      assert(depth > 40)
+      assert(found.message.includes?("too deep"))
+    end
+  end
+end
+
+property "derived structs round-trip" do |p : Part|
+  back = Part.from_yaml(p.to_yaml)
+  case back
+  in Part then back == p || p.weight.nan?
+  in Yaml::ParseError then panic(back.message + " in " + p.to_yaml.inspect)
+  end
+end
+
+fuzz "yaml from_yaml on a nested struct" do |data : Array(UInt8)|
+  t = Part.from_yaml(String.from_bytes(data))
+  if t.is_a?(Part)
+    text = t.to_yaml
+    back = Part.from_yaml(text)
+    case back
+    in Part then panic("#{t.inspect} read back as #{back.inspect}") if back != t && !text.includes?(".nan")
+    in Yaml::ParseError then panic("#{text.inspect} doesn't read back: #{back.message}")
+    end
+  end
+  nil
+end

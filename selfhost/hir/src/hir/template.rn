@@ -1,0 +1,1005 @@
+# Compile-time templates (SPEC §11; crates/hir/src/template.rs):
+# `template("page.ecr")` turns ECR text into Rain statements that append
+# to a string, checked where the call is, so the template sees the
+# caller's variables. `<%= x %>` appends `x.to_s.html_escape`, `<%== x %>`
+# appends `x.to_s`, `<% code %>` is code, `<%# ... %>` is a comment, `<%%`
+# writes `<%` and `%%>` writes `%>`; `<%-` drops the spaces before the tag
+# on its line and `-%>` the line break after it.
+#
+# While generating, a small HTML tokenizer follows the literal text so each
+# `<%= %>` knows where it sits; `Generated#lints` lists the ones in a
+# place HTML escaping doesn't protect (E0221 where that is JavaScript or a
+# URL's start, L0006 elsewhere). It is conservative: what it doesn't
+# recognize counts as text, which is never flagged.
+#
+# Differences from the Rust file:
+#
+# - `generate` returns `Generated | TemplateError` for Rust's
+#   `Result<Generated, (String, usize)>`; the free functions are
+#   `Template`'s class methods and the constants (`RAW_ELEMENTS`, ...)
+#   are methods returning arrays.
+# - The tokenizer reads the text byte by byte, as Rust does; each byte is
+#   a `Char` with that code point (Rust's `c as char`), so a byte past
+#   ASCII pushed onto a tag or attribute name is the Latin-1 character,
+#   two bytes in UTF-8, exactly as in Rust's strings.
+# - `St::Value(Option<u8>)` is `St::Value` with the quote in
+#   `Html#quote` (nil without quotes).
+# - The `Js` state's `braces` is an `Array(Int64)` of eight counters, each
+#   saturating at 65535 as Rust's `u16`.
+
+require "diagnostics"
+
+# One stretch of the generated source and where it came from in the
+# template: copied code keeps its columns, glue points at its tag.
+@[Derive(Clone)]
+private struct Seg
+  getter g_start : Int64
+  getter g_end : Int64
+  getter t_start : Int64
+  getter t_end : Int64
+  getter verbatim : Bool
+end
+
+# Rain source for a template, and how to find template positions for it.
+#
+# ```rain
+# Template.generate("<b><%= x %></b>", 0, "b").is_a?(Generated) # => true
+# ```
+@[Derive(Clone)]
+struct Generated
+  # The statements: `BUF = ""`, appends and code, then `BUF`.
+  getter src : String
+  private(drop) getter segs : Array(Seg)
+  private(drop) getter file : Int64
+  private(drop) getter len : Int64
+  # `<%= %>` tags in a context HTML escaping doesn't protect, in order.
+  getter lints : Array(Lint)
+
+  # Appends `s` to the source, from template bytes `t_start...t_end`.
+  private(drop) def append!(s : String, t_start : Int64, t_end : Int64, verbatim : Bool) : Nil
+    start = @src.bytesize
+    @src << s
+    @segs << Seg.new(g_start: start, g_end: @src.bytesize, t_start: t_start, t_end: t_end, verbatim: verbatim)
+  end
+
+  # Adds a lint.
+  private(drop) def add_lint!(own l : Lint) : Nil
+    @lints << l
+  end
+
+  # The template span for bytes `start...finish` of `src`.
+  def map(start : Int64, finish : Int64) : Diagnostics::Span
+    found = -1_i64
+    k = 0_i64
+    while k < @segs.size
+      if @segs[k].g_start <= start && start < @segs[k].g_end
+        found = k
+        break
+      end
+      k += 1
+    end
+    if found < 0
+      k = @segs.size - 1
+      while k >= 0
+        if @segs[k].g_start <= start
+          found = k
+          break
+        end
+        k -= 1
+      end
+    end
+    if found < 0
+      return Diagnostics::Span.new(file: @file, start: 0, finish: Math.min(@len, 1))
+    end
+    s = @segs[found]
+    if s.verbatim
+      a = s.t_start + (start - s.g_start)
+      b = s.t_start + (Math.max(Math.min(finish, s.g_end), start) - s.g_start)
+      return Diagnostics::Span.new(file: @file, start: a, finish: Math.min(b, s.t_end))
+    end
+    Diagnostics::Span.new(file: @file, start: s.t_start, finish: s.t_end)
+  end
+end
+
+# A tag without its closing `%>`: the message and the tag's offset (the
+# Rust `Err((String, usize))`).
+#
+# ```rain
+# Template.generate("<%= x", 0, "b").is_a?(TemplateError) # => true
+# ```
+@[Derive(Clone)]
+struct TemplateError
+  # What's wrong.
+  getter message : String
+  # The tag's byte offset in the template.
+  getter offset : Int64
+end
+
+# One `<%= x %>` in a context HTML escaping doesn't protect (L0006).
+#
+# ```rain
+# sp = Diagnostics::Span.new(file: 0, start: 0, finish: 8)
+# Lint.new(span: sp, context: Context::Url, attr: "href").error? # => true
+# ```
+@[Derive(Clone, Eq)]
+struct Lint
+  # The whole tag, `<%=` to `%>`, in the template.
+  getter span : Diagnostics::Span
+  # Where it is.
+  getter context : Context
+  # The attribute it's in, lowercase, when there is one.
+  getter attr : String
+
+  # Whether this is an error (E0221) rather than a warning (L0006):
+  # inside `<script>`, an `on*` attribute or at the start of a URL, where
+  # a value that slips through is almost always XSS,
+  # and in `srcdoc`, whose value is decoded once and parsed as the
+  # frame's HTML (W-3). Rust's
+  # `is_error`.
+  def error? : Bool
+    case @context
+    in Script, EventHandler, Url, Srcdoc, SrcdocMarkup then true
+    else
+      false
+    end
+  end
+
+  # The warning's message and help.
+  def message : {String, String}
+    a = @attr
+    case @context
+    in Script
+      {"`<%= %>` inside `<script>`: HTML escaping doesn't protect JavaScript (a `\\` at its end escapes the closing quote, and outside a string it runs as code)", "put it in a quoted string as `\"<%= x.js_escape %>\"`, or put the data in a `<script type=\"application/json\">` and parse it"}
+    in Style
+      {"`<%= %>` inside `<style>`: HTML escaping doesn't protect CSS", "choose the CSS in code from fixed values, or use a number"}
+    in EventHandler
+      {"`<%= %>` in `#{a}`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it)", "put it in a quoted string as `'<%= x.js_escape %>'`, or put the value in a `data-` attribute and read it from a script"}
+    in StyleAttr
+      {"`<%= %>` in a `style` attribute: HTML escaping doesn't protect CSS", "choose the CSS in code from fixed values, use a number, or set a `class`"}
+    in Url
+      {"`<%= %>` at the start of the URL in `#{a}`: HTML escaping lets `javascript:` URLs through", "write `<%= x.safe_url %>`, which keeps only relative, http, https and mailto URLs, or start the URL in the template (`/users/<%= id %>`)"}
+    in Unquoted
+      {"`<%= %>` in `#{a}`'s value without quotes: a space in the value starts another attribute", "quote the value: `#{a}=\"<%= x %>\"`"}
+    in AttrName
+      {"`<%= %>` where an attribute name goes: the value can add any attribute, such as `onmouseover`", "write the attribute's name in the template and quote its value (`class=\"<%= x %>\"`), or build the tag in code and write it with `<%== %>`"}
+    in TagName
+      {"`<%= %>` in a tag name: the value can add attributes, such as `onmouseover`", "write the tag name in the template, or choose it in code from fixed names"}
+    in Srcdoc
+      {"`<%= %>` in `srcdoc`, whose value is decoded once and parsed as the frame's HTML: escaping it once isn't enough", "escape it twice: `<%= x.html_escape %>`, which shows the value as text in the frame"}
+    in SrcdocMarkup
+      {"`<%= %>` inside a tag, `<script>` or `<style>` of `srcdoc`'s HTML: escaping it, even twice, doesn't protect it there", "put the value in the frame's text (`<p><%= x.html_escape %></p>`), or give the frame a page of its own with `src`"}
+    end
+  end
+end
+
+# Where in the HTML a `<%= %>` sits, for the ones HTML escaping doesn't
+# protect.
+@[Derive(Eq)]
+enum Context
+  # Inside `<script>` (other than a JSON type), as JavaScript code.
+  Script
+  # Inside `<style>`.
+  Style
+  # An `on*` attribute's value, which is JavaScript.
+  EventHandler
+  # A `style` attribute's value.
+  StyleAttr
+  # The start of a URL attribute's value (or of a meta refresh's URL).
+  Url
+  # An attribute value without quotes.
+  Unquoted
+  # Where an attribute name goes.
+  AttrName
+  # In a tag's name.
+  TagName
+  # `srcdoc`, whose value is HTML parsed again.
+  Srcdoc
+  # `srcdoc`, inside a tag, `<script>` or `<style>` of the frame's
+  # HTML, where escaping twice doesn't protect it either.
+  SrcdocMarkup
+end
+
+# Templates to Rain source.
+#
+# ```rain
+# Template.generate("<%== x %>", 0, "b").is_a?(Generated) # => true
+# ```
+module Template
+  # Turns template `text` (file `file`) into Rain statements appending to
+  # the local `buf`. An unclosed tag is an error: its message and offset.
+  def self.generate(text : String, file : Int64, buf : String) : Generated | TemplateError
+    g = Generated.new(src: "", segs: [] of Seg, file: file, len: text.bytesize, lints: [] of Lint)
+    html = Html.new
+    Template.glue(mut g, "#{buf} = \"\"\n", 0, 0)
+    n = text.bytesize
+    lit = ""
+    lit_start = 0_i64
+    pos = 0_i64
+    while pos < n
+      k = -1_i64
+      if off = text.byte_index("<%", pos)
+        k = off
+      end
+      if k < 0
+        lit << text.byte_slice(pos).gsub_str("%%>", "%>")
+        break
+      end
+      lit << text.byte_slice(pos, k - pos).gsub_str("%%>", "%>")
+      if Template.at?(text, k, "<%%")
+        lit << "<%"
+        pos = k + 3
+        next
+      end
+      cs = k + 2
+      trim_left = Template.at?(text, cs, "-")
+      cs += 1 if trim_left
+      kind = "code"
+      if Template.at?(text, cs, "==")
+        cs += 2
+        kind = "raw"
+      elsif Template.at?(text, cs, "=")
+        cs += 1
+        kind = "out"
+      elsif Template.at?(text, cs, "#")
+        kind = "comment"
+      end
+      j = -1_i64
+      if close = text.byte_index("%>", cs)
+        j = close
+      end
+      if j < 0
+        return TemplateError.new(message: "this tag has no closing `%>`", offset: k)
+      end
+      trim_right = j > cs && text.byte_at(j - 1) == 0x2D_u8
+      ce = trim_right ? j - 1 : j
+      if trim_left
+        kept = lit.bytesize
+        while kept > 0 && (lit.byte_at(kept - 1) == 0x20_u8 || lit.byte_at(kept - 1) == 0x09_u8)
+          kept -= 1
+        end
+        if kept == 0 || lit.byte_at(kept - 1) == 0x0A_u8
+          lit = lit.byte_slice(0, kept)
+        end
+      end
+      html.feed!(lit)
+      Template.flush(mut g, mut lit, buf, lit_start, k)
+      code = text.byte_slice(cs, ce - cs)
+      if kind == "out"
+        if context = html.context(code)
+          g.add_lint!(Lint.new(span: Diagnostics::Span.new(file: file, start: k, finish: j + 2), context: context, attr: html.attr))
+        end
+      end
+      html.output! if kind == "out" || kind == "raw"
+      if kind == "out" || kind == "raw"
+        Template.glue(mut g, "#{buf} << (", k, j + 2)
+        Template.verbatim(mut g, code, cs)
+        tail = kind == "out" ? ").to_s.html_escape\n" : ").to_s\n"
+        Template.glue(mut g, tail, k, j + 2)
+      elsif kind == "code"
+        Template.verbatim(mut g, code, cs)
+        Template.glue(mut g, "\n", k, j + 2)
+      end
+      pos = j + 2
+      if trim_right
+        if Template.at?(text, pos, "\r\n")
+          pos += 2
+        elsif Template.at?(text, pos, "\n")
+          pos += 1
+        end
+      end
+      lit_start = pos
+    end
+    Template.flush(mut g, mut lit, buf, lit_start, n)
+    Template.glue(mut g, "#{buf}\n", n, n)
+    g
+  end
+
+  # Appends pending literal text as one `<<` of a string literal.
+  private def self.flush(mut g : Generated, mut lit : String, buf : String, from : Int64, to : Int64) : Nil
+    return if lit.empty?
+    s = "#{buf} << \""
+    lit.each_char do |c|
+      if c == '"'
+        s << "\\\""
+      elsif c == '\\'
+        s << "\\\\"
+      elsif c == '#'
+        s << "\\#"
+      elsif c == '\n'
+        s << "\\n"
+      elsif c == '\r'
+        s << "\\r"
+      elsif c == '\t'
+        s << "\\t"
+      else
+        s << c.to_s
+      end
+    end
+    s << "\"\n"
+    Template.glue(mut g, s, from, to)
+    lit.clear!
+  end
+
+  private def self.glue(mut g : Generated, s : String, t_start : Int64, t_end : Int64) : Nil
+    g.append!(s, t_start, Math.max(t_end, t_start), verbatim: false)
+  end
+
+  private def self.verbatim(mut g : Generated, code : String, t_start : Int64) : Nil
+    g.append!(code, t_start, t_start + code.bytesize, verbatim: true)
+  end
+
+  # Elements whose content isn't parsed as tags until their closing tag.
+  private(drop) def self.raw_elements : Array(String) = ["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"]
+
+  # Attributes whose value is a URL (Go's html/template's list, plus
+  # `xlink:href` and `srcset`).
+  private(drop) def self.url_attrs : Array(String) = ["action", "archive", "background", "cite", "classid", "codebase", "data", "formaction", "href", "icon", "longdesc", "manifest", "ping", "poster", "profile", "src", "srcset", "usemap", "xlink:href", "xmlns"]
+
+  # `<script type>` values that are data, not JavaScript.
+  private(drop) def self.data_scripts : Array(String) = ["application/json", "application/ld+json", "importmap", "speculationrules"]
+
+  # Stands for a template output in `Html#value`.
+  private(drop) def self.output_char : Char = '\u{fffc}'
+
+  # Rust's `is_space` (and `u8::is_ascii_whitespace`): space, tab, line
+  # feed, carriage return and form feed, but not a vertical tab.
+  private(drop) def self.space?(c : Char) : Bool = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c.ord == 0x0C
+
+  # Byte `i` of `s` as a char with that code point (Rust's `c as char`).
+  private(drop) def self.byte(s : String, i : Int64) : Char = s.byte_at(i).to_i64.chr
+
+  # Whether `s` has the bytes of `word` at byte `i`.
+  private(drop) def self.at?(s : String, i : Int64, word : String) : Bool
+    return false if i < 0 || i + word.bytesize > s.bytesize
+    k = 0_i64
+    while k < word.bytesize
+      return false if s.byte_at(i + k) != word.byte_at(k)
+      k += 1
+    end
+    true
+  end
+
+  # Whether `s` has an ASCII letter at byte `i`.
+  private(drop) def self.alpha_at?(s : String, i : Int64) : Bool = i < s.bytesize && Template.byte(s, i).ascii_letter?
+
+  # Whether `s` has `word` at byte `i`, ignoring ASCII case (Rust's
+  # `eq_ignore_ascii_case` on bytes). The caller checks the length.
+  private(drop) def self.eq_ci?(s : String, i : Int64, word : String) : Bool
+    k = 0_i64
+    while k < word.bytesize
+      return false if Template.lower(Template.byte(s, i + k)) != Template.lower(Template.byte(word, k))
+      k += 1
+    end
+    true
+  end
+
+  # Whether byte `i` of `s` ends a tag name: there's none, or it's a
+  # space, `/` or `>`.
+  private(drop) def self.tag_end?(s : String, i : Int64) : Bool
+    return true if i >= s.bytesize
+    c = Template.byte(s, i)
+    Template.space?(c) || c == '/' || c == '>'
+  end
+
+  # `c` in ASCII lowercase.
+  private(drop) def self.lower(c : Char) : Char = c.ascii_uppercase? ? (c.ord + 32).chr : c
+
+  # `s` in ASCII lowercase (Rust's `to_ascii_lowercase`; other characters
+  # stay as they are).
+  private(drop) def self.ascii_lower(s : String) : String
+    out = ""
+    s.each_char { |c| out << Template.lower(c).to_s }
+    out
+  end
+
+  # `s` without the leading characters `drop` says to drop: Rust's
+  # `trim_start_matches` with an ASCII whitespace (`space?`) test, or
+  # also controls when `controls`.
+  private(drop) def self.trim_start(s : String, controls : Bool) : String
+    i = 0_i64
+    while i < s.bytesize
+      c = Template.byte(s, i)
+      break if !(Template.space?(c) || (controls && c < ' '))
+      i += 1
+    end
+    s.byte_slice(i)
+  end
+
+  # `s` without ASCII whitespace at either end (Rust's
+  # `trim_matches(|c| c.is_ascii_whitespace())`).
+  private(drop) def self.trim_ascii(s : String) : String
+    t = Template.trim_start(s, controls: false)
+    k = t.bytesize
+    while k > 0 && Template.space?(Template.byte(t, k - 1))
+      k -= 1
+    end
+    t.byte_slice(0, k)
+  end
+
+  # `s` without Unicode whitespace at its end (Rust's `trim_end`).
+  private(drop) def self.trim_end(s : String) : String
+    chars = s.chars
+    k = chars.size
+    while k > 0 && chars[k - 1].whitespace?
+      k -= 1
+    end
+    out = ""
+    i = 0_i64
+    while i < k
+      out << chars[i].to_s
+      i += 1
+    end
+    out
+  end
+
+  # Whether a URL whose text so far is `v` can still get its scheme from
+  # what comes next: nothing yet but spaces, controls and character
+  # references a browser drops, or letters that begin `javascript`,
+  # `vbscript` or `data` (`href="java<%= x %>"`). Browsers decode
+  # references and drop leading spaces and controls, and tabs and line
+  # breaks anywhere, before reading the scheme.
+  private(drop) def self.scheme_open(v : String) : Bool
+    d = Template.decode_refs(v)
+    t = ""
+    skipping = true
+    d.each_char do |c|
+      skipping = false if skipping && c > ' '
+      if !skipping && c != '\t' && c != '\n' && c != '\r'
+        t << Template.lower(c).to_s
+      end
+    end
+    return true if t.empty?
+    all_alpha = true
+    t.each_char { |c| all_alpha = false if !c.ascii_letter? }
+    all_alpha && (Template.at?("javascript", 0, t) || Template.at?("vbscript", 0, t) || Template.at?("data", 0, t))
+  end
+
+  # Whether a `srcdoc` value whose text so far is `v` is, once decoded as
+  # the attribute is, inside a tag of the frame's HTML (an attribute's
+  # value or name) or inside its `<script>` or `<style>`: places where the
+  # value escaped twice is still read as more than text (a `javascript:`
+  # URL, JavaScript, CSS). Only the frame's text is safe with
+  # `.html_escape` (W-3).
+  #
+  private(drop) def self.srcdoc_markup(v : String) : Bool
+    d = Template.ascii_lower(Template.decode_refs(v))
+    return true if Template.after?(d.byte_rindex("<"), d.byte_rindex(">"))
+    ["script", "style"].each do |t|
+      return true if Template.after?(d.byte_rindex("<#{t}"), d.byte_rindex("</#{t}"))
+    end
+    false
+  end
+
+  # `srcdoc_markup`'s `after`: the last opening comes after the last
+  # closing, or there's an opening and no closing.
+  private def self.after?(open : Int64?, close : Int64?) : Bool
+    if o = open
+      if c = close
+        return o > c
+      end
+      return true
+    end
+    false
+  end
+
+  # `v` with the character references a browser would decode decoded
+  # (numeric ones, and the named ones a URL's start or JavaScript cares
+  # about); others are kept as written.
+  private(drop) def self.decode_refs(v : String) : String
+    out = ""
+    pos = 0_i64
+    while at = v.byte_index("&", pos)
+      out << v.byte_slice(pos, at - pos)
+      after = at + 1
+      decoded = false
+      if semi = v.byte_index(";", after)
+        e = semi - after
+        if e <= 32
+          if c = Template.decode_ref(v.byte_slice(after, e))
+            out << c.to_s
+            pos = semi + 1
+            decoded = true
+          end
+        end
+      end
+      if !decoded
+        out << "&"
+        pos = after
+      end
+    end
+    out << v.byte_slice(pos)
+    out
+  end
+
+  # The character `&NAME;` stands for, for numeric references and a few
+  # named ones.
+  private(drop) def self.decode_ref(name : String) : Char?
+    if name.starts_with_str?("#")
+      num = name.byte_slice(1)
+      n : Int64? = nil
+      if num.starts_with_str?("x") || num.starts_with_str?("X")
+        n = Template.parse_u32(num.byte_slice(1), 16)
+      else
+        n = Template.parse_u32(num, 10)
+      end
+      if v = n
+        # `char::from_u32(n).unwrap_or('\u{fffd}')`.
+        return '\u{fffd}' if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)
+        return v.chr
+      end
+      return nil
+    end
+    case name
+    when "Tab" then '\t'
+    when "NewLine" then '\n'
+    when "nbsp" then '\u{a0}'
+    when "quot", "QUOT" then '"'
+    when "apos" then '\''
+    when "amp", "AMP" then '&'
+    when "lt", "LT" then '<'
+    when "gt", "GT" then '>'
+    when "grave" then '`'
+    when "bsol" then '\\'
+    when "colon" then ':'
+    when "sol" then '/'
+    when "quest" then '?'
+    when "num" then '#'
+    when "lpar" then '('
+    when "rpar" then ')'
+    when "dollar" then '$'
+    when "lbrace", "lcub" then '{'
+    when "rbrace", "rcub" then '}'
+    else
+      nil
+    end
+  end
+
+  # Rust's `u32::from_str_radix(digits, base).ok()` (and `parse::<u32>`):
+  # an optional `+`, then at least one digit of `base`, at most
+  # 4294967295.
+  private def self.parse_u32(digits : String, base : Int64) : Int64?
+    i = 0_i64
+    i = 1 if digits.starts_with_str?("+")
+    return nil if i >= digits.bytesize
+    n = 0_i64
+    while i < digits.bytesize
+      c = Template.byte(digits, i)
+      d = -1_i64
+      if c >= '0' && c <= '9'
+        d = (c.ord - '0'.ord).to_i64
+      elsif base == 16 && c >= 'a' && c <= 'f'
+        d = (c.ord - 'a'.ord + 10).to_i64
+      elsif base == 16 && c >= 'A' && c <= 'F'
+        d = (c.ord - 'A'.ord + 10).to_i64
+      end
+      return nil if d < 0
+      n = n * base + d
+      return nil if n > 4294967295
+      i += 1
+    end
+    n
+  end
+end
+
+# Where the HTML tokenizer is (a small part of the HTML standard's).
+private enum St
+  Text
+  TagName
+  BeforeAttr
+  AttrName
+  AfterAttrName
+  BeforeValue
+  # In an attribute's value: its quote, or none, is `Html#quote`.
+  Value
+  # Inside `<script>`, `<style>`, `<textarea>` and the like, up to the
+  # closing tag.
+  RawText
+  Comment
+  # `<!DOCTYPE ...>`, `<?...>` and other bogus comments, up to `>`.
+  Bogus
+end
+
+# The HTML context of a template's literal text, followed as it is
+# generated. Tags (`<% %>`) between literal pieces are taken as written in
+# order, so branches and loops read as their text runs.
+private struct Html
+  property st : St = St::Text
+  # The quote of the value being read (`St::Value`), nil without one.
+  property quote : Char? = nil
+  # The tag being read or last read, lowercase.
+  property tag : String = ""
+  property end_tag : Bool = false
+  # The attribute being read, lowercase.
+  property attr : String = ""
+  # Its value so far; a template output counts as `output_char`.
+  property value : String = ""
+  # The tag has `http-equiv="refresh"`.
+  property refresh : Bool = false
+  # The tag's `type`, lowercase.
+  property script_type : String = ""
+  # The raw-text element we're inside.
+  property raw : String = ""
+  # Inside `<script>` holding data (JSON), not code.
+  property data_script : Bool = false
+  # Inside `<script>`: 0 as usual, 1 after `<!--` (the HTML standard's
+  # "script data escaped" state), 2 after `<!--<script>` ("double
+  # escaped"), where `</script>` doesn't end the element.
+  property script_esc : Int64 = 0
+  # Characters read since `<!--` began a comment (`<!-->` ends it).
+  property comment_len : Int64 = 0
+  # A character reference being read in an event handler's value: the
+  # browser decodes it before the JavaScript runs.
+  property ent : String = ""
+  property js : Js = Js.new
+
+  private(drop) def feed!(s : String) : Nil
+    n = s.bytesize
+    i = 0_i64
+    while i < n
+      c = Template.byte(s, i)
+      # `rest` starts at byte `r`.
+      r = i + 1
+      case @st
+      in Text
+        if c == '<'
+          if Template.at?(s, r, "!--")
+            @st = St::Comment
+            @comment_len = 0
+            i += 4
+            next
+          end
+          if Template.alpha_at?(s, r)
+            start_tag!(ending: false)
+          elsif Template.at?(s, r, "/") && Template.alpha_at?(s, r + 1)
+            start_tag!(ending: true)
+            i += 2
+            next
+          elsif Template.at?(s, r, "!") || Template.at?(s, r, "?") || Template.at?(s, r, "/")
+            @st = St::Bogus
+          end
+        end
+      in TagName
+        if Template.space?(c) || c == '/'
+          @st = St::BeforeAttr
+        elsif c == '>'
+          end_of_tag!
+        else
+          @tag << Template.lower(c).to_s
+        end
+      in BeforeAttr
+        if Template.space?(c) || c == '/'
+          nil
+        elsif c == '>'
+          end_of_tag!
+        else
+          start_attr!(c)
+        end
+      in AttrName
+        if Template.space?(c)
+          @st = St::AfterAttrName
+        elsif c == '/'
+          attr_done!(St::BeforeAttr)
+        elsif c == '='
+          @st = St::BeforeValue
+        elsif c == '>'
+          attr_done!(St::BeforeAttr)
+          end_of_tag!
+        else
+          @attr << Template.lower(c).to_s
+        end
+      in AfterAttrName
+        if Template.space?(c)
+          nil
+        elsif c == '='
+          @st = St::BeforeValue
+        elsif c == '/'
+          attr_done!(St::BeforeAttr)
+        elsif c == '>'
+          attr_done!(St::BeforeAttr)
+          end_of_tag!
+        else
+          attr_done!(St::BeforeAttr)
+          start_attr!(c)
+        end
+      in BeforeValue
+        if Template.space?(c)
+          nil
+        elsif c == '"' || c == '\''
+          @value.clear!
+          @js = Js.new
+          @st = St::Value
+          @quote = c
+        elsif c == '>'
+          attr_done!(St::BeforeAttr)
+          end_of_tag!
+        else
+          @value.clear!
+          @js = Js.new
+          @st = St::Value
+          @quote = nil
+          value_char!(c)
+        end
+      in Value
+        if q = @quote
+          if c == q
+            attr_done!(St::BeforeAttr)
+          else
+            value_char!(c)
+          end
+        elsif Template.space?(c)
+          attr_done!(St::BeforeAttr)
+        elsif c == '>'
+          attr_done!(St::BeforeAttr)
+          end_of_tag!
+        else
+          value_char!(c)
+        end
+      in RawText
+        n_raw = @raw.bytesize
+        closes = c == '<' && Template.at?(s, r, "/") && n - r > n_raw && Template.eq_ci?(s, r + 1, @raw) && Template.tag_end?(s, r + n_raw + 1)
+        if @raw == "script"
+          # The HTML standard's script data states: `<!--` escapes,
+          # `<script` inside that hides the next `</script>`, and `-->`
+          # ends both.
+          opens = c == '<' && n - r > 6 && Template.eq_ci?(s, r, "script") && Template.tag_end?(s, r + 6)
+          if @script_esc == 0 && c == '<' && Template.at?(s, r, "!--")
+            @script_esc = 1
+          elsif (@script_esc == 1 || @script_esc == 2) && c == '-' && Template.at?(s, r, "->")
+            @script_esc = 0
+          elsif @script_esc == 1 && opens
+            @script_esc = 2
+          elsif @script_esc == 2 && closes
+            @script_esc = 1
+            closes = false
+          end
+        end
+        if closes
+          raw = replace(mut @raw, "")
+          start_tag!(ending: true)
+          @tag = raw
+          i += 2 + n_raw
+          next
+        end
+        @js.feed!(c)
+      in Comment
+        # `<!-->` and `<!--->` are whole comments (abrupt closings), as
+        # browsers read them.
+        first = @comment_len == 0
+        @comment_len += 1
+        if first && c == '>'
+          @st = St::Text
+          i += 1
+          next
+        end
+        if first && c == '-' && Template.at?(s, r, ">")
+          @st = St::Text
+          i += 2
+          next
+        end
+        if c == '-' && (Template.at?(s, r, "->") || Template.at?(s, r, "-!>"))
+          @st = St::Text
+          i += Template.at?(s, r + 1, "!") ? 4 : 3
+          next
+        end
+      in Bogus
+        @st = St::Text if c == '>'
+      end
+      i += 1
+    end
+  end
+
+  private(drop) def start_tag!(ending : Bool) : Nil
+    @st = St::TagName
+    @tag.clear!
+    @end_tag = ending
+    @refresh = false
+    @script_type.clear!
+  end
+
+  private(drop) def start_attr!(c : Char) : Nil
+    @attr.clear!
+    @attr << Template.lower(c).to_s
+    @value.clear!
+    @st = St::AttrName
+  end
+
+  private(drop) def value_char!(c : Char) : Nil
+    @value << (c.ascii? ? c : '\u{80}').to_s
+    if !(@attr.bytesize > 2 && @attr.starts_with_str?("on"))
+      @js.feed!(c)
+      return
+    end
+    # An event handler's value is decoded before it runs, so `&#39;` is
+    # a quote to the JavaScript.
+    if @ent.empty?
+      if c == '&'
+        @ent << "&"
+      else
+        @js.feed!(c)
+      end
+      return
+    end
+    @ent << c.to_s
+    if c == ';'
+      if d = Template.decode_ref(@ent.byte_slice(1, @ent.bytesize - 2))
+        d.to_s.bytes.each { |b| @js.feed!(b.to_i64.chr) }
+      else
+        flush_ent!
+      end
+      @ent.clear!
+    elsif !(c.ascii_alphanumeric? || c == '#') || @ent.bytesize > 32
+      flush_ent!
+    end
+  end
+
+  # Feeds a character reference that didn't decode as it was written.
+  private(drop) def flush_ent! : Nil
+    ent = replace(mut @ent, "")
+    ent.bytes.each { |b| @js.feed!(b.to_i64.chr) }
+  end
+
+  # The attribute ended: remember what later outputs in the tag depend on.
+  private(drop) def attr_done!(next_st : St) : Nil
+    v = Template.trim_ascii(@value)
+    if @tag == "meta" && @attr == "http-equiv" && Template.ascii_lower(v) == "refresh"
+      @refresh = true
+    end
+    @script_type = Template.ascii_lower(v) if @attr == "type"
+    @value.clear!
+    @ent.clear!
+    @st = next_st
+  end
+
+  private(drop) def end_of_tag! : Nil
+    @st = St::Text
+    if !@end_tag && Template.raw_elements.includes?(@tag)
+      @st = St::RawText
+      @raw = @tag
+      @data_script = Template.data_scripts.includes?(@script_type)
+      @script_esc = 0
+      @js = Js.new
+    end
+  end
+
+  # A `<%= code %>` here: the context, when HTML escaping doesn't
+  # protect it and `code` isn't one of the helpers that does.
+  private(drop) def context(code_text : String) : Context?
+    code = Template.trim_end(code_text)
+    js_ok = code.ends_with?(".js_escape") && @js.in_string?
+    case @st
+    in Text, Comment, Bogus then return nil
+    in TagName then return Context::TagName
+    in BeforeAttr, AttrName, AfterAttrName then return Context::AttrName
+    in BeforeValue then return Context::Unquoted
+    in RawText
+      return Context::Script if @raw == "script" && !@data_script && !js_ok
+      return Context::Style if @raw == "style"
+      return nil
+    in Value
+      nil
+    end
+    return Context::Unquoted if @quote.nil?
+    a = @attr
+    v = Template.trim_start(@value, controls: true)
+    if a.bytesize > 2 && a.starts_with_str?("on")
+      return js_ok ? nil : Context::EventHandler
+    elsif a == "style"
+      return Context::StyleAttr
+    elsif a == "srcdoc"
+      return Context::SrcdocMarkup if Template.srcdoc_markup(@value)
+      return code.ends_with?(".html_escape") ? nil : Context::Srcdoc
+    elsif code.ends_with?(".safe_url")
+      return nil
+    elsif (@tag == "animate" || @tag == "set") && (a == "to" || a == "from" || a == "by" || a == "values")
+      # SVG animation can set an `href` to the value (`<animate
+      # attributeName="href" values="...">`), so any value here may
+      # become a link's URL.
+      return Context::Url
+    elsif Template.url_attrs.includes?(a)
+      start = Template.scheme_open(v)
+      if !start && a == "srcset"
+        last = v
+        if comma = v.byte_rindex(",")
+          last = v.byte_slice(comma + 1)
+        end
+        start = Template.scheme_open(last)
+      end
+      return start ? Context::Url : nil
+    elsif @tag == "meta" && a == "content" && @refresh
+      t = ""
+      v.each_char { |c| t << Template.lower(c).to_s if !Template.space?(c) }
+      start = t.empty? || t.ends_with?("url=") || t.ends_with?(";") || t.ends_with?(",")
+      return start ? Context::Url : nil
+    end
+    nil
+  end
+
+  # A `<%= %>` or `<%== %>` was written here.
+  private(drop) def output! : Nil
+    flush_ent!
+    case @st
+    in BeforeValue
+      @value.clear!
+      @value << Template.output_char.to_s
+      @st = St::Value
+      @quote = nil
+    in Value
+      @value << Template.output_char.to_s
+    else
+      nil
+    end
+  end
+end
+
+# Whether JavaScript text so far ends inside a quoted string. Regular
+# expression literals aren't recognized. `${...}` in a template literal is
+# code (security audit 2026-11-14, W-2), up to eight deep; past that the
+# text counts as never in a string.
+@[Derive(Clone)]
+private struct Js
+  property quote : Char? = nil
+  property escaped : Bool = false
+  property line_comment : Bool = false
+  property block_comment : Bool = false
+  property prev : Char = '\0'
+  # Open braces inside each `${` being read, innermost last.
+  property braces : Array(Int64) = [0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64]
+  property depth : Int64 = 0
+  property lost : Bool = false
+
+  private(drop) def feed!(c : Char) : Nil
+    prev = @prev
+    @prev = c
+    if @line_comment
+      @line_comment = c != '\n' && c != '\r'
+      return
+    end
+    if @block_comment
+      if prev == '*' && c == '/'
+        @block_comment = false
+        @prev = '\0'
+      end
+      return
+    end
+    if q = @quote
+      if @escaped
+        @escaped = false
+        # `\${` is text, not a substitution.
+        @prev = '\0'
+      elsif q == '`' && c == '{' && prev == '$'
+        if @depth < @braces.size
+          @braces[@depth] = 0
+          @depth += 1
+        else
+          @lost = true
+        end
+        @quote = nil
+      elsif c == '\\'
+        @escaped = true
+      elsif c == q || ((c == '\n' || c == '\r') && q != '`')
+        @quote = nil
+      end
+      return
+    end
+    if c == '{' && @depth > 0
+      # Saturating, as Rust's `u16`.
+      @braces[@depth - 1] = Math.min(@braces[@depth - 1] + 1, 65535)
+    elsif c == '}' && @depth > 0
+      if @braces[@depth - 1] == 0
+        @depth -= 1
+        @quote = '`'
+      else
+        @braces[@depth - 1] -= 1
+      end
+    elsif c == '"' || c == '\'' || c == '`'
+      @quote = c
+    elsif c == '/' && prev == '/'
+      @line_comment = true
+    elsif c == '*' && prev == '/'
+      @block_comment = true
+      @prev = '\0'
+    end
+  end
+
+  private(drop) def in_string? : Bool = !@quote.nil? && !@escaped && !@lost
+end

@@ -1,0 +1,275 @@
+# Relative references: RFC 3986 §5.4's examples, dot segments against the
+# RFC's own steps, and `relativize` as the inverse of `resolve`.
+
+require "uri"
+
+private def read(text : String) : Uri
+  r = Uri.parse(text)
+  r.is_a?(Uri) ? r : panic("#{text.inspect}: #{r.message}")
+end
+
+test "RFC 3986's examples of references" do
+  base = read("http://a/b/c/d;p?q")
+  {
+    "g:h" => "g:h",
+    "g" => "http://a/b/c/g",
+    "./g" => "http://a/b/c/g",
+    "g/" => "http://a/b/c/g/",
+    "/g" => "http://a/g",
+    "//g" => "http://g",
+    "?y" => "http://a/b/c/d;p?y",
+    "g?y" => "http://a/b/c/g?y",
+    "#s" => "http://a/b/c/d;p?q#s",
+    "g#s" => "http://a/b/c/g#s",
+    "g?y#s" => "http://a/b/c/g?y#s",
+    ";x" => "http://a/b/c/;x",
+    "g;x" => "http://a/b/c/g;x",
+    "g;x?y#s" => "http://a/b/c/g;x?y#s",
+    "" => "http://a/b/c/d;p?q",
+    "." => "http://a/b/c/",
+    "./" => "http://a/b/c/",
+    ".." => "http://a/b/",
+    "../" => "http://a/b/",
+    "../g" => "http://a/b/g",
+    "../.." => "http://a/",
+    "../../" => "http://a/",
+    "../../g" => "http://a/g",
+    "../../../g" => "http://a/g",
+    "../../../../g" => "http://a/g",
+    "/./g" => "http://a/g",
+    "/../g" => "http://a/g",
+    "g." => "http://a/b/c/g.",
+    ".g" => "http://a/b/c/.g",
+    "g.." => "http://a/b/c/g..",
+    "..g" => "http://a/b/c/..g",
+    "./../g" => "http://a/b/g",
+    "./g/." => "http://a/b/c/g/",
+    "g/./h" => "http://a/b/c/g/h",
+    "g/../h" => "http://a/b/c/h",
+    "g;x=1/./y" => "http://a/b/c/g;x=1/y",
+    "g;x=1/../y" => "http://a/b/c/y",
+    "g?y/./x" => "http://a/b/c/g?y/./x",
+    "g?y/../x" => "http://a/b/c/g?y/../x",
+    "g#s/./x" => "http://a/b/c/g#s/./x",
+    "g#s/../x" => "http://a/b/c/g#s/../x",
+    "http:g" => "http:g",
+  }.each do |ref, target|
+    u = base.resolve_str(ref)
+    assert(u.is_a?(Uri))
+    assert_eq(u.is_a?(Uri) ? u.to_s : "", target)
+    assert_eq(base.resolve(read(ref)).to_s, target)
+  end
+end
+
+test "resolve in other places" do
+  assert_eq(read("http://h").resolve(read("a")).to_s, "http://h/a")
+  assert_eq(read("http://h").resolve(read("../a")).to_s, "http://h/a")
+  assert_eq(read("mailto:a").resolve(read("b")), read("b"))
+  assert_eq(read("a/b").resolve(read("c")).to_s, "a/c")
+  assert_eq(read("a").resolve(read("b:c/d")).to_s, "b:c/d")
+  assert_eq(read("a").resolve(read("./b:c/d")).to_s, "./b:c/d")
+  u = read("http://u:p@h:1/a?q#f").resolve(read("//i/b"))
+  # The user and password stay with their host.
+  assert_eq(u.to_s, "http://i/b")
+  assert_eq(read("http://u:p@h:1/a?q#f").resolve(read("b")).to_s, "http://u:p@h:1/b")
+  assert(read("/a").resolve_str("http://[").is_a?(Uri::ParseError))
+  # Dots can't make a path that reads as a host (`/.//evil.example`).
+  v = read("/a").resolve(read("/.//evil.example"))
+  assert_eq(v.host, nil)
+  assert_eq(read(v.to_s).host, nil)
+end
+
+# RFC 3986 §5.2.4's steps as they're written there, with `%2e` read as a
+# dot. It takes quadratic time.
+private def by_the_steps(path : String) : String
+  input = ""
+  path.split("/").each_with_index do |segment, i|
+    input << "/" if i > 0
+    plain = segment.gsub("%2e", ".").gsub("%2E", ".")
+    input << (plain == "." || plain == ".." ? plain : segment)
+  end
+  out = ""
+  while !input.empty?
+    if input.starts_with?("../")
+      input = input.byte_slice(3)
+    elsif input.starts_with?("./")
+      input = input.byte_slice(2)
+    elsif input.starts_with?("/./")
+      input = input.byte_slice(2)
+    elsif input == "/."
+      input = "/"
+    elsif input.starts_with?("/../") || input == "/.."
+      input = input == "/.." ? "/" : input.byte_slice(3)
+      out = out.byte_slice(0, out.byte_rindex("/") || 0)
+    elsif input == "." || input == ".."
+      input = ""
+    else
+      stop = input.byte_index("/", 1) || input.bytesize
+      out << input.byte_slice(0, stop)
+      input = input.byte_slice(stop)
+    end
+  end
+  return "/." + out if out.starts_with?("//")
+  slash = out.byte_index("/") || out.bytesize
+  colon = out.byte_index(":") || out.bytesize
+  colon < slash ? "./" + out : out
+end
+
+private PIECES = ["/", "/", "/", ".", "..", "%2e", "%2E.", "a", "b:c", "...", "%2f", "é", "%2", ""]
+
+private def path_from(picks : Array(UInt8)) : String = picks.map { |n| PIECES[n.to_i64 % PIECES.size] }.join
+
+property "remove_dot_segments does what the RFC's steps do" do |picks : Array(UInt8)|
+  path = path_from(picks)
+  assert_eq(Uri.remove_dot_segments(path), by_the_steps(path))
+  assert_eq(Uri.remove_dot_segments("/" + path), by_the_steps("/" + path))
+  true
+end
+
+test "remove_dot_segments" do
+  {
+    "/a/b/c/./../../g" => "/a/g",
+    "mid/content=5/../6" => "mid/6",
+    "" => "",
+    "." => "",
+    ".." => "",
+    "/" => "/",
+    "/.." => "/",
+    "a/.." => "/",
+    "a/../b:c" => "/b:c",
+    "./b:c" => "./b:c",
+    "/a//../b" => "/a/b",
+    "//.." => "/",
+    "/a/%2E%2e/b" => "/b",
+    "/%2e%2e%2f" => "/%2e%2e%2f",
+    "/.../..a/a../.a/a./" => "/.../..a/a../.a/a./",
+  }.each { |path, expected| assert_eq(Uri.remove_dot_segments(path), expected) }
+end
+
+test "a path alone never reads as a host" do
+  {
+    "/.//evil.example" => "/.//evil.example",
+    "//evil.example" => "/.//evil.example",
+    "/a/..//evil.example" => "/.//evil.example",
+    "/a/%2e%2e//evil" => "/.//evil",
+    ".//evil.example" => "/evil.example",
+    "a/..//evil" => "/.//evil",
+    "/a/..///evil" => "/.///evil",
+    # Browsers read a backslash as a slash, and drop tabs and line breaks.
+    "/./\\evil.example" => "/./\\evil.example",
+    "./\\\\evil.example" => "./\\\\evil.example",
+    "./\\/evil.example" => "./\\/evil.example",
+    "/./\t/evil.example" => "/./\t/evil.example",
+    "/a/../\n\\evil.example" => "/./\n\\evil.example",
+    " /..//evil" => "/.//evil",
+    "/a//b" => "/a//b",
+    "/\\" => "/./\\",
+  }.each do |path, expected|
+    assert_eq(Uri.remove_dot_segments(path), expected)
+    # It's settled after one go.
+    assert_eq(Uri.remove_dot_segments(expected), expected)
+    assert_eq(read(expected.gsub("\\", "/").gsub("\t", "").gsub("\n", "")).host, nil)
+  end
+  # After a host the path stays as RFC 3986 has it.
+  assert_eq(read("http://a/.//b").normalize.to_s, "http://a//b")
+  assert_eq(read("http://a/x").resolve(read("/.//b")).to_s, "http://a//b")
+  assert_eq(read("/x").resolve(read("/.//b")).to_s, "/.//b")
+end
+
+test "normalize" do
+  {
+    "HTTP://EXAMPLE.com:80/%7ea/./b/../c?Q#F" => "http://example.com/%7ea/c?Q#F",
+    "https://h:80/" => "https://h:80/",
+    "https://h:443" => "https://h",
+    "//H:80/" => "//h:80/",
+    "http://[FE80::1%25En0]/" => "http://[fe80::1%25En0]/",
+    "http://BÜCHER.example/" => "http://b%C3%9Ccher.example/",
+    "MAILTO:A/../B" => "mailto:A/../B",
+    "x:/a/..//b" => "x:/.//b",
+  }.each { |text, expected| assert_eq(read(text).normalize.to_s, expected) }
+  u = read("HTTP://H:80/a/..")
+  u.normalize!
+  assert_eq(u.to_s, "http://h/")
+end
+
+test "resolve puts a web URI's host in lowercase, as parse does" do
+  assert_eq(read("http://h/a").resolve(read("//LocalHost/B")).to_s, "http://localhost/B")
+  assert_eq(read("https://h/a").resolve(read("//[FE80::A%25En0]/B")).to_s, "https://[fe80::a%25En0]/B")
+  assert_eq(Uri.new(scheme: "HTTP", host: "h").resolve(read("//LocalHost/B")).host, "localhost")
+  assert_eq(read("s3://h/a").resolve(read("//MyBucket/B")).to_s, "s3://MyBucket/B")
+  assert_eq(read("/a").resolve(read("//LocalHost/B")).to_s, "//LocalHost/B")
+end
+
+test "relativize: the short forms" do
+  [
+    ["http://a/b/c/d", "http://a/b/c/", "./"],
+    ["http://a/b/c/d", "http://a/b/x?y#z", "../x?y#z"],
+    ["http://a/b/c/d", "http://a/b/c/d", ""],
+    ["http://a/b/c/d", "http://a/b/c/d#f", "#f"],
+    ["http://a/b/c/d", "http://a/b/c/e", "e"],
+    ["http://a/b/c/d", "http://a/b/c/d/e", "d/e"],
+    ["http://a/b/c/d", "http://a/", "../../"],
+    ["http://a", "http://a/b", "b"],
+    ["http://a/b?q", "http://a/b?r", "?r"],
+    ["http://a/b/c/d;p?q", "http://a/b/c/d;p?q#s", "#s"],
+    ["http://a/b/c/d;p?q", "http://a/b/c/d;p?q", ""],
+    ["http://a/b", "http://a/b?q", "?q"],
+    ["http://a/b?q", "http://a/b?", "?"],
+    ["http://a/c?q", "http://a/b?q", "b?q"],
+    ["http://a?q", "http://a?q#s", "#s"],
+    ["http://a/b?q", "http://a/b", "b"],
+    ["http://a/b/?q", "http://a/b/", "./"],
+    ["http://a/b", "http://a/c:d", "./c:d"],
+    ["http://a/b", "http://a//c", ".//c"],
+    ["http://a/b", "https://a/b", "https://a/b"],
+    ["http://a/b", "http://a:81/b", "http://a:81/b"],
+    ["http://a/b", "http://u@a/b", "http://u@a/b"],
+    ["http://a/b", "http://c/b", "http://c/b"],
+    ["mailto:a", "mailto:b", "mailto:b"],
+    ["/a/b", "/a/c", "c"],
+  ].each do |c|
+    short = read(c[0]).relativize(read(c[1]))
+    assert_eq(short.to_s, c[2])
+    assert_eq(read(c[0]).resolve(short), read(c[1]))
+    again = read(c[0]).relativize_str(c[1])
+    assert(again.is_a?(Uri) && again == short)
+  end
+  # A host's case makes no other host, but a zone's does.
+  assert_eq(read("s3://foo.com/a").relativize(read("s3://FOO.com/a")).to_s, "")
+  assert_eq(read("s3://foo.com/a").relativize(read("s3://FOO.com/b?c")).to_s, "b?c")
+  assert_eq(read("http://É.com/a").relativize(read("http://é.com/a")).to_s, "http://%C3%A9.com/a")
+  assert_eq(read("http://[fe80::a%25en0]/a").relativize(read("http://[FE80::A%25en0]/b")).to_s, "b")
+  assert_eq(read("http://[fe80::a%25en0]/a").relativize(read("http://[fe80::a%25EN0]/a")).to_s, "http://[fe80::a%25EN0]/a")
+  # Where only the whole URI will do, its host is as it was.
+  assert_eq(read("s3://h/a").relativize(read("s3://H/b/../c")).to_s, "s3://H/b/../c")
+  # A reference with a user or port has an authority, if no host.
+  assert_eq(read("http://u@h/a").resolve(Uri.new(port: 5, path: "/b")).to_s, "http://:5/b")
+  assert(read("/a").relativize_str("//h:x").is_a?(Uri::ParseError))
+end
+
+property "relativize undoes resolve" do |from : Array(UInt8), to : Array(UInt8), base_query : Bool, query : Bool?, fragment : Bool, host : Bool|
+  base = Uri.new(scheme: "http", host: host ? "h" : nil, path: "/" + path_from(from), query: base_query ? "q" : nil)
+  x = Uri.new(scheme: "http", host: host ? "h" : nil, path: "/" + path_from(to), query: query.nil? ? nil : (query ? "q" : "r"), fragment: fragment ? "f" : nil).normalize
+  # As it is, normalized, and with no path at all.
+  [base, base.normalize, Uri.new(scheme: "http", host: "h")].each do |b|
+    x.host = b.host
+    short = b.relativize(x)
+    assert_eq(b.resolve(short), x)
+    # As text too, which is what a page would hold. (`normalize` takes away
+    # the `/.` that text has before a path `//` without a host.)
+    assert_eq(b.resolve(read(short.to_s)).normalize, x)
+  end
+  true
+end
+
+test "paths of any shape take linear time" do
+  ["/", "../", "./", "a/", "a/../", "%2e%2e/", "/%2e", ".", "a:", "/.a"].each do |piece|
+    path = piece * 200_000
+    u = Uri.new(scheme: "http", host: "h", path: "/" + path)
+    n = u.normalize
+    assert_eq(n.normalize, n)
+    base = read("http://h/x/y")
+    assert_eq(base.resolve(base.relativize(n)), n)
+    assert_eq(n.resolve(n.relativize(base)), base)
+  end
+end

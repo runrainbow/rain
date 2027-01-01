@@ -1,0 +1,121 @@
+# What the tests against a real server share. They run when
+# RAIN_MYSQL_TEST_URL names a server to log in to as root, over TCP. They
+# add accounts and tables and change global settings, so it must be one
+# made for them: test/live.py starts one, runs the tests one at a time,
+# and stops it.
+require "./helper"
+require "mysql"
+
+FOLDER = "../tests/fixtures/mysql/"
+
+# The options for the server under test, or nil, which it says.
+def live : Options?
+  ENV.use_real
+  url = ENV["RAIN_MYSQL_TEST_URL"]? || ""
+  if url.empty?
+    puts "skipped"
+    STDERR.puts("skipped: RAIN_MYSQL_TEST_URL isn't set")
+    return nil
+  end
+  options = Options.parse(url)
+  case options
+  in Options then options
+  in MysqlError then panic(options.to_s)
+  end
+end
+
+def connected(options : Options) : Connection
+  c = Mysql.connect(options)
+  case c
+  in Connection then c
+  in MysqlError then panic(c.to_s)
+  in Cancelled then panic("cancelled")
+  end
+end
+
+def run!(mut c : Connection, sql : String, params : Array(Value) = [] of Value) : Result
+  r = c.exec!(sql, params)
+  case r
+  in Result then r
+  in MysqlError then panic("#{sql.size > 200 ? sql.byte_slice(0, 200) : sql.clone}: #{r}")
+  in Cancelled then panic("cancelled")
+  end
+end
+
+def rows!(mut c : Connection, sql : String, params : Array(Value) = [] of Value) : Array(Row)
+  r = c.query_all!(sql, params)
+  case r
+  in Array(Row) then r
+  in MysqlError then panic("#{sql.size > 200 ? sql.byte_slice(0, 200) : sql.clone}: #{r}")
+  in Cancelled then panic("cancelled")
+  end
+end
+
+# The first row's last column as text: a value of its own, or what a
+# `show` gives.
+def one!(mut c : Connection, sql : String, params : Array(Value) = [] of Value) : String
+  rows = rows!(mut c, sql, params)
+  return "no rows" if rows.empty?
+  text(rows[0].string_or_nil(rows[0].size - 1))
+end
+
+def text(value : String | Nil | MysqlError) : String
+  case value
+  in String then value.clone
+  in Nil then "NULL"
+  in MysqlError then value.to_s
+  end
+end
+
+# How connecting goes, in a line.
+def attempt(options : Options) : String
+  c = Mysql.connect(options)
+  case c
+  in Connection
+    secret = c.tls? ? "tls" : (c.unix? ? "unix" : "plain")
+    "in by #{c.auth_plugin}, #{secret}"
+  in MysqlError then "#{c.kind} #{c.code}: #{c.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+# Makes an account anew.
+def account!(mut c : Connection, name : String, how : String)
+  _ = run!(mut c, "drop user if exists #{name}")
+  _ = run!(mut c, "create user #{name} #{how}")
+  _ = run!(mut c, "grant all on *.* to #{name}")
+end
+
+# Options to log in to the same server as someone else, over TCP and
+# without TLS.
+def plain_as(server : Options, name : String, password : String) : Options
+  o = server.clone
+  o.host = "127.0.0.1"
+  o.socket = nil
+  o.user = name.clone
+  o.password = password.clone
+  o.ssl_mode = SslMode::Disabled
+  o.ssl_ca = nil
+  o
+end
+
+def secure_as(server : Options, name : String, password : String) : Options
+  o = plain_as(server, name, password)
+  o.ssl_mode = SslMode::VerifyIdentity
+  o.ssl_ca = FOLDER + "ca.pem"
+  o
+end
+
+def unix_as(server : Options, name : String, password : String) : Options
+  c = connected(server)
+  o = plain_as(server, name, password)
+  o.ssl_mode = nil
+  o.socket = one!(mut c, "select @@socket")
+  o
+end
+
+# The file with the server's RSA key, which it makes itself.
+def key_file(server : Options) : String
+  c = connected(server)
+  one!(mut c, "select concat(@@datadir, 'public_key.pem')")
+end

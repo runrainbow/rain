@@ -1,0 +1,229 @@
+require "../core/duration"
+require "../alloc/error"
+
+# Fibers (SPEC §9). A blocking call switches to another fiber; there's no
+# async/await. Fibers run inside a scope:
+#
+#     scope do |s|
+#       a = s.spawn { fetch(1) }
+#       b = s.spawn { fetch(2) }
+#       a.wait + b.wait
+#     end
+#
+# The scope waits for all its fibers. If one returns an error, the others
+# are cancelled and the scope returns that error (unless something waited
+# for it); `scope(timeout: 2.seconds)` cancels them all and returns a
+# `TimeoutError` when time runs out. A spawned block reads the variables
+# around it, which can't change until the scope ends; values it should own
+# are passed in: `s.spawn(conn) { |c| serve(c) }`. `scope(parallel: true)`
+# spreads the fibers over the program's threads (`RAIN_THREADS`), with the
+# same rules; their values must be `Send`.
+
+# What a blocking call returns in a cancelled fiber.
+#
+# ```rain
+# Cancelled.new.message # => "cancelled"
+# ```
+struct Cancelled
+  include Error
+
+  # What went wrong.
+  #
+  # ```rain
+  # Cancelled.new.message # => "cancelled"
+  # ```
+  def message : String = "cancelled"
+end
+
+# A panic caught as a value (SPEC §7): what `p.call_catching(args)`
+# returns instead of the proc's value when a panic inside the call
+# unwound to it. `code` is the panic's code (`R0107`), `message` its
+# message, and `report` its report as it's printed when a panic ends the
+# program. A panic is a bug, not an expected failure, so `Panic` isn't an
+# `Error`: `try` doesn't pass it on.
+#
+# ```rain
+# at = ->(i : Int64) { [10, 20][i] }
+# r = at.call_catching(5)
+# r.is_a?(Panic) # => true
+# at.call_catching(1) # => 20
+# ```
+struct Panic
+  # The panic's code, as `rain explain` takes it.
+  #
+  # ```rain
+  # r = ->(i : Int64) { [1][i] }.call_catching(3)
+  # code = r.is_a?(Panic) ? r.code.clone : ""
+  # code # => "R0107"
+  # ```
+  getter code : String
+  # What went wrong.
+  #
+  # ```rain
+  # r = ->(i : Int64) { [1][i] }.call_catching(3)
+  # message = r.is_a?(Panic) ? r.message.clone : ""
+  # message # => "index 3 is out of range for an array of size 1"
+  # ```
+  getter message : String
+  # The whole report: the message, where it happened and the calls that
+  # led there.
+  #
+  # ```rain
+  # r = ->(i : Int64) { [1][i] }.call_catching(3)
+  # r.is_a?(Panic) && r.report.starts_with?("panic[R0107]") # => true
+  # ```
+  getter report : String
+
+  # The report's first line: `panic[CODE]: message`.
+  #
+  # ```rain
+  # r = ->(i : Int64) { [1][i] }.call_catching(3)
+  # text = r.is_a?(Panic) ? r.to_s : ""
+  # text # => "panic[R0107]: index 3 is out of range for an array of size 1"
+  # ```
+  def to_s : String = "panic[#{@code}]: #{@message}"
+end
+
+# What a scope returns when its `timeout:` runs out.
+#
+# ```rain
+# r = scope(timeout: 10.milliseconds) do |s|
+#   s.spawn { sleep(1.seconds) }
+#   nil
+# end
+# r.is_a?(TimeoutError) # => true
+# ```
+struct TimeoutError
+  include Error
+
+  # What went wrong.
+  #
+  # ```rain
+  # TimeoutError.new.message # => "timed out"
+  # ```
+  def message : String = "timed out"
+end
+
+# The `s` of `scope do |s|`: only for `s.spawn` in that block.
+#
+# ```rain
+# total = scope do |s|
+#   a = s.spawn { 1 + 1 }
+#   b = s.spawn { 2 + 2 }
+#   a.wait + b.wait
+# end
+# total # => 6
+# both = scope(parallel: true) do |s|
+#   a = s.spawn { 10 * 10 }
+#   b = s.spawn { 20 * 20 }
+#   a.wait + b.wait
+# end
+# both # => 500
+# ```
+@[Primitive]
+struct Scope
+end
+
+# A spawned fiber. `wait` waits for it to finish and returns its value,
+# consuming the handle. A handle dropped without `wait` drops the value.
+#
+# ```rain
+# total = scope do |s|
+#   a = s.spawn { 1 + 1 }
+#   b = s.spawn { 2 + 2 }
+#   a.wait + b.wait
+# end
+# total # => 6
+# ```
+@[Primitive]
+struct Fiber(T)
+  # Waits for the fiber and returns its value.
+  #
+  # ```rain
+  # total = scope do |s|
+  #   a = s.spawn { 1 + 1 }
+  #   b = s.spawn { 2 + 2 }
+  #   a.wait + b.wait
+  # end
+  # total # => 6
+  # ```
+  @[Intrinsic]
+  def wait : T
+  end
+end
+
+# The scheduler's own operations, for building blocking types like
+# `Channel`; programs use those instead.
+#
+# ```rain
+# Scheduler.cancelled? # => false
+# ```
+@[Primitive]
+struct Scheduler
+  # Pauses this fiber for at least `nanoseconds`; whether it was cancelled.
+  #
+  # ```rain
+  # Scheduler.sleep(1000) # => false
+  # ```
+  @[Intrinsic]
+  def self.sleep(nanoseconds : Int64) : Bool
+  end
+
+  # This fiber's id.
+  #
+  # ```rain
+  # Scheduler.current >= 0 # => true
+  # ```
+  @[Intrinsic]
+  def self.current : Int64
+  end
+
+  # Pauses this fiber until `unpark` is called with its id, or it's
+  # cancelled; whether it was cancelled.
+  #
+  # ```rain
+  # scope do |s|
+  #   me = Scheduler.current
+  #   s.spawn { Scheduler.unpark(me) }
+  #   Scheduler.park # => false
+  # end
+  # ```
+  @[Intrinsic]
+  def self.park : Bool
+  end
+
+  # Lets a parked fiber run again.
+  #
+  # ```rain
+  # scope do |s|
+  #   me = Scheduler.current
+  #   s.spawn { Scheduler.unpark(me) }
+  #   Scheduler.park # => false
+  # end
+  # ```
+  @[Intrinsic]
+  def self.unpark(fiber : Int64)
+  end
+
+  # Whether this fiber is cancelled.
+  #
+  # ```rain
+  # Scheduler.cancelled? # => false
+  # ```
+  @[Intrinsic]
+  def self.cancelled? : Bool
+  end
+end
+
+# Pauses this fiber; other fibers run meanwhile.
+#
+# ```rain
+# sleep(1.milliseconds).nil? # => true
+# ```
+def sleep(d : Duration) : Nil | Cancelled
+  if Scheduler.sleep(d.nanoseconds)
+    Cancelled.new
+  else
+    nil
+  end
+end

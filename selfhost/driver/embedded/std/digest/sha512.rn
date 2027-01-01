@@ -1,0 +1,456 @@
+# SHA-512 and SHA-384 (FIPS 180-4), written in Rain like SHA-256: for
+# signatures (HMAC-SHA512, Ed25519's inner hash), checksums that ask for
+# them (S3's `x-amz-checksum-sha512`), and SHA-384 for TLS-era protocols.
+
+require "base64"
+require "./hex"
+
+# SHA-512's round constants: the first 64 bits of the fractional parts of
+# the cube roots of the first 80 primes.
+SHA512_K = [
+  0x428a2f98d728ae22_u64,
+  0x7137449123ef65cd_u64,
+  0xb5c0fbcfec4d3b2f_u64,
+  0xe9b5dba58189dbbc_u64,
+  0x3956c25bf348b538_u64,
+  0x59f111f1b605d019_u64,
+  0x923f82a4af194f9b_u64,
+  0xab1c5ed5da6d8118_u64,
+  0xd807aa98a3030242_u64,
+  0x12835b0145706fbe_u64,
+  0x243185be4ee4b28c_u64,
+  0x550c7dc3d5ffb4e2_u64,
+  0x72be5d74f27b896f_u64,
+  0x80deb1fe3b1696b1_u64,
+  0x9bdc06a725c71235_u64,
+  0xc19bf174cf692694_u64,
+  0xe49b69c19ef14ad2_u64,
+  0xefbe4786384f25e3_u64,
+  0x0fc19dc68b8cd5b5_u64,
+  0x240ca1cc77ac9c65_u64,
+  0x2de92c6f592b0275_u64,
+  0x4a7484aa6ea6e483_u64,
+  0x5cb0a9dcbd41fbd4_u64,
+  0x76f988da831153b5_u64,
+  0x983e5152ee66dfab_u64,
+  0xa831c66d2db43210_u64,
+  0xb00327c898fb213f_u64,
+  0xbf597fc7beef0ee4_u64,
+  0xc6e00bf33da88fc2_u64,
+  0xd5a79147930aa725_u64,
+  0x06ca6351e003826f_u64,
+  0x142929670a0e6e70_u64,
+  0x27b70a8546d22ffc_u64,
+  0x2e1b21385c26c926_u64,
+  0x4d2c6dfc5ac42aed_u64,
+  0x53380d139d95b3df_u64,
+  0x650a73548baf63de_u64,
+  0x766a0abb3c77b2a8_u64,
+  0x81c2c92e47edaee6_u64,
+  0x92722c851482353b_u64,
+  0xa2bfe8a14cf10364_u64,
+  0xa81a664bbc423001_u64,
+  0xc24b8b70d0f89791_u64,
+  0xc76c51a30654be30_u64,
+  0xd192e819d6ef5218_u64,
+  0xd69906245565a910_u64,
+  0xf40e35855771202a_u64,
+  0x106aa07032bbd1b8_u64,
+  0x19a4c116b8d2d0c8_u64,
+  0x1e376c085141ab53_u64,
+  0x2748774cdf8eeb99_u64,
+  0x34b0bcb5e19b48a8_u64,
+  0x391c0cb3c5c95a63_u64,
+  0x4ed8aa4ae3418acb_u64,
+  0x5b9cca4f7763e373_u64,
+  0x682e6ff3d6b2b8a3_u64,
+  0x748f82ee5defb2fc_u64,
+  0x78a5636f43172f60_u64,
+  0x84c87814a1f0ab72_u64,
+  0x8cc702081a6439ec_u64,
+  0x90befffa23631e28_u64,
+  0xa4506cebde82bde9_u64,
+  0xbef9a3f7b2c67915_u64,
+  0xc67178f2e372532b_u64,
+  0xca273eceea26619c_u64,
+  0xd186b8c721c0c207_u64,
+  0xeada7dd6cde0eb1e_u64,
+  0xf57d4f7fee6ed178_u64,
+  0x06f067aa72176fba_u64,
+  0x0a637dc5a2c898a6_u64,
+  0x113f9804bef90dae_u64,
+  0x1b710b35131c471b_u64,
+  0x28db77f523047d84_u64,
+  0x32caab7b40c72493_u64,
+  0x3c9ebe0a15c9bebc_u64,
+  0x431d67c49c100d4c_u64,
+  0x4cc5d4becb3e42b6_u64,
+  0x597f299cfc657e2a_u64,
+  0x5fcb6fab3ad6faec_u64,
+  0x6c44198c4a475817_u64,
+]
+
+# A SHA-512 hash being computed: give it data with `update!` (any number of
+# times), then read the hash with `final`, `hexfinal` or `base64final`.
+# `Sha512.digest` and friends do it all for data in one piece.
+#
+# ```rain
+# require "digest"
+#
+# h = Digest::Sha512.new
+# h.update!("ab")
+# h.update!("c")
+# h.hexfinal == Digest::Sha512.hexdigest("abc") # => true
+# ```
+@[Derive(Clone)]
+struct Sha512
+  @state : Array(UInt64) = [0x6a09e667f3bcc908_u64, 0xbb67ae8584caa73b_u64, 0x3c6ef372fe94f82b_u64, 0xa54ff53a5f1d36f1_u64, 0x510e527fade682d1_u64, 0x9b05688c2b3e6c1f_u64, 0x1f83d9abfb41bd6b_u64, 0x5be0cd19137e2179_u64]
+  # Bytes given since the last whole 128-byte block.
+  @pending : Array(UInt8) = [] of UInt8
+  # Bytes given in all.
+  @length : UInt64 = 0_u64
+
+  # The hash of a string's UTF-8 bytes: 64 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.digest("").size # => 64
+  # ```
+  def self.digest(data : String) : Array(UInt8) = Sha512.digest_bytes(data.bytes)
+
+  # The hash of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.digest_bytes("abc".bytes) == Digest::Sha512.digest("abc") # => true
+  # ```
+  def self.digest_bytes(data : Array(UInt8)) : Array(UInt8)
+    h = Sha512.new
+    h.update_bytes!(data)
+    h.final
+  end
+
+  # The hash of a string as 128 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.hexdigest("abc").starts_with?("ddaf35a1") # => true
+  # ```
+  def self.hexdigest(data : String) : String = hex(Sha512.digest(data))
+
+  # The hash of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.hexdigest_bytes("abc".bytes) == Digest::Sha512.hexdigest("abc") # => true
+  # ```
+  def self.hexdigest_bytes(data : Array(UInt8)) : String = hex(Sha512.digest_bytes(data))
+
+  # The hash of a string in base64 (RFC 4648, with padding).
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.base64digest("abc").starts_with?("3a81oZNh") # => true
+  # ```
+  def self.base64digest(data : String) : String = Base64.strict_encode_bytes(Sha512.digest(data))
+
+  # Adds a string's UTF-8 bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha512.new
+  # h.update!("abc")
+  # h.final == Digest::Sha512.digest("abc") # => true
+  # ```
+  def update!(data : String)
+    update_bytes!(data.bytes)
+  end
+
+  # Adds bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha512.new
+  # h.update_bytes!([97_u8, 98_u8, 99_u8])
+  # h.final == Digest::Sha512.digest("abc") # => true
+  # ```
+  def update_bytes!(data : Array(UInt8))
+    @length = @length &+ data.size.to_u64
+    sha512_absorb(mut @state, mut @pending, data)
+  end
+
+  # The hash of everything given so far: 64 bytes. More can be added after.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha512.new.final == Digest::Sha512.digest("") # => true
+  # ```
+  def final : Array(UInt8) = sha512_finish(@state, @pending, @length, 8)
+
+  # The hash of everything given so far as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha512.new
+  # h.update!("abc")
+  # h.hexfinal == Digest::Sha512.hexdigest("abc") # => true
+  # ```
+  def hexfinal : String = hex(final)
+
+  # The hash of everything given so far in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha512.new
+  # h.update!("abc")
+  # h.base64final == Digest::Sha512.base64digest("abc") # => true
+  # ```
+  def base64final : String = Base64.strict_encode_bytes(final)
+end
+
+# A SHA-384 hash being computed: SHA-512 with other starting values, cut
+# to 48 bytes.
+#
+# ```rain
+# require "digest"
+#
+# h = Digest::Sha384.new
+# h.update!("abc")
+# h.hexfinal == Digest::Sha384.hexdigest("abc") # => true
+# ```
+@[Derive(Clone)]
+struct Sha384
+  @state : Array(UInt64) = [0xcbbb9d5dc1059ed8_u64, 0x629a292a367cd507_u64, 0x9159015a3070dd17_u64, 0x152fecd8f70e5939_u64, 0x67332667ffc00b31_u64, 0x8eb44a8768581511_u64, 0xdb0c2e0d64f98fa7_u64, 0x47b5481dbefa4fa4_u64]
+  @pending : Array(UInt8) = [] of UInt8
+  @length : UInt64 = 0_u64
+
+  # The hash of a string's UTF-8 bytes: 48 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.digest("").size # => 48
+  # ```
+  def self.digest(data : String) : Array(UInt8) = Sha384.digest_bytes(data.bytes)
+
+  # The hash of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.digest_bytes("abc".bytes) == Digest::Sha384.digest("abc") # => true
+  # ```
+  def self.digest_bytes(data : Array(UInt8)) : Array(UInt8)
+    h = Sha384.new
+    h.update_bytes!(data)
+    h.final
+  end
+
+  # The hash of a string as 96 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.hexdigest("abc").starts_with?("cb00753f") # => true
+  # ```
+  def self.hexdigest(data : String) : String = hex(Sha384.digest(data))
+
+  # The hash of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.hexdigest_bytes("abc".bytes) == Digest::Sha384.hexdigest("abc") # => true
+  # ```
+  def self.hexdigest_bytes(data : Array(UInt8)) : String = hex(Sha384.digest_bytes(data))
+
+  # The hash of a string in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.base64digest("").size # => 64
+  # ```
+  def self.base64digest(data : String) : String = Base64.strict_encode_bytes(Sha384.digest(data))
+
+  # Adds a string's UTF-8 bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha384.new
+  # h.update!("abc")
+  # h.final == Digest::Sha384.digest("abc") # => true
+  # ```
+  def update!(data : String)
+    update_bytes!(data.bytes)
+  end
+
+  # Adds bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha384.new
+  # h.update_bytes!("abc".bytes)
+  # h.final == Digest::Sha384.digest("abc") # => true
+  # ```
+  def update_bytes!(data : Array(UInt8))
+    @length = @length &+ data.size.to_u64
+    sha512_absorb(mut @state, mut @pending, data)
+  end
+
+  # The hash of everything given so far: 48 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha384.new.final == Digest::Sha384.digest("") # => true
+  # ```
+  def final : Array(UInt8) = sha512_finish(@state, @pending, @length, 6)
+
+  # The hash of everything given so far as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha384.new
+  # h.hexfinal == Digest::Sha384.hexdigest("") # => true
+  # ```
+  def hexfinal : String = hex(final)
+
+  # The hash of everything given so far in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha384.new
+  # h.base64final == Digest::Sha384.base64digest("") # => true
+  # ```
+  def base64final : String = Base64.strict_encode_bytes(final)
+end
+
+# Adds `data` to the pending bytes, mixing in each whole block.
+private def sha512_absorb(mut state : Array(UInt64), mut pending : Array(UInt8), data : Array(UInt8))
+  i = 0
+  while i < data.size
+    pending << data[i]
+    if pending.size == 128
+      sha512_compress(mut state, pending, 0)
+      pending.clear!
+    end
+    i += 1
+  end
+end
+
+# The padded last blocks mixed into a copy of the state; its first `words`
+# words, big-endian.
+private def sha512_finish(state : Array(UInt64), pending : Array(UInt8), length : UInt64, words : Int64) : Array(UInt8)
+  h = state.clone
+  tail = pending.clone
+  tail << 0x80_u8
+  while tail.size % 128 != 112
+    tail << 0_u8
+  end
+  # The length in bits as 128 bits: the high word holds what `length * 8`
+  # loses.
+  high = length >> 61_u64
+  low = length &* 8_u64
+  k = 0
+  while k < 8
+    tail << ((high >> (56 - k * 8).to_u64) & 0xff_u64).to_u8
+    k += 1
+  end
+  k = 0
+  while k < 8
+    tail << ((low >> (56 - k * 8).to_u64) & 0xff_u64).to_u8
+    k += 1
+  end
+  start = 0
+  while start < tail.size
+    sha512_compress(mut h, tail, start)
+    start += 128
+  end
+  out = [] of UInt8
+  w = 0
+  while w < words
+    k = 0
+    while k < 8
+      out << ((h[w] >> (56 - k * 8).to_u64) & 0xff_u64).to_u8
+      k += 1
+    end
+    w += 1
+  end
+  out
+end
+
+# `x` rotated right by `n` bits.
+private def rotr64(x : UInt64, n : UInt64) : UInt64 = (x >> n) | (x << (64_u64 - n))
+
+# One SHA-512 block, the 128 bytes of `data` from `start`, mixed into the
+# state.
+private def sha512_compress(mut h : Array(UInt64), data : Array(UInt8), start : Int64)
+  w = [] of UInt64
+  t = 0
+  while t < 16
+    at = start + t * 8
+    word = 0_u64
+    k = 0
+    while k < 8
+      word = (word << 8_u64) | data[at + k].to_u64
+      k += 1
+    end
+    w << word
+    t += 1
+  end
+  while t < 80
+    s0 = rotr64(w[t - 15], 1_u64) ^ rotr64(w[t - 15], 8_u64) ^ (w[t - 15] >> 7_u64)
+    s1 = rotr64(w[t - 2], 19_u64) ^ rotr64(w[t - 2], 61_u64) ^ (w[t - 2] >> 6_u64)
+    w << (w[t - 16] &+ s0 &+ w[t - 7] &+ s1)
+    t += 1
+  end
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  e = h[4]
+  f = h[5]
+  g = h[6]
+  hh = h[7]
+  t = 0
+  while t < 80
+    big1 = rotr64(e, 14_u64) ^ rotr64(e, 18_u64) ^ rotr64(e, 41_u64)
+    choose = (e & f) ^ (~e & g)
+    t1 = hh &+ big1 &+ choose &+ SHA512_K[t] &+ w[t]
+    big0 = rotr64(a, 28_u64) ^ rotr64(a, 34_u64) ^ rotr64(a, 39_u64)
+    majority = (a & b) ^ (a & c) ^ (b & c)
+    t2 = big0 &+ majority
+    hh = g
+    g = f
+    f = e
+    e = d &+ t1
+    d = c
+    c = b
+    b = a
+    a = t1 &+ t2
+    t += 1
+  end
+  h[0] = h[0] &+ a
+  h[1] = h[1] &+ b
+  h[2] = h[2] &+ c
+  h[3] = h[3] &+ d
+  h[4] = h[4] &+ e
+  h[5] = h[5] &+ f
+  h[6] = h[6] &+ g
+  h[7] = h[7] &+ hh
+end

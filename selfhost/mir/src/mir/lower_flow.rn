@@ -1,0 +1,603 @@
+# crates/mir/src/lower.rs, part 6 of 10: returns and blocks (Rust lines
+# 3059-3578: `ret` through `yield_unknown`): returns and the drops they
+# make, `yield`, inlining a method that yields, lending to inlined
+# methods, anchors, and calls whose block runs through a proc. See
+# lower.rn for how the port is shaped.
+#
+# `inline!` clones the callee's body out of `@hir` and keeps a clone of
+# the block it's given in the new scope's `Yieldee`; `yield_to!` clones
+# the `Yieldee` out of `@b.scopes` before lowering its block. A
+# parameter's default is cloned out of `@hir` where Rust borrows it
+# (`lw_default`).
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./borrowck"
+
+struct Lowerer
+  # Returns `value`: finalizes every owned local that still holds a
+  # value, in reverse order of declaration, then returns. In an inlined
+  # method: the call's result, then after the call.
+  def ret!(own value : Operand, span : Diagnostics::Span) : Nil
+    hand_back!(@b.lex + 1, span)
+    if r = lw_scope_ret
+      push!(Statement::Assign(Place.local(r[0]), Rvalue::Use(value)), span)
+      drop_from!(@b.lex, DropReason::Exit, span)
+      terminate!(Terminator::Goto(r[1]), span)
+      return
+    end
+    ty = lw_operand_ty(value)
+    rl = add_local!(LocalDecl.new(name: nil, span: nil, source: nil, binding: false, ty: ty, kind: LocalKind::Return))
+    push!(Statement::Assign(Place.local(rl), Rvalue::Use(value)), span)
+    exit_contracts!(rl, span)
+    i = @b.locals.size - 1
+    while i >= 0
+      if Lowerer.lw_owned(@b.locals[i].kind)
+        dty = @b.locals[i].ty.clone
+        if needs_drop(dty)
+          push!(Statement::Drop(Place.local(Local.new(i)), dty, DropReason::Exit), span)
+        end
+      end
+      i -= 1
+    end
+    rty = @b.locals[rl.index].ty.clone
+    op = is_copy(rty) ? Operand::Copy(Place.local(rl)) : Operand::Move(Place.local(rl), span)
+    terminate!(Terminator::Return(op), span)
+  end
+
+  # Where `return` goes in the scope being lowered (a copy).
+  private def lw_scope_ret : {Local, BlockId}?
+    if r = @b.scopes[@b.lex].ret
+      return {r[0], r[1]}
+    end
+    nil
+  end
+
+  # The type of a returned operand.
+  private def lw_operand_ty(value : Operand) : Ty
+    case value
+    in Operand::Const(c)
+      case c
+      in Const::Int(_, p) then return Ty::Prim(p)
+      in Const::Float(_, p) then return Ty::Prim(p)
+      in Const::Bool then return Ty::Prim(Prim::Bool)
+      in Const::Char then return Ty::Prim(Prim::Char)
+      in Const::Str then return Ty::Prim(Prim::String)
+      in Const::DevBuild then return Ty::Prim(Prim::Bool)
+      in Const::Nil then return Ty::Prim(Prim::Nil)
+      end
+    else
+    end
+    if pl = value.place
+      return place_ty(pl)
+    end
+    panic("place operand")
+  end
+
+  # Whether a local of this kind owns its value.
+  def self.lw_owned(k : LocalKind) : Bool
+    case k
+    in LocalKind::Var, LocalKind::Temp then true
+    in LocalKind::Param(m) then m == ParamKind::Own
+    in LocalKind::SelfParam(m) then m == ParamKind::Own
+    else
+      false
+    end
+  end
+
+  # Drops the owned locals made at scope depth `from` or deeper, in
+  # reverse order: what leaving an inlined method (or a block's call)
+  # ends.
+  def drop_from!(from : Int64, reason : DropReason, span : Diagnostics::Span) : Nil
+    i = @b.locals.size - 1
+    while i >= 0
+      if @b.depth[i] >= from
+        owned = Lowerer.lw_owned(@b.locals[i].kind)
+        ty = @b.locals[i].ty.clone
+        if owned && needs_drop(ty)
+          push!(Statement::Drop(Place.local(Local.new(i)), ty, reason), span)
+        end
+      end
+      i -= 1
+    end
+  end
+
+  # `yield args` in an inlined method: binds the block's parameters to
+  # the values (lent, or copied for copy types) and lowers the block's
+  # body where it was written. In a check-only copy there is no block:
+  # it's a call that borrows the values.
+  def yield_to!(args : Array(Hir::Expr), muts : Array(Bool), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    y = lw_yieldee
+    if y.nil?
+      ops = [] of Operand
+      args.each_with_index { |a, i| ops << operand!(a, muts[i] ? Use::Mutate : Use::Borrow) }
+      return temp_of!(Rvalue::Call(Callee::Check, ops), ty, span)
+    end
+    places = [] of Place
+    args.each_with_index do |a, i|
+      if muts[i]
+        # The place itself, as a `mut` argument is.
+        case operand!(a, Use::Mutate)
+        in Operand::RefMut(p) then places << p.clone
+        else
+          places << place_or_temp!(a)
+        end
+      elsif is_index(a)
+        places << index_snapshot!(a)
+      else
+        places << place_or_temp!(a)
+      end
+    end
+    yield_places!(y, places, ty, span)
+  end
+
+  # The block the scope being lowered yields to (a copy).
+  private def lw_yieldee : Yieldee?
+    if y = @b.scopes[@b.lex].block
+      return y.clone
+    end
+    nil
+  end
+
+  # The rest of `yield_to!`, once the values are in `places`.
+  def yield_places!(own y : Yieldee, own places : Array(Place), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    nil_ty = @hir.prim(Hir::Prim::Nil)
+    res = -1_i64
+    if ty != nil_ty
+      t = bty!(ty)
+      res = temp!(t).index
+    end
+    after = new_block!(span)
+    home = y.home
+    saved = [] of Place
+    y.arg.params.each { |p| saved << @b.scopes[home].map[p.index].clone }
+    # A block with a `mut` parameter: while it runs, only its parameters
+    # reach what they're lent, and what the caller lent the method `mut`
+    # (see `Statement::HandOut`).
+    hand : Int64? = nil
+    if y.arg.uses.any? { |u| u == Hir::BlockUse::Mut }
+      hand = @b.hands
+      @b.hands += 1
+    end
+    handed = [] of Operand
+    k = 0
+    y.arg.params.each do |pid|
+      if k < places.size
+        arg = places[k].clone
+        aty = place_ty(arg)
+        use = y.arg.uses[k]
+        if use == Hir::BlockUse::Read && is_copy(aty)
+          push!(Statement::Assign(saved[k].clone, Rvalue::Use(Operand::Copy(arg))), span)
+        else
+          writes = use == Hir::BlockUse::Mut
+          handed << (writes ? Operand::RefMut(arg.clone) : Operand::Ref(arg.clone))
+          lent = arg
+          lent.lent = true
+          lent.writable = writes
+          offered : Diagnostics::Span? = nil
+          offered = @b.scopes[home].hir_locals[pid.index].span if use == Hir::BlockUse::Offered
+          if !hand.nil? || !offered.nil?
+            lent.hand = Hand.new(out: hand, param: k, depth: lent.fields.size, offered: offered)
+          end
+          @b.scopes[home].map[pid.index] = lent
+        end
+      end
+      k += 1
+    end
+    @b.runs << Run.new(next_to: {lw_res(res), after}, call: y.call, extended: @b.extended.size, hand: hand)
+    # What the method has lent `mut` can't change while the block runs.
+    anchors = [] of Operand
+    if h = hand
+      names = [] of String
+      y.arg.params.each { |p| names << @b.scopes[home].hir_locals[p.index].name }
+      push!(Statement::HandOut(h, y.method, names, handed, y.lent_mut.clone), y.arg.span)
+    else
+      y.lent_mut.each do |p|
+        a = anchor!(p, span)
+        anchors << Operand::Ref(Place.local(a))
+      end
+    end
+    outer = @b.lex
+    @b.lex = home
+    loops = replace(mut @b.scopes[home].loops, [] of {BlockId, BlockId, Int64})
+    if res >= 0
+      op = operand!(y.arg.body, Use::Consume)
+      push!(Statement::Assign(Place.local(Local.new(res)), Rvalue::Use(op)), span)
+    else
+      statement!(y.arg.body)
+    end
+    set_term!(Terminator::Goto(after), span)
+    @b.scopes[home].loops = loops
+    @b.lex = outer
+    k = 0
+    y.arg.params.each do |pid|
+      @b.scopes[home].map[pid.index] = saved[k].clone
+      k += 1
+    end
+    @b.runs.pop!
+    switch_to!(after)
+    if h = hand
+      push!(Statement::HandBack(h), span)
+    end
+    if !anchors.empty?
+      push!(Statement::Hold(anchors), span)
+    end
+    return Val::Place(Place.local(Local.new(res))) if res >= 0
+    Val::Const(Const::Nil)
+  end
+
+  # Leaving the blocks that methods in scope `from` and deeper yield to:
+  # what they were handed ends.
+  def hand_back!(from : Int64, span : Diagnostics::Span) : Nil
+    i = @b.runs.size - 1
+    while i >= 0
+      if @b.runs[i].call[2] >= from
+        if h = @b.runs[i].hand
+          push!(Statement::HandBack(h), span)
+        end
+      end
+      i -= 1
+    end
+  end
+
+  # The local a `yield`'s value goes to, if it has one (-1 for none).
+  private def lw_res(res : Int64) : Local?
+    return nil if res < 0
+    Local.new(res)
+  end
+
+  # A call to a method that yields, with its block: the method's body is
+  # lowered here, its borrowed parameters
+  # being the caller's places, so the block's body sees the caller's
+  # variables directly and `next`, `break` and `return` work as jumps.
+  def inline!(func : Hir::FuncId, own ltargs : Array(Lty), recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), block : Hir::BlockArg, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    body = lw_code_body(func)
+    # An interface's abstract method, in generic code checked once for
+    # every type (its `Self` isn't known): see `yield_unknown!`.
+    return yield_unknown!(func, ltargs, recv, args, block, ty, span) if body.nil?
+    panic("blocks nested or recursive past 64 levels") if @b.scopes.size >= 64
+    env = lw_env(func, ltargs)
+    rty = bty!(ty)
+    result = temp!(rty)
+    after = new_block!(span)
+    nparams = @hir.funcs[func.index].params.size
+    # The receiver and arguments, in the caller's scope.
+    has_self = !recv.nil?
+    self_kind = ParamKind::Read
+    self_place = Place.local(Local.new(0))
+    if r = recv
+      self_kind = Lower.self_kind_of(@hir, func)
+      if self_kind == ParamKind::Own
+        op = operand!(r.value, Use::Consume)
+        t = place_ty_of_operand(op)
+        l = temp!(t)
+        push!(Statement::Assign(Place.local(l), Rvalue::Use(op)), span)
+        self_place = Place.local(l)
+      else
+        self_place = place_or_temp!(r.value)
+      end
+    end
+    params = [] of Place
+    read = [] of Int64
+    i = 0
+    while i < args.size
+      kind = Lower.param_kind(@hir.funcs[func.index].params[i].mode)
+      has_arg = true
+      p = Place.local(Local.new(0))
+      if a = args[i]
+        p = lw_inline_arg!(a, kind, span)
+      else
+        d = lw_default(func, i)
+        if dd = d
+          p = lw_inline_arg!(dd, kind, span)
+        else
+          has_arg = false
+          nil_t = Ty::Prim(Prim::Nil)
+          l = temp!(nil_t)
+          p = Place.local(l)
+        end
+      end
+      read << params.size if kind == ParamKind::Read && has_arg
+      params << p
+      i += 1
+    end
+    # Nothing is lent for writing twice in one call, though the method's
+    # body is lowered here: to it, the two would be different values. For
+    # a block that changes what it's given, nor lent for writing and
+    # reading.
+    changes = block.uses.any? { |u| u == Hir::BlockUse::Mut }
+    ops = [] of Operand
+    if has_self
+      if lending = lw_lending(self_kind, self_place, changes)
+        ops << lending
+      end
+    end
+    params.each_with_index do |p, k|
+      if lending = lw_lending(Lower.param_kind(@hir.funcs[func.index].params[k].mode), p, changes)
+        ops << lending
+      end
+    end
+    if ops.size > 1 && ops.any? { |o| Borrowck.is_refmut(o) }
+      push!(Statement::Hold(ops), span)
+    end
+    # Read-only parameters (and `self`) are the caller's places, not
+    # copies, and the block runs inside the call. Once every argument is
+    # evaluated, each is anchored, and the method's narrowed reads of it
+    # hold the anchor: nothing may change the place before them (E0313).
+    # A copy-type value is copied instead, as a call passes one.
+    lent_base = @b.inline_lent.size
+    lent = [] of {Local, Place, Diagnostics::Span}
+    if has_self && self_kind == ParamKind::Read
+      self_place = lend_to_inlined!(self_place, mut lent, span)
+    end
+    read.each do |ri|
+      pr = params[ri].clone
+      params[ri] = lend_to_inlined!(pr, mut lent, span)
+    end
+    lent.each { |x| @b.inline_lent << x.clone }
+    lent_mut = [] of Place
+    i = 0
+    while i < args.size
+      if !args[i].nil? && Lower.param_kind(@hir.funcs[func.index].params[i].mode) == ParamKind::Mut
+        lent_mut << params[i].clone
+      end
+      i += 1
+    end
+    if has_self && self_kind == ParamKind::Mut
+      lent_mut << self_place.clone
+    end
+    depth = @b.scopes.size
+    returned!(body.expr)
+    nscope = LowerScope.new(map: params, hir_locals: body.locals.clone, env: env.clone, block: Yieldee.new(arg: block.clone, home: @b.lex, call: {result, after, depth}, lent_mut: lent_mut, method: @hir.funcs[func.index].name), ret: {result, after}, loops: [] of {BlockId, BlockId, Int64}, arena_base: @b.arena_depth)
+    nscope.views = body_views!(func, body)
+    nscope.params = @hir.funcs[func.index].params.map { |p| Lower.param_kind(p.mode) }
+    if has_self
+      nscope.self_place = self_place
+      nscope.self_kind = self_kind
+    end
+    @b.scopes << nscope
+    # The method's other locals, owned by its scope.
+    li = nparams
+    while li < body.locals.size
+      ld = body.locals[li]
+      t = ty!(ld.ty, env)
+      temp = ld.name.starts_with?("%")
+      lkind = temp ? LocalKind::Temp : LocalKind::Var
+      name : String? = nil
+      lspan : Diagnostics::Span? = nil
+      if !temp
+        name = ld.name
+        lspan = ld.span
+      end
+      nl = add_local!(LocalDecl.new(name: name, span: lspan, source: nil, binding: ld.binding, ty: t, kind: lkind))
+      @b.scopes[depth].map << Place.local(nl)
+      li += 1
+    end
+    outer = @b.lex
+    @b.lex = depth
+    @b.frames << [] of Local
+    v = operand!(body.expr, Use::Consume)
+    @b.frames.pop!
+    ret!(v, body.exit)
+    @b.lex = outer
+    @b.scopes.pop!
+    while @b.inline_lent.size > lent_base
+      @b.inline_lent.pop!
+    end
+    switch_to!(after)
+    Val::Place(Place.local(result))
+  end
+
+  # What `inline!` checks for one parameter: the place lent for writing, or
+  # for reading when the block `changes` what it's given.
+  private def lw_lending(kind : ParamKind, p : Place, changes : Bool) : Operand?
+    return Operand::RefMut(p.clone) if kind == ParamKind::Mut
+    return Operand::Ref(p.clone) if kind == ParamKind::Read && changes && !is_copy(place_ty(p))
+    nil
+  end
+
+  # A copy of `func`'s body, if it has code.
+  private def lw_code_body(func : Hir::FuncId) : Hir::Body?
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Code(body) then body.clone
+    else
+      nil
+    end
+  end
+
+  # A copy of parameter `i`'s default value, if it has one.
+  private def lw_default(func : Hir::FuncId, i : Int64) : Hir::Expr?
+    if d = @hir.funcs[func.index].params[i].default
+      return d.clone
+    end
+    nil
+  end
+
+  # What `func`'s generic parameters stand for, given its type arguments.
+  private def lw_env(func : Hir::FuncId, ltargs : Array(Lty)) : Hir::SortedMap(Hir::ParamId, Lty)
+    env = Hir::SortedMap(Hir::ParamId, Lty).new
+    gp = @hir.generic_params(func)
+    i = 0
+    while i < gp.size && i < ltargs.size
+      env[gp[i]] = ltargs[i].clone
+      i += 1
+    end
+    env
+  end
+
+  # One argument of an inlined method, as the place its parameter is.
+  private def lw_inline_arg!(x : Hir::Expr, kind : ParamKind, span : Diagnostics::Span) : Place
+    case kind
+    in ParamKind::Own
+      op = operand!(x, Use::Consume)
+      t = place_ty_of_operand(op)
+      l = temp!(t)
+      push!(Statement::Assign(Place.local(l), Rvalue::Use(op)), span)
+      Place.local(l)
+    in ParamKind::Read
+      # A place passed to a read-only union parameter it fits in is lent
+      # as a view of the caller's place, as a call that isn't inlined
+      # lends it (`lend_convert!`), not moved into a temporary: the caller
+      # still has it after the call. The
+      # view is a `Lent` local whose source is that place, so the place
+      # can't change while the method still uses it (E0313), as L-1
+      # needs.
+      case x.kind
+      in Hir::ExprKind::Convert(inner)
+        view = lend_convert!(inner.value, x.ty, x.span)
+        if vo = view
+          case vo
+          in Operand::Ref(vp)
+            # Changing the place is then E0313 as for the other
+            # arguments of a method that yields.
+            @b.locals[vp.local.index].name = "%inlined"
+            return vp.clone
+          else
+          end
+        end
+        place_or_temp!(x)
+      else
+        place_or_temp!(x)
+      end
+    in ParamKind::Mut then place_or_temp!(x)
+    end
+  end
+
+  # A read-only argument `p` of an inlined method (see `inline!`): a
+  # copy-type value copied into a temporary, or else `p` itself, anchored
+  # (the anchor and `p` pushed on `lent`).
+  def lend_to_inlined!(own p : Place, mut lent : Array({Local, Place, Diagnostics::Span}), span : Diagnostics::Span) : Place
+    ty = place_ty(p)
+    if is_copy(ty)
+      l = temp!(ty)
+      push!(Statement::Assign(Place.local(l), Rvalue::Use(Operand::Copy(p))), span)
+      return Place.local(l)
+    end
+    a = anchor!(p, span)
+    lent << {a, p.clone, span}
+    p
+  end
+
+  # A lent local whose source is `p`, assigned here: while a later
+  # statement holds it (`Statement::Hold`), `p` can't change (E0313).
+  def anchor!(p : Place, span : Diagnostics::Span) : Local
+    src = p.clone
+    src.lent = false
+    src.writable = false
+    anchor = add_local!(LocalDecl.new(name: "%inlined", span: nil, source: src, binding: false, ty: Ty::Prim(Prim::Nil), kind: LocalKind::Lent))
+    nil_c = Const::Nil
+    push!(Statement::Assign(Place.local(anchor), Rvalue::Use(Operand::Const(nil_c))), span)
+    anchor
+  end
+
+  # A call with a block to an interface's abstract method whose `Self`
+  # isn't known, which only a check-only copy of generic code makes. Its
+  # body is unknown, so the check assumes what any body could do: borrow
+  # the receiver and arguments (or take the `own` ones), run the block
+  # any number of times with values it lends, and return a value.
+  def yield_unknown!(func : Hir::FuncId, own ltargs : Array(Lty), recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), block : Hir::BlockArg, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    sig = lw_block_sig(func)
+    env = lw_env(func, ltargs)
+    ops = [] of Operand
+    # What the values it yields are lent from: the receiver, unless the
+    # method takes it.
+    has_from = false
+    from = Place.local(Local.new(0))
+    lent_mut = [] of Place
+    if r = recv
+      kind = Lower.self_kind_of(@hir, func)
+      if kind == ParamKind::Own
+        ops << operand!(r.value, Use::Consume)
+      else
+        place = place_or_temp!(r.value)
+        u = kind == ParamKind::Mut ? Use::Mutate : Use::Borrow
+        ops << adapt(Val::Place(place.clone), u, span)
+        lent_mut << place.clone if kind == ParamKind::Mut
+        from = place
+        has_from = true
+      end
+    end
+    i = 0
+    while i < args.size
+      u = Use::Borrow
+      case Lower.param_kind(@hir.funcs[func.index].params[i].mode)
+      in ParamKind::Own then u = Use::Consume
+      in ParamKind::Mut then u = Use::Mutate
+      in ParamKind::Read then u = Use::Borrow
+      end
+      op : Operand? = nil
+      if a = args[i]
+        op = operand!(a, u)
+      else
+        d = lw_default(func, i)
+        if dd = d
+          op = operand!(dd, u)
+        end
+      end
+      if o = op
+        if x = Borrowck.refmut_place(o)
+          lent_mut << x
+        end
+        ops << o.clone
+      end
+      i += 1
+    end
+    # As before for a block that changes nothing it's lent.
+    lent_mut.clear! if !block.uses.any? { |b| b == Hir::BlockUse::Mut }
+    nil_ty = @hir.prim(Hir::Prim::Nil)
+    temp_of!(Rvalue::Call(Callee::Check, ops), nil_ty, span)
+    rty = bty!(ty)
+    result = temp!(rty)
+    after = new_block!(span)
+    depth = @b.scopes.size
+    y = Yieldee.new(arg: block.clone, home: @b.lex, call: {result, after, depth}, lent_mut: lent_mut, method: @hir.funcs[func.index].name)
+    @b.scopes << LowerScope.new(map: [] of Place, hir_locals: [] of Hir::LocalDef, env: env, block: y.clone, ret: {result, after}, loops: [] of {BlockId, BlockId, Int64}, arena_base: @b.arena_depth)
+    outer = @b.lex
+    @b.lex = depth
+    head = new_block!(span)
+    set_term!(Terminator::Goto(head), span)
+    switch_to!(head)
+    bool_ty = @hir.prim(Hir::Prim::Bool)
+    more = temp_of!(Rvalue::Call(Callee::Check, [] of Operand), bool_ty, span)
+    more_op = adapt(more, Use::Borrow, span)
+    body_b = new_block!(span)
+    exit_b = new_block!(span)
+    set_term!(Terminator::If(more_op, body_b, exit_b), span)
+    switch_to!(body_b)
+    places = [] of Place
+    sig.params.each_with_index do |t, pi|
+      lt = bty!(t)
+      nl = Local.new(0)
+      if sig.mut?(pi) || is_copy(lt) || !has_from
+        nl = temp!(lt)
+      else
+        # Lent from the receiver, as an element is from its array.
+        nl = add_local!(LocalDecl.new(name: nil, span: nil, source: from.clone, binding: false, ty: lt, kind: LocalKind::Lent))
+      end
+      push!(Statement::Assign(Place.local(nl), Rvalue::Call(Callee::Check, [] of Operand)), span)
+      places << Place.local(nl)
+    end
+    yield_places!(y, places, sig.ret, span)
+    set_term!(Terminator::Goto(head), span)
+    switch_to!(exit_b)
+    v = temp_of!(Rvalue::Call(Callee::Check, [] of Operand), ty, span)
+    vo = adapt(v, Use::Consume, span)
+    ret!(vo, span)
+    @b.lex = outer
+    @b.scopes.pop!
+    switch_to!(after)
+    Val::Place(Place.local(result))
+  end
+
+  # A copy of the block signature of a method that yields.
+  private def lw_block_sig(func : Hir::FuncId) : Hir::BlockSig
+    if s = @hir.funcs[func.index].block
+      return s.clone
+    end
+    panic("a method that yields has a block")
+  end
+end

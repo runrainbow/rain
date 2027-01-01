@@ -1,0 +1,162 @@
+# A file's declarations without the bodies a dependent never checks, as
+# an interface file keeps them (docs/interfaces.md;
+# crates/hir/src/strip.rs).
+#
+# A program that requires a drop with an up-to-date interface file
+# collects that drop's declarations from these trees instead of parsing
+# its source: the same declarations in the same order, so every type,
+# function and constant gets the id a full build gives it. The bodies
+# left out come from the interface file's saved checked bodies
+# (`InputDrop::stripped`).
+#
+# A body is left out only when nothing collecting or checking other code
+# needs from it: its return type is written (or it's public, so `Nil`),
+# its block type doesn't come from its first `yield`, it reads no
+# template or embedded file and no `__FILE__`, `__DIR__` or `__LINE__`
+# (whose values depend on where it is), and it isn't a one-line `def`
+# (whose line counts as its signature). What collecting still reads in a
+# body left out stays, as markers: each regex literal (a hidden constant
+# each, numbered in order) and whether it yields.
+#
+# The free functions are `Strip`'s class methods; `walk`, nested in
+# `body_yields`, is `Strip.yields_in`.
+
+require "diagnostics"
+require "syntax"
+
+# Strips files for interface files.
+#
+# ```rain
+# p = Syntax::Parser.parse(0, "def f : Int64\n  1\nend\n")
+# Strip.strip_file(p.file).items.size # => 1
+# ```
+module Strip
+  # Whether an interface file leaves `def`'s body out (see the file's
+  # header).
+  def self.strippable(d : Syntax::Def) : Bool
+    known_ret = !d.ret.nil? || !d.is_private
+    infers_block = false
+    if d.is_private
+      if bp = d.block_param
+        infers_block = bp.type.nil?
+      else
+        infers_block = Strip.body_yields(d.body)
+      end
+    end
+    return false if !known_ret || infers_block || d.one_line
+    d.body.each do |e|
+      return false if Strip.uses_file_macros(e)
+    end
+    true
+  end
+
+  # Whether `e` reads a template or an embedded file (`template`, `embed`,
+  # `embed_text`), or where it is (`__FILE__`, `__DIR__`, `__LINE__`):
+  # checking it depends on more than its text.
+  private(drop) def self.uses_file_macros(e : Syntax::Expr) : Bool
+    case e.kind
+    in Call(recv, name, _, _, _, _)
+      if recv.nil? && (name.text == "template" || name.text == "embed" || name.text == "embed_text")
+        return true
+      end
+    in Magic
+      return true
+    else
+      nil
+    end
+    found = false
+    e.each_child do |c|
+      found = true if !found && Strip.uses_file_macros(c)
+    end
+    found
+  end
+
+  # Whether statements `yield` (outside nested definitions).
+  private(drop) def self.body_yields(stmts : Array(Syntax::Expr)) : Bool
+    stmts.each do |e|
+      return true if Strip.yields_in(e)
+    end
+    false
+  end
+
+  # Whether `e` yields (outside nested definitions): `body_yields`'s
+  # `walk`.
+  private def self.yields_in(e : Syntax::Expr) : Bool
+    case e.kind
+    in YieldExpr then return true
+    in DefItem, TypeItem, ProcLit then return false
+    else
+      nil
+    end
+    found = false
+    e.each_child do |c|
+      found = true if !found && Strip.yields_in(c)
+    end
+    found
+  end
+
+  # The regex literals collecting would meet in `e`, in its order
+  # (`Checker::collect_regexes`).
+  private def self.regexes(e : Syntax::Expr, mut out : Array(Syntax::Expr)) : Nil
+    case e.kind
+    in RegexLit
+      out << e.clone
+      return
+    else
+      nil
+    end
+    e.each_child { |c| Strip.regexes(c, mut out) }
+  end
+
+  # `file` as an interface file keeps it: every declaration, with the
+  # bodies `strippable` allows left out, statements outside definitions
+  # reduced to their regex literals, and no comments.
+  def self.strip_file(file : Syntax::AstFile) : Syntax::AstFile
+    Syntax::AstFile.new(items: Strip.strip_items(file.items), comments: [] of Syntax::Comment)
+  end
+
+  private def self.strip_items(items : Array(Syntax::Expr)) : Array(Syntax::Expr)
+    out = [] of Syntax::Expr
+    items.each do |item|
+      case item.kind
+      in DefItem(d)
+        out << Syntax::Expr.new(kind: Syntax::ExprKind::DefItem(Box.new(Strip.strip_def(d.value))), span: item.span)
+      in TypeItem(t)
+        out << Syntax::Expr.new(kind: Syntax::ExprKind::TypeItem(Box.new(Strip.with_type_body(t.value, Strip.strip_items(t.value.body)))), span: item.span)
+      in EnumItem(en)
+        out << Syntax::Expr.new(kind: Syntax::ExprKind::EnumItem(Box.new(Strip.with_enum_body(en.value, Strip.strip_items(en.value.body)))), span: item.span)
+      in Assign(target, _)
+        if target.value.kind.path?
+          out << item.clone
+        else
+          Strip.regexes(item, mut out)
+        end
+      in Require, Alias, Lib, Test, FieldDecl, Include, Delegate, MemberItem, PrivateNew, PrivateConst
+        out << item.clone
+      else
+        Strip.regexes(item, mut out)
+      end
+    end
+    out
+  end
+
+  # `t` with `body` for its members (Rust clones it and sets `body`).
+  private(drop) def self.with_type_body(t : Syntax::TypeDecl, own body : Array(Syntax::Expr)) : Syntax::TypeDecl
+    Syntax::TypeDecl.new(annotations: t.annotations.clone, keyword: t.keyword, is_private: t.is_private, is_abstract: t.is_abstract, name: t.name.clone, params: t.params.clone, parent: t.parent.clone, body: body)
+  end
+
+  # `e` with `body` for its members.
+  private(drop) def self.with_enum_body(e : Syntax::EnumDecl, own body : Array(Syntax::Expr)) : Syntax::EnumDecl
+    Syntax::EnumDecl.new(annotations: e.annotations.clone, is_private: e.is_private, name: e.name.clone, base: e.base.clone, body: body)
+  end
+
+  private def self.strip_def(d : Syntax::Def) : Syntax::Def
+    return d.clone if !Strip.strippable(d)
+    body = [] of Syntax::Expr
+    d.body.each { |e| Strip.regexes(e, mut body) }
+    if Strip.body_yields(d.body)
+      body << Syntax::Expr.new(kind: Syntax::ExprKind::YieldExpr([] of Syntax::Arg, parens: false), span: d.name.span)
+    end
+    Syntax::Def.new(annotations: d.annotations.clone, is_private: d.is_private, private_drop: d.private_drop, is_abstract: d.is_abstract, is_override: d.is_override, class_method: d.class_method, name: d.name.clone, parens: d.parens, params: d.params.clone, block_param: d.block_param.clone, ret: d.ret.clone, forall_params: d.forall_params.clone, body: body, one_line: d.one_line, contracts: d.contracts.clone)
+  end
+end

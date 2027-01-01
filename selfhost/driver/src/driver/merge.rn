@@ -1,0 +1,959 @@
+# crates/driver/src/merge.rs, lines 1 to 945: `rain merge`'s split of
+# one version into definitions (by the syntax tree, or by layout for a
+# version that doesn't parse) and the merge of a type's or the file's own
+# text (`merge3`, from the code store trial, with `without`). The three
+# versions, drafts and the commands are merge_files.rn (lines 946 on).
+#
+# How the port differs: Rust's `Part` is `MergePart`, `Node` `MergeNode`,
+# `Tree` `MergeTree`, `Token` `MergeToken`, `Edit` `MergeEdit`; `Option`
+# indexes are -1 for none. `Result<_, String>` is `_ | MergeFail`. The
+# index's text helpers merge.rs imports (`hash`, `trimmed_hash`,
+# `collapsed`, `split_header`, `without_name`, from index.rs) are
+# `DefIndex`'s (index.rn), and `MergeText` keeps the other text helpers; Rust's
+# `trim` and `split_whitespace` are Unicode's, as `strip` and
+# `Char#whitespace?` are.
+require "syntax"
+require "digest"
+require "./check_cache"
+require "./index"
+
+# A piece of a type's or the file's own text, or a definition placed
+# there (an index into `MergeTree#nodes`, or, in a merge, an identity).
+@[Derive(Clone, Eq)]
+enum MergePart
+  Lit(s : String)
+  Child(id : Int64)
+
+  # The definition placed here, or -1.
+  def child : Int64
+    case self
+    in Child(id) then id
+    else
+      -1_i64
+    end
+  end
+
+  # The text, or "" for a definition.
+  def lit : String
+    case self
+    in Lit(s) then s.clone
+    else
+      ""
+    end
+  end
+end
+
+# A definition in one version (Rust's `Node`).
+@[Derive(Clone)]
+struct MergeNode
+  # `Cart#total/0`, `Cart.new/1`, `tax_for/1`, `Geo::Point`, `LIMIT`,
+  # `test "adds"`; a second one with the same key gets `~2`.
+  property key : String
+  # `def`, `method`, `class_method`, `struct`, `class`, `module`, `enum`,
+  # `lib`, `constant`, `alias`, `test`, `property`, `fuzz`.
+  property kind : String
+  # Its name as written in its header (for renames).
+  property name : String
+  # The space before its first line.
+  property indent : String
+  # Its text from its doc comment to its `end`.
+  property text : String
+  property body_hash : String
+  property sig_hash : String
+  # A type's own text and the definitions in it.
+  property parts : Array(MergePart)? = nil
+  # Split by layout and not parsed whole (a half-typed definition).
+  property draft : Bool = false
+end
+
+# One version of the file (Rust's `Tree`).
+@[Derive(Clone)]
+struct MergeTree
+  property nodes : Array(MergeNode) = [] of MergeNode
+  property top : Array(MergePart) = [] of MergePart
+end
+
+# Why a version couldn't be split (Rust's `Err(String)`).
+struct MergeFail
+  getter why : String
+end
+
+# What a declaration is: key, kind and name.
+struct MergeInfo
+  getter key : String
+  getter kind : String
+  getter name : String
+end
+
+# Keys given so far, for `~2`.
+struct MergeKeys
+  property seen : Hash(String, Int64) = {} of String => Int64
+
+  # `key`, or `key~N` for its Nth use.
+  def unique!(key : String) : String
+    n = 1_i64
+    if k = @seen[key]?
+      n = k + 1
+    end
+    @seen[key.clone] = n
+    n > 1 ? "#{key}~#{n}" : key.clone
+  end
+end
+
+# A line of own text, or one placed definition (Rust's `Token`).
+@[Derive(Clone)]
+struct MergeToken
+  property parts : Array(MergePart) = [] of MergePart
+  property key : String = ""
+
+  # The definition it is, or -1.
+  def child : Int64
+    return -1 if @parts.size != 1
+    @parts[0].child
+  end
+
+  # Only blank own text.
+  def blank? : Bool
+    @parts.each do |p|
+      return false if p.child >= 0
+      return false if !p.lit.strip.empty?
+    end
+    true
+  end
+end
+
+# What one side did to the base: tokens `s...e` replaced by `repl`.
+@[Derive(Clone)]
+struct MergeEdit
+  property s : Int64
+  property e : Int64
+  property repl : Array(MergeToken) = [] of MergeToken
+end
+
+# index.rs's text helpers (see the header).
+module MergeText
+  # Whether `text` has `s` at byte `at`.
+  def self.at?(text : String, at : Int64, s : String) : Bool
+    return false if at + s.bytesize > text.bytesize
+    text.byte_slice(at, s.bytesize) == s
+  end
+
+  # `text[a..b]` (byte offsets).
+  def self.cut(text : String, a : Int64, b : Int64) : String = text.byte_slice(a, b - a)
+
+  # Where the line holding byte `s` starts.
+  def self.line_start(text : String, s : Int64) : Int64
+    i = s
+    while i > 0
+      return i if text.byte_at(i - 1) == 10_u8
+      i -= 1
+    end
+    0
+  end
+
+  # How many spaces `line` starts with.
+  def self.spaces(line : String) : Int64
+    i = 0
+    while i < line.bytesize && line.byte_at(i) == 32_u8
+      i += 1
+    end
+    i
+  end
+
+  # Rust's `trim_end`.
+  def self.trim_end(s : String) : String = s.rstrip
+end
+
+# merge.rs's split and own-text merge.
+module MergeSplit
+  # The kinds of functions (renames are among them).
+  def self.def_kinds : Array(String) = ["def", "method", "class_method"]
+
+  # How deep types are split into their definitions.
+  MAX_NESTING = 32
+
+  # The most cells `matching`'s table may have.
+  MAX_CELLS = 16777216
+
+  # A path's names joined with `::`, then `n`.
+  private def self.under(path : Array(String), n : String) : String
+    return n.clone if path.empty?
+    "#{path.join("::")}::#{n}"
+  end
+
+  # What a declaration is, or nil for anything that stays in the own
+  # text around it.
+  def self.def_info(e : Syntax::Expr, path : Array(String)) : MergeInfo?
+    case e.kind
+    in Syntax::ExprKind::DefItem(d)
+      return MergeSplit.def_key(d.value, path)
+    in Syntax::ExprKind::TypeItem(t)
+      kind = "struct"
+      case t.value.keyword
+      in Syntax::TypeKeyword::Struct then kind = "struct"
+      in Syntax::TypeKeyword::Class then kind = "class"
+      in Syntax::TypeKeyword::Module then kind = "module"
+      end
+      return MergeInfo.new(key: MergeSplit.under(path, t.value.name.text), kind: kind, name: t.value.name.text)
+    in Syntax::ExprKind::EnumItem(en)
+      return MergeInfo.new(key: MergeSplit.under(path, en.value.name.text), kind: "enum", name: en.value.name.text)
+    in Syntax::ExprKind::Lib(_, name, _, _)
+      return MergeInfo.new(key: MergeSplit.under(path, name.text), kind: "lib", name: name.text)
+    in Syntax::ExprKind::Alias(name, _, _)
+      return MergeInfo.new(key: MergeSplit.under(path, name.text), kind: "alias", name: name.text)
+    in Syntax::ExprKind::Test(kind, name, _, _, _)
+      k = kind.keyword
+      return MergeInfo.new(key: MergeSplit.under(path, "#{k} #{Syntax::RustDebug.str(name)}"), kind: k, name: name)
+    in Syntax::ExprKind::Assign(target, _)
+      return MergeSplit.const_info(target.value, path)
+    in Syntax::ExprKind::PrivateConst(inner)
+      return MergeSplit.def_info(inner.value, path)
+    else
+    end
+    nil
+  end
+
+  private def self.def_key(d : Syntax::Def, path : Array(String)) : MergeInfo
+    name = d.name.text
+    n = d.params.size
+    amp = d.block_param.nil? ? "" : "&"
+    if path.empty?
+      pre = d.class_method ? "self." : ""
+      return MergeInfo.new(key: "#{pre}#{name}/#{n}#{amp}", kind: "def", name: name)
+    end
+    if d.class_method
+      return MergeInfo.new(key: "#{path.join("::")}.#{name}/#{n}#{amp}", kind: "class_method", name: name)
+    end
+    MergeInfo.new(key: "#{path.join("::")}##{name}/#{n}#{amp}", kind: "method", name: name)
+  end
+
+  private def self.const_info(target : Syntax::Expr, path : Array(String)) : MergeInfo?
+    case target.kind
+    in Syntax::ExprKind::PathExpr(pa)
+      ns = [] of String
+      pa.names.each { |x| ns << x.text }
+      j = ns.join("::")
+      return MergeInfo.new(key: MergeSplit.under(path, j), kind: "constant", name: j)
+    else
+    end
+    nil
+  end
+
+  # The start of a definition's text: past the doc comment and annotation
+  # lines right above it, but not before `lower`. A definition that
+  # doesn't start its line keeps its own start.
+  def self.extend_up(text : String, lower : Int64, s : Int64) : Int64
+    ls = MergeText.line_start(text, s)
+    return s if !MergeText.cut(text, ls, s).strip.empty?
+    first = s
+    cur = ls
+    while cur > 0
+      pe = cur - 1
+      ps = MergeText.line_start(text, pe)
+      break if ps < lower
+      line = MergeText.cut(text, ps, pe)
+      tl = line.lstrip
+      if tl.starts_with?("#") || tl.starts_with?("@[")
+        first = ps + (line.bytesize - tl.bytesize)
+        cur = ps
+      else
+        break
+      end
+    end
+    first
+  end
+
+  # The space before byte `s` on its line.
+  def self.indent_before(text : String, s : Int64) : String
+    MergeText.cut(text, MergeText.line_start(text, s), s)
+  end
+
+  # Body and signature hashes, as the index's, of a definition's text
+  # from its keyword.
+  def self.hashes(kind : String, name : String, own : String) : {String, String}
+    if MergeSplit.def_kinds.includes?(kind)
+      hr = DefIndex.split_header(own)
+      return {DefIndex.trimmed_hash("body", hr[1]), DefIndex.hash([kind.clone, DefIndex.collapsed(DefIndex.without_name(hr[0], name))])}
+    end
+    h = DefIndex.trimmed_hash("body", DefIndex.without_name(own, name))
+    {h, h}
+  end
+
+  # Splits a file that parses by its syntax tree; the first syntax error
+  # otherwise.
+  def self.split(text : String) : MergeTree | MergeFail
+    parsed = Syntax::Parser.parse(0, text)
+    if !parsed.complete
+      if parsed.errors.empty?
+        return MergeFail.new(why: "a syntax error")
+      end
+      return MergeFail.new(why: parsed.errors[0].message)
+    end
+    nodes = [] of MergeNode
+    keys = MergeKeys.new
+    top = MergeSplit.ast_parts(text, 0, text.bytesize, parsed.file.items, [] of String, mut nodes, mut keys)
+    MergeTree.new(nodes: nodes, top: top)
+  end
+
+  # A holder's own text and definitions, from its syntax tree.
+  def self.ast_parts(text : String, from : Int64, to : Int64, items : Array(Syntax::Expr), path : Array(String), mut nodes : Array(MergeNode), mut keys : MergeKeys) : Array(MergePart)
+    parts = [] of MergePart
+    at = from
+    items.each do |e|
+      info = MergeSplit.def_info(e, path)
+      if i = info
+        s0 = e.span.start
+        fin = e.span.finish
+        if !(s0 < at || fin > to || fin < s0)
+          s = MergeSplit.extend_up(text, at, s0)
+          parts << MergePart::Lit(MergeText.cut(text, at, s)) if s > at
+          key = keys.unique!(i.key)
+          hs = MergeSplit.hashes(i.kind, i.name, MergeText.cut(text, s0, fin))
+          id = nodes.size
+          nodes << MergeNode.new(key: key, kind: i.kind, name: i.name, indent: MergeSplit.indent_before(text, s), text: MergeText.cut(text, s, fin), body_hash: hs[0], sig_hash: hs[1])
+          if path.size < MergeSplit::MAX_NESTING
+            MergeSplit.inner_parts(text, s, fin, e, path, i.name, id, mut nodes, mut keys)
+          end
+          parts << MergePart::Child(id)
+          at = fin
+        end
+      end
+    end
+    parts << MergePart::Lit(MergeText.cut(text, at, to)) if at < to
+    MergeSplit.joined(parts)
+  end
+
+  # A type's or enum's definitions, into node `id`'s parts.
+  private def self.inner_parts(text : String, s : Int64, fin : Int64, e : Syntax::Expr, path : Array(String), name : String, id : Int64, mut nodes : Array(MergeNode), mut keys : MergeKeys) : Nil
+    sub = path.clone
+    sub << name.clone
+    case e.kind
+    in Syntax::ExprKind::TypeItem(t)
+      p = MergeSplit.ast_parts(text, s, fin, t.value.body, sub, mut nodes, mut keys)
+      nodes[id].parts = p
+    in Syntax::ExprKind::EnumItem(en)
+      p = MergeSplit.ast_parts(text, s, fin, en.value.body, sub, mut nodes, mut keys)
+      nodes[id].parts = p
+    else
+    end
+  end
+
+  # Pieces of own text next to each other as one.
+  def self.joined(parts : Array(MergePart)) : Array(MergePart)
+    out = [] of MergePart
+    lit = ""
+    have = false
+    parts.each do |p|
+      if p.child >= 0
+        if have
+          out << MergePart::Lit(lit)
+          lit = ""
+          have = false
+        end
+        out << p.clone
+      else
+        lit << p.lit
+        have = true
+      end
+    end
+    out << MergePart::Lit(lit) if have
+    out
+  end
+
+  # The keyword a line starting a definition has, or "" (its indentation
+  # is `MergeText.spaces`).
+  def self.head_of(line : String) : String
+    ind = MergeText.spaces(line)
+    rest = line.byte_slice(ind, line.bytesize - ind)
+    more = true
+    while more
+      more = false
+      ["private(drop) ", "private ", "abstract ", "override "].each do |m|
+        if rest.starts_with?(m)
+          rest = rest.byte_slice(m.bytesize, rest.bytesize - m.bytesize)
+          more = true
+        end
+      end
+    end
+    ["def", "struct", "class", "module", "enum", "lib", "test", "property", "fuzz", "alias"].each do |kw|
+      if rest.starts_with?(kw)
+        r = rest.byte_slice(kw.bytesize, rest.bytesize - kw.bytesize)
+        if (r.starts_with?(" ") || r.starts_with?("(")) && (!(kw == "test" || kw == "property" || kw == "fuzz") || r.starts_with?(" \""))
+          return kw.clone
+        end
+      end
+    end
+    # A constant: `NAME = value` (upper case).
+    k = 0
+    while k < rest.bytesize
+      b = rest.byte_at(k)
+      ok = (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8) || b == 95_u8 || b == 58_u8
+      break if !ok
+      k += 1
+    end
+    if k > 0 && rest.byte_at(0) >= 65_u8 && rest.byte_at(0) <= 90_u8 && MergeText.at?(rest, k, " = ")
+      return "const"
+    end
+    ""
+  end
+
+  # Line `i` of `text` without its line end.
+  def self.line(text : String, starts : Array(Int64), i : Int64) : String
+    s = starts[i]
+    e = i + 1 < starts.size ? starts[i + 1] - 1 : text.bytesize
+    text.byte_slice(s, e - s)
+  end
+
+  # Splits by indentation (see docs/merge.md).
+  def self.split_layout(text : String) : MergeTree | MergeFail
+    starts = [0_i64]
+    i = 0
+    n = text.bytesize
+    while i < n
+      starts << i + 1 if text.byte_at(i) == 10_u8 && i + 1 < n
+      i += 1
+    end
+    nodes = [] of MergeNode
+    keys = MergeKeys.new
+    top = MergeSplit.layout_parts(text, starts, 0, starts.size, 0, n, [] of String, mut nodes, mut keys)
+    return top if top.is_a?(MergeFail)
+    MergeTree.new(nodes: nodes, top: top)
+  end
+
+  # A holder's own text and definitions, by layout: lines `lo...hi`,
+  # bytes `from...to`.
+  def self.layout_parts(text : String, starts : Array(Int64), lo : Int64, hi : Int64, from : Int64, to : Int64, path : Array(String), mut nodes : Array(MergeNode), mut keys : MergeKeys) : Array(MergePart) | MergeFail
+    parts = [] of MergePart
+    at = from
+    i = lo
+    child_ind = -1_i64
+    while i < hi
+      l = MergeSplit.line(text, starts, i)
+      kw = MergeSplit.head_of(l)
+      ind = MergeText.spaces(l)
+      if kw.empty? || (child_ind >= 0 && ind != child_ind)
+        i += 1
+        next
+      end
+      child_ind = ind
+      s0 = starts[i] + ind
+      one = kw == "const" || kw == "alias" || MergeSplit.single_line(l.lstrip)
+      last = i
+      closed = one
+      if kw == "const"
+        j = i + 1
+        while j < hi
+          sl = MergeSplit.line(text, starts, j)
+          li = MergeText.spaces(sl)
+          break if sl.strip.empty?
+          if li > ind
+            j += 1
+            next
+          end
+          tl = sl.lstrip
+          if li == ind && (tl.starts_with?("}") || tl.starts_with?("]") || tl.starts_with?(")"))
+            last = j
+          end
+          break
+        end
+        last = j - 1 if last == i && j > i + 1
+      end
+      if !one
+        j = i + 1
+        while j < hi
+          sl = MergeSplit.line(text, starts, j)
+          if sl.strip.empty?
+            j += 1
+            next
+          end
+          li = MergeText.spaces(sl)
+          break if li < ind
+          if li == ind
+            tr = sl.strip
+            if tr == "end" || tr.starts_with?("end ") || tr.starts_with?("end#")
+              last = j
+              closed = true
+            end
+            break
+          end
+          last = j
+          j += 1
+        end
+      end
+      end_line = MergeSplit.line(text, starts, last)
+      fin = closed && !one ? starts[last] + ind + 3 : starts[last] + MergeText.trim_end(end_line).bytesize
+      s = MergeSplit.extend_up(text, at, s0)
+      if s < at || fin > to
+        return MergeFail.new(why: "definitions overlap")
+      end
+      own = MergeText.cut(text, s0, fin)
+      holder = kw == "struct" || kw == "class" || kw == "module" || kw == "enum"
+      whole = !holder && closed && Syntax::Parser.parse(0, own).complete
+      closed = closed || whole
+      probe = ""
+      if holder
+        probe = "#{l.lstrip}\nend\n"
+      elsif whole
+        probe = own
+      elsif kw == "const"
+        head = l.lstrip
+        pieces = head.split(" = ")
+        probe = "#{pieces[0]} = 0\n"
+      else
+        probe = "#{ProjectPrint.header(own, 0)}\nend\n"
+      end
+      info = MergeSplit.probe_info(probe, path)
+      if info.nil?
+        return MergeFail.new(why: "can't read the definition on line #{i + 1}")
+      end
+      inf = info
+      draft = !closed || (!holder && !whole)
+      parts << MergePart::Lit(MergeText.cut(text, at, s)) if s > at
+      key = keys.unique!(inf.key)
+      hs = MergeSplit.hashes(inf.kind, inf.name, own)
+      id = nodes.size
+      nodes << MergeNode.new(key: key, kind: inf.kind, name: inf.name, indent: MergeSplit.indent_before(text, s), text: MergeText.cut(text, s, fin), body_hash: hs[0], sig_hash: hs[1], draft: draft)
+      if holder && closed && path.size < MergeSplit::MAX_NESTING
+        sub = path.clone
+        sub << inf.name
+        r = MergeSplit.layout_parts(text, starts, i + 1, last, s, fin, sub, mut nodes, mut keys)
+        return r if r.is_a?(MergeFail)
+        nodes[id].parts = r
+      end
+      parts << MergePart::Child(id)
+      at = fin
+      i = last + 1
+    end
+    parts << MergePart::Lit(MergeText.cut(text, at, to)) if at < to
+    parts
+  end
+
+  # The key, kind and name of the first item of `probe`, parsed alone.
+  private def self.probe_info(probe : String, path : Array(String)) : MergeInfo?
+    parsed = Syntax::Parser.parse(0, probe)
+    return nil if parsed.file.items.empty?
+    MergeSplit.def_info(parsed.file.items[0], path)
+  end
+
+  # `def f(x) = x + 1` and the like: a definition whole on one line.
+  def self.single_line(l : String) : Bool
+    l.starts_with?("def ") && Syntax::Parser.parse(0, l).complete && !l.includes?("\n")
+  end
+
+  # Cuts parts into tokens: lines of own text, and each placed definition
+  # alone.
+  def self.tokens(parts : Array(MergePart)) : Array(MergeToken)
+    out = [] of MergeToken
+    cur = MergeToken.new
+    parts.each do |p|
+      id = p.child
+      if id < 0
+        rest = p.lit
+        while !rest.empty?
+          line = rest
+          more = ""
+          if nl = rest.byte_index("\n")
+            line = rest.byte_slice(0, nl + 1)
+            more = rest.byte_slice(nl + 1, rest.bytesize - nl - 1)
+          end
+          cur.parts << MergePart::Lit(line)
+          cur.key << line
+          if line.ends_with?("\n")
+            out << replace(mut cur, MergeToken.new)
+          end
+          rest = more
+        end
+      else
+        out << replace(mut cur, MergeToken.new) if !cur.parts.empty?
+        out << MergeToken.new(parts: [p.clone], key: "\u{0}#{id}\u{0}")
+      end
+    end
+    out << cur if !cur.parts.empty?
+    out
+  end
+
+  # How much matching a token is worth.
+  def self.weight(t : MergeToken) : Int32
+    return 1000_i32 if t.child >= 0
+    return 1_i32 if t.blank?
+    10_i32
+  end
+
+  # For each token of `a`, the token of `b` it's matched to (or -1) by a
+  # heaviest common subsequence; nil when that's more work than
+  # `MAX_CELLS` allows.
+  def self.matching(a : Array(MergeToken), b : Array(MergeToken)) : Array(Int64)?
+    m = [] of Int64
+    a.size.times { m << -1 }
+    pre = 0
+    while pre < a.size && pre < b.size && a[pre].key == b[pre].key
+      m[pre] = pre
+      pre += 1
+    end
+    suf = 0
+    while suf < a.size - pre && suf < b.size - pre && a[a.size - 1 - suf].key == b[b.size - 1 - suf].key
+      m[a.size - 1 - suf] = b.size - 1 - suf
+      suf += 1
+    end
+    n = a.size - suf - pre
+    k = b.size - suf - pre
+    return nil if (n + 1) > MergeSplit::MAX_CELLS // (k + 1)
+    cells = (n + 1) * (k + 1)
+    return nil if cells > MergeSplit::MAX_CELLS
+    lcs = [] of Int32
+    cells.times { lcs << 0_i32 }
+    w = k + 1
+    i = n - 1
+    while i >= 0
+      j = k - 1
+      while j >= 0
+        skip = lcs[(i + 1) * w + j]
+        skip = lcs[i * w + j + 1] if lcs[i * w + j + 1] > skip
+        if a[pre + i].key == b[pre + j].key
+          v = lcs[(i + 1) * w + j + 1] + MergeSplit.weight(a[pre + i])
+          skip = v if v > skip
+        end
+        lcs[i * w + j] = skip
+        j -= 1
+      end
+      i -= 1
+    end
+    i = 0
+    j = 0
+    while i < n && j < k
+      if a[pre + i].key == b[pre + j].key && lcs[i * w + j] == lcs[(i + 1) * w + j + 1] + MergeSplit.weight(a[pre + i])
+        m[pre + i] = pre + j
+        i += 1
+        j += 1
+      elsif lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]
+        i += 1
+      else
+        j += 1
+      end
+    end
+    m
+  end
+
+  # The same tokens.
+  def self.same(a : Array(MergeToken), b : Array(MergeToken)) : Bool
+    return false if a.size != b.size
+    k = 0
+    while k < a.size
+      return false if a[k].key != b[k].key
+      k += 1
+    end
+    true
+  end
+
+  # Only definitions and blank lines: safe to place next to another
+  # side's.
+  def self.insertable(t : Array(MergeToken)) : Bool
+    t.each { |x| return false if !(x.child >= 0 || x.blank?) }
+    true
+  end
+
+  # Only blank lines.
+  def self.all_blank(t : Array(MergeToken)) : Bool
+    t.each { |x| return false if !x.blank? }
+    true
+  end
+
+  # What one side did to the base.
+  def self.edits(side : Array(MergeToken), m : Array(Int64), base_len : Int64) : Array(MergeEdit)
+    out = [] of MergeEdit
+    bi = 0
+    sj = 0
+    i = 0
+    while i < m.size
+      j = m[i]
+      if j >= 0
+        if bi < i || sj < j
+          out << MergeEdit.new(s: bi, e: i, repl: side[sj, j - sj])
+        end
+        bi = i + 1
+        sj = j + 1
+      end
+      i += 1
+    end
+    if bi < base_len || sj < side.size
+      out << MergeEdit.new(s: bi, e: base_len, repl: side[sj, side.size - sj])
+    end
+    out
+  end
+
+  # Moves insertion `e` to `to` across blank base tokens it could equally
+  # sit on either side of; nil when it can't get there.
+  def self.slide(e : MergeEdit, b : Array(MergeToken), to : Int64) : MergeEdit?
+    at = e.s
+    repl = e.repl.clone
+    while at < to
+      return nil if repl.empty?
+      return nil if !(b[at].blank? && repl[0].key == b[at].key)
+      first = repl.delete_at!(0)
+      repl << first
+      at += 1
+    end
+    while at > to
+      return nil if repl.empty?
+      return nil if !(b[at - 1].blank? && repl[repl.size - 1].key == b[at - 1].key)
+      last = repl.delete_at!(repl.size - 1)
+      repl.insert!(0, last)
+      at -= 1
+    end
+    MergeEdit.new(s: at, e: at, repl: repl)
+  end
+
+  # The three-way merge of a holder's own text; nil is a conflict (or too
+  # large to match token by token). `first`'s insertions go first.
+  def self.merge3(base : Array(MergePart), first : Array(MergePart), second : Array(MergePart)) : Array(MergePart)?
+    b = MergeSplit.tokens(base)
+    o = MergeSplit.tokens(second)
+    t = MergeSplit.tokens(first)
+    mo = MergeSplit.matching(b, o)
+    return nil if mo.nil?
+    mt = MergeSplit.matching(b, t)
+    return nil if mt.nil?
+    mine = MergeSplit.edits(o, mo, b.size)
+    all = MergeSplit.edits(t, mt, b.size)
+    yi = 0
+    while yi < all.size
+      y = all[yi].clone
+      k = 0
+      while k < mine.size
+        if y.s == y.e && mine[k].s < y.s && y.s < mine[k].e
+          xs = mine[k].s
+          xe = mine[k].e
+          if r = MergeSplit.slide(y, b, xe)
+            y = r
+          elsif r2 = MergeSplit.slide(y, b, xs)
+            y = r2
+          end
+        end
+        if mine[k].s == mine[k].e && y.s < mine[k].s && mine[k].s < y.e
+          if r = MergeSplit.slide(mine[k], b, y.e)
+            mine[k] = r
+          elsif r2 = MergeSplit.slide(mine[k], b, y.s)
+            mine[k] = r2
+          end
+        end
+        xs = mine[k].s
+        xe = mine[k].e
+        if xs == y.s && xe == y.e && MergeSplit.same(mine[k].repl, y.repl)
+          mine.delete_at!(k)
+          next
+        end
+        if xs == xe && y.s == y.e && xs == y.s
+          return nil if !(MergeSplit.insertable(mine[k].repl) && MergeSplit.insertable(y.repl))
+          x = mine.delete_at!(k)
+          repl = y.repl.clone
+          if !repl.empty? && repl[repl.size - 1].child >= 0 && !x.repl.empty? && x.repl[0].child >= 0
+            run = 0
+            while run < y.s && b[y.s - 1 - run].blank?
+              run += 1
+            end
+            q = y.s - run
+            while q < y.s
+              repl << b[q].clone
+              q += 1
+            end
+          end
+          x.repl.each { |tk| repl << tk.clone }
+          y = MergeEdit.new(s: y.s, e: y.e, repl: repl)
+          next
+        end
+        # Two deletions that share only blank lines: one deletion of both.
+        lo = xs > y.s ? xs : y.s
+        hi = xe < y.e ? xe : y.e
+        if xs < y.e && y.s < xe && MergeSplit.all_blank(mine[k].repl) && MergeSplit.all_blank(y.repl) && MergeSplit.all_blank(b[lo, hi - lo])
+          shared = hi - lo
+          x = mine.delete_at!(k)
+          ns = y.s < x.s ? y.s : x.s
+          ne = y.e > x.e ? y.e : x.e
+          repl = y.repl.clone
+          repl = x.repl.clone if x.repl.size < y.repl.size
+          while shared > 0 && ns > 0 && b[ns - 1].blank?
+            ns -= 1
+            shared -= 1
+          end
+          while shared > 0 && ne < b.size && b[ne].blank?
+            ne += 1
+            shared -= 1
+          end
+          y = MergeEdit.new(s: ns, e: ne, repl: repl)
+          k = 0
+          next
+        end
+        if (xs < y.e && y.s < xe) || (xs == xe && y.s < xs && xs < y.e) || (y.s == y.e && xs < y.s && y.s < xe)
+          return nil
+        end
+        k += 1
+      end
+      all[yi] = y
+      yi += 1
+    end
+    mine.each { |x| all << x.clone }
+    MergeSplit.sort_edits!(mut all)
+    out = [] of MergeToken
+    at = 0
+    all.each do |x|
+      # Edits that still overlap are a conflict. Joining two deletions
+      # above can grow one side's edit over another edit of that same
+      # side, which the loop only checks against the other side's.
+      return nil if x.s < at
+      q = at
+      while q < x.s
+        out << b[q].clone
+        q += 1
+      end
+      x.repl.each { |tk| out << tk.clone }
+      at = x.e
+    end
+    while at < b.size
+      out << b[at].clone
+      at += 1
+    end
+    return nil if !MergeSplit.placed_alone(out)
+    parts = [] of MergePart
+    out.each { |tk| tk.parts.each { |p| parts << p.clone } }
+    # One definition placed twice: placed once, where it comes first.
+    seen = Set(Int64).new
+    again = Set(Int64).new
+    i = 0
+    while i < parts.size
+      c = parts[i].child
+      if c >= 0
+        if seen.includes?(c)
+          again << i
+        else
+          seen << c
+        end
+      end
+      i += 1
+    end
+    return parts if again.empty?
+    MergeSplit.without(parts, again)
+  end
+
+  # Sorts edits by start, then end (stable, as Rust's `sort_by_key`).
+  private def self.sort_edits!(mut all : Array(MergeEdit)) : Nil
+    k = 1
+    while k < all.size
+      j = k
+      while j > 0 && (all[j - 1].s > all[j].s || (all[j - 1].s == all[j].s && all[j - 1].e > all[j].e))
+        all.swap!(j - 1, j)
+        j -= 1
+      end
+      k += 1
+    end
+  end
+
+  # Whether every placed definition has its lines to itself: nothing but
+  # space before it on its line, and nothing but a comment after it.
+  private def self.placed_alone(out : Array(MergeToken)) : Bool
+    text = ""
+    out.each do |tk|
+      if tk.child >= 0
+        text << "\u{1}"
+      else
+        text << tk.key
+      end
+    end
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byte_at(i) == 1_u8
+        ls = MergeText.line_start(text, i)
+        before = MergeText.cut(text, ls, i)
+        e = i + 1
+        while e < n && text.byte_at(e) != 10_u8
+          e += 1
+        end
+        after = MergeText.cut(text, i + 1, e).lstrip
+        return false if !before.strip.empty? || !(after.empty? || after.starts_with?("#"))
+      end
+      i += 1
+    end
+    true
+  end
+
+  # `parts` without the definitions at indexes `drop`, each with its own
+  # line and one blank line next to it.
+  def self.without(parts : Array(MergePart), drop : Set(Int64)) : Array(MergePart)
+    out = [] of MergePart
+    pending = false
+    i = 0
+    while i < parts.size
+      if parts[i].child >= 0
+        if drop.includes?(i)
+          MergeSplit.trim_last_space!(mut out)
+          pending = true
+        else
+          out << parts[i].clone
+        end
+      else
+        s = parts[i].lit
+        if pending
+          pending = false
+          # Its line end, then one blank line.
+          t = MergeSplit.skip_spaces(s)
+          s = t.byte_slice(1, t.bytesize - 1) if t.starts_with?("\n")
+          before = MergeSplit.ends_blank(out) || out.empty?
+          after = s.starts_with?("\n")
+          if after && (before || !out.empty?)
+            s = s.byte_slice(1, s.bytesize - 1)
+          elsif before && !out.empty?
+            MergeSplit.pop_newline!(mut out)
+          end
+        end
+        if !out.empty? && out[out.size - 1].child < 0
+          joined = out[out.size - 1].lit + s
+          out[out.size - 1] = MergePart::Lit(joined)
+        else
+          out << MergePart::Lit(s)
+        end
+      end
+      i += 1
+    end
+    MergeSplit.pop_newline!(mut out) if pending && MergeSplit.ends_blank(out)
+    kept = [] of MergePart
+    out.each do |p|
+      kept << p.clone if p.child >= 0 || !p.lit.empty?
+    end
+    kept
+  end
+
+  # `s` without the spaces and tabs it starts with.
+  private def self.skip_spaces(s : String) : String
+    i = 0
+    while i < s.bytesize && (s.byte_at(i) == 32_u8 || s.byte_at(i) == 9_u8)
+      i += 1
+    end
+    s.byte_slice(i, s.bytesize - i)
+  end
+
+  # The own text so far ends in a blank line.
+  private def self.ends_blank(out : Array(MergePart)) : Bool
+    return false if out.empty? || out[out.size - 1].child >= 0
+    s = out[out.size - 1].lit
+    s.ends_with?("\n\n") || s == "\n"
+  end
+
+  # Drops the last byte of the own text at the end.
+  private def self.pop_newline!(mut out : Array(MergePart)) : Nil
+    return if out.empty? || out[out.size - 1].child >= 0
+    s = out[out.size - 1].lit
+    return if s.empty?
+    out[out.size - 1] = MergePart::Lit(s.byte_slice(0, s.bytesize - 1))
+  end
+
+  # Drops the spaces and tabs the own text at the end ends with.
+  private def self.trim_last_space!(mut out : Array(MergePart)) : Nil
+    return if out.empty? || out[out.size - 1].child >= 0
+    s = out[out.size - 1].lit
+    n = s.bytesize
+    while n > 0 && (s.byte_at(n - 1) == 32_u8 || s.byte_at(n - 1) == 9_u8)
+      n -= 1
+    end
+    out[out.size - 1] = MergePart::Lit(s.byte_slice(0, n))
+  end
+end

@@ -1,0 +1,217 @@
+require "../http"
+require "./errors"
+require "./text"
+
+# How much a read asks for while a head is coming, and while a body is.
+private HEAD_READ = 16_384
+private BODY_READ = 262_144
+# A block of a body takes in what comes next until it's this large.
+private BLOCK_SIZE = 16_384
+# What a body's array has room for past its end, which is a little more than
+# the text made from it needs. The two then take as many pages, so with a
+# large body the memory one leaves is used again for the other.
+private SPARE = 64
+
+# A line of a head: bytes `from` up to `stop` of `Inbound#data`, without
+# the line break. They stay there until something else is read.
+private struct Line
+  getter from : Int64
+  getter stop : Int64
+  # Whether it ended in CR LF and has no other control character but tabs.
+  getter clean : Bool
+
+  def empty? : Bool = @from == @stop
+end
+
+# Why there's no line.
+private enum NoLine
+  # The connection ended first.
+  Ended
+  # It's longer than it may be.
+  TooLong
+end
+
+# What comes from a connection. Bytes are read a piece at a time into
+# `data`, and `at` is the first that isn't used yet. Every wait ends at the
+# deadline, however often a few more bytes come.
+private struct Inbound
+  @conn : Http::Connection
+  @deadline : Duration?
+  getter data : Array(UInt8) = [] of UInt8
+  getter at : Int64 = 0
+  # Whether anything has come at all.
+  getter answered : Bool = false
+
+  def into_conn : Http::Connection = @conn
+
+  # Whether bytes have come that nothing has used.
+  def unread? : Bool = @at < @data.size
+
+  # At most `max` bytes, waiting for some; none at the connection's end.
+  private def read!(max : Int64) : Array(UInt8) | IoError | Cancelled | TimeoutError
+    # A read that finds bytes waiting doesn't look at its deadline, so a
+    # server that never stops sending would never meet it.
+    return TimeoutError.new if passed?(@deadline)
+    got = @conn.read_bytes(max, deadline: @deadline)
+    case got
+    in Array(UInt8)
+      @answered = true if !got.empty?
+      got
+    in IoError then late(got, @deadline)
+    in Cancelled then got
+    end
+  end
+
+  # Reads more behind the unused bytes, which move to the front of `data`.
+  # False at the connection's end.
+  private def fill!(max : Int64) : Bool | IoError | Cancelled | TimeoutError
+    more = try read!(max)
+    return false if more.empty?
+    if @at == @data.size
+      @data = more
+    else
+      # Only once for each time bytes were used: until then, what comes is
+      # added in place, so a line that drips in costs no more than its size.
+      @data = @data[@at, @data.size - @at] if @at > 0
+      @data.concat!(more)
+    end
+    @at = 0
+    true
+  end
+
+  # The next line, of at most `limit` bytes with its line break, and moves
+  # past it. A line ends at the first LF. One without a CR before it isn't
+  # `clean`; waiting for a proper end would let a server that writes such
+  # lines hold the client until its timeout.
+  def line!(limit : Int64) : Line | NoLine | IoError | Cancelled | TimeoutError
+    seen = 0
+    clean = true
+    after_cr = false
+    while true
+      i = @at + seen
+      while i < @data.size && i - @at < limit
+        b = @data[i]
+        if b == 10_u8
+          from = @at
+          @at = i + 1
+          return Line.new(from, after_cr ? i - 1 : i, clean && after_cr)
+        end
+        # A CR may only be the one before the LF.
+        clean = false if after_cr || control?(b) && b != 13_u8
+        after_cr = b == 13_u8
+        i += 1
+      end
+      seen = i - @at
+      return NoLine::TooLong if seen >= limit
+      return NoLine::Ended if !try fill!(HEAD_READ)
+    end
+    NoLine::Ended
+  end
+
+  # Moves the next `count` bytes into `body`; false if the connection ends
+  # before them.
+  def move!(count : Int64, mut body : Blocks) : Bool | IoError | Cancelled | TimeoutError
+    left = count
+    while left > 0
+      if @at == @data.size
+        return false if !try fill!(BODY_READ)
+      end
+      here = @data.size - @at
+      if here <= left && @at == 0
+        body.add!(replace(mut @data, [] of UInt8))
+        left -= here
+      else
+        n = here < left ? here : left
+        body.add!(@data[@at, n])
+        @at += n
+        left -= n
+      end
+    end
+    true
+  end
+
+  # Moves whatever comes next into `body`; false at the connection's end.
+  def move_some!(mut body : Blocks) : Bool | IoError | Cancelled | TimeoutError
+    if @at == @data.size
+      return false if !try fill!(BODY_READ)
+    end
+    move!(@data.size - @at, mut body)
+  end
+
+  # Moves past CR LF, and says whether that's what was next.
+  def line_break! : Bool | IoError | Cancelled | TimeoutError
+    while @data.size - @at < 2
+      return false if !try fill!(HEAD_READ)
+    end
+    return false if @data[@at] != 13_u8 || @data[@at + 1] != 10_u8
+    @at += 2
+    true
+  end
+end
+
+# A body as it comes. The pieces that were read are kept as they are, and
+# put together once: at the end, or as soon as half of a body of a known
+# length is here. (An array that grows as the bytes come would copy them
+# again at every step, and leave the memory of each step behind.) So what a
+# server only says it will send never sets aside more than what it sent.
+private struct Blocks
+  # How long the whole body is; 0 when that isn't known.
+  @expected : Int64 = 0
+  @blocks : Array(Array(UInt8)) = [] of Array(UInt8)
+  # Whether there's one block, with room for the whole body.
+  @roomy : Bool = false
+  getter size : Int64 = 0
+
+  def self.of(expected : Int64) : Blocks = Blocks.new(expected: expected)
+
+  def add!(own piece : Array(UInt8))
+    @size += piece.size
+    last = @blocks.size - 1
+    # Small pieces go together: a server that sends a byte at a time would
+    # otherwise have an array of its own for each.
+    if last >= 0 && (@roomy || @blocks[last].size < BLOCK_SIZE)
+      @blocks[last].concat!(piece)
+    else
+      @blocks << piece
+    end
+    if !@roomy && @size < @expected && @size >= @expected - @size
+      whole = join!(@expected)
+      @blocks << whole
+      @roomy = true
+    end
+  end
+
+  # All of it in one array.
+  def finish! : Array(UInt8)
+    return join!(@size) if @blocks.size > 1
+    @blocks.pop! || [] of UInt8
+  end
+
+  # Takes the blocks out, into one array with room for `room` bytes.
+  private def join!(room : Int64) : Array(UInt8)
+    whole = [] of UInt8
+    whole.resize!(room + SPARE, 0_u8)
+    whole.clear!
+    @blocks.reverse!
+    while block = @blocks.pop!
+      whole.concat!(block)
+    end
+    whole
+  end
+end
+
+# Whether `deadline` has passed; never without one.
+private def passed?(deadline : Duration?) : Bool
+  if d = deadline
+    Time.monotonic >= d
+  else
+    false
+  end
+end
+
+# An error from a call that had `deadline`, which is a `TimeoutError` when
+# the deadline is what ended it. (The system has a time limit of its own,
+# whose error is of the same kind.)
+private def late(own e : IoError, deadline : Duration?) : IoError | TimeoutError
+  e.kind == IoError::Kind::TimedOut && passed?(deadline) ? TimeoutError.new : e
+end

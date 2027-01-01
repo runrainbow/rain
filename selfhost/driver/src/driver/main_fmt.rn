@@ -1,0 +1,309 @@
+# crates/driver/src/main.rs, `rain fmt`: `rn_files` (`.rn` files under
+# the given paths), `fmt`, `write_source` (a file replaced atomically) and
+# `display` (`Paths.shown`).
+#
+# How the port differs: `--format=json` re-sorts the diagnostics' JSON as
+# serde_json's `Value` (keys in order) does in Rust (`SortedJson`).
+# `write_source` writes the temporary file with `File.open(.., "w")`
+# after checking it isn't there (Rust's `create_new`), and doesn't fsync.
+require "diagnostics"
+require "syntax"
+require "./paths"
+require "./drop"
+require "./dump"
+
+# `rain fmt`.
+module MainFmt
+  # `.rn` files named by `paths`, folders searched (skipping hidden ones
+  # and `target`), sorted as Rust's `PathBuf`s and without duplicates.
+  def self.rn_files(paths : Array(String)) : Array(String)
+    out = [] of String
+    paths.each do |p|
+      if Paths.dir?(p)
+        MainFmt.walk(p, mut out)
+      else
+        out << p
+      end
+    end
+    out.sort! { |a, b| Paths.compare(a, b) }
+    kept = [] of String
+    out.each do |p|
+      if kept.empty? || Paths.compare(kept[kept.size - 1], p) != 0
+        kept << p
+      end
+    end
+    kept
+  end
+
+  private def self.walk(dir : String, mut out : Array(String)) : Nil
+    names = Paths.children(dir)
+    return if names.nil?
+    names.each do |name|
+      p = Paths.join(dir, name)
+      if Paths.dir?(p)
+        if !name.starts_with?(".") && name != "target"
+          MainFmt.walk(p, mut out)
+        end
+      elsif Paths.has_extension?(p, "rn")
+        out << p
+      end
+    end
+  end
+
+  # `rain fmt PATHS [--check] [--stdout] [--format=json]`; its exit
+  # status. With no paths, the current drop's `src/` (or the current
+  # folder outside a drop).
+  def self.fmt(given : Array(String), check : Bool, stdout : Bool, json : Bool) : Int64
+    paths = [] of String
+    if !given.empty?
+      given.each { |p| paths << p }
+    elsif m = Drops.find_manifest(".")
+      src = "src"
+      if parent = Paths.parent(m)
+        src = Paths.join(parent, "src")
+      end
+      paths << src if Paths.dir?(src)
+    else
+      paths << "."
+    end
+    files = MainFmt.rn_files(paths)
+    if stdout && files.size != 1
+      STDERR.puts("rain fmt: --stdout needs exactly one file")
+      return 2
+    end
+    map = Diagnostics::SourceMap.new
+    diagnostics = [] of Diagnostics::Diagnostic
+    unformatted = [] of String
+    files.each do |path|
+      read = Paths.read_text(path)
+      if read.is_a?(ReadFail)
+        diagnostics << Diagnostics::Diagnostic.make("E0001", "can't read `#{Paths.shown(path)}`: #{read.reason}")
+        next
+      end
+      text = read
+      id = map.add!(Paths.shown(path), text)
+      formatted = Syntax::Fmt.format_source(id, text)
+      case formatted
+      in String
+        if stdout
+          print formatted
+        elsif formatted != text
+          unformatted << Paths.shown(path)
+          if !check
+            if why = MainFmt.write_source(path, formatted)
+              STDERR.puts("rain fmt: can't write #{Paths.shown(path)}: #{why}")
+              return 2
+            end
+          end
+        end
+      in Syntax::FmtError
+        MainFmt.add_error(map, id, text, formatted, formatted.message, mut diagnostics)
+      end
+    end
+    errors = Diagnostics::Render.count(diagnostics, Diagnostics::Severity::Error)
+    if json
+      key = check ? "unformatted" : "formatted"
+      list = "["
+      k = 0
+      unformatted.each do |f|
+        list << "," if k > 0
+        list << Diagnostics::Render.json_string(f)
+        k += 1
+      end
+      list << "]"
+      report = Diagnostics::Render.json(map, diagnostics)
+      puts SortedJson.sorted_with(report, key, list)
+    else
+      STDERR.print(Diagnostics::Render.human(map, diagnostics))
+      unformatted.each do |f|
+        if check
+          STDERR.puts("would reformat #{f}")
+        elsif !stdout
+          STDERR.puts("formatted #{f}")
+        end
+      end
+    end
+    return 1 if errors > 0 || (check && !unformatted.empty?)
+    0
+  end
+
+  # A file that doesn't format, as a diagnostic.
+  private def self.add_error(map : Diagnostics::SourceMap, id : Int64, text : String, e : Syntax::FmtError, message : String, mut out : Array(Diagnostics::Diagnostic)) : Nil
+    case e
+    in Syntax(errs)
+      d = errs.clone
+      Driver.mark_root_causes(mut d)
+      d.each { |x| out << x.clone }
+    in Comment(line)
+      offset = 0_i64
+      seen = 1_i64
+      i = 0_i64
+      while i < text.bytesize && seen < line
+        seen += 1 if text.byte_at(i) == 10_u8
+        i += 1
+      end
+      offset = i
+      out << Diagnostics::Diagnostic.at("E0003", message, Diagnostics::Span.new(file: id, start: offset, finish: offset))
+    in Changed
+      out << Diagnostics::Diagnostic.at("E0003", message, Diagnostics::Span.new(file: id, start: 0, finish: 0))
+    end
+  end
+
+  # Replaces a source file's text atomically (Rust's `write_source`): a
+  # temporary file beside it with its permissions, renamed over it; a
+  # symlink's target is what's replaced. Why it failed, or nil.
+  def self.write_source(path : String, text : String) : String?
+    target = path.clone
+    if real = Paths.canonicalize(path)
+      target = real
+    end
+    name = ""
+    if n = Paths.file_name(target)
+      name = n
+    end
+    dir = Paths.dir_of(target)
+    tmp = Paths.join(dir, ".#{name}.rain-#{Process.pid}.tmp")
+    return "File exists (os error 17)" if File.exists?(tmp)
+    info = File.info(target)
+    w = File.write(tmp, text)
+    if w.is_a?(IoError)
+      _ = File.delete(tmp)
+      return w.message.clone
+    end
+    if info.is_a?(File::Info)
+      c = File.chmod(tmp, info.permissions)
+      if c.is_a?(IoError)
+        _ = File.delete(tmp)
+        return c.message.clone
+      end
+    end
+    r = File.rename(tmp, target)
+    if r.is_a?(IoError)
+      _ = File.delete(tmp)
+      return r.message.clone
+    end
+    nil
+  end
+end
+
+# JSON text with every object's keys in order, as Rust's
+# `serde_json::Value` (a `BTreeMap`) prints it. Strings, numbers and
+# literals are kept as written; keys are compared as written (plain
+# ASCII here).
+#
+# ```rain
+# SortedJson.sort("{\"b\":1,\"a\":[{\"d\":2,\"c\":null}]}") # => "{\"a\":[{\"c\":null,\"d\":2}],\"b\":1}"
+# ```
+module SortedJson
+  # `text` (one JSON value, perhaps with a trailing newline) with sorted
+  # keys.
+  def self.sort(text : String) : String
+    pos = 0_i64
+    SortedJson.value(text, mut pos)
+  end
+
+  # `text`, an object, with `key: raw` added, every key sorted.
+  def self.sorted_with(text : String, key : String, raw : String) : String
+    body = text.strip
+    body = body.byte_slice(0, body.bytesize - 1)
+    body = "#{body},#{Diagnostics::Render.json_string(key)}:#{raw}}"
+    SortedJson.sort(body)
+  end
+
+  private def self.skip_ws(text : String, mut pos : Int64) : Nil
+    while pos < text.bytesize && (text.byte_at(pos) == 32_u8 || text.byte_at(pos) == 10_u8 || text.byte_at(pos) == 9_u8 || text.byte_at(pos) == 13_u8)
+      pos += 1
+    end
+  end
+
+  # A string literal's text, quotes and escapes kept.
+  private def self.string(text : String, mut pos : Int64) : String
+    start = pos
+    pos += 1
+    while pos < text.bytesize && text.byte_at(pos) != 34_u8
+      pos += 1 if text.byte_at(pos) == 92_u8
+      pos += 1
+    end
+    pos += 1
+    text.byte_slice(start, pos - start)
+  end
+
+  private def self.value(text : String, mut pos : Int64) : String
+    SortedJson.skip_ws(text, mut pos)
+    return "" if pos >= text.bytesize
+    b = text.byte_at(pos)
+    if b == 34_u8
+      return SortedJson.string(text, mut pos)
+    end
+    if b == 91_u8
+      pos += 1
+      out = "["
+      first = true
+      while true
+        SortedJson.skip_ws(text, mut pos)
+        if pos >= text.bytesize || text.byte_at(pos) == 93_u8
+          pos += 1
+          break
+        end
+        if text.byte_at(pos) == 44_u8
+          pos += 1
+          next
+        end
+        out << "," if !first
+        first = false
+        out << SortedJson.value(text, mut pos)
+      end
+      out << "]"
+      return out
+    end
+    if b == 123_u8
+      pos += 1
+      keys = [] of String
+      vals = [] of String
+      while true
+        SortedJson.skip_ws(text, mut pos)
+        if pos >= text.bytesize || text.byte_at(pos) == 125_u8
+          pos += 1
+          break
+        end
+        if text.byte_at(pos) == 44_u8
+          pos += 1
+          next
+        end
+        k = SortedJson.string(text, mut pos)
+        SortedJson.skip_ws(text, mut pos)
+        pos += 1 # the colon
+        v = SortedJson.value(text, mut pos)
+        # Insert in order (a later equal key replaces, as a map does).
+        at = 0
+        while at < keys.size && keys[at] < k
+          at += 1
+        end
+        if at < keys.size && keys[at] == k
+          vals[at] = v
+        else
+          keys.insert!(at, k)
+          vals.insert!(at, v)
+        end
+      end
+      out = "{"
+      i = 0
+      while i < keys.size
+        out << "," if i > 0
+        out << keys[i]
+        out << ":"
+        out << vals[i]
+        i += 1
+      end
+      out << "}"
+      return out
+    end
+    start = pos
+    while pos < text.bytesize
+      c = text.byte_at(pos)
+      break if c == 44_u8 || c == 93_u8 || c == 125_u8 || c == 32_u8 || c == 10_u8
+      pos += 1
+    end
+    text.byte_slice(start, pos - start)
+  end
+end

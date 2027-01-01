@@ -1,0 +1,104 @@
+# timeout: 60
+# What two fibers may still do with one stream (dev-vs-release/two_readers.rn and two_writers.rn):
+#
+# one fiber
+# reads while another writes, fibers take turns, and a read or write that
+# timed out leaves the stream to the next fiber.
+
+# Reads `s` until it has `n` bytes, or it ends.
+def drain(s : TcpStream, n : Int64) : Int64
+  total = 0_i64
+  while total < n
+    chunk = s.read_bytes(65536)
+    case chunk
+    in Array(UInt8)
+      return total if chunk.empty?
+      total += chunk.size
+    else return total
+    end
+  end
+  total
+end
+
+# Reads `s` until a read ends with `!`.
+def until_bang(s : TcpStream) : Bool
+  while true
+    chunk = s.read(65536)
+    case chunk
+    in String
+      return false if chunk.empty?
+      return true if chunk.ends_with?("!")
+    else return false
+    end
+  end
+  false
+end
+
+def go : Nil | IoError | Cancelled
+  listener = try TcpListener.bind("127.0.0.1", 0)
+  a = try TcpStream.connect("127.0.0.1", listener.port)
+  b = try listener.accept
+  big = "z" * 4_000_000
+  # One fiber waits to read `a` while another's write to it parks. (The
+  # three finish in an order the kernel decides, so they report through a
+  # channel, printed sorted.)
+  said = Channel(String).new(capacity: 3)
+  _ = scope do |s|
+    s.spawn do
+      got = a.read(5)
+      _ = said.send("a read #{got.is_a?(String) ? got : "?"}")
+    end
+    s.spawn do
+      r = a.write(big)
+      _ = said.send("a wrote all: #{r.nil?}")
+    end
+    s.spawn do
+      _ = sleep(20.milliseconds)
+      n = drain(b, big.bytesize)
+      _ = b.write("hello")
+      _ = said.send("b got #{n}")
+    end
+  end
+  lines = [] of String
+  3.times do
+    line = said.receive
+    lines << line if line.is_a?(String)
+  end
+  lines.sort.each { |l| puts l }
+  # Fibers take turns reading one stream.
+  2.times do |i|
+    _ = scope do |s|
+      s.spawn do
+        got = a.read(3)
+        puts "turn #{i}: #{got.is_a?(String) ? got : "?"}"
+      end
+      _ = sleep(10.milliseconds)
+      _ = b.write("t#{i}!")
+    end
+  end
+  # A read that times out leaves the stream to the next reader.
+  late = a.read(1, deadline: 10.milliseconds)
+  puts "timed out: #{late.is_a?(IoError) && late.kind == IoError::Kind::TimedOut}"
+  _ = scope do |s|
+    s.spawn do
+      got = a.read(4)
+      puts "after the timeout: #{got.is_a?(String) ? got : "?"}"
+    end
+    _ = sleep(10.milliseconds)
+    _ = b.write("next")
+  end
+  # So does a write that times out partway: the next fiber's write goes.
+  w = a.write(big, deadline: 50.milliseconds)
+  puts "write timed out: #{w.is_a?(IoError) && w.kind == IoError::Kind::TimedOut}"
+  _ = scope do |s|
+    s.spawn do
+      r = a.write("!")
+      puts "next write: #{r.nil?}"
+    end
+    s.spawn { puts "the reader saw it: #{until_bang(b)}" }
+  end
+  nil
+end
+
+r = go
+puts "error" unless r.nil?

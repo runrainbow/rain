@@ -1,0 +1,965 @@
+# Whole numbers of any size, exact.
+
+require "./combine"
+require "./divide"
+require "./divisors"
+require "./limbs"
+require "./multiply"
+require "./parse_error"
+require "./radix"
+require "./text"
+
+# A whole number of any size. Arithmetic is exact and never overflows.
+#
+# A value doesn't change: every method returns a new one, `<<` too.
+#
+# Mistakes in the program panic: dividing by zero, a base that isn't one, a
+# conversion to a type the number doesn't fit. Text from outside never
+# does: `parse` returns an error. A result of more than 2^34 bits (2 GiB)
+# panics with `Number too big`, before anything that size is made. Less than
+# that can still take minutes: a program that takes an exponent, a shift or
+# a factorial from a request should set a limit of its own.
+#
+# ```rain
+# require "big_int"
+#
+# BigInt.from(2) ** 100 # => 1267650600228229401496703205376
+# ```
+struct BigInt
+  include Comparable(BigInt)
+  include Hashable
+  include Printable
+  include Inspectable
+  include Equatable
+  include Clone
+
+  private new
+
+  # The most digits `parse` reads unless told otherwise.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt::MAX_DIGITS # => 5000
+  # ```
+  MAX_DIGITS = 5000_i64
+
+  # The most bits a number may have: 2^34, which are 2^28 limbs.
+  private MAX_BITS = 17_179_869_184_i64
+  private MAX_LIMBS = 268_435_456_i64
+  private TOO_BIG = "Number too big"
+  # The most zeros `to_s` puts in front.
+  private MAX_PRECISION = 10_000_000_i64
+
+  # The number itself when it fits, and then `@limbs` is empty. That way
+  # small numbers, by far the most, allocate nothing. Otherwise 1 or -1.
+  @small : Int64
+  # The magnitude of a number that doesn't fit an `Int64`.
+  @limbs : Array(UInt64)
+
+  # 0.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.zero # => 0
+  # ```
+  def self.zero : BigInt = from(0)
+
+  # The number `n`.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-42) # => -42
+  # ```
+  def self.from(n : Int64) : BigInt = BigInt.new(small: n, limbs: [])
+
+  # The number `n`.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from_u64(UInt64::MAX) # => 18446744073709551615
+  # ```
+  def self.from_u64(n : UInt64) : BigInt = of_limbs(Limbs.of(n), negative: false)
+
+  # The whole part of `f`, exactly. Panics if `f` is infinite or not a number.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from_f64(-2.9) # => -2
+  # BigInt.from_f64(1e23) # => 99999999999999991611392
+  # ```
+  def self.from_f64(f : Float64) : BigInt
+    panic("Can only construct from a finite number") unless f.finite?
+    # A float is a whole number of 53 bits times a power of two.
+    fraction, exponent = f.abs.frexp
+    n = from(fraction.ldexp(53).to_i64) << (exponent - 53)
+    f < 0 ? -n : n
+  end
+
+  # The number written in `text`: a `+` or `-` if you like, then digits of
+  # `base` (2 to 36, letters in either case), where a single `_` may stand
+  # between two digits. Nothing else, spaces included.
+  #
+  # More than `max_digits` digits are an error too, found without reading on,
+  # since the time it takes to read a number grows faster than its length.
+  # `nil` reads any number. Zeros in front count, signs and `_` don't.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.parse("-1_000_000") # => -1000000
+  # BigInt.parse("ff", 16) # => 255
+  # BigInt.parse("12 x").is_a?(BigInt::ParseError) # => true
+  # ```
+  def self.parse(text : String, base : Int64 = 10, max_digits : Int64? = MAX_DIGITS) : BigInt | ParseError
+    panic("Invalid base #{base}") if base < 2 || base > 36
+    read = Text.read(text, Radix.of(base), max_digits || Int64::MAX)
+    if read.is_a?(Text::Fault)
+      note = read == Text::Fault::TooLong ? " (more than #{max_digits || 0} digits)" : ""
+      return ParseError.new("Invalid BigInt: #{shortened(text)}#{note}")
+    end
+    magnitude, negative = read
+    of_limbs(magnitude, negative)
+  end
+
+  # The number with these digits in `base`, the least significant first. The
+  # base may be any from 2 up. Panics for a digit that isn't one.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from_digits([3, 2, 1]) # => 123
+  # BigInt.from_digits([255, 1], 256) # => 511
+  # ```
+  def self.from_digits(digits : Array(Int64), base : Int64 = 10) : BigInt
+    panic("Invalid base #{base}") if base < 2
+    radix = Radix.of(base)
+    groups = [] of UInt64
+    at = 0
+    while at < digits.size
+      group = 0_u64
+      i = Math.min(at + radix.length, digits.size) - 1
+      while i >= at
+        digit = digits[i]
+        panic("Invalid digit #{digit}") if digit < 0
+        panic("Invalid digit #{digit} for base #{base}") if digit >= base
+        group = group &* radix.base &+ digit.to_u64
+        i -= 1
+      end
+      groups << group
+      at += radix.length
+    end
+    of_limbs(radix.number(groups), negative: false)
+  end
+
+  # The sum.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(Int64::MAX) + BigInt.from(1) # => 9223372036854775808
+  # ```
+  def +(other : BigInt) : BigInt
+    if @limbs.empty? && other.@limbs.empty? && (sum = @small.checked_add(other.@small))
+      return BigInt.from(sum)
+    end
+    add(other, other.@small < 0)
+  end
+
+  # The difference.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(5) - BigInt.from(8) # => -3
+  # ```
+  def -(other : BigInt) : BigInt
+    if @limbs.empty? && other.@limbs.empty? && (difference = @small.checked_sub(other.@small))
+      return BigInt.from(difference)
+    end
+    add(other, other.@small >= 0)
+  end
+
+  # `other` added with the sign given: `-` is `+` with it turned round.
+  private def add(other : BigInt, other_negative : Bool) : BigInt
+    negative = @small < 0
+    if @limbs.empty? != other.@limbs.empty?
+      return other.add_word(other_negative, BigInt.magnitude(@small), negative) if @limbs.empty?
+      return add_word(negative, BigInt.magnitude(other.@small), other_negative)
+    end
+    with_both(other) do |a, b|
+      if negative == other_negative
+        BigInt.of_limbs(Limbs.add(a, b), negative)
+      elsif Limbs.compare(a, b) >= 0
+        BigInt.of_limbs(Limbs.sub(a, b), negative)
+      else
+        BigInt.of_limbs(Limbs.sub(b, a), other_negative)
+      end
+    end
+  end
+
+  # A number held in limbs, taken as negative or not, and one limb: the sum.
+  # The limb is never the larger.
+  private def add_word(negative : Bool, word : UInt64, word_negative : Bool) : BigInt
+    out = @limbs.clone
+    if negative == word_negative
+      carry = Limbs.carry!(mut out, 0, @limbs.size, word)
+      out << carry if carry != 0
+    else
+      Limbs.borrow!(mut out, 0, @limbs.size, word)
+      Limbs.trim!(mut out)
+    end
+    BigInt.of_limbs(out, negative)
+  end
+
+  # The number with its sign turned round.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # -BigInt.from(5) # => -5
+  # ```
+  def - : BigInt
+    return BigInt.from(-@small) if @limbs.empty? && @small != Int64::MIN
+    with_limbs { |a| BigInt.of_limbs(a.clone, @small >= 0) }
+  end
+
+  # The product.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(Int64::MAX) * BigInt.from(-2) # => -18446744073709551614
+  # ```
+  def *(other : BigInt) : BigInt
+    if @limbs.empty? && other.@limbs.empty? && (product = @small.checked_mul(other.@small))
+      return BigInt.from(product)
+    end
+    return other * self if @limbs.empty? && !other.@limbs.empty?
+    negative = (@small < 0) != (other.@small < 0)
+    if other.@limbs.empty?
+      return BigInt.zero if other.zero?
+      if @limbs.empty?
+        # Over 63 bits, but the low limb alone may hold it.
+        limbs = Limbs.wide(BigInt.magnitude(@small), BigInt.magnitude(other.@small), 0, 0) do |low, high|
+          high == 0 ? [low] : [low, high]
+        end
+        return BigInt.of_limbs(limbs, negative)
+      end
+      out = @limbs.clone
+      Limbs.scale!(mut out, BigInt.magnitude(other.@small))
+      return BigInt.of_limbs(out, negative)
+    end
+    # One limb less than this and it may still fit.
+    panic(TOO_BIG) if @limbs.size + other.@limbs.size - 1 > MAX_LIMBS
+    BigInt.of_limbs(Multiply.product(@limbs, other.@limbs), negative)
+  end
+
+  # The quotient, rounded down: toward negative infinity. Panics if `other`
+  # is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(7) // BigInt.from(2) # => 3
+  # BigInt.from(-7) // BigInt.from(2) # => -4
+  # ```
+  def //(other : BigInt) : BigInt
+    return BigInt.from(@small // other.@small) if plain_division?(other)
+    negative = (@small < 0) != (other.@small < 0)
+    quotient, exact = rounded_quotient(other, negative)
+    negative && !exact ? quotient - BigInt.from(1) : quotient
+  end
+
+  # What's left after `//`: zero, or with the sign of `other`. Panics if
+  # `other` is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-7) % BigInt.from(3) # => 2
+  # BigInt.from(7) % BigInt.from(-3) # => -2
+  # ```
+  def %(other : BigInt) : BigInt
+    return BigInt.from(@small % other.@small) if plain_division?(other)
+    _, rest = divmod(other)
+    rest
+  end
+
+  # The quotient, rounded toward zero. Panics if `other` is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-7).tdiv(BigInt.from(2)) # => -3
+  # ```
+  def tdiv(other : BigInt) : BigInt
+    quotient, _ = rounded_quotient(other, (@small < 0) != (other.@small < 0))
+    quotient
+  end
+
+  # The quotient rounded toward zero, with the sign it's to have, and whether
+  # there's nothing left.
+  private def rounded_quotient(other : BigInt, negative : Bool) : {BigInt, Bool}
+    panic("Division by zero") if other.zero?
+    with_both(other) do |a, b|
+      quotient, exact = Divide.quotient(a, b)
+      {BigInt.of_limbs(quotient, negative), exact}
+    end
+  end
+
+  # What's left after `tdiv`: zero, or with the sign of `self`. Panics if
+  # `other` is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-7).remainder(BigInt.from(3)) # => -1
+  # ```
+  def remainder(other : BigInt) : BigInt
+    _, rest = truncated(other)
+    rest
+  end
+
+  # `//` and `%` at once. Panics if `other` is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # q, r = BigInt.from(-7).divmod(BigInt.from(2))
+  # q # => -4
+  # r # => 1
+  # ```
+  def divmod(other : BigInt) : {BigInt, BigInt}
+    if plain_division?(other)
+      return {BigInt.from(@small // other.@small), BigInt.from(@small % other.@small)}
+    end
+    quotient, rest = truncated(other)
+    return {quotient, rest} if rest.zero? || rest.negative? == other.negative?
+    {quotient - BigInt.from(1), rest + other}
+  end
+
+  # Whether a machine word's division gives the answer. It panics for 0, and
+  # overflows for the smallest number divided by -1.
+  private def plain_division?(other : BigInt) : Bool = @limbs.empty? && other.@limbs.empty? && other.@small != 0 && other.@small != -1
+
+  # `tdiv` and `remainder` at once.
+  private def truncated(other : BigInt) : {BigInt, BigInt}
+    panic("Division by zero") if other.zero?
+    if other.@limbs.empty?
+      # What's left is less than a machine word, too.
+      quotient = with_limbs { |a| a.clone }
+      left = Divide.by_limb!(mut quotient, Divisor.of(BigInt.magnitude(other.@small))).bits
+      return {BigInt.of_limbs(quotient, (@small < 0) != (other.@small < 0)), BigInt.from(@small < 0 ? -left : left)}
+    end
+    with_both(other) do |a, b|
+      quotient, rest = Divide.divide(a, b)
+      {BigInt.of_limbs(quotient, (@small < 0) != (other.@small < 0)), BigInt.of_limbs(rest, @small < 0)}
+    end
+  end
+
+  # Whether `other` divides `self` without a remainder. Zero divides only
+  # zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(12).divisible_by?(BigInt.from(-4)) # => true
+  # BigInt.from(12).divisible_by?(BigInt.zero) # => false
+  # ```
+  def divisible_by?(other : BigInt) : Bool = other.zero? ? zero? : (self % other).zero?
+
+  # `self` to the power `exponent`. Anything to the power 0 is 1, zero too.
+  # Panics for a negative exponent.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-3) ** 5 # => -243
+  # ```
+  def **(exponent : Int64) : BigInt
+    panic("Negative exponent isn't supported") if exponent < 0
+    return BigInt.from(1) if exponent == 0
+    return clone if @limbs.empty? && @small >= -1 && @small <= 1 && (@small >= 0 || exponent.odd?)
+    return BigInt.from(1) if @limbs.empty? && @small == -1
+    with_limbs do |a|
+      # Known to a millionth of a bit, even at the limit.
+      panic(TOO_BIG) if Limbs.log2(a) * exponent.to_f64 > MAX_BITS.to_f64 + 1.0
+      # Factors 2 only shift the result.
+      twos = Limbs.trailing_zeros(a)
+      power = Combine.power(Limbs.shift_right(a, twos), exponent)
+      BigInt.of_limbs(Limbs.shift_left(power, twos * exponent), @small < 0 && exponent.odd?)
+    end
+  end
+
+  # The number without its sign.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-5).abs # => 5
+  # ```
+  def abs : BigInt = @small < 0 ? -self : clone
+
+  # -1, 0 or 1 for a number below zero, zero, or above.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-5).sign # => -1
+  # ```
+  def sign : Int64 = (@small > 0 ? 1 : 0) - (@small < 0 ? 1 : 0)
+
+  # The greatest number that divides both, never negative. 0 when both are
+  # zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(12).gcd(BigInt.from(-18)) # => 6
+  # ```
+  def gcd(other : BigInt) : BigInt
+    if @limbs.empty? && other.@limbs.empty?
+      return BigInt.from_u64(Divisors.of_words(BigInt.magnitude(@small), BigInt.magnitude(other.@small)))
+    end
+    with_both(other) { |a, b| BigInt.of_limbs(Divisors.gcd(a, b), negative: false) }
+  end
+
+  # The least number both divide, never negative. 0 when either is zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(4).lcm(BigInt.from(-6)) # => 12
+  # ```
+  def lcm(other : BigInt) : BigInt
+    return BigInt.zero if zero? || other.zero?
+    (self // gcd(other) * other).abs
+  end
+
+  # The product of the numbers from 1 to `self`, 1 for zero. Panics if it's
+  # negative.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(20).factorial # => 2432902008176640000
+  # ```
+  def factorial : BigInt
+    panic("Factorial not defined for negative values") if negative?
+    panic(TOO_BIG) unless @limbs.empty?
+    # n! is more than (n / e) ** n.
+    size = @small.to_f64
+    panic(TOO_BIG) if size * (size.log2 - 1.4426950408889635) > MAX_BITS.to_f64
+    # Each second number has a factor 2, each fourth another, and so on:
+    # that's as many as `self` is more than its set bits.
+    twos = @small - Limbs.ones(@small.to_u64)
+    BigInt.of_limbs(Limbs.shift_left(Combine.odd_factorial(@small), twos), negative: false)
+  end
+
+  # The largest whole number whose square isn't over `self`. Panics if
+  # `self` is negative.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(24).isqrt # => 4
+  # ```
+  def isqrt : BigInt
+    panic("Square root of a negative number") if negative?
+    root, _ = root_and_rest
+    root
+  end
+
+  # `isqrt`, and what's left when its square is taken away.
+  #
+  # By Zimmermann's "Karatsuba Square Root" (1999): the root of the top half
+  # of the bits gives the top half of the root, and a division the rest of
+  # it. What's taken as the top half has a root over `X` = 2 ** `quarter`, so
+  # the quotient is at most 1 too big.
+  private def root_and_rest : {BigInt, BigInt}
+    if @limbs.empty?
+      small = Math.isqrt(@small)
+      return {BigInt.from(small), BigInt.from(@small - small * small)}
+    end
+    quarter = (bit_length - 1) // 4
+    upper = self >> quarter
+    low = self - (upper << quarter)
+    top = upper >> quarter
+    next_low = upper - (top << quarter)
+    top_root, top_rest = top.root_and_rest
+    digit, rest = ((top_rest << quarter) + next_low).divmod(top_root << 1)
+    root = (top_root << quarter) + digit
+    rest = (rest << quarter) + low - digit * digit
+    return {root, rest} unless rest.negative?
+    one = BigInt.from(1)
+    {root - one, rest + (root << 1) - one}
+  end
+
+  # The `Float64` nearest to the square root, also for numbers past
+  # `Float64`'s range. Panics if `self` is negative.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(2).sqrt # => 1.4142135623730951
+  # (BigInt.from(10) ** 400).sqrt # => 1.0e+200
+  # ```
+  def sqrt : Float64
+    panic("Square root of a negative number") if negative?
+    return 0.0 if zero?
+    # Of 127 or 128 bits the root has 64, enough to round it once and
+    # rightly, as long as it's known whether anything is left.
+    half = (bit_length - 127) // 2
+    n = self >> (half * 2)
+    root, rest = n.root_and_rest
+    exact = rest.zero? && (half <= 0 || trailing_zeros_count >= half * 2)
+    root.with_limbs { |a| Limbs.rounded(a, !exact) }.ldexp(half)
+  end
+
+  # Bitwise and. A negative number is two's complement, with its ones going on
+  # for ever.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-4) & BigInt.from(7) # => 4
+  # ```
+  def &(other : BigInt) : BigInt
+    return BigInt.from(@small & other.@small) if @limbs.empty? && other.@limbs.empty?
+    count = Math.max(@limbs.size, other.@limbs.size) + 1
+    BigInt.of_twos_complement(Limbs.both(twos_complement(count), other.twos_complement(count)))
+  end
+
+  # Bitwise or. A negative number is two's complement, with its ones going on
+  # for ever.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-8) | BigInt.from(3) # => -5
+  # ```
+  def |(other : BigInt) : BigInt
+    return BigInt.from(@small | other.@small) if @limbs.empty? && other.@limbs.empty?
+    count = Math.max(@limbs.size, other.@limbs.size) + 1
+    BigInt.of_twos_complement(Limbs.either(twos_complement(count), other.twos_complement(count)))
+  end
+
+  # Bitwise exclusive or. A negative number is two's complement, with its ones going on
+  # for ever.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-1) ^ BigInt.from(5) # => -6
+  # ```
+  def ^(other : BigInt) : BigInt
+    return BigInt.from(@small ^ other.@small) if @limbs.empty? && other.@limbs.empty?
+    count = Math.max(@limbs.size, other.@limbs.size) + 1
+    BigInt.of_twos_complement(Limbs.one(twos_complement(count), other.twos_complement(count)))
+  end
+
+  # Every bit turned round: `-self - 1`.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # ~BigInt.from(5) # => -6
+  # ```
+  def ~ : BigInt = @limbs.empty? ? BigInt.from(~@small) : -self - BigInt.from(1)
+
+  # `self` times 2 ** `count`; for a negative count, `>>` that many.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(3) << 70 # => 3541774862152233910272
+  # ```
+  def <<(count : Int64) : BigInt
+    count < 0 ? self >> (count == Int64::MIN ? Int64::MAX : -count) : shifted_up(count)
+  end
+
+  private def shifted_up(count : Int64) : BigInt
+    return clone if zero?
+    panic(TOO_BIG) if count > MAX_BITS - bit_length
+    with_limbs { |a| BigInt.of_limbs(Limbs.shift_left(a, count), @small < 0) }
+  end
+
+  # `self` divided by 2 ** `count` and rounded down, toward negative infinity;
+  # for a negative count, `<<` that many.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-5) >> 1 # => -3
+  # BigInt.from(5) >> 1000 # => 0
+  # ```
+  def >>(count : Int64) : BigInt
+    return shifted_up(count == Int64::MIN ? Int64::MAX : -count) if count < 0
+    return BigInt.from(@small >> Math.min(count, 63)) if @limbs.empty?
+    return ~(~self >> count) if @small < 0
+    BigInt.of_limbs(Limbs.shift_right(@limbs, count), negative: false)
+  end
+
+  # The bit at `index`, 0 or 1; the lowest is at 0. A negative number is two's
+  # complement, with its ones going on for ever. 0 for a negative index.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(5).bit(2) # => 1
+  # BigInt.from(-1).bit(1000) # => 1
+  # ```
+  def bit(index : Int64) : Int64
+    return 0 if index < 0
+    return (@small >> Math.min(index, 63)) & 1 if @limbs.empty?
+    at = index // 64
+    return @small < 0 ? 1 : 0 if at >= @limbs.size
+    limb = @limbs[at]
+    if @small < 0
+      # Turned round, with a 1 added at the lowest limb: that reaches this
+      # one when all those below are zero.
+      below = 0
+      while below < at && @limbs[below] == 0
+        below += 1
+      end
+      limb = below == at ? 0_u64 &- limb : ~limb
+    end
+    ((limb >> (index % 64).to_u64) & 1).bits
+  end
+
+  # How many bits the number without its sign has: 0 for zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(255).bit_length # => 8
+  # BigInt.from(-256).bit_length # => 9
+  # ```
+  def bit_length : Int64
+    @limbs.empty? ? Limbs.width(BigInt.magnitude(@small)) : Limbs.bit_length(@limbs)
+  end
+
+  # How many bits are set; for a negative number, how many aren't.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(255).popcount # => 8
+  # BigInt.from(-256).popcount # => 8
+  # ```
+  def popcount : Int64
+    return (~self).popcount if @small < 0
+    return Limbs.ones(@small.to_u64) if @limbs.empty?
+    @limbs.sum { |limb| Limbs.ones(limb) }
+  end
+
+  # How many times the number can be halved: the zero bits it ends in. 0 for
+  # zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(40).trailing_zeros_count # => 3
+  # ```
+  def trailing_zeros_count : Int64 = zero? ? 0 : with_limbs { |a| Limbs.trailing_zeros(a) }
+
+  # Whether it's zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.zero.zero? # => true
+  # ```
+  def zero? : Bool = @small == 0
+
+  # Whether it's below zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-1).negative? # => true
+  # ```
+  def negative? : Bool = @small < 0
+
+  # Whether it's above zero.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(0).positive? # => false
+  # ```
+  def positive? : Bool = @small > 0
+
+  # Whether 2 divides it.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-4).even? # => true
+  # ```
+  def even? : Bool = bit(0) == 0
+
+  # Whether 2 doesn't divide it.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-3).odd? # => true
+  # ```
+  def odd? : Bool = bit(0) == 1
+
+  # -1, 0 or 1 as `self` is less than, equal to or more than `other`.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(2) <=> BigInt.from(3) # => -1
+  # ```
+  def <=>(other : BigInt) : Int32
+    return @small <=> other.@small if @limbs.empty? && other.@limbs.empty?
+    negative = @small < 0
+    return negative ? -1_i32 : 1_i32 if negative != (other.@small < 0)
+    # A number with limbs is farther from zero than any without.
+    order = Limbs.compare(@limbs, other.@limbs)
+    negative ? -order : order
+  end
+
+  # Whether both are the same number.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(2) + BigInt.from(2) == BigInt.from(4) # => true
+  # ```
+  def ==(other : BigInt) : Bool = @small == other.@small && @limbs == other.@limbs
+
+  # Adds the number to a hasher. Equal numbers hash alike.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # h = Hasher.start
+  # BigInt.from(1).hash(mut h)
+  # h.value == BigInt.from(1).hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    h.write!(@small)
+    @limbs.each { |limb| h.write!(limb.bits) }
+  end
+
+  # A copy.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(5).clone # => 5
+  # ```
+  def clone : BigInt = BigInt.new(small: @small, limbs: @limbs.clone)
+
+  # The number in `base`: 2 to 36, or 62, with `0` to `9`, `a` to `z` and then
+  # `A` to `Z` for digits. There are at least `precision` digits, zeros in
+  # front; zero with a precision of 0 is an empty text. With `upcase` letters
+  # are capitals, which base 62 can't do. Panics for another base, and for a
+  # precision below zero or over 10 million.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-255).to_s(16) # => "-ff"
+  # BigInt.from(255).to_s(16, precision: 4, upcase: true) # => "00FF"
+  # ```
+  def to_s(base : Int64, precision : Int64 = 1, upcase : Bool = false) : String
+    panic("Invalid base #{base}") if (base < 2 || base > 36) && base != 62
+    panic("upcase must be false for base 62") if upcase && base == 62
+    panic("Precision must be non-negative") if precision < 0
+    panic(TOO_BIG) if precision > MAX_PRECISION
+    with_limbs { |a| Text.write(a, @small < 0, Radix.of(base), precision, upcase) }
+  end
+
+  # The number in decimal.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-42).to_s # => "-42"
+  # ```
+  def to_s : String = @limbs.empty? ? @small.to_s : to_s(10)
+
+  # The number in decimal.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-42).inspect # => "-42"
+  # ```
+  def inspect : String = to_s
+
+  # The digits in `base`, any from 2 up, the least significant first. `[0]`
+  # for zero. Panics if `self` is negative.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(123).digits # => [3, 2, 1]
+  # BigInt.from(511).digits(256) # => [255, 1]
+  # ```
+  def digits(base : Int64 = 10) : Array(Int64)
+    panic("Invalid base #{base}") if base < 2
+    panic("Can't request digits of negative number") if negative?
+    return [0] if zero?
+    radix = Radix.of(base)
+    out = [] of Int64
+    with_limbs { |a| radix.groups(a) }.each do |group|
+      rest = group
+      radix.length.times do
+        out << (rest % radix.base).to_i64
+        rest = rest // radix.base
+      end
+    end
+    while out[out.size - 1] == 0
+      out.pop!
+    end
+    out
+  end
+
+  # The number as an `Int64`, or nil when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # (BigInt.from(2) ** 63).to_i64_or_nil # => nil
+  # ```
+  def to_i64_or_nil : Int64? = @limbs.empty? ? @small : nil
+
+  # The number as a `UInt64`, or nil when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(-1).to_u64_or_nil # => nil
+  # ```
+  def to_u64_or_nil : UInt64?
+    return nil if @small < 0 || @limbs.size > 1
+    @limbs.empty? ? @small.to_u64 : @limbs[0]
+  end
+
+  # The number as an `Int64`. Panics when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(42).to_i64 # => 42
+  # ```
+  def to_i64 : Int64 = @limbs.empty? ? @small : panic(overflow("an Int64"))
+
+  # The number as an `Int32`. Panics when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(42).to_i32 # => 42
+  # ```
+  def to_i32 : Int32
+    panic(overflow("an Int32")) if !@limbs.empty? || @small < Int32::MIN.to_i64 || @small > Int32::MAX.to_i64
+    @small.to_i32
+  end
+
+  # The number as a `UInt64`. Panics when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(42).to_u64 # => 42
+  # ```
+  def to_u64 : UInt64 = to_u64_or_nil || panic(overflow("a UInt64"))
+
+  # The number as a `UInt32`. Panics when it doesn't fit.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(42).to_u32 # => 42
+  # ```
+  def to_u32 : UInt32
+    panic(overflow("a UInt32")) if !@limbs.empty? || @small < 0 || @small > UInt32::MAX.to_i64
+    @small.to_u32
+  end
+
+  # The nearest `Float64`, the one with an even last bit when two are as
+  # near. Infinite past `Float64`'s range.
+  #
+  # ```rain
+  # require "big_int"
+  #
+  # BigInt.from(3).to_f64 # => 3.0
+  # (BigInt.from(10) ** 400).to_f64 # => Infinity
+  # ```
+  def to_f64 : Float64
+    return @small.to_f64 if @limbs.empty?
+    size = Limbs.rounded(@limbs, more: false)
+    @small < 0 ? -size : size
+  end
+
+  # A magnitude with a sign as a number: every result that may not fit an
+  # `Int64` comes through here.
+  private def self.of_limbs(own limbs : Array(UInt64), negative : Bool) : BigInt
+    return from(0) if limbs.empty?
+    if limbs.size == 1
+      word = limbs[0].bits
+      return from(negative ? 0 &- word : word) if word >= 0 || (negative && word == Int64::MIN)
+    end
+    panic(TOO_BIG) if limbs.size > MAX_LIMBS
+    BigInt.new(small: negative ? -1 : 1, limbs: limbs)
+  end
+
+  # How far a word is from zero, `Int64::MIN` included.
+  private def self.magnitude(small : Int64) : UInt64 = small < 0 ? (~small).to_u64 + 1 : small.to_u64
+
+  # Gives the block the magnitude.
+  private def with_limbs(& : Array(UInt64) -> T) : T forall T
+    @limbs.empty? ? yield(Limbs.of(BigInt.magnitude(@small))) : yield(@limbs)
+  end
+
+  # Gives the block both magnitudes.
+  private def with_both(other : BigInt, & : (Array(UInt64), Array(UInt64)) -> T) : T forall T
+    with_limbs { |a| other.with_limbs { |b| yield(a, b) } }
+  end
+
+  # The lowest `count` limbs in two's complement.
+  private def twos_complement(count : Int64) : Array(UInt64)
+    with_limbs do |a|
+      out = a.clone
+      out.resize!(count, 0)
+      Limbs.negate!(mut out, 0, count) if @small < 0
+      out
+    end
+  end
+
+  # The number whose two's complement, with at least one bit of sign, this is.
+  private def self.of_twos_complement(own limbs : Array(UInt64)) : BigInt
+    negative = limbs[limbs.size - 1].bits < 0
+    Limbs.negate!(mut limbs, 0, limbs.size) if negative
+    Limbs.trim!(mut limbs)
+    of_limbs(limbs, negative)
+  end
+
+  private def overflow(type : String) : String
+    # Writing out a long number for the sake of 40 digits takes too long.
+    return "Arithmetic overflow: a number of #{bit_length} bits doesn't fit #{type}" if bit_length > 20_000
+    text = to_s
+    count = text.bytesize - (negative? ? 1 : 0)
+    text = "#{text[0, 40]}... (#{count} digits)" if count > 40
+    "Arithmetic overflow: #{text} doesn't fit #{type}"
+  end
+
+  # A text for an error: quoted, and cut to 100 characters.
+  private def self.shortened(text : String) : String
+    start = text[0, 101]
+    start.size > 100 ? start[0, 100].inspect + "..." : start.inspect
+  end
+end

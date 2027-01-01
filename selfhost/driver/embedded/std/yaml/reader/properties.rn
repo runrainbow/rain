@@ -1,0 +1,166 @@
+require "../any"
+require "../bytes"
+require "../message"
+require "../reader"
+require "./anchors"
+require "./places"
+require "../scalar"
+
+# What a tag makes of a scalar.
+private enum Kind
+  # What it looks like: there's no tag, or one that changes nothing.
+  Plain
+  Str
+  Int
+  Float
+  Bool
+  Null
+  Timestamp
+end
+
+# What may stand before a value: `&name` and `!tag`, in any order.
+private struct Properties
+  # The bytes of the anchor's name; there's no anchor if there are none.
+  getter name_from : Int64 = 0
+  getter name_to : Int64 = 0
+  getter kind : Kind = Kind::Plain
+  # Where they begin, or -1 when there are none.
+  getter at : Int64 = -1
+
+  def any? : Bool = @at >= 0
+end
+
+private struct Reader
+  # Reads the properties of a value, if there are any. They may be apart
+  # only by white space.
+  private(drop) def properties! : Properties
+    b = byte_of(@text, @at)
+    return Properties.new if b != AMPERSAND && b != EXCLAMATION
+    start = @at
+    name_from = 0
+    name_to = 0
+    kind : Kind? = nil
+    while true
+      from = @at
+      if b == AMPERSAND && name_to == 0
+        name = name!
+        # What's in the value doesn't see it, nor one before by that name.
+        _ = @anchors.delete!(name)
+        name_from = from &+ 1
+        name_to = name_from &+ name.bytesize
+      elsif b == EXCLAMATION && kind.nil?
+        kind = tag!
+      else
+        stop!("found a second anchor or tag for one value", from)
+      end
+      break if failed?
+      after = white_end(@at)
+      b = byte_of(@text, after)
+      break if after == @at || b != AMPERSAND && b != EXCLAMATION
+      @at = after
+    end
+    took!(@at)
+    Properties.new(name_from: name_from, name_to: name_to, kind: kind || Kind::Plain, at: start)
+  end
+
+  # Reads the name after the `&` or `*` that's at `@at`.
+  private(drop) def name! : String
+    from = @at &+ 1
+    to = word_end(from)
+    stop!("did not find expected name of an anchor", @at) if to == from
+    after_word!(to)
+    took!(to) unless failed?
+    @text.byte_slice(from, to - from)
+  end
+
+  # Where the first byte from `at` on is that no name or tag may have.
+  private def word_end(at : Int64) : Int64
+    i = at
+    while !blank?(byte_of(@text, i)) && !flow_mark?(byte_of(@text, i))
+      i = i &+ 1
+    end
+    i
+  end
+
+  # Names and tags end at white space, or in a flow collection at what ends
+  # an element.
+  private def after_word!(at : Int64) : Nil
+    b = byte_of(@text, at)
+    stop!("found a character that no anchor or tag may have", at) unless blank?(b) || @in_flow && flow_mark?(b)
+  end
+
+  # Reads the tag at `@at`.
+  private def tag! : Kind
+    from = @at
+    to = word_end(from)
+    if byte_of(@text, from &+ 1) == LESS
+      # `!<...>` holds the whole tag, where a comma or a bracket may be too.
+      to = from &+ 2
+      while !blank?(byte_of(@text, to)) && byte_of(@text, to) != GREATER
+        to = to &+ 1
+      end
+      if byte_of(@text, to) != GREATER || to == from &+ 2
+        stop!("did not find expected '>' at the end of a tag", from)
+        return Kind::Plain
+      end
+      after_word!(to &+ 1)
+      took!(to &+ 1) unless failed?
+      return kind_of(@text.byte_slice(from + 2, to - from - 2))
+    end
+    after_word!(to)
+    return Kind::Plain if failed?
+    took!(to)
+    word = @text.byte_slice(from, to - from)
+    last = word.byte_rindex("!") || 0
+    handle = word.byte_slice(0, last + 1)
+    if handle?(handle)
+      if prefix = @handles[handle]?
+        # A long one is in no tag that means something. Adding it to every
+        # tag that uses it could take forever.
+        return prefix.bytesize > LONGEST_TAG ? Kind::Plain : kind_of(prefix + word.byte_slice(last + 1))
+      end
+      return kind_of(YAML_TAGS + word.byte_slice(2)) if handle == "!!" && word.bytesize > 2
+      return Kind::Plain if handle == "!"
+    end
+    stop!("found undefined tag '#{shown(word)}'", from)
+    Kind::Plain
+  end
+
+  # The value the scalar `text` is with a tag.
+  private(drop) def tagged!(text : String, plain : Bool, kind : Kind, at : Int64) : Any
+    name = kind.to_s.downcase
+    return Any::String(text.clone) if kind == Kind::Str || kind == Kind::Plain && !plain
+    value = plain_value(text, 0, text.bytesize)
+    case kind
+    when Kind::Plain then return value
+    when Kind::Int then return value if value.is_a?(Any::Int)
+    when Kind::Float
+      number = value.as_f_or_nil
+      return Any::Float(number) if number
+    when Kind::Bool then return value if value.is_a?(Any::Bool)
+    when Kind::Null then return value if value.is_a?(Any::Null)
+    when Kind::Timestamp then return value if value.is_a?(Any::Time)
+    end
+    stop!("Invalid #{name}", at)
+    Any::Null
+  end
+end
+
+private def kind_of(tag : String) : Kind
+  case tag
+  when "tag:yaml.org,2002:str" then Kind::Str
+  when "tag:yaml.org,2002:int" then Kind::Int
+  when "tag:yaml.org,2002:float" then Kind::Float
+  when "tag:yaml.org,2002:bool" then Kind::Bool
+  when "tag:yaml.org,2002:null" then Kind::Null
+  when "tag:yaml.org,2002:timestamp" then Kind::Timestamp
+  else
+    Kind::Plain
+  end
+end
+
+# The most bytes a tag of `kind_of` has.
+private LONGEST_TAG = "tag:yaml.org,2002:timestamp".bytesize
+
+# What `!!` stands for unless a `%TAG` line says otherwise.
+private YAML_TAGS = "tag:yaml.org,2002:"

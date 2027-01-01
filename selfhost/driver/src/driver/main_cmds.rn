@@ -1,0 +1,352 @@
+# crates/driver/src/main.rs, the build path's commands: `report`,
+# `setup`, `target_errors`, `build`, `default_output` (with
+# main_build.rn's), `run_record`, `run` and `update`, wired to the loader
+# (drop.rn) and the native builds (native.rn, main_build.rn).
+#
+# How the port differs: `analyze_cached` (the check cache) is
+# `CheckCmd.analyze_cached!` (check_cmd.rn); the build record's project
+# fingerprint is check_cache.rn's `ProjectPrint.project_print`.
+# `panic_abort()` is `--panic`, else the main drop's rain.yml, decided once
+# the project is loaded (`MainCmds.settle_panic`).
+require "diagnostics"
+require "hir"
+require "mir"
+require "codegen"
+require "digest"
+require "./drop"
+require "./caps"
+require "./analyze"
+require "./check_cmd"
+require "./check_cache"
+require "./paths"
+require "./cache"
+require "./native"
+require "./export"
+require "./wasm"
+require "./build_record"
+require "./main_build"
+require "./lock"
+require "./core"
+require "./dump"
+
+# The build path's commands.
+module MainCmds
+  # Prints diagnostics (human on stderr with a count, or JSON on stdout);
+  # 1 when there are errors (Rust's `report`).
+  def self.report(map : Diagnostics::SourceMap, diagnostics : Array(Diagnostics::Diagnostic), json : Bool) : Int64
+    errors = Diagnostics::Render.count(diagnostics, Diagnostics::Severity::Error)
+    if json
+      print Diagnostics::Render.json(map, diagnostics)
+    else
+      STDERR.print(Diagnostics::Render.human(map, diagnostics))
+      if errors > 0
+        s = errors == 1 ? "" : "s"
+        STDERR.puts("error: #{errors} error#{s}; run `rain explain <code>` for details")
+      end
+    end
+    errors > 0 ? 1_i64 : 0_i64
+  end
+
+  # `panic_abort()`: `--panic` if given, else the main drop's rain.yml.
+  def self.settle_panic(project : Project, mut s : BuildSettings) : Nil
+    if !s.panic_flag.nil?
+      s.panic_abort = s.panic_flag == true
+    else
+      s.panic_abort = project.main_panic_abort
+    end
+  end
+
+  # For the WASM target, the program's uses of what it can't run (E0910),
+  # as compile errors (Rust's `target_errors`).
+  def self.target_errors(mut project : Project, mir : Mir::Program, s : BuildSettings) : Nil
+    if s.wasm
+      Wasm.unsupported(mir).each { |d| project.diagnostics << d.clone }
+    end
+  end
+
+  # The build record for `output` (build_record.rs's `BuildRecord::new`),
+  # or nil: the project has diagnostics, the IR is being dumped, or there
+  # is no project fingerprint yet.
+  def self.record(project : Project, output : String, kind : String, opts : Codegen::Options) : BuildRecord?
+    return nil if !project.diagnostics.empty? || !ENV["RAIN_DUMP_IR"]?.nil?
+    print = ProjectPrint.project_print(project)
+    return nil if print.empty?
+    lld = ""
+    if l = Native.lld_flag
+      lld = l
+    end
+    content = "#{kind}\u0000#{Cache.compiler_id}\u0000#{print}\u0000#{lld}\u0000"
+    i = 0
+    while i < project.map.size
+      f = project.map.file(i)
+      content << "#{f.name}\u0000#{f.text.bytesize}\u0000"
+      content << f.text
+      content << "\u0000"
+      i += 1
+    end
+    project.drops.each do |d|
+      d.files.each do |f|
+        f.embeds.each do |call|
+          content << "embed #{call.pattern}\u0000#{call.text}\u0000"
+          call.files.each do |x|
+            content << "#{x.id}\u0000#{x.key}\u0000#{Digest::Sha256.hexdigest_bytes(x.bytes)}\u0000"
+          end
+        end
+      end
+    end
+    inputs = Native.key("build-inputs", content, opts)
+    name = Native.key("build-output", Native.absolute(output), opts)
+    file = Cache.join(Cache.join(Native.cache_dir, "builds"), "#{name}.json")
+    BuildRecord.new(file: file, inputs: inputs)
+  end
+
+  # `path` with its file name's extension replaced (Rust's
+  # `with_extension`).
+  #
+  # ```rain
+  # MainCmds.with_extension("bin/app", "wasm") # => "bin/app.wasm"
+  # MainCmds.with_extension("./a.x", "wasm") # => "./a.wasm"
+  # ```
+  def self.with_extension(path : String, ext : String) : String
+    "#{BuildRecord.without_extension(path)}.#{ext}"
+  end
+
+  # The main drop's name ("main" when none loaded).
+  def self.main_name(project : Project) : String
+    if d = project.drops[0]?
+      return d.name.clone
+    end
+    "main"
+  end
+
+  # Rust's `default_output`.
+  def self.default_output(path : String, project : Project) : String
+    root : String? = nil
+    if !Paths.has_extension?(path, "rn")
+      if m = Drops.find_manifest(path)
+        root = Paths.dir_of(m)
+      end
+    end
+    BuildCmd.default_output(path, MainCmds.main_name(project), root)
+  end
+
+  # `rain build`; its exit status.
+  def self.build(path : String, given : String?, json : Bool, own s : BuildSettings, want_lib : Bool) : Int64
+    _ = Native.cache_dir
+    project = Drops.load_with_interfaces(path)
+    MainCmds.settle_panic(project, mut s)
+    output = ""
+    if o = given
+      output = o.clone
+    else
+      p = MainCmds.default_output(path, project)
+      if s.wasm
+        output = MainCmds.with_extension(p, "wasm")
+      elsif !want_lib
+        output = p
+      else
+        name = ""
+        if n = Paths.file_name(p)
+          name = n
+        end
+        ext = Native.macos? ? "dylib" : "so"
+        dir = ""
+        if par = Paths.parent(p)
+          dir = par
+          if Paths.file_name(par) == "bin"
+            up = ""
+            if pp = Paths.parent(par)
+              up = pp
+            end
+            dir = Paths.join(up, "lib")
+          end
+        end
+        output = Paths.join(dir, "lib#{name}.#{ext}")
+      end
+    end
+    opts = BuildCmd.codegen_options(s)
+    record : BuildRecord? = nil
+    if !want_lib
+      record = MainCmds.record(project, output, s.wasm ? "wasm" : "program", opts)
+    end
+    if r = record
+      if units = r.unchanged(output)
+        Native.timing_note("nothing changed since the last build")
+        BuildCmd.print_build_report(output, units, [] of Bool) if json
+        return 0
+      end
+    end
+    format = json ? ReportFormat::Json : ReportFormat::Human
+    hir = Hir::Program.new
+    mir = Mir::Program.new
+    ok = CheckCmd.analyze_cached!(mut project, path, mut hir, mut mir)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if !ok || Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      BuildCmd.report_compile_errors(project.map, project.diagnostics, format)
+      return 1
+    end
+    MainCmds.target_errors(mut project, mir, s)
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      BuildCmd.report_compile_errors(project.map, project.diagnostics, format)
+      return 1
+    end
+    if want_lib && hir.exports.empty?
+      STDERR.puts("error: the drop exports nothing: mark the functions C calls `@[Export]` (SPEC §12)")
+      return 1
+    end
+    built = if want_lib
+              Native.build_library(hir, mir, project.map, output, opts)
+            elsif s.wasm
+              Native.build_wasm(hir, mir, project.map, output, opts)
+            else
+              Native.build(hir, mir, project.map, output, opts)
+            end
+    if want_lib && built.is_a?(Report)
+      name = MainCmds.main_name(project)
+      h = "#{name}.h"
+      if par = Paths.parent(output)
+        h = Paths.join(par, "#{name}.h")
+      end
+      w = File.write(h, Export.header(hir, name))
+      if w.is_a?(IoError)
+        STDERR.puts("error: can't write #{h}: #{w.message}")
+        return 1
+      end
+    end
+    if built.is_a?(BuildFail)
+      BuildCmd.report_build_error(project.map, mut project.diagnostics, mir, built.message, format)
+      return 1
+    end
+    units = BuildCmd.record_units(built)
+    compiled = built.units.map { |u| u.compiled }
+    if r = record
+      if project.diagnostics.empty?
+        r.save(built.output_hash, units)
+      else
+        r.forget
+      end
+    end
+    BuildCmd.print_build_report(output, units, compiled) if json
+    0
+  end
+
+  # `rain run`; its exit status.
+  def self.run(path : String, json : Bool, own s : BuildSettings, dump_mir : Bool) : Int64
+    _ = Native.cache_dir
+    project = Drops.load_with_interfaces(path)
+    MainCmds.settle_panic(project, mut s)
+    format = json ? ReportFormat::Json : ReportFormat::Human
+    name = MainCmds.main_name(project)
+    record : BuildRecord? = nil
+    if !dump_mir
+      opts = BuildCmd.codegen_options(s)
+      bin = BuildCmd.run_binary(name, path, opts, s.wasm)
+      record = MainCmds.record(project, bin, s.wasm ? "run-wasm" : "run", opts)
+      if r = record
+        if !r.unchanged(bin).nil?
+          Native.timing_note("nothing changed since the last build")
+          if code = BuildCmd.exec_native(project.map, bin, format, s)
+            return code
+          end
+        end
+      end
+    end
+    hir = Hir::Program.new
+    mir = Mir::Program.new
+    ok = CheckCmd.analyze_cached!(mut project, path, mut hir, mut mir)
+    MainCmds.target_errors(mut project, mir, s) if ok
+    Driver.mark_root_causes(mut project.diagnostics)
+    if !ok || Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      # Compile errors go to stderr in both formats: stdout is the
+      # program's.
+      BuildCmd.report_compile_errors(project.map, project.diagnostics, format)
+      return 0 if !ok && project.diagnostics.empty?
+      return 1
+    end
+    if dump_mir
+      mir.funcs.each { |f| print "#{Mir::Print.print_fn(mir, f)}\n" }
+      return 0
+    end
+    grants = s.wasm ? BuildCmd.wasm_grant_list(Analyze.listing_projects(project), mir) : ""
+    BuildCmd.run_native(hir, mir, project.map, mut project.diagnostics, name, path, format, s, grants, record)
+  end
+
+  # `rain setup`: every standard drop and the runtime compiled into the
+  # cache, dev and release (only release with a sanitizer).
+  def self.setup(sanitize : Bool) : Int64
+    _ = Native.cache_dir
+    BuildCmd.setup(CoreLib.std_drop_names, sanitize) do |file, output, dev|
+      s = BuildSettings.new
+      s.dev = dev
+      s.sanitize = sanitize
+      MainCmds.build(file, output, json: false, s: s, want_lib: false)
+    end
+  end
+
+  # `rain update [NAMES] [--path PATH]`: resolves git dependencies again
+  # and says how `rain.lock` changed.
+  def self.update(given : String?, names : Array(String)) : Int64
+    if LockFile.offline
+      STDERR.puts("error: `rain update` fetches git dependencies, and #{LockFile::OFFLINE_VAR} is set (or --offline was given); run it without")
+      return 1
+    end
+    path = "."
+    if g = given
+      path = g.clone
+    end
+    manifest = Drops.find_manifest(path)
+    if manifest.nil?
+      STDERR.puts("error: no rain.yml here or above; `rain update` works on a drop")
+      return 1
+    end
+    root = Paths.dir_of(manifest)
+    wanted : Array(String)? = nil
+    wanted = names.clone if !names.empty?
+    project, old = Drops.load_updating(root, wanted)
+    errors = [] of Diagnostics::Diagnostic
+    project.diagnostics.each do |d|
+      errors << d.clone if d.severity == Diagnostics::Severity::Error
+    end
+    if !errors.empty?
+      STDERR.print(Diagnostics::Render.human(project.map, errors))
+      return 1
+    end
+    now = Hir::SortedMap(String, LockEntry).new
+    r = LockFile.read(root)
+    now = r.entries.clone if r.is_a?(LockFile)
+    names.each do |n|
+      if !now.has_key?(n)
+        STDERR.puts("error: `#{n}` isn't a dependency that this drop requires")
+        return 1
+      end
+    end
+    changed = 0
+    now.keys.each do |name|
+      e = now[name]?
+      next if e.nil?
+      commit = e.commit
+      next if commit.nil?
+      before : String? = nil
+      if o = old[name]?
+        before = o.commit.clone
+      end
+      if b = before
+        if b != commit
+          puts "updated #{name}: #{LockFile.short(b)} -> #{LockFile.short(commit)}"
+          changed += 1
+        end
+      else
+        puts "locked #{name} at #{LockFile.short(commit)}"
+        changed += 1
+      end
+    end
+    old.keys.each do |name|
+      if !now.has_key?(name)
+        puts "removed #{name}"
+        changed += 1
+      end
+    end
+    puts "rain.lock is up to date" if changed == 0
+    0
+  end
+end

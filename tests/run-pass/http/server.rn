@@ -1,0 +1,76 @@
+# The HTTP server and a client in one program: the client fiber sends raw
+# requests (keep-alive, a body, an unknown path) and then fails on purpose,
+# which cancels the server.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def ask(conn : TcpStream, request : String) : String | IoError | Cancelled
+  try conn.write(request)
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    reply << try conn.read(4096)
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  head = reply[0, head_end]
+  length = 0
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = reply[head_end + 4, reply.size - head_end - 4]
+  while body.bytesize < length
+    body << try conn.read(4096)
+  end
+  head.split("\r\n")[0] + " | " + body
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  puts try ask(conn, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try ask(conn, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhé!!")
+  puts try ask(conn, "GET /nowhere HTTP/1.1\r\nHost: x\r\nX-Name: Rain\r\n\r\n")
+  last = try TcpStream.connect("127.0.0.1", port)
+  puts try ask(last, "GET /hello HTTP/1.0\r\n\r\n")
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  if req.path == "/hello"
+    Http::Response.text("hello from #{req.method}")
+  elsif req.path == "/echo"
+    Http::Response.text("echo: #{req.body} (#{req.body.size} chars)")
+  else
+    name = req.header("x-name")
+    who = if name
+            name
+          else
+            "nobody"
+          end
+    Http::Response.text("no page for #{who}", 404)
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

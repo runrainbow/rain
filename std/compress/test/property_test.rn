@@ -1,0 +1,110 @@
+# What holds for any input.
+require "compress"
+require "./drip"
+require "./forge"
+require "./support"
+
+property "the three formats give back what they got" do |data : Array(UInt8), level : UInt8|
+  l = (level % 11).to_i32 - 1_i32
+  assert(Compress::Gzip.decompress(Compress::Gzip.compress(data, l)) == data)
+  assert(Compress::Zlib.decompress(Compress::Zlib.compress(data, l)) == data)
+  assert(Compress::Deflate.decompress(Compress::Deflate.compress(data, l)) == data)
+  nil
+end
+
+property "writers and readers do, in pieces of any size" do |pieces : Array(Array(UInt8)), most : UInt8, each : UInt8|
+  out = Io::Memory.new
+  writer = Compress::Gzip::Writer.from(out.share)
+  all = [] of UInt8
+  pieces.each_with_index do |piece, i|
+    all.concat!(piece.clone)
+    assert(writer.write(piece).nil?)
+    assert(writer.flush.nil?) if i % 3 == 0
+  end
+  assert(writer.close.nil?)
+  bytes = out.to_bytes
+  assert(Compress::Gzip.decompress(bytes) == all)
+  reader = Compress::Gzip::Reader.from(Drip.of(bytes, most.to_i64 + 1))
+  assert(!reader.is_a?(IoError) && drained(reader, each.to_i64 + 1)[0] == String.from_bytes(all))
+  nil
+end
+
+property "a gzip header reads back" do |seconds : UInt32, os : UInt8, extra : Array(UInt8), name : String?, comment : String?|
+  # A name can't hold a NUL.
+  clean = name.nil? ? nil : name.gsub("\0", "")
+  other = comment.nil? ? nil : comment.gsub("\0", "")
+  header = Compress::Gzip::Header.new(modification_time: Time.unix(seconds.to_i64), os: os, extra: extra, name: clean, comment: other)
+  bytes = header.to_bytes
+  back = Compress::Gzip::Header.read(bytes[0], Io::Memory.from_bytes(bytes[1, bytes.size]))
+  back.is_a?(Compress::Gzip::Header) && back == header
+end
+
+@[Derive(Debug)]
+private struct Item
+  property name : String
+  property data : Array(UInt8)
+  property extra : Array(UInt8)
+  property comment : String
+  property stored : Bool
+  property descriptor : Bool
+end
+
+# An extra field of one part that holds these bytes.
+private def field(bytes : Array(UInt8)) : Array(UInt8)
+  return [] of UInt8 if bytes.empty?
+  [0x99_u8, 0x99_u8, (bytes.size & 255).to_u8, (bytes.size >> 8).to_u8] + bytes
+end
+
+private def archive(items : Array(Item)) : Array(UInt8)
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  items.each do |item|
+    method = item.stored ? Compress::Zip::CompressionMethod::Stored : Compress::Zip::CompressionMethod::Deflated
+    assert_eq(shown(writer.add(item.name, item.data, method: method, extra: field(item.extra), comment: item.comment, descriptor: item.descriptor)), "nil")
+  end
+  assert_eq(shown(writer.close), "nil")
+  out.to_bytes
+end
+
+property "an archive reads back, both ways" do |items : Array(Item), most : UInt8|
+  bytes = archive(items)
+  zip = Compress::Zip::File.from_bytes(bytes.clone)
+  panic(zip.message) if zip.is_a?(IoError)
+  assert_eq(zip.entries.size, items.size)
+  reader = Compress::Zip::Reader.from(Drip.of(bytes, most.to_i64 + 1))
+  items.each_with_index do |item, i|
+    entry = zip.entries[i]
+    assert_eq(entry.filename, item.name)
+    assert_eq(entry.comment, item.comment)
+    assert_eq(entry.uncompressed_size.to_i64, item.data.size)
+    assert(zip.read_at(i) == item.data)
+    alone = items.count { |other| other.name == item.name } == 1
+    assert(alone ? zip.read(item.name) == item.data : zip.read(item.name).is_a?(IoError))
+    seen = reader.next_entry!
+    assert(seen.is_a?(Compress::Zip::Entry) && seen.filename == item.name)
+    data = reader.read!
+    if item.stored && item.descriptor
+      assert(shown(data).includes?("Can't stream a stored entry"))
+      # Nothing can be read after it.
+      return
+    end
+    assert(data == item.data)
+  end
+  assert(reader.next_entry!.nil?)
+  nil
+end
+
+property "a changed byte never gives other data" do |items : Array(Item), at : UInt32, by : UInt8|
+  bytes = archive(items)
+  i = at.to_i64 % bytes.size
+  bytes[i] = bytes[i] ^ by
+  zip = Compress::Zip::File.from_bytes(bytes)
+  if zip.is_a?(Compress::Zip::File)
+    # The changed byte may be a name's, so an entry is known by its place.
+    zip.entries.size.times do |n|
+      data = zip.read_at(n)
+      assert(items.any? { |item| item.data == data }) if data.is_a?(Array(UInt8))
+    end
+  end
+  nil
+end

@@ -1,0 +1,160 @@
+# crates/mir/src/hotswap.rs's tests, and `MirDebug` against Rust's
+# derived `Debug` text.
+require "diagnostics"
+require "hir"
+
+private def hs_program(own fields : Array({String, Mir::Ty})) : Mir::Program
+  p = Mir::Program.new
+  p.structs << Mir::StructDef.new(name: "Hash(T, Bool)", fields: fields, needs_drop: true)
+  p
+end
+
+private def hs_span : Diagnostics::Span = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+
+private def hs_place(l : Int64) : Mir::Place = Mir::Place.local(Mir::Local.new(l))
+
+private def hs_local(own ty : Mir::Ty) : Mir::LocalDecl = Mir::LocalDecl.new(ty: ty, kind: Mir::LocalKind::Temp)
+
+test "check-only structs may differ under one name" do
+  # Two check-only instances named alike, each over a different generic's
+  # `T`: not a layout change.
+  old = hs_program([{"keys", Mir::Ty::Array(Box.new(Mir::Ty::Param(0)))}])
+  nw = hs_program([{"keys", Mir::Ty::Array(Box.new(Mir::Ty::Param(1)))}])
+  r = Mir::Hotswap.merge(mut old, nw)
+  assert(r.is_a?(Mir::Swap))
+end
+
+test "a real layout change is refused" do
+  int = Mir::Ty::Prim(Mir::Prim::Int64)
+  float = Mir::Ty::Prim(Mir::Prim::Float64)
+  old = hs_program([{"n", int}])
+  nw = hs_program([{"n", float}])
+  r = Mir::Hotswap.merge(mut old, nw)
+  case r
+  in Mir::SwapError then assert(r.message.includes?("the fields of `Hash(T, Bool)` changed"))
+  in Mir::Swap then assert(false)
+  end
+end
+
+# `is_a?` on an abstract class's value names vtables, which a merge
+# renumbers into the running program's; a union's member positions stay.
+test "vtable tests are remapped" do
+  bool = Mir::Ty::Prim(Mir::Prim::Bool)
+  int = Mir::Ty::Prim(Mir::Prim::Int64)
+  nil_ty = Mir::Ty::Prim(Mir::Prim::Nil)
+  union = Mir::Ty::Union([int, nil_ty])
+  locals = [hs_local(bool.clone), hs_local(Mir::Ty::Dyn(0)), hs_local(union)]
+  s1 = Mir::Statement::Assign(hs_place(0), Mir::Rvalue::IsMember(Mir::Operand::Ref(hs_place(1)), [1_i64, 2_i64]))
+  s2 = Mir::Statement::Assign(hs_place(0), Mir::Rvalue::IsMember(Mir::Operand::Ref(hs_place(2)), [1_i64]))
+  block = Mir::Block.new(stmts: [Mir::Stmt.new(s: s1, span: hs_span), Mir::Stmt.new(s: s2, span: hs_span)], term: Mir::Terminator::Return(Mir::Operand::Copy(hs_place(0))), term_span: hs_span)
+  f = Mir::Function.new(name: "label", symbol: "label", params: 0, ret: bool, drop: 0, locals: locals, blocks: [block], span: hs_span)
+  same = Mir::IdMap.same
+  m = Mir::Maps.new(f: same.clone, s: same.clone, d: same.clone, v: Mir::IdMap.new(add: 10), e: same.clone, g: same)
+  out = Mir::Hotswap.remap_function(f, Mir::Program.new, m)
+  members = [] of Array(Int64)
+  out.blocks[0].stmts.each do |st|
+    case st.s
+    in Mir::Statement::Assign(_, rv)
+      case rv
+      in Mir::Rvalue::IsMember(_, ms) then members << ms.clone
+      else
+        members << [] of Int64
+      end
+    else
+      members << [] of Int64
+    end
+  end
+  assert_eq(members, [[11_i64, 12_i64], [1_i64]])
+end
+
+test "strips spans" do
+  assert_eq(Mir::Hotswap.strip_spans("Move(P, Span { file: FileId(0), start: 1, end: 2 })"), "Move(P, Span)")
+end
+
+private def hs_at(start : Int64, len : Int64) : String = Mir::Hotswap.relative_spans("Span { file: FileId(0), start: #{start}, end: #{start + len} }", 0, start)
+
+test "relative spans in one file" do
+  s = "a: Span { file: FileId(0), start: 110, end: 115 }, b: Span { file: FileId(1), start: 7, end: 9 }"
+  assert_eq(Mir::Hotswap.relative_spans(s, 0, 100), "a: Span { file: FileId(0), start: 10, end: 15 }, b: Span { file: FileId(1), start: 7, end: 9 }")
+  # A function that moved prints the same; one that grew doesn't.
+  assert_eq(hs_at(100, 20), hs_at(140, 20))
+  assert(hs_at(100, 20) != hs_at(140, 21))
+end
+
+test "MIR prints as Rust's derived Debug does" do
+  span = Diagnostics::Span.new(file: 1, start: 2, finish: 3)
+  st = Mir::Statement::Assign(hs_place(0), Mir::Rvalue::Call(Mir::Callee::Intrinsic(Mir::Prim::Int64, "+"), [Mir::Operand::Move(hs_place(1).field(2), span), Mir::Operand::Const(Mir::Const::Int(Hir::I128.from_i64(-5), Mir::Prim::Int64))]))
+  assert_eq(Mir::MirDebug.statement(st), "Assign(Place { local: Local(0), fields: [], indices: [], lent: false, writable: false, pattern: false, hand: None }, Call(Intrinsic(Int64, \"+\"), [Move(Place { local: Local(1), fields: [2], indices: [], lent: false, writable: false, pattern: false, hand: None }, Span { file: FileId(1), start: 2, end: 3 }), Const(Int(-5, Int64))]))")
+  t = Mir::Ty::StaticArray(Box.new(Mir::Ty::Struct(4)), 16)
+  assert_eq(Mir::MirDebug.ty(t), "StaticArray(Struct(4), Some(16))")
+  leave = Mir::Statement::ScopeLeave(Mir::Operand::Copy(hs_place(3)), hs_place(4), [nil, hs_place(5)])
+  assert_eq(Mir::MirDebug.statement(leave), "ScopeLeave { scope: Copy(Place { local: Local(3), fields: [], indices: [], lent: false, writable: false, pattern: false, hand: None }), status: Place { local: Local(4), fields: [], indices: [], lent: false, writable: false, pattern: false, hand: None }, failed: [None, Some(Place { local: Local(5), fields: [], indices: [], lent: false, writable: false, pattern: false, hand: None })] }")
+  assert_eq(Mir::MirDebug.const(Mir::Const::Float(1.0, Mir::Prim::Float64)), "Float(1.0, Float64)")
+  assert_eq(Mir::MirDebug.const(Mir::Const::Str("a\"b")), "Str(\"a\\\"b\")")
+end
+
+test "a changed function is appended and its callers redirected" do
+  int = Mir::Ty::Prim(Mir::Prim::Int64)
+  ret = Mir::Terminator::Return(Mir::Operand::Const(Mir::Const::Int(Hir::I128.from_i64(1), Mir::Prim::Int64)))
+  callee = Mir::Function.new(name: "one", symbol: "rn.app.one.0", params: 0, ret: int.clone, drop: 0, locals: [hs_local(int.clone)], blocks: [Mir::Block.new(term: ret, term_span: hs_span)], span: hs_span)
+  call = Mir::Statement::Assign(hs_place(0), Mir::Rvalue::Call(Mir::Callee::Fn(Mir::FnId.new(0)), [] of Mir::Operand))
+  caller = Mir::Function.new(name: "main", symbol: "rn.app.main.0", params: 0, ret: int.clone, drop: 0, locals: [hs_local(int.clone)], blocks: [Mir::Block.new(stmts: [Mir::Stmt.new(s: call, span: hs_span)], term: Mir::Terminator::Return(Mir::Operand::Copy(hs_place(0))), term_span: hs_span)], span: hs_span)
+  old = Mir::Program.new
+  old.funcs = [callee.clone, caller.clone]
+  nw = old.clone
+  ret2 = Mir::Terminator::Return(Mir::Operand::Const(Mir::Const::Int(Hir::I128.from_i64(2), Mir::Prim::Int64)))
+  nw.funcs[0].blocks[0].term = ret2
+  r = Mir::Hotswap.merge(mut old, nw)
+  case r
+  in Mir::Swap
+    assert_eq(r.changed, ["one"])
+    assert_eq(r.replaced, 1)
+    assert_eq(old.funcs.size, 3)
+    assert_eq(Mir::Hotswap.callees(old.funcs[1]).map { |g| g.index }, [2_i64])
+  in Mir::SwapError then assert(false)
+  end
+end
+
+private def hs_memcpy(own params : Array(Mir::Ty)) : Mir::ExternFn = Mir::ExternFn.new(c_name: "memcpy", params: params, ret: Mir::Ty::Prim(Mir::Prim::Int64), span: hs_span)
+
+private def hs_calling(e : Int64) : Mir::Program
+  int = Mir::Ty::Prim(Mir::Prim::Int64)
+  byte = Mir::Ty::Prim(Mir::Prim::UInt8)
+  ptr = Mir::Ty::Ptr(Box.new(byte))
+  call = Mir::Statement::Assign(hs_place(0), Mir::Rvalue::Call(Mir::Callee::Extern(e), [] of Mir::Operand))
+  f = Mir::Function.new(name: "copy", symbol: "copy", params: 0, ret: int.clone, drop: 0, locals: [hs_local(int.clone)], blocks: [Mir::Block.new(stmts: [Mir::Stmt.new(s: call, span: hs_span)], term: Mir::Terminator::Return(Mir::Operand::Copy(hs_place(0))), term_span: hs_span)], span: hs_span)
+  p = Mir::Program.new
+  p.externs = [hs_memcpy([int.clone, ptr.clone, int.clone]), hs_memcpy([ptr.clone, int.clone, int.clone])]
+  p.funcs = [f]
+  p
+end
+
+# One C function bound twice with different types: a patched call keeps
+# its own binding.
+test "C functions bound twice keep their types" do
+  [{1_i64, 0_i64}, {0_i64, 1_i64}].each do |pair|
+    from, to = pair
+    old = hs_calling(from)
+    nw = hs_calling(to)
+    r = Mir::Hotswap.merge(mut old, nw)
+    case r
+    in Mir::Swap
+      assert_eq(r.appended.size, 1)
+      id = r.appended[0][0].index
+      called = -1_i64
+      old.funcs[id].blocks[0].stmts.each do |st|
+        case st.s
+        in Mir::Statement::Assign(_, rv)
+          case rv
+          in Mir::Rvalue::Call(Mir::Callee::Extern(e), _) then called = e
+          else
+          end
+        else
+        end
+      end
+      assert_eq(old.externs.size, 2)
+      assert(old.externs[called].params == nw.externs[to].params)
+    in Mir::SwapError then assert(false)
+    end
+  end
+end

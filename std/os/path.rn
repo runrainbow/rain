@@ -1,0 +1,697 @@
+require "./path/front"
+require "./path/normal"
+
+# Where a file or folder is, as text. Nothing here looks at the files: only
+# `expand` (the working directory) and `home` ask the system anything.
+#
+# A path is of the platform's kind, and `windows` and `posix` make either
+# kind anywhere. In a Windows path `\` and `/` both separate, it may start
+# with a drive (`C:`), a share (`\\server\share`) or a device's front
+# (`\\.\`, `\\?\`), and case doesn't count when two are compared.
+#
+# **A path from outside** can lead anywhere. Joining it to a folder doesn't
+# keep it in there; `join` shows how to check.
+#
+# ```rain
+# path = Path.posix("/srv/site/index.html")
+# path.basename # => "index.html"
+# path.dirname # => "/srv/site"
+# path.extension # => ".html"
+# (path.parent / "style.css").to_s # => "/srv/site/style.css"
+# ```
+struct Path
+  include Comparable(Path)
+  include Hashable
+  include Equatable
+  include Printable
+  include Inspectable
+  include Clone
+
+  @name : String
+  @windows : Bool = Os.windows?
+
+  # A Windows path, on any system.
+  #
+  # ```rain
+  # Path.windows("C:\\a/b").basename # => "b"
+  # ```
+  def self.windows(name : String) : Path = Path.new(name: name.clone, windows: true)
+
+  # A POSIX path, on any system.
+  #
+  # ```rain
+  # Path.posix("a\\b/c").basename # => "c"
+  # ```
+  def self.posix(name : String) : Path = Path.new(name: name.clone, windows: false)
+
+  # A path of the platform's kind from its parts, joined as `join` does.
+  #
+  # ```rain
+  # Path["src", "main.rn"].basename # => "main.rn"
+  # Path[].to_s # => ""
+  # ```
+  def self.[](*parts : String) : Path
+    windows = Os.windows?
+    out = ""
+    parts.each_with_index do |part, i|
+      i == 0 ? (out << part) : add_part!(mut out, part, windows)
+    end
+    Path.new(name: out, windows: windows)
+  end
+
+  # The user's home folder: `HOME`, or `USERPROFILE` on Windows. An empty
+  # path if that isn't set.
+  #
+  # ```rain
+  # Os.env_set(Os.windows? ? "USERPROFILE" : "HOME", "/home/ann")
+  # Path.home.to_s # => "/home/ann"
+  # ```
+  def self.home : Path
+    Path.new(Os.env_get(Os.windows? ? "USERPROFILE" : "HOME"))
+  end
+
+  # Whether it's a Windows path.
+  #
+  # ```rain
+  # Path.windows("a").windows? # => true
+  # ```
+  def windows? : Bool = @windows
+
+  # The same path for Windows. The characters Windows can't have in a name
+  # (`"`, `*`, `:`, `<`, `>`, `?`, `\`, `|` and the space) become U+F000
+  # plus their code, so that a name stays one name; `to_posix` turns them
+  # back. More than one `/` at the start becomes one where Windows would
+  # read the path as a share or a device.
+  #
+  # ```rain
+  # path = Path.posix("a/b:c").to_windows
+  # path.to_s == "a/b\u{f03a}c" # => true
+  # path.to_posix.to_s # => "a/b:c"
+  # Path.posix("//server/share").to_windows.to_s # => "/server/share"
+  # ```
+  def to_windows : Path
+    return clone if @windows
+    name = stood_in_for(@name)
+    if PathFront.of(name, windows: true).drive > 0
+      name = "/" + name.byte_slice(PathFront.of(name, windows: false).size)
+    end
+    Path.new(name: name, windows: true)
+  end
+
+  # The same path for POSIX systems: `\` becomes `/`, and the characters
+  # `to_windows` put in place of others become those again.
+  #
+  # ```rain
+  # Path.windows("C:\\a b").to_posix.to_s # => "C:/a b"
+  # ```
+  def to_posix : Path
+    @windows ? Path.new(name: put_back(@name), windows: false) : clone
+  end
+
+  # The text, as given.
+  #
+  # ```rain
+  # Path.posix("a//b").to_s # => "a//b"
+  # ```
+  def to_s : String = @name.clone
+
+  # The path written like Rain code.
+  #
+  # ```rain
+  # Path.new("a").inspect # => "Path[\"a\"]"
+  # ```
+  def inspect : String
+    return "Path[" + @name.inspect + "]" if @windows == Os.windows?
+    (@windows ? "Path.windows(" : "Path.posix(") + @name.inspect + ")"
+  end
+
+  # A copy that the caller owns.
+  #
+  # ```rain
+  # Path.posix("a").clone.to_s # => "a"
+  # ```
+  def clone : Path = Path.new(name: @name, windows: @windows)
+
+  # Orders by the text's bytes, a Windows path's as if in lowercase. When
+  # only the kind differs, the POSIX path is first.
+  #
+  # ```rain
+  # Path.posix("B") <=> Path.posix("a") # => -1
+  # Path.windows("B") <=> Path.windows("a") # => 1
+  # ```
+  def <=>(other : Path) : Int32
+    order = @windows || other.@windows ? compared_text <=> other.compared_text : @name <=> other.@name
+    return order if order != 0 || @windows == other.@windows
+    @windows ? 1 : -1
+  end
+
+  # Whether the two are of one kind and have the same text, but for case in
+  # a Windows path. `a` and `./a` differ: `normalize` both first.
+  #
+  # ```rain
+  # Path.windows("C:\\A") == Path.windows("c:\\a") # => true
+  # Path.posix("A") == Path.posix("a") # => false
+  # ```
+  def ==(other : Path) : Bool
+    return false if @windows != other.@windows
+    @name == other.@name || (@windows && compared_text == other.compared_text)
+  end
+
+  # The opposite of `==`.
+  #
+  # ```rain
+  # Path.posix("a") != Path.posix("b") # => true
+  # ```
+  def !=(other : Path) : Bool = !(self == other)
+
+  # Adds the path to a hasher; equal paths hash the same.
+  #
+  # ```rain
+  # Path.windows("A").hash == Path.windows("a").hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    h.add!(@windows)
+    if @windows
+      h.add!(compared_text)
+    else
+      h.add!(@name)
+    end
+  end
+
+  private(drop) def compared_text : String = @windows ? caseless(@name) : @name.clone
+
+  # The path of the folder it's in, going by the text alone; `.` for a name
+  # on its own, and a root's own path for a root.
+  #
+  # ```rain
+  # Path.posix("/a/b.txt").dirname # => "/a"
+  # Path.posix("b.txt").dirname # => "."
+  # Path.windows("C:b.txt").dirname # => "C:"
+  # ```
+  def dirname : String
+    front = PathFront.of(@name, @windows)
+    stop = without_separators(@name, front.size, @name.bytesize, @windows)
+    stop = without_separators(@name, front.size, last_part(front.size, stop), @windows)
+    return @name.byte_slice(0, stop) if stop > front.size
+    front.size == 0 ? "." : @name.byte_slice(0, front.anchor)
+  end
+
+  # Where the last part starts, if parts start at `from` and end at `stop`.
+  private def last_part(from : Int64, own stop : Int64) : Int64
+    while stop > from && !separator?(@name.byte_at(stop - 1), @windows)
+      stop -= 1
+    end
+    stop
+  end
+
+  # The folder it's in: `dirname` as a path.
+  #
+  # ```rain
+  # Path.posix("a/b/c").parent.to_s # => "a/b"
+  # ```
+  def parent : Path = Path.new(name: dirname, windows: @windows)
+
+  # Every folder on the way to it, from the topmost.
+  #
+  # ```rain
+  # Path.posix("/a/b/c").parents.map { |p| p.to_s } # => ["/", "/a", "/a/b"]
+  # Path.posix("a/b").parents.map { |p| p.to_s } # => [".", "a"]
+  # ```
+  def parents : Array(Path)
+    found = [] of Path
+    each_parent { |folder| found << folder.clone }
+    found
+  end
+
+  # Runs the block with each of `parents`. The paths are made one at a time;
+  # for a path of many parts all of them together are long.
+  #
+  # ```rain
+  # names = [] of String
+  # Path.posix("/a/b").each_parent { |p| names << p.to_s }
+  # names # => ["/", "/a"]
+  # ```
+  def each_parent(& : Path -> Nil)
+    front = PathFront.of(@name, @windows)
+    size = @name.bytesize
+    # The path up to the part before the one at `i`. A relative path has `.`
+    # before its first, unless that's `.` itself.
+    folder = front.size == 0 ? "." : @name.byte_slice(0, front.size)
+    i = front.size
+    while i < size
+      stop = part_end(@name, i, @windows)
+      yield Path.new(name: folder, windows: @windows) if i > 0 || dots(@name, i, stop) != 1
+      folder = @name.byte_slice(0, stop)
+      i = separators_end(@name, stop, @windows)
+    end
+  end
+
+  # The last part, without separators after it. A root's is its separator
+  # and an empty path's is empty.
+  #
+  # ```rain
+  # Path.posix("a/b.txt/").basename # => "b.txt"
+  # Path.posix("/").basename # => "/"
+  # ```
+  def basename : String = basename("")
+
+  # The last part without `suffix`, if it ends in it. A path that is only
+  # the suffix keeps it.
+  #
+  # ```rain
+  # Path.posix("src/main.rn").basename(".rn") # => "main"
+  # Path.posix(".rn").basename(".rn") # => ".rn"
+  # ```
+  def basename(suffix : String) : String
+    stop = without_separators(@name, 0, @name.bytesize, @windows)
+    return @name.byte_slice(0, 1) if stop == 0
+    start = last_part(0, stop)
+    cut = stop - suffix.bytesize
+    stop = cut if cut >= start && cut > 0 && @name.bytes_at?(cut, suffix)
+    @name.byte_slice(start, stop - start)
+  end
+
+  # The end of the last part from its last dot, with the dot; empty if it
+  # has none, ends in it, or has nothing but dots before it (`.profile`).
+  #
+  # ```rain
+  # Path.posix("a/x.tar.gz").extension # => ".gz"
+  # Path.posix(".profile").extension # => ""
+  # ```
+  def extension : String
+    stop = without_separators(@name, 0, @name.bytesize, @windows)
+    @name.byte_slice(extension_start(stop), stop - extension_start(stop))
+  end
+
+  # The last part without its extension.
+  #
+  # ```rain
+  # Path.posix("a/x.tar.gz").stem # => "x.tar"
+  # ```
+  def stem : String
+    stop = without_separators(@name, 0, @name.bytesize, @windows)
+    return basename if stop == 0
+    start = last_part(0, stop)
+    @name.byte_slice(start, extension_start(stop) - start)
+  end
+
+  # Where the extension starts, or `stop` without one.
+  private def extension_start(stop : Int64) : Int64
+    dot = stop - 1
+    while dot > 0 && @name.byte_at(dot) != DOT
+      return stop if separator?(@name.byte_at(dot), @windows)
+      dot -= 1
+    end
+    return stop if dot <= 0 || dot == stop - 1
+    # Without this, `..a` would have the stem `.`: another folder.
+    i = dot
+    while i > 0 && @name.byte_at(i - 1) == DOT
+      i -= 1
+    end
+    i == 0 || separator?(@name.byte_at(i - 1), @windows) ? stop : dot
+  end
+
+  # The shortest path that means the same, going by the text alone: `.` and
+  # repeated separators go, `..` takes the part before it along, and a
+  # Windows path gets `\` for every separator. If a part before a `..` is a
+  # symbolic link, the system may see another place in the path as it was:
+  # `File.realpath` asks it.
+  #
+  # A Windows path never comes to mean a drive, a share or a device it
+  # didn't: `a\..\C:\b` is `.\C:\b`.
+  #
+  # ```rain
+  # Path.posix("a/./b//../c/").normalize.to_s # => "a/c"
+  # Path.posix("/../a").normalize.to_s # => "/a"
+  # Path.posix("a/..").normalize.to_s # => "."
+  # ```
+  def normalize : Path = normalize(remove_final_separator: true)
+
+  # `normalize`, and keeps a separator at the end if
+  # `remove_final_separator` is false.
+  #
+  # ```rain
+  # Path.posix("a/b/../").normalize(remove_final_separator: false).to_s # => "a/"
+  # ```
+  def normalize(remove_final_separator : Bool) : Path
+    Path.new(name: normal_text(@name, @windows, keep_final: !remove_final_separator), windows: @windows)
+  end
+
+  # Runs the block with each of `parts`.
+  #
+  # ```rain
+  # count = 0
+  # Path.posix("a/b/c").each_part { |_part| count += 1 }
+  # count # => 3
+  # ```
+  def each_part(& : String -> Nil)
+    i = PathFront.of(@name, @windows).size
+    size = @name.bytesize
+    yield @name.byte_slice(0, i) if i > 0
+    while i < size
+      stop = part_end(@name, i, @windows)
+      yield @name.byte_slice(i, stop - i)
+      i = separators_end(@name, stop, @windows)
+    end
+  end
+
+  # What's between the separators. An absolute path's first part is its root
+  # (with the drive), as written.
+  #
+  # ```rain
+  # Path.posix("/a//b/").parts # => ["/", "a", "b"]
+  # Path.windows("C:\\a").parts # => ["C:\\", "a"]
+  # ```
+  def parts : Array(String)
+    found = [] of String
+    each_part { |part| found << part }
+    found
+  end
+
+  # The path with more parts after it, one separator between two. The text
+  # stays as it is otherwise: `..` isn't worked out, and a part that is an
+  # absolute path doesn't replace what's before it. Two empty texts give the
+  # root, so look first if both come from outside.
+  #
+  # **It doesn't keep the result inside the path.** `join("../../etc")`
+  # leads out of it. For a name from outside, ask for the way there from the
+  # folder: it leads out if there's none, or if it starts with `..`.
+  #
+  # ```rain
+  # uploads = Path.posix("/srv/uploads")
+  # uploads.join("2026", "a.png").to_s # => "/srv/uploads/2026/a.png"
+  #
+  # way = uploads.join("../../etc/passwd").relative_to(uploads)
+  # way.nil? || way.parts.first == ".." # => true
+  # way = uploads.join("2026/../a.png").relative_to(uploads)
+  # way.nil? || way.parts.first == ".." # => false
+  # ```
+  #
+  # That goes by the text. A symbolic link in the folder can still lead out
+  # of it: where people may put links, compare what `File.realpath` says
+  # about both.
+  def join(*parts : String) : Path
+    out = @name
+    parts.each { |part| add_part!(mut out, part, @windows) }
+    Path.new(name: out, windows: @windows)
+  end
+
+  # The path with one more part: `join`, whose warning holds here too.
+  #
+  # ```rain
+  # (Path.posix("a") / "b" / "c").to_s # => "a/b/c"
+  # ```
+  def /(part : String) : Path
+    out = @name
+    add_part!(mut out, part, @windows)
+    Path.new(name: out, windows: @windows)
+  end
+
+  # The path of another name in the same folder.
+  #
+  # ```rain
+  # Path.posix("a/b").sibling("c").to_s # => "a/c"
+  # Path.posix("b").sibling("c").to_s # => "./c"
+  # ```
+  def sibling(name : String) : Path
+    folder = dirname
+    # `C:x` is beside `C:.\y`; `C:\y` is in the drive's root.
+    folder << "." if @windows && folder.bytesize == 2 && letter_drive_at?(folder, 0)
+    add_part!(mut folder, name, @windows)
+    Path.new(name: folder, windows: @windows)
+  end
+
+  # The absolute path, normalized, but for a separator at the end, which
+  # stays. A relative path is taken from `base`, and that from the working
+  # directory. With `home`, a `~` that is the whole first part is the home
+  # folder; it stays a name like any other if `Path.home` has no absolute
+  # path.
+  #
+  # In a Windows path `C:x` is taken from the base's folder, but on `C:`, and
+  # `\x` from the root of the base's drive.
+  #
+  # The path stays relative only where the system can't say what the working
+  # directory is (someone deleted it), and a Windows path has no drive if
+  # neither it, `base` nor the working directory has one.
+  #
+  # ```rain
+  # Path.posix("../a").expand("/b/c").to_s # => "/b/a"
+  # Path.posix("a").expand.absolute? # => true
+  # Path.windows("D:a").expand("C:\\b").to_s # => "D:\\b\\a"
+  # ```
+  def expand(base : String = "", home : Bool = false) : Path
+    name = home ? with_home(@name, @windows) : @name
+    if !settled?(name, @windows)
+      from = settled?(base, @windows) ? base.clone : placed(base, Os.cwd, @windows)
+      name = placed(name, from, @windows)
+    elsif !PathFront.of(name, @windows).rooted?
+      # A share's root.
+      name << "\\"
+    end
+    Path.new(name: normal_text(name, @windows, keep_final: ends_with_separator?), windows: @windows)
+  end
+
+  # The way from `base` to this path, both normalized; nil if they start
+  # from different places, or if only the working directory could tell. It
+  # leads out of `base` if it starts with `..`. Two of different kinds have
+  # no way between them.
+  #
+  # ```rain
+  # path = Path.posix("/a/b/c")
+  # path.relative_to(Path.posix("/a")) # => Path["b/c"]
+  # path.relative_to(Path.posix("/a/x")) # => Path["../b/c"]
+  # path.relative_to(Path.posix("a")).nil? # => true
+  # ```
+  def relative_to(base : Path) : Path?
+    return nil if @windows != base.@windows
+    front = PathFront.of(@name, @windows)
+    base_front = PathFront.of(base.@name, @windows)
+    return nil if front.rooted? != base_front.rooted?
+    return nil if !same_name?(drive_text(@name, front), drive_text(base.@name, base_front), @windows)
+    to = PathKept.of(@name, front, @windows).texts(@name)
+    from = PathKept.of(base.@name, base_front, @windows).texts(base.@name)
+    common = 0
+    while common < to.size && common < from.size && same_name?(to[common], from[common], @windows)
+      common += 1
+    end
+    # From inside a `..`, the way back down has a name nobody knows here.
+    return nil if common < from.size && from[common] == ".."
+    separator = @windows ? "\\" : "/"
+    out = ""
+    i = common
+    while i < from.size
+      out << separator if !out.empty?
+      out << ".."
+      i += 1
+    end
+    to << "." if to.empty? && front.size == 0
+    if out.empty? && @windows && common < to.size && letter_drive_at?(to[common], 0)
+      out << "."
+    end
+    i = common
+    while i < to.size
+      out << separator if !out.empty?
+      out << to[i]
+      i += 1
+    end
+    out << "." if out.empty?
+    Path.new(name: out, windows: @windows)
+  end
+
+  # `C:`, `\\server\share`, `\\.` or `\\?`, or nil; a POSIX path has none.
+  #
+  # ```rain
+  # Path.windows("C:\\a").drive # => Path.windows("C:")
+  # Path.posix("/a").drive.nil? # => true
+  # ```
+  def drive : Path?
+    size = PathFront.of(@name, @windows).drive
+    size == 0 ? nil : slice(0, size)
+  end
+
+  # The separator a path from a root has at its start or after its drive, or
+  # nil.
+  #
+  # ```rain
+  # Path.posix("/a").root # => Path["/"]
+  # Path.windows("C:a").root.nil? # => true
+  # ```
+  def root : Path?
+    front = PathFront.of(@name, @windows)
+    front.rooted? ? slice(front.drive, 1) : nil
+  end
+
+  # The drive and the root, or nil without either.
+  #
+  # ```rain
+  # Path.windows("C:\\a").anchor # => Path.windows("C:\\")
+  # Path.posix("a").anchor.nil? # => true
+  # ```
+  def anchor : Path?
+    size = PathFront.of(@name, @windows).anchor
+    size == 0 ? nil : slice(0, size)
+  end
+
+  private def slice(start : Int64, size : Int64) : Path
+    Path.new(name: @name.byte_slice(start, size), windows: @windows)
+  end
+
+  # Whether it means the same from every folder: it has a root, and on
+  # Windows a drive too.
+  #
+  # ```rain
+  # Path.posix("/a").absolute? # => true
+  # Path.windows("\\a").absolute? # => false
+  # ```
+  def absolute? : Bool
+    front = PathFront.of(@name, @windows)
+    front.rooted? && (!@windows || front.drive > 0)
+  end
+
+  # The opposite of `absolute?`.
+  #
+  # ```rain
+  # Path.posix("a/b").relative? # => true
+  # ```
+  def relative? : Bool = !absolute?
+
+  # Whether its last byte is a separator.
+  #
+  # ```rain
+  # Path.posix("a/").ends_with_separator? # => true
+  # ```
+  def ends_with_separator? : Bool
+    separator_at?(@name, @name.bytesize - 1, @windows)
+  end
+end
+
+# Adds a part to a path, with one separator between them.
+private def add_part!(mut out : String, part : String, windows : Bool)
+  size = out.bytesize
+  starts = separator_at?(part, 0, windows)
+  if !separator_at?(out, size - 1, windows)
+    out << (windows ? "\\" : "/") if !starts && (size > 0 || part.empty?)
+    out << part
+  elsif windows && size == 1
+    # More separators here would make the part a share or a device, and `??`
+    # leads to the system's own names.
+    rest = separators_end(part, 0, windows)
+    out << ".\\" if part.bytes_at?(rest, "??") && part_end(part, rest, windows) == rest + 2
+    out << part.byte_slice(rest)
+  elsif starts
+    out << part.byte_slice(1)
+  else
+    out << part
+  end
+end
+
+# Whether a path needs nothing from a base. A share is a place of its own
+# even without the separator after it.
+private def settled?(name : String, windows : Bool) : Bool
+  front = PathFront.of(name, windows)
+  windows ? front.drive > 0 && (front.rooted? || !front.letter?) : front.rooted?
+end
+
+# A path that isn't settled, taken from `base`: the drive and the root of
+# the path if it has them, else the base's.
+private def placed(name : String, base : String, windows : Bool) : String
+  return name.clone if base.empty?
+  front = PathFront.of(name, windows)
+  base_front = PathFront.of(base, windows)
+  out = front.drive > 0 ? drive_text(name, front) : drive_text(base, base_front)
+  if front.rooted? || base_front.rooted? || (base_front.drive > 0 && !base_front.letter?)
+    out << (windows ? "\\" : "/")
+  end
+  if !front.rooted? && base_front.size < base.bytesize
+    out << base.byte_slice(base_front.size)
+    out << (windows ? "\\" : "/")
+  end
+  out << name.byte_slice(front.size)
+  out
+end
+
+private def drive_text(name : String, front : PathFront) : String = name.byte_slice(0, front.drive)
+
+# The path with the home folder in place of a `~` at its start.
+private def with_home(name : String, windows : Bool) : String
+  return name.clone if !name.starts_with?("~") || (name.bytesize > 1 && !separator_at?(name, 1, windows))
+  folder = Path.home.to_s
+  # Without a root it would be taken from somewhere else each time.
+  PathFront.of(folder, windows).rooted? ? folder + name.byte_slice(1) : name.clone
+end
+
+# Whether two parts name the same thing.
+private def same_name?(a : String, b : String, windows : Bool) : Bool
+  a == b || (windows && caseless(a) == caseless(b))
+end
+
+# The text with each letter in lowercase, for comparing. Only letters whose
+# lowercase has them as its uppercase change: Windows keeps the others (the
+# Kelvin sign and `K`, `ſ` and `S`) apart, and a check that a path is inside
+# a folder mustn't take one for the other.
+private def caseless(name : String) : String
+  if name.ascii_only?
+    return name.downcase
+  end
+  out = ""
+  name.each_char do |c|
+    lower = c.downcase
+    out << (lower.upcase == c ? lower : c).to_s
+  end
+  out
+end
+
+# The bytes U+F000 plus an ASCII code starts with in UTF-8. The last byte,
+# and the lowest bit of the second, hold the code.
+private STAND_IN = 0xEF_u8
+
+# Whether a name on Windows can't have the character.
+private def refused_by_windows?(b : UInt8) : Bool
+  case b
+  when 32_u8, 34_u8, 42_u8, COLON, 60_u8, 62_u8, QUESTION, BACKSLASH, 124_u8
+    true
+  else
+    false
+  end
+end
+
+private def stood_in_for(name : String) : String
+  out = [] of UInt8
+  name.each_byte do |b|
+    if refused_by_windows?(b)
+      out << STAND_IN
+      out << (0x80_u8 | (b >> 6_u8))
+      out << (0x80_u8 | (b & 0x3F_u8))
+    else
+      out << b
+    end
+  end
+  String.from_bytes(out)
+end
+
+# The path with `/` for `\`, and the characters `stood_in_for` replaced.
+private def put_back(name : String) : String
+  out = [] of UInt8
+  size = name.bytesize
+  i = 0
+  while i < size
+    b = name.byte_at(i)
+    step = 1
+    if b == BACKSLASH
+      b = SLASH
+    elsif b == STAND_IN
+      # The text is valid UTF-8, so two bytes follow.
+      high = name.byte_at(i + 1)
+      if high <= 0x81_u8
+        code = ((high & 1_u8) << 6_u8) | (name.byte_at(i + 2) & 0x3F_u8)
+        if refused_by_windows?(code)
+          b = code
+          step = 3
+        end
+      end
+    end
+    out << b
+    i += step
+  end
+  String.from_bytes(out)
+end

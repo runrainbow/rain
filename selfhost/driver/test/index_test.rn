@@ -1,0 +1,108 @@
+require "json"
+
+# The unit tests of crates/driver/src/index.rs and ripple.rs: definition
+# headers, names left out of them, strongly connected components, and
+# `rain ripple --import`'s export parser on good, damaged and random
+# input.
+
+test "index: headers split at a one-line body" do
+  assert_eq(Driver::DefIndex.split_header("def f(x : Int64 = 1) : Int64 = x + 1"), {"def f(x : Int64 = 1) : Int64 ", " x + 1"})
+  assert_eq(Driver::DefIndex.split_header("def ==(o : P) : Bool = true"), {"def ==(o : P) : Bool ", " true"})
+  assert_eq(Driver::DefIndex.split_header("def f(a,\n  b = 2)\n  a\nend"), {"def f(a,\n  b = 2)", "\n  a\nend"})
+end
+
+test "index: names are left out of headers" do
+  assert_eq(Driver::DefIndex.without_name("def total(x)", "total"), "def (x)")
+  assert_eq(Driver::DefIndex.without_name("def self.load(x)", "load"), "def self.(x)")
+  assert_eq(Driver::DefIndex.without_name("struct Geo::Point(T)", "Geo::Point"), "struct (T)")
+  assert_eq(Driver::DefIndex.without_test_name("test \"adds\" do"), "test  do")
+end
+
+test "index: components come dependencies first" do
+  # 0 -> 1 -> 2 -> 1, 3 alone.
+  edges = [[1_i64], [2_i64], [1_i64], [] of Int64]
+  assert_eq(Driver::DefIndex.components(edges), [[1_i64, 2_i64], [0_i64], [3_i64]])
+end
+
+# A small export with every part filled in (ripple.rs's `sample`).
+private def ripple_test_sample : String
+  row = ->(key : String, drop : String) { "{\"key\":\"#{key}\",\"name\":\"f\",\"kind\":\"def\",\"drop\":\"#{drop}\",\"file\":\"src/f.rn\",\"span\":{\"line\":1,\"col\":1,\"end_line\":2,\"end_col\":4},\"doc\":null,\"text_hash\":\"\",\"body_hash\":\"aa\",\"signature_hash\":\"bb\",\"definition_hash\":\"cc\",\"dependencies\":[{\"drop\":\"core\",\"kind\":\"type\",\"name\":\"Int64\"}]}" }
+  "{\"format\":\"rain-ripple-export\",\"version\":1,\"drop\":\"shop\",\"since\":{\"from\":\"snapshot\",\"snapshot\":\"before.db\"},\"drops\":\"geo 0123\",\"start\":{\"changed\":[#{row.call("shop|f/0", "shop")}],\"absent\":[\"shop|g/0\"]},\"dep_drops\":{\"geo\":\"0123\",\"core\":\"4567\"},\"dep_definitions\":[#{row.call("geo|h/0", "geo")}],\"marks\":[{\"key\":\"shop|f/0\",\"item_hash\":\"11\",\"under_hash\":\"22\"}],\"items\":[],\"summary\":{\"items\":0,\"done\":0}}"
+end
+
+private def ripple_test_parse(text : String) : Driver::RippleExport | String
+  v = Json.parse(text)
+  return "not JSON" if v.is_a?(Json::ParseError)
+  Driver::Ripple.parse_export_json(v)
+end
+
+test "ripple: the sample parses" do
+  ex = ripple_test_parse(ripple_test_sample)
+  if ex.is_a?(Driver::RippleExport)
+    assert_eq(ex.drop, "shop")
+    assert_eq(ex.snapshot, "before.db")
+    assert_eq(ex.start_changed.size, 1)
+    assert_eq(ex.start_absent, ["shop|g/0"])
+    assert_eq(ex.dep_defs[0].deps[0].name, "Int64")
+    assert_eq(ex.marks.size, 1)
+    assert_eq(ex.marks[0][1], "11")
+    assert_eq(ex.dep_versions.keys, ["core", "geo"])
+  else
+    assert false
+  end
+end
+
+# xorshift64*: deterministic, so a failure can be run again.
+private def ripple_test_next(mut state : UInt64) : UInt64
+  state = state ^ (state >> 12)
+  state = state ^ (state << 25)
+  state = state ^ (state >> 27)
+  state &* 2685821657736338717_u64
+end
+
+test "ripple: imports never panic on damaged or random input" do
+  good = ripple_test_sample.bytes
+  state = 11400714819323198485_u64
+  interesting = ["\"", "{", "}", "[", "]", "null", "1e999", "-1", "\\t", "\\u0000", "\"version\": 2", "18446744073709551616", "true", ",", ":"]
+  round = 0
+  while round < 600
+    bytes = [] of UInt8
+    if round % 4 == 0
+      n = (ripple_test_next(mut state) % 64_u64).to_i64
+      n.times { bytes << (ripple_test_next(mut state) & 255_u64).to_u8 }
+    else
+      bytes = good.clone
+    end
+    edits = 1 + (ripple_test_next(mut state) % 4_u64).to_i64
+    edits.times do
+      if !bytes.empty?
+        at = (ripple_test_next(mut state) % bytes.size.to_u64).to_i64
+        what = ripple_test_next(mut state) % 4_u64
+        if what == 0_u64
+          bytes[at] = (ripple_test_next(mut state) & 255_u64).to_u8
+        elsif what == 1_u64
+          while bytes.size > at
+            bytes.pop!
+          end
+        elsif what == 2_u64
+          s = interesting[(ripple_test_next(mut state) % interesting.size.to_u64).to_i64].bytes
+          k = s.size - 1
+          while k >= 0
+            bytes.insert!(at, s[k])
+            k -= 1
+          end
+        else
+          stop = at + (ripple_test_next(mut state) % 16_u64).to_i64
+          stop = bytes.size if stop > bytes.size
+          (stop - at).times { _ = bytes.delete_at!(at) }
+        end
+      end
+    end
+    got = ripple_test_parse(String.from_bytes(bytes))
+    if got.is_a?(Driver::RippleExport)
+      assert !got.drop.includes?("\t") && !got.drop.includes?("\n")
+      got.marks.each { |m| assert !m[0].includes?("\n") && !m[1].includes?("\t") && !m[2].includes?("\u{0}") }
+    end
+    round += 1
+  end
+end

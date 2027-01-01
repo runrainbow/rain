@@ -1,0 +1,271 @@
+require "tls"
+require "./errors"
+require "./options"
+require "./bytes"
+require "./wire"
+require "./scram"
+require "./trust"
+require "base64"
+
+# The letters of the messages a login has.
+private LETTER_LOGIN = 82 # R
+private LETTER_ERROR = 69 # E
+private LETTER_NOTICE = 78 # N
+private LETTER_SETTING = 83 # S
+private LETTER_KEY = 75 # K
+private LETTER_READY = 90 # Z
+
+# Protocol 3.0. All that 3.2 adds is a longer key for cancel requests,
+# which this driver doesn't make, and older servers and poolers would have
+# to talk it down first.
+private PROTOCOL = 196_608
+
+# What a finished login leaves for the connection.
+private struct Session
+  getter version : String
+  getter process_id : Int64
+end
+
+# Logging in: from the first byte to the server's first "ready". It holds
+# the password, so it doesn't outlive the login.
+private struct Login
+  @options : Options
+
+  def run!(mut wire : Wire) : Session | PostgresError | Cancelled
+    if try wants_tls!(mut wire)
+      try start_tls!(mut wire)
+    end
+    try introduce!(mut wire)
+    try prove!(mut wire)
+    session = try settle_in!(mut wire)
+    wire.settle!
+    session
+  end
+
+  # What mustn't be in an error: the password, which a server that has been
+  # sent it may repeat. One that's in the user name too is left, since the
+  # server's own errors name the user, and a gap there would tell.
+  private def secret : String = @options.user.includes?(@options.password) ? "" : @options.password.clone
+
+  # Whether TLS is to be used, after asking the server. What a server says
+  # instead of yes or no isn't shown: anyone between can have written it.
+  private def wants_tls!(mut wire : Wire) : Bool | PostgresError | Cancelled
+    mode = @options.tls_mode
+    return false if mode == SslMode::Disabled || (mode == SslMode::Preferred && @options.unix?)
+    answer = try wire.ask_for_tls!
+    return true if answer == 83_u8 # S
+    return wire.fail!(PostgresError.protocol("the server's answer about TLS isn't one PostgreSQL gives")) if answer != 78_u8 # N
+    if mode != SslMode::Preferred
+      return wire.fail!(PostgresError.of(PostgresError::Kind::Tls, "the server doesn't offer TLS, which sslmode requires"))
+    end
+    false
+  end
+
+  private def start_tls!(mut wire : Wire) : Nil | PostgresError | Cancelled
+    context = tls_context(@options)
+    case context
+    in PostgresError then wire.fail!(context)
+    in Tls::Context
+      wire.start_tls!(context, @options.host, verify_name: @options.tls_mode == SslMode::VerifyIdentity)
+    end
+  end
+
+  # Says who is logging in, and to what. The text settings follow the
+  # database's encoding unless told otherwise, and Rain's strings are UTF-8.
+  private def introduce!(mut wire : Wire) : Nil | PostgresError | Cancelled
+    fields = ["user", @options.user, "client_encoding", "UTF8"]
+    if name = @options.database
+      fields << "database"
+      fields << name
+    end
+    if !@options.application_name.empty?
+      fields << "application_name"
+      fields << @options.application_name
+    end
+    size = 9
+    fields.each { |field| size += field.bytesize + 1 }
+    # This message has no letter, for being older than those.
+    wire.put_int!(size, 4)
+    wire.put_int!(PROTOCOL, 4)
+    i = 0
+    while i < fields.size
+      try wire.put_ended!(fields[i])
+      i += 1
+    end
+    wire.put_byte!(0_u8)
+    wire.flush!
+  end
+
+  # The next message of the login that isn't a notice. An error ends it.
+  private def next_message!(mut wire : Wire) : Int64 | PostgresError | Cancelled
+    while true
+      try wire.receive!
+      return wire.fail!(server_error(wire.data, wire.scan, secret)) if wire.kind == LETTER_ERROR
+      break if wire.kind != LETTER_NOTICE
+    end
+    wire.kind
+  end
+
+  private def refuse!(mut wire : Wire, own why : String) : PostgresError = wire.fail!(PostgresError.of(PostgresError::Kind::Auth, why))
+
+  # The next step the server asks for: its number, the rest being in
+  # `wire`.
+  private def next_step!(mut wire : Wire) : Int64 | PostgresError | Cancelled
+    kind = try next_message!(mut wire)
+    walk = wire.scan
+    step = walk.int!(wire.data, 4)
+    if kind != LETTER_LOGIN || walk.failed || (step < 10 && step != 5 && step != 8 && walk.rest > 0)
+      return wire.fail!(PostgresError.protocol("the server's answer to the login can't be read"))
+    end
+    step
+  end
+
+  # Whether nobody can be between: over a Unix socket, or over TLS to a
+  # server whose certificate has been checked.
+  private def known_server?(wire : Wire) : Bool
+    return true if @options.unix?
+    return false if !wire.tls?
+    mode = @options.tls_mode
+    mode == SslMode::VerifyIdentity || mode == SslMode::VerifyCa
+  end
+
+  # Logs in the way the server asks, if it's one that's safe.
+  private def prove!(mut wire : Wire) : Nil | PostgresError | Cancelled
+    step = try next_step!(mut wire)
+    case step
+    when 0
+      # Whoever poses as the server can't check a password, but can say
+      # that it's fine.
+      if !@options.password.empty?
+        return refuse!(mut wire, "the server let the user in without asking for the password: it may not be the server that's meant (leave the password out if the account needs none)")
+      end
+      return nil
+    when 3
+      if !known_server?(wire)
+        return refuse!(mut wire, "the server asks for the password in the clear, which is only sent over a Unix socket or TLS that checks the server's certificate (sslmode=verify-full)")
+      end
+      return no_password!(mut wire) if @options.password.empty?
+      wire.begin_message!(112_u8, @options.password.bytesize + 1) # p
+      try wire.put_ended!(@options.password)
+      try wire.flush_secret!
+    when 5
+      return refuse!(mut wire, "the server asks for an MD5 login, which is no longer safe: set password_encryption to scram-sha-256, set the account's password again, and use scram-sha-256 in pg_hba.conf")
+    when 10 then try prove_by_scram!(mut wire)
+    when 2 then return refuse!(mut wire, "the server asks for a Kerberos V5 login, which this driver doesn't have")
+    when 7 then return refuse!(mut wire, "the server asks for a GSSAPI login, which this driver doesn't have")
+    when 9 then return refuse!(mut wire, "the server asks for an SSPI login, which this driver doesn't have")
+    else
+      return refuse!(mut wire, "the server asks for a login method this driver doesn't have (number #{step})")
+    end
+    end_step = try next_step!(mut wire)
+    return wire.fail!(PostgresError.protocol("the server's answer to the login can't be read")) if end_step != 0
+    nil
+  end
+
+  private def no_password!(mut wire : Wire) : PostgresError = refuse!(mut wire, "the server asks for a password, and none was given")
+
+  # The ways of proving a password the server offers.
+  private def offers!(mut wire : Wire) : Array(String) | PostgresError
+    walk = wire.scan
+    walk.skip!(4)
+    names = [] of String
+    while true
+      name = walk.text!(wire.data)
+      # An empty one ends the list.
+      break if name.empty?
+      names << name
+    end
+    if walk.failed || walk.rest > 0
+      return wire.fail!(PostgresError.protocol("the server's list of login methods can't be read"))
+    end
+    names
+  end
+
+  private def prove_by_scram!(mut wire : Wire) : Nil | PostgresError | Cancelled
+    names = try offers!(mut wire)
+    plain = names.includes?(SCRAM)
+    tied = names.includes?(SCRAM_PLUS)
+    if !plain && !tied
+      listed = names.map { |name| printable(name, 40) }.join(", ")
+      return refuse!(mut wire, "the server asks for a login method this driver doesn't have: #{printable(listed, 200)}")
+    end
+    # A server offers to tie the login to TLS only over TLS, so someone
+    # between has TLS with it and passes this on without.
+    return refuse!(mut wire, "the server offers a login tied to TLS on a connection without TLS: someone may be between") if tied && !wire.tls?
+    return no_password!(mut wire) if @options.password.empty?
+    method = SCRAM
+    binding = Binding::Unable
+    if tied
+      if hash = wire.server_end_point
+        method = SCRAM_PLUS
+        binding = Binding::Certificate(hash)
+      elsif !plain || !known_server?(wire)
+        # Whoever is between could show a certificate like that to have the
+        # login go on untied.
+        return refuse!(mut wire, "the server's certificate has a signature without a hash to tie the login to it by: use sslmode=verify-full, or a certificate signed with SHA-256")
+      end
+    elsif wire.tls?
+      binding = Binding::NotOffered
+    end
+    scram = Scram.begin(@options.password, binding, Base64.strict_encode_bytes(Random.secure_bytes(18)))
+    first = scram.first_message
+    wire.begin_message!(112_u8, method.bytesize + 1 + 4 + first.bytesize)
+    try wire.put_ended!(method)
+    wire.put_int!(first.bytesize, 4)
+    try wire.put_text!(first)
+    try wire.flush!
+    challenge = try read_scram!(mut wire, 11)
+    answer = scram.answer!(challenge)
+    return wire.fail!(answer) if answer.is_a?(PostgresError)
+    wire.begin_message!(112_u8, answer.bytesize)
+    try wire.put_text!(answer)
+    try wire.flush_secret!
+    ending = try read_scram!(mut wire, 12)
+    wrong = scram.check(ending)
+    return wire.fail!(wrong) if wrong.is_a?(PostgresError)
+    nil
+  end
+
+  # The text of the SCRAM message that must come next. Being let in instead
+  # would leave out the server's own proof.
+  private def read_scram!(mut wire : Wire, wanted : Int64) : String | PostgresError | Cancelled
+    step = try next_step!(mut wire)
+    return refuse!(mut wire, "the server let the user in without proving that it knows the password: it may not be the server it says it is") if step == 0
+    return wire.fail!(PostgresError.protocol("the server's answer to the login can't be read")) if step != wanted
+    walk = wire.scan
+    walk.skip!(4)
+    String.from_bytes(walk.rest!(wire.data))
+  end
+
+  # What the server says once the user is in, up to its being ready.
+  private def settle_in!(mut wire : Wire) : Session | PostgresError | Cancelled
+    version = ""
+    process_id = 0
+    while true
+      kind = try next_message!(mut wire)
+      walk = wire.scan
+      case kind
+      when LETTER_SETTING
+        name = walk.text!(wire.data)
+        value = walk.text!(wire.data)
+        version = printable(value, 100) if name == "server_version"
+        if name == "client_encoding" && value != "UTF8"
+          return wire.fail!(PostgresError.protocol("the server doesn't send text as UTF-8, which this driver asked for"))
+        end
+      when LETTER_KEY
+        process_id = walk.int!(wire.data, 4)
+        # The key a cancel request would need: 4 bytes, or up to 256 from
+        # newer servers.
+        walk.skip!(walk.rest >= 4 && walk.rest <= 256 ? walk.rest : 257)
+      when LETTER_READY
+        idle = walk.int!(wire.data, 1) == 73 # I
+        return wire.fail!(PostgresError.protocol("the server isn't ready after the login")) if !idle || walk.rest > 0
+        return Session.new(version, process_id)
+      else
+        return wire.fail!(PostgresError.protocol("the server sent something that has no place in a login"))
+      end
+      return wire.fail!(PostgresError.protocol("the server's settings can't be read")) if walk.failed || walk.rest > 0
+    end
+    wire.fail!(PostgresError.protocol("the login didn't end"))
+  end
+end

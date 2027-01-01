@@ -1,0 +1,518 @@
+# Zstandard compression (`require "zstd"`) over the system's libzstd.
+# The names follow std/compress.
+#
+
+require "./lib"
+
+# The level `zstd` itself uses by default.
+DEFAULT_LEVEL = 3_i32
+
+# How much is read from the `Io`, or made by libzstd, at a time.
+CHUNK = 131072_i64
+
+# The most `decompress` makes unless given `max_size:` (256 MiB), so a few
+# bytes claiming gigabytes can't take the memory.
+MAX_SIZE = 268_435_456_i64
+
+# Zstandard (RFC 8878): `compress` and `decompress` in one call, or
+# `Reader` and `Writer` as `Io`s over another `Io`. Levels go from
+# `min_level` (negative: faster) to `max_level` (22: smallest); input made
+# of several frames (`cat a.zst b.zst`) reads as one. Corrupt data is an
+# `IoError` of kind `InvalidData`.
+#
+# ```rain
+# require "zstd"
+#
+# packed = Zstd.compress_string("hello hello hello hello", level: 19)
+# packed[0, 4] # => [40, 181, 47, 253]
+# Zstd.decompress_string(packed) # => "hello hello hello hello"
+# ```
+def compress(data : Array(UInt8), level : Int32 = DEFAULT_LEVEL) : Array(UInt8)
+  out = Io::Memory.new
+  w = Writer.from(out.share, level: level, size: data.size)
+  # Into memory, which takes every byte.
+  _ = w.write(data)
+  _ = w.close
+  out.to_bytes
+end
+
+# `text`'s bytes compressed.
+#
+# ```rain
+# require "zstd"
+#
+# Zstd.decompress_string(Zstd.compress_string("hi")) # => "hi"
+# ```
+def compress_string(text : String, level : Int32 = DEFAULT_LEVEL) : Array(UInt8) = Zstd.compress(text.bytes, level)
+
+# Every frame in `data`, decompressed and joined, or why it isn't zstd.
+# Output over `max_size` bytes (`MAX_SIZE` by default) is an `IoError` of
+# kind `InvalidData`, found before more than `CHUNK` bytes past it are
+# made; a frame header's content size is never allocated up front.
+#
+# ```rain
+# require "zstd"
+#
+# Zstd.decompress(Zstd.compress([1_u8, 2_u8])) # => [1, 2]
+# Zstd.decompress("nope".bytes).is_a?(IoError) # => true
+# Zstd.decompress(Zstd.compress_string("abc"), max_size: 2).is_a?(IoError) # => true
+# ```
+def decompress(data : Array(UInt8), max_size : Int64 = MAX_SIZE) : Array(UInt8) | IoError
+  r = Reader.from(Io::Memory.from_bytes(data), max_size: max_size)
+  r.read_rest
+end
+
+# `decompress`, as text (invalid UTF-8 becomes U+FFFD).
+#
+# ```rain
+# require "zstd"
+#
+# Zstd.decompress_string(Zstd.compress_string("é")) # => "é"
+# ```
+def decompress_string(data : Array(UInt8), max_size : Int64 = MAX_SIZE) : String | IoError
+  bytes = try Zstd.decompress(data, max_size: max_size)
+  String.from_bytes(bytes)
+end
+
+# The fastest level this libzstd has (negative).
+#
+# ```rain
+# require "zstd"
+#
+# Zstd.min_level < 0 # => true
+# ```
+def min_level : Int32
+  unsafe do
+    LibZstd.min_level
+  end
+end
+
+# The smallest-output level this libzstd has (22).
+#
+# ```rain
+# require "zstd"
+#
+# Zstd.max_level # => 22
+# ```
+def max_level : Int32
+  unsafe do
+    LibZstd.max_level
+  end
+end
+
+# Reads the decompressed bytes of zstd data from another `Io`. It's a
+# handle: reading works through a read-only borrow.
+#
+# ```rain
+# require "zstd"
+#
+# r = Zstd::Reader.from(Io::Memory.from_bytes(Zstd.compress_string("one\ntwo")))
+# r.gets # => "one"
+# ```
+struct Reader
+  include Io
+
+  @state : Shared(ReaderState)
+
+  # A reader of the zstd data `io` holds. With `max_size`, reading past
+  # that many decompressed bytes in all is an `IoError` of kind
+  # `InvalidData` (a negative `max_size` counts as 0); without it there's
+  # no limit, since a reader hands out a chunk at a time.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Reader.from(Io::Memory.new).read_bytes(10) # => []
+  # Zstd::Reader.from(Io::Memory.from_bytes(Zstd.compress_string("abc")), max_size: 2).read.is_a?(IoError) # => true
+  # ```
+  def self.from(own io : Io, max_size : Int64? = nil) : Reader
+    dctx = 0_u64
+    unsafe do
+      dctx = LibZstd.create_dctx
+    end
+    panic("ZSTD_createDCtx failed") if dctx == 0
+    Reader.new(Shared.new(ReaderState.new(io: io, ctx: Ctx.new(handle: dctx, compressing: false), limit: max_size)))
+  end
+
+  # Up to `max` decompressed bytes; none at the end.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Reader.from(Io::Memory.from_bytes(Zstd.compress_string("abc"))).read_bytes(2) # => [97, 98]
+  # ```
+  def read_bytes(max : Int64) : Array(UInt8) | IoError = @state.borrow_mut.read_bytes!(max)
+
+  # A reader can't be written to: always an `IoError`.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Reader.from(Io::Memory.new).write([1_u8]).is_a?(IoError) # => true
+  # ```
+  def write(bytes : Array(UInt8)) : Nil | IoError = IoError.other("Can't write to Zstd::Reader")
+
+  # Gives back the last `count` bytes read (within the last chunk).
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # r = Zstd::Reader.from(Io::Memory.from_bytes(Zstd.compress_string("abc")))
+  # _ = r.read_bytes(2)
+  # _ = r.unread(1)
+  # r.read # => "bc"
+  # ```
+  def unread(count : Int64) : Nil | IoError = @state.borrow_mut.unread!(count)
+end
+
+# Writes zstd data (one frame, ending with a checksum of its content, as
+# the `zstd` tool writes) of what's written to it to another `Io`; `close`
+# ends the frame. It's a handle: writing works through a
+# read-only borrow.
+#
+# ```rain
+# require "zstd"
+#
+# out = Io::Memory.new
+# w = Zstd::Writer.from(out.share, level: 1)
+# _ = w.print("hello")
+# _ = w.close
+# Zstd.decompress_string(out.to_bytes) # => "hello"
+# ```
+struct Writer
+  include Io
+
+  @state : Shared(WriterState)
+
+  # A writer to `io` at `level` (`min_level` to `max_level`; others
+  # panic). Given the `size` of everything that will be written, the
+  # frame's header records it (as `ZSTD_compress` does), and writing a
+  # different amount is an error at `close`.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Writer.from(Io::Memory.new, level: 19).close # => nil
+  # w = Zstd::Writer.from(Io::Memory.new, size: 2)
+  # _ = w.write([1_u8, 2_u8])
+  # w.close # => nil
+  # ```
+  def self.from(own io : Io, level : Int32 = DEFAULT_LEVEL, size : Int64 = -1) : Writer
+    panic("Invalid zstd level: #{level} (must be in #{Zstd.min_level}..#{Zstd.max_level})") if level < Zstd.min_level || level > Zstd.max_level
+    cctx = 0_u64
+    unsafe do
+      cctx = LibZstd.create_cctx
+      if cctx != 0
+        # ZSTD_c_compressionLevel, and ZSTD_c_checksumFlag: a checksum of
+        # the content ends each frame, as the `zstd` tool writes it, so
+        # corruption is found.
+        LibZstd.cctx_set_parameter(cctx, 100, level)
+        LibZstd.cctx_set_parameter(cctx, 201, 1)
+        LibZstd.cctx_set_pledged_src_size(cctx, size.to_u64) if size >= 0
+      end
+    end
+    panic("ZSTD_createCCtx failed") if cctx == 0
+    Writer.new(Shared.new(WriterState.new(io: io, ctx: Ctx.new(handle: cctx, compressing: true))))
+  end
+
+  # Writes to `io`, then closes the writer, whatever the block did.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # out = Io::Memory.new
+  # _ = Zstd::Writer.open(out.share) { |w| _ = w.print("hi") }
+  # Zstd.decompress_string(out.to_bytes) # => "hi"
+  # ```
+  def self.open(own io : Io, level : Int32 = DEFAULT_LEVEL, & : Writer -> Nil) : Nil | IoError
+    w = Writer.from(io, level: level)
+    yield w
+    w.close
+  end
+
+  # A writer can't be read: always an `IoError`.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Writer.from(Io::Memory.new).read_bytes(1).is_a?(IoError) # => true
+  # ```
+  def read_bytes(max : Int64) : Array(UInt8) | IoError = IoError.other("Can't read from Zstd::Writer")
+
+  # Compresses `bytes`; an `IoError` once closed.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Writer.from(Io::Memory.new).write("abc".bytes) # => nil
+  # ```
+  def write(bytes : Array(UInt8)) : Nil | IoError = @state.borrow_mut.write!(bytes)
+
+  # A writer can't give bytes back: always an `IoError`.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # Zstd::Writer.from(Io::Memory.new).unread(1).is_a?(IoError) # => true
+  # ```
+  def unread(count : Int64) : Nil | IoError = IoError.other("Can't unread from Zstd::Writer")
+
+  # Writes out what's compressed so far, so a reader can decompress it.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # out = Io::Memory.new
+  # w = Zstd::Writer.from(out.share)
+  # _ = w.print("abc")
+  # _ = w.flush
+  # out.size > 0 # => true
+  # ```
+  def flush : Nil | IoError = @state.borrow_mut.flush!
+
+  # Ends the frame; later writes are errors. Closing twice does nothing.
+  #
+  # ```rain
+  # require "zstd"
+  #
+  # w = Zstd::Writer.from(Io::Memory.new)
+  # _ = w.close
+  # w.write([1_u8]).is_a?(IoError) # => true
+  # ```
+  def close : Nil | IoError = @state.borrow_mut.close!
+end
+
+# A libzstd context, freed when it's dropped.
+private struct Ctx
+  getter handle : UInt64
+  @compressing : Bool
+
+  def finalize
+    unsafe do
+      @compressing ? LibZstd.free_cctx(@handle) : LibZstd.free_dctx(@handle)
+    end
+  end
+end
+
+# A C buffer of `CHUNK` bytes or more, freed when it's dropped.
+private struct Buffer
+  getter address : UInt64
+  getter capacity : Int64
+
+  def self.of(size : Int64) : Buffer
+    a = 0_u64
+    unsafe do
+      a = LibZstd.malloc(size.to_u64)
+    end
+    panic("Out of memory (#{size} bytes for zstd)") if a == 0
+    Buffer.new(address: a, capacity: size)
+  end
+
+  # The first `n` bytes (at most `capacity`).
+  def bytes(n : Int64) : Array(UInt8)
+    out = [] of UInt8
+    return out if n <= 0
+    panic("zstd buffer overrun (#{n} > #{@capacity})") if n > @capacity
+    out.resize!(n, 0_u8)
+    unsafe do
+      LibZstd.copy_out(out.to_unsafe, @address, n.to_u64)
+    end
+    out
+  end
+
+  # Copies `data` in, growing the buffer first when it doesn't fit (an
+  # `Io` may return more than it was asked for); it changes C memory, so it
+  # needs the buffer to itself.
+  def put!(data : Array(UInt8))
+    copy = data.clone
+    if copy.size > @capacity
+      a = 0_u64
+      unsafe do
+        a = LibZstd.malloc(copy.size.to_u64)
+      end
+      panic("Out of memory (#{copy.size} bytes for zstd)") if a == 0
+      unsafe do
+        LibZstd.free(@address)
+      end
+      @address = a
+      @capacity = copy.size
+    end
+    unsafe do
+      LibZstd.copy_in(@address, copy.to_unsafe, copy.size.to_u64) if copy.size > 0
+    end
+  end
+
+  def finalize
+    unsafe do
+      LibZstd.free(@address)
+    end
+  end
+end
+
+# libzstd's name for an error code, or nil when `code` isn't one.
+private def zstd_error(code : UInt64) : String?
+  unsafe do
+    return nil if LibZstd.is_error(code) == 0
+    p = LibZstd.error_name(code)
+    n = LibZstd.strlen(p)
+    b = [] of UInt8
+    b.resize!(n.to_i64, 0_u8)
+    LibZstd.copy_out(b.to_unsafe, p, n) if n > 0
+    return String.from_bytes(b)
+  end
+end
+
+# What a `Reader` holds: the input, the context, input not used yet, and
+# output not read yet.
+private struct ReaderState
+  @io : Io
+  @ctx : Ctx
+  @inbuf : Buffer = Buffer.of(CHUNK)
+  @outbuf : Buffer = Buffer.of(CHUNK)
+  @in_size : Int64 = 0
+  @in_pos : Int64 = 0
+  @out : Array(UInt8) = [] of UInt8
+  @pos : Int64 = 0
+  # libzstd's last answer: 0 when a frame just ended.
+  @hint : UInt64 = 0
+  @started : Bool = false
+  @eof : Bool = false
+  # The most to decompress in all, if limited, and how much was so far.
+  @limit : Int64?
+  @total : Int64 = 0
+  # Why the last call failed: libzstd's context can't be used after an
+  # error, so every later read returns it again without calling libzstd.
+  @failed : String? = nil
+
+  def read_bytes!(max : Int64) : Array(UInt8) | IoError
+    return [] of UInt8 if max <= 0
+    while @pos >= @out.size
+      return [] of UInt8 if @eof && @in_pos >= @in_size
+      try fill!
+    end
+    n = @out.size - @pos
+    n = max if max < n
+    got = @out[@pos, n]
+    @pos += n
+    got
+  end
+
+  def unread!(count : Int64) : Nil | IoError
+    return IoError.new(IoError::Kind::InvalidInput, "Can't unread more than was read", "") if count > @pos
+    @pos -= count
+    nil
+  end
+
+  private def fill! : Nil | IoError
+    if f = @failed
+      return IoError.invalid_data(f.clone)
+    end
+    if @in_pos >= @in_size
+      chunk = try @io.read_bytes(CHUNK)
+      if chunk.empty?
+        @eof = true
+        # The end of input is fine only between frames.
+        return IoError.invalid_data("Unexpected end of zstd data") if @started && @hint != 0
+        @out = [] of UInt8
+        @pos = 0
+        return nil
+      end
+      @inbuf.put!(chunk)
+      @in_size = chunk.size
+      @in_pos = 0
+    end
+    input = LibZstd::InBuffer.new(src: @inbuf.address, size: @in_size.to_u64, pos: @in_pos.to_u64)
+    output = LibZstd::OutBuffer.new(dst: @outbuf.address, size: @outbuf.capacity.to_u64, pos: 0)
+    r = 0_u64
+    unsafe do
+      r = LibZstd.decompress_stream(@ctx.handle, pointerof(output), pointerof(input))
+    end
+    if e = zstd_error(r)
+      return fail!("zstd: #{e}")
+    end
+    return fail!("zstd: position out of range") if input.pos > input.size || output.pos > output.size
+    @started = true
+    @hint = r
+    @in_pos = input.pos.to_i64
+    @out = @outbuf.bytes(output.pos.to_i64)
+    @pos = 0
+    @total += @out.size
+    if m = @limit
+      cap = m < 0 ? 0_i64 : m
+      if @total > cap
+        @out = [] of UInt8
+        return fail!("Decompressed data is over max_size (#{cap} bytes)")
+      end
+    end
+    nil
+  end
+
+  private def fail!(why : String) : IoError
+    @failed = why.clone
+    IoError.invalid_data(why.clone)
+  end
+end
+
+# What a `Writer` holds.
+private struct WriterState
+  @io : Io
+  @ctx : Ctx
+  @inbuf : Buffer = Buffer.of(CHUNK)
+  @outbuf : Buffer = Buffer.of(CHUNK)
+  @closed : Bool = false
+  # Why libzstd failed: its context can't be used after an error, so later
+  # calls return this without calling it.
+  @failed : String? = nil
+
+  def write!(bytes : Array(UInt8)) : Nil | IoError
+    return IoError.other("Closed stream") if @closed
+    at = 0_i64
+    while at < bytes.size
+      n = bytes.size - at
+      n = CHUNK if n > CHUNK
+      @inbuf.put!(bytes[at, n])
+      try run!(n, 0)
+      at += n
+    end
+    nil
+  end
+
+  def flush! : Nil | IoError
+    return IoError.other("Closed stream") if @closed
+    run!(0, 1)
+  end
+
+  def close! : Nil | IoError
+    return nil if @closed
+    @closed = true
+    run!(0, 2)
+  end
+
+  # Feeds the first `n` bytes of the input buffer with `end_op` (0 go on,
+  # 1 flush, 2 end the frame), writing out what libzstd makes until it's
+  # done with them.
+  private def run!(n : Int64, end_op : Int32) : Nil | IoError
+    if f = @failed
+      return IoError.other(f.clone)
+    end
+    panic("zstd input overrun (#{n} > #{@inbuf.capacity})") if n < 0 || n > @inbuf.capacity
+    input = LibZstd::InBuffer.new(src: @inbuf.address, size: n.to_u64, pos: 0)
+    while true
+      output = LibZstd::OutBuffer.new(dst: @outbuf.address, size: @outbuf.capacity.to_u64, pos: 0)
+      r = 0_u64
+      unsafe do
+        r = LibZstd.compress_stream2(@ctx.handle, pointerof(output), pointerof(input), end_op)
+      end
+      e = zstd_error(r)
+      e = "position out of range" if e.nil? && (input.pos > input.size || output.pos > output.size)
+      if why = e
+        @failed = "zstd: #{why}"
+        return IoError.other("zstd: #{why}")
+      end
+      out = @outbuf.bytes(output.pos.to_i64)
+      try @io.write(out) unless out.empty?
+      done = end_op == 0 ? input.pos >= input.size : r == 0
+      return nil if done
+    end
+  end
+end

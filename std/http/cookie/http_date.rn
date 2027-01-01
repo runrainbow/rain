@@ -1,0 +1,228 @@
+require "./instant"
+require "./grammar"
+
+private DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+private FULL_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+private MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+# The zones a date may name, and their hours from UTC (RFC 5322 §4.3; `UTC`
+# and `Z` are other names of the first). The first `UTC_ZONES` are UTC.
+private ZONES = [{"GMT", 0}, {"UTC", 0}, {"UT", 0}, {"Z", 0}, {"EST", -5}, {"EDT", -4}, {"CST", -6}, {"CDT", -5}, {"MST", -7}, {"MDT", -6}, {"PST", -8}, {"PDT", -7}]
+private UTC_ZONES = 4
+
+# The last second a four-digit year can hold.
+private LAST_SECOND = 253_402_300_799
+
+# `time` as HTTP writes it, in UTC to the second (RFC 9110's IMF-fixdate).
+# A time outside the years 1 to 9999, which the form can't hold, is written
+# as the nearest it can.
+#
+# ```rain
+# Http.format_time(Time.unix(784_111_777)) # => "Sun, 06 Nov 1994 08:49:37 GMT"
+# ```
+def format_time(time : Time) : String = format_unix(time.to_unix)
+
+private def format_unix(at : Int64) : String
+  seconds = at.clamp(FIRST_SECOND, LAST_SECOND)
+  days = seconds // 86_400
+  second = seconds % 86_400
+  # The civil date of a count of days, by Howard Hinnant's `civil_from_days`
+  # ("chrono-Compatible Low-Level Date Algorithms"). Years are counted from
+  # 1 March, so a leap day is a year's last, and in eras of 400 years, which
+  # all have 146,097 days. 719,468 is the days from 0000-03-01 to 1970.
+  shifted = days + 719_468
+  era = shifted // 146_097
+  day_of_era = shifted % 146_097
+  year_of_era = (day_of_era - day_of_era // 1460 + day_of_era // 36_524 - day_of_era // 146_096) // 365
+  day_of_year = day_of_era - (365 * year_of_era + year_of_era // 4 - year_of_era // 100)
+  # Months from March have 31 and 30 days in turn but for two 31s at July
+  # and December: 153 days each five months.
+  month = (5 * day_of_year + 2) // 153
+  day = day_of_year - (153 * month + 2) // 5 + 1
+  year = era * 400 + year_of_era + (month >= 10 ? 1 : 0)
+  # Everything has its place in the line, so it's written over this one,
+  # which costs far less than putting a line together from its pieces.
+  line = "Thu, 01 Jan 1970 00:00:00 GMT".bytes
+  # 1970-01-01 was a Thursday, the fourth of `DAYS`.
+  put_name!(mut line, 0, DAYS[(days + 3) % 7])
+  put_two_digits!(mut line, 5, day)
+  put_name!(mut line, 8, MONTHS[(month + 2) % 12])
+  put_two_digits!(mut line, 12, year // 100)
+  put_two_digits!(mut line, 14, year % 100)
+  put_two_digits!(mut line, 17, second // 3600)
+  put_two_digits!(mut line, 20, second // 60 % 60)
+  put_two_digits!(mut line, 23, second % 60)
+  String.from_bytes(line)
+end
+
+private def put_name!(mut line : Array(UInt8), at : Int64, name : String) : Nil
+  line[at] = byte(name, 0)
+  line[at + 1] = byte(name, 1)
+  line[at + 2] = byte(name, 2)
+end
+
+private def put_two_digits!(mut line : Array(UInt8), at : Int64, n : Int64) : Nil
+  line[at] = (48 + n // 10).to_u8
+  line[at + 1] = (48 + n % 10).to_u8
+end
+
+# The time that a header's date stands for, in UTC, or nil if it isn't one.
+# The forms, with names in any case, days of one or two digits, and the
+# weekday not checked against the date:
+#
+# - `Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110's own. It may leave out the
+#   seconds, have a year of two digits, and name another zone: `UTC`, `UT`,
+#   `Z`, RFC 5322's American ones (`EST` to `PDT`) or `+0100`. Without one
+#   it's UTC.
+# - `Sunday, 06-Nov-94 08:49:37 GMT`, RFC 850's, and
+#   `Sun, 06-Nov-1994 08:49:37 GMT`: only in UTC.
+# - `Sun Nov  6 08:49:37 1994`, C's `asctime`: UTC.
+#
+# Years of two digits are 1969 to 2068.
+#
+# ```rain
+# Http.parse_time("Sunday, 06-Nov-94 08:49:37 GMT") == Time.unix(784_111_777) # => true
+# Http.parse_time("Sun, 31 Feb 2027 00:00:00 GMT").nil? # => true
+# ```
+def parse_time(text : String) : Time?
+  seconds = try parse_unix(text)
+  Time.unix(seconds)
+end
+
+# `parse_time`, as seconds since 1970.
+private def parse_unix(text : String) : Int64?
+  reader = DateReader.new
+  long = try reader.weekday!(text)
+  return parse_asctime(text, mut reader) if !long && reader.eat!(text, SPACE)
+  return nil unless reader.eat!(text, COMMA) && reader.eat!(text, SPACE)
+  day = try reader.number!(text, 1, 2)
+  dashed = reader.eat!(text, DASH)
+  between = dashed ? DASH : SPACE
+  return nil if long && !dashed || !dashed && !reader.eat!(text, SPACE)
+  month = try reader.month!(text)
+  return nil unless reader.eat!(text, between)
+  from = reader.at
+  year = try reader.number!(text, 2, 4)
+  digits = reader.at - from
+  return nil if digits == 3 || dashed && (digits == 2) != long
+  year += year < 69 ? 2000 : 1900 if digits == 2
+  return nil unless reader.eat!(text, SPACE)
+  clock = try reader.clock!(text, short: !dashed)
+  offset = try reader.zone!(text, any: !dashed)
+  unix_at(year, month, day, clock - offset)
+end
+
+# What follows `asctime`'s weekday and a space: `Nov  6 08:49:37 1994`.
+private def parse_asctime(text : String, mut reader : DateReader) : Int64?
+  month = try reader.month!(text)
+  return nil unless reader.eat!(text, SPACE)
+  padded = reader.eat!(text, SPACE)
+  day = try reader.number!(text, 1, padded ? 1 : 2)
+  return nil unless reader.eat!(text, SPACE)
+  clock = try reader.clock!(text, short: false)
+  return nil unless reader.eat!(text, SPACE)
+  year = try reader.number!(text, 4, 4)
+  reader.at == text.bytesize ? unix_at(year, month, day, clock) : nil
+end
+
+# The seconds since 1970 at `seconds` after the start of a day in UTC. A
+# zone may have made those less than none, or more than a day. Nil for a day
+# there isn't, and for a time outside the years 1 to 9999.
+private def unix_at(year : Int64, month : Int64, day : Int64, seconds : Int64) : Int64?
+  return nil if year < 1 || day < 1 || day > Time.days_in_month(year, month)
+  at = FIRST_SECOND + Time.absolute_days(year, month, day) * 86_400 + seconds
+  at < FIRST_SECOND || at > LAST_SECOND ? nil : at
+end
+
+# Reads a date from left to right. Each method moves on past what it reads,
+# or returns nil (`eat!` false) and stays.
+private struct DateReader
+  # The next byte to read.
+  getter at : Int64 = 0
+
+  # Whether the next byte is `b`.
+  def eat!(text : String, b : UInt8) : Bool
+    return false if byte(text, @at) != b
+    @at += 1
+    true
+  end
+
+  # A number of `least` to `most` digits.
+  def number!(text : String, least : Int64, most : Int64) : Int64?
+    value = 0
+    i = @at
+    while i - @at < most
+      b = byte(text, i)
+      break unless digit?(b)
+      value = value * 10 + (b &- 48_u8).to_i64
+      i += 1
+    end
+    return nil if i - @at < least
+    @at = i
+    value
+  end
+
+  # A weekday's name: whether it's in full.
+  def weekday!(text : String) : Bool?
+    from = @at
+    day = try eat_name!(text, DAYS)
+    full = text.bytes_at?(from, FULL_DAYS[day], ignore_case: true)
+    @at = from + FULL_DAYS[day].bytesize if full
+    full
+  end
+
+  # A month's name, as a number from 1.
+  def month!(text : String) : Int64?
+    i = try eat_name!(text, MONTHS)
+    i + 1
+  end
+
+  # `hh:mm:ss`, in seconds; also `hh:mm` if `short`.
+  def clock!(text : String, short : Bool) : Int64?
+    hour = try number!(text, 2, 2)
+    return nil if hour > 23 || !eat!(text, 58_u8)
+    minute = try number!(text, 2, 2)
+    return nil if minute > 59
+    second = 0
+    if eat!(text, 58_u8)
+      second = try number!(text, 2, 2)
+      return nil if second > 59
+    elsif !short
+      return nil
+    end
+    hour * 3600 + minute * 60 + second
+  end
+
+  # A space and a zone, which end the text: its seconds from UTC. With
+  # `any`, zones other than UTC, and none.
+  def zone!(text : String, any : Bool) : Int64?
+    return any ? 0 : nil if @at == text.bytesize
+    return nil unless eat!(text, SPACE)
+    rest = Span.new(from: @at, to: text.bytesize)
+    i = 0
+    while i < (any ? ZONES.size : UTC_ZONES)
+      return ZONES[i][1] * 3600 if rest.word?(text, ZONES[i][0])
+      i += 1
+    end
+    return nil unless any && rest.size == 5
+    west = eat!(text, DASH)
+    return nil unless west || eat!(text, 43_u8)
+    hours = try number!(text, 2, 2)
+    minutes = try number!(text, 2, 2)
+    return nil if hours > 23 || minutes > 59
+    (hours * 60 + minutes) * (west ? -60 : 60)
+  end
+
+  # Which of `names` is next, in any case.
+  private def eat_name!(text : String, names : Array(String)) : Int64?
+    i = 0
+    while i < names.size
+      if text.bytes_at?(@at, names[i], ignore_case: true)
+        @at += names[i].bytesize
+        return i
+      end
+      i += 1
+    end
+    nil
+  end
+end

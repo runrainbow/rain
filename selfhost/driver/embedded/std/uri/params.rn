@@ -1,0 +1,593 @@
+require "./encoding"
+require "./parser"
+require "./uri"
+
+# Query parameters: names and values in `a=1&b=2`, as a URL's query and a
+# form's body have them (WHATWG's `application/x-www-form-urlencoded`).
+
+# A query with more fields than its reader takes. Each field costs far
+# more to keep than to send (CVE-2025-61726).
+#
+# ```rain
+# require "uri"
+#
+# e = Uri::Params.parse("a&b&c", max_fields: 2)
+# e.is_a?(Uri::TooManyFields) ? e.message : "" # => "more than 2 fields"
+# ```
+@[Derive(Debug)]
+struct TooManyFields
+  include Error
+
+  # Says how many are allowed.
+  getter message : String
+  # How many are allowed.
+  getter limit : Int64
+end
+
+# A parameter that isn't what the program asked for: what a server answers
+# with a 400.
+#
+# ```rain
+# require "uri"
+#
+# e = Uri::Params.int("page=x", "page", 1..10)
+# e.is_a?(Uri::ParamError) ? e.message : "" # => "\"page\" must be a whole number"
+# ```
+struct ParamError
+  include Error
+
+  # The parameter's name.
+  getter field : String
+  # What's wrong with it, naming it.
+  getter message : String
+end
+
+# Parameters by name, each with its values, both in the order they came.
+# A name always has a value: one whose last value goes, goes too.
+#
+# ```rain
+# require "uri"
+#
+# p = Uri::Params.new
+# p.add!("tag", "a b")
+# p.add!("tag", "c")
+# p["tag"] # => "a b"
+# p.to_s # => "tag=a+b&tag=c"
+# ```
+@[Derive(Clone)]
+struct Params
+  include Inspectable
+
+  # The most fields `parse` takes unless told otherwise.
+  MAX_FIELDS = 10_000
+
+  # A `Hash` keeps its keys in order, and places them by a key of the
+  # process's own, so no names can be chosen that all land in one place.
+  @lists : Hash(String, Array(String)) = {} of String => Array(String)
+
+  # The parameters in `query` (without its `?`). Fields are split at `&`
+  # only, never `;` (CVE-2021-23336), and at their first `=`; one without
+  # `=` has the value "", and an empty one is skipped. They're counted
+  # first: past `max_fields`, nothing is decoded or kept.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.parse("a=1&b=x+y&a=2")
+  # p.is_a?(Uri::Params) ? p.fetch_all("a") : [] of String # => ["1", "2"]
+  # ```
+  def self.parse(query : String, max_fields : Int64 = MAX_FIELDS) : TooManyFields | Params
+    # Each field takes a byte at least, so a short query needs no count.
+    if query.bytesize > max_fields && field_count(query) > max_fields
+      return TooManyFields.new("more than #{max_fields} fields", max_fields)
+    end
+    params = Params.new
+    Params.parse(query) { |name, value| params.push!(name, value) }
+    params
+  end
+
+  # Calls the block with each field's name and value, decoded. It keeps
+  # nothing, and there's no limit on how many.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # n = 0
+  # Uri::Params.parse("a=1&b=2") { |_, value| n += value.to_i64 || 0 }
+  # n # => 3
+  # ```
+  def self.parse(query : String, & : (String, String) -> Nil)
+    each_field(query) do |from, equals, to|
+      value = equals < to ? decoded(query, equals + 1, to) : ""
+      yield(decoded(query, from, equals), value)
+    end
+  end
+
+  # Where each field that isn't empty starts, has its `=` (or ends, if it
+  # has none) and ends.
+  private def self.each_field(query : String, & : (Int64, Int64, Int64) -> Nil)
+    size = query.bytesize
+    from = 0
+    while from < size
+      to = query.byte_index("&", from) || size
+      yield(from, find_byte(query, from, to) { |b| b == 61_u8 }, to) if to > from
+      from = to + 1
+    end
+  end
+
+  private def self.decoded(query : String, from : Int64, to : Int64) : String
+    decoded_form(query.byte_slice(from, to - from))
+  end
+
+  # The parameters in a hash of each name's values; a name without values
+  # is left out.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1", "2"]}).to_s # => "a=1&a=2"
+  # ```
+  def self.from(hash : Hash(String, Array(String))) : Params
+    params = Params.new
+    hash.each { |name, values| params.set_all!(name, values) }
+    params
+  end
+
+  # A hash of each name's values as a query. A space is `+`, or `%20`
+  # without `space_to_plus`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.encode({"a" => ["x y", "2"]}) # => "a=x+y&a=2"
+  # ```
+  def self.encode(hash : Hash(String, Array(String)), space_to_plus : Bool = true) : String
+    query = Builder.new(space_to_plus: space_to_plus)
+    hash.each { |name, values| query.add_all!(name, values) }
+    query.to_s
+  end
+
+  # How many fields `text` has, those `parse` skips not counted.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.field_count("a=1&&b") # => 2
+  # ```
+  def self.field_count(text : String) : Int64
+    count = 0
+    before = 38_u8
+    text.each_byte do |b|
+      count = count &+ (b != 38_u8 && before == 38_u8 ? 1 : 0)
+      before = b
+    end
+    count
+  end
+
+  # The first value of `name` in a query, or in the query of a URL or
+  # request target; nil if it's not there, or if there are more than
+  # `MAX_FIELDS` fields. For one or two names, this is quicker than
+  # `parse`.
+  #
+  # Text that starts with `/`, `?` or a scheme and `://` is a URL, and its
+  # query comes after the first `?`. (A fragment isn't taken off.) Any
+  # other text is a query from its first byte, read as `parse` reads it.
+  # Whoever sends a form's body chooses how it starts, so read one with
+  # `parse`, or put a `?` before it here: a check with one and a use with
+  # the other could see different values.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.get("/callback?code=abc&state=x+y", "state") # => "x y"
+  # Uri::Params.get("a=1", "b") # => nil
+  # ```
+  def self.get(query : String, name : String) : String?
+    first_value(query.byte_slice(query_start(query)), name)
+  end
+
+  # Where the query in `text` starts: at the end if it's a URL without one.
+  private def self.query_start(text : String) : Int64
+    scheme = scheme_end(text, 0, text.bytesize)
+    url = text.starts_with?("/") || text.starts_with?("?") || (scheme > 0 && text.bytes_at?(scheme, "://"))
+    return 0 unless url
+    mark = text.byte_index("?")
+    mark.nil? ? text.bytesize : mark + 1
+  end
+
+  private def self.first_value(query : String, name : String) : String?
+    return nil if field_count(query) > MAX_FIELDS
+    each_field(query) do |from, equals, to|
+      if name_at?(query, from, equals, name)
+        return equals < to ? decoded(query, equals + 1, to) : ""
+      end
+    end
+    nil
+  end
+
+  # Whether the field name in `from...to` is `name`. An encoded one takes
+  # at least as many bytes as what it stands for.
+  private def self.name_at?(query : String, from : Int64, to : Int64, name : String) : Bool
+    return false if to - from < name.bytesize
+    return true if to - from == name.bytesize && query.bytes_at?(from, name) && !encoded_form?(name)
+    written = query.byte_slice(from, to - from)
+    decoded_form(written) == name
+  end
+
+  # The whole number `name` has in a query (read as `get` reads it), if
+  # it's in `range`. A missing or empty one is `default`, or an error
+  # without one.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.int("page=2", "page", 1..1000) # => 2
+  # Uri::Params.int("", "page", 1..1000, default: 1) # => 1
+  # Uri::Params.int("page=0", "page", 1..1000).is_a?(Uri::ParamError) # => true
+  # ```
+  def self.int(query : String, name : String, range : Range(Int64), default : Int64? = nil) : Int64 | ParamError
+    text = get(query, name)
+    return int_value(text, name, range) unless text.nil? || text.empty?
+    return default unless default.nil?
+    ParamError.new(name.clone, "#{name.inspect} is missing")
+  end
+
+  # The whole number `text` is, if it's in `range`: digits, with a `-`
+  # before them at most. `name` is what the error calls it.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.int_value("42", "id", 1..100) # => 42
+  # e = Uri::Params.int_value("420", "id", 1..100)
+  # e.is_a?(Uri::ParamError) ? e.message : "" # => "\"id\" must be from 1 to 100"
+  # ```
+  def self.int_value(text : String, name : String, range : Range(Int64)) : Int64 | ParamError
+    negative = text.starts_with?("-")
+    digits = negative ? text.byte_slice(1) : text.clone
+    if digits.empty? || any_byte?(digits) { |b| b < 48_u8 || b > 57_u8 }
+      return ParamError.new(name.clone, "#{name.inspect} must be a whole number")
+    end
+    last = range.exclusive? ? range.end.saturating_sub(1) : range.end
+    n = text.to_i64
+    return n if !n.nil? && range.includes?(n)
+    size = n.nil? ? (negative ? "is too small a number; it " : "is too large a number; it ") : ""
+    ParamError.new(name.clone, "#{name.inspect} #{size}must be from #{range.begin} to #{last}")
+  end
+
+  # `text` as a name or value in a query: `Uri.encode_www_form`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.escape("a b&c") # => "a+b%26c"
+  # ```
+  def self.escape(text : String) : String = Uri.encode_www_form(text)
+
+  # A name or value from a query: `Uri.decode_www_form`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.unescape("a+b%26c") # => "a b&c"
+  # ```
+  def self.unescape(text : String) : String = Uri.decode_www_form(text)
+
+  # The first value of `name`. Panics if it's missing: use `[]?` for a
+  # name that comes from outside or may not be there.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1", "2"]})["a"] # => "1"
+  # ```
+  def [](name : String) : String
+    self[name]? || panic("Missing param name: #{name.inspect}")
+  end
+
+  # The first value of `name`, or nil.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.new["a"]? # => nil
+  # ```
+  def []?(name : String) : String?
+    values = @lists[name]?
+    values.nil? ? nil : values.first
+  end
+
+  # Whether `name` is there.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => [""]}).has_key?("a") # => true
+  # ```
+  def has_key?(name : String) : Bool = @lists.has_key?(name)
+
+  # Whether there are no parameters.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.new.empty? # => true
+  # ```
+  def empty? : Bool = @lists.empty?
+
+  # How many values there are, of all names together.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1", "2"], "b" => ["3"]}).size # => 3
+  # ```
+  def size : Int64
+    count = 0
+    @lists.each_value { |values| count += values.size }
+    count
+  end
+
+  # Gives `name` one value, in place of any it had.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => ["1", "2"]})
+  # p["a"] = "3"
+  # p.to_s # => "a=3"
+  # ```
+  def []=(name : String, value : String)
+    @lists[name.clone] = [value.clone]
+  end
+
+  # Gives `name` these values, in place of any it had; without any, the
+  # name goes.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.new
+  # p.set_all!("a", ["1", "2"])
+  # p.to_s # => "a=1&a=2"
+  # ```
+  def set_all!(name : String, values : Array(String))
+    if values.empty?
+      _ = @lists.delete!(name)
+    else
+      @lists[name.clone] = values.clone
+    end
+  end
+
+  # Every value of `name`; none if it's missing.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1", "2"]}).fetch_all("a") # => ["1", "2"]
+  # ```
+  def fetch_all(name : String) : Array(String)
+    values = @lists[name]?
+    values.nil? ? [] of String : values.clone
+  end
+
+  # The first value of `name`, or `default` if it's missing.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.new.fetch("a", "none") # => "none"
+  # ```
+  def fetch(name : String, default : String) : String = self[name]? || default.clone
+
+  # The first value of `name`, or what the block makes of the name if it's
+  # missing.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.new.fetch("a") { |name| "no " + name } # => "no a"
+  # ```
+  def fetch(name : String, & : String -> String) : String
+    value = self[name]?
+    value.nil? ? yield(name) : value
+  end
+
+  # Adds a value to those `name` has. If its only value is "", that one is
+  # replaced.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => [""]})
+  # p.add!("a", "1")
+  # p.add!("a", "2")
+  # p.to_s # => "a=1&a=2"
+  # ```
+  def add!(name : String, value : String)
+    values = @lists[name]?
+    if !values.nil? && values.size == 1 && values[0].empty?
+      self[name] = value
+    else
+      push!(name.clone, value.clone)
+    end
+  end
+
+  # Adds a value to those `name` has, whatever they are.
+  private(drop) def push!(own name : String, own value : String) : Nil
+    if @lists.has_key?(name)
+      @lists[name] << value
+    else
+      @lists[name] = [value]
+    end
+  end
+
+  # Removes the first value of `name` and returns it, or nil if there's
+  # none.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => ["1", "2"]})
+  # p.delete!("a") # => "1"
+  # p.to_s # => "a=2"
+  # ```
+  def delete!(name : String) : String?
+    return nil unless @lists.has_key?(name)
+    first = @lists[name].shift!
+    _ = @lists.delete!(name) if @lists[name].empty?
+    first
+  end
+
+  # Removes `name` and returns the values it had, or nil if it's missing.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => ["1", "2"]})
+  # p.delete_all!("a") # => ["1", "2"]
+  # p.empty? # => true
+  # ```
+  def delete_all!(name : String) : Array(String)? = @lists.delete!(name)
+
+  # Calls the block with every name and value, a name with several values
+  # once for each.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # seen = ""
+  # Uri::Params.from({"a" => ["1", "2"]}).each { |name, value| seen << name + value }
+  # seen # => "a1a2"
+  # ```
+  def each(& : (String, String) -> Nil)
+    @lists.each do |name, values|
+      values.each { |value| yield(name, value) }
+    end
+  end
+
+  # Takes in the parameters of `other`: its values of a name replace those
+  # here, or come after them without `replace`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => ["1"]})
+  # p.merge!(Uri::Params.from({"a" => ["2"]}), replace: false)
+  # p.to_s # => "a=1&a=2"
+  # ```
+  def merge!(other : Params, replace : Bool = true)
+    other.@lists.each do |name, values|
+      if replace
+        set_all!(name, values)
+      else
+        values.each { |value| push!(name, value) }
+      end
+    end
+  end
+
+  # A copy with the parameters of `other` taken in, as `merge!` does.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri::Params.from({"a" => ["1"]})
+  # p.merge(Uri::Params.from({"a" => ["2"], "b" => ["3"]})).to_s # => "a=2&b=3"
+  # ```
+  def merge(other : Params, replace : Bool = true) : Params
+    merged = clone
+    merged.merge!(other, replace)
+    merged
+  end
+
+  # The parameters as a query, a space written `+`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a b" => ["1", ""]}).to_s # => "a+b=1&a+b="
+  # ```
+  def to_s : String = to_s(space_to_plus: true)
+
+  # The parameters as a query, a space written `+` or `%20`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["x y"]}).to_s(space_to_plus: false) # => "a=x%20y"
+  # ```
+  def to_s(space_to_plus : Bool) : String = Params.encode(@lists, space_to_plus)
+
+  # The names with their values, for debugging.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1"]}).inspect # => "Uri::Params{\"a\" => [\"1\"]}"
+  # ```
+  def inspect : String = "Uri::Params" + @lists.inspect
+
+  # Whether both have the same names, in any order, each with the same
+  # values in the same order.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Params.from({"a" => ["1"]}) == Uri::Params.new # => false
+  # ```
+  def ==(other : Params) : Bool = @lists == other.@lists
+
+  # A query written field by field, for when the parameters needn't be kept.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # b = Uri::Params::Builder.new
+  # b.add!("q", "a b")
+  # b.add!("all", nil)
+  # b.to_s # => "q=a+b&all="
+  # ```
+  struct Builder
+    # Whether a space is written `+`, not `%20`.
+    getter space_to_plus : Bool = true
+    @out : String = ""
+
+    # Adds a field; one whose value is nil has nothing after its `=`.
+    #
+    # ```rain
+    # require "uri"
+    #
+    # b = Uri::Params::Builder.new(space_to_plus: false)
+    # b.add!("a", "x y")
+    # b.to_s # => "a=x%20y"
+    # ```
+    def add!(name : String, value : String?)
+      @out << "&" unless @out.empty?
+      write_form(mut @out, name, @space_to_plus)
+      @out << "="
+      write_form(mut @out, value, @space_to_plus) if value
+    end
+
+    # Adds a field for each value.
+    #
+    # ```rain
+    # require "uri"
+    #
+    # b = Uri::Params::Builder.new
+    # b.add_all!("a", ["1", "2"])
+    # b.to_s # => "a=1&a=2"
+    # ```
+    def add_all!(name : String, values : Array(String))
+      values.each { |value| add!(name, value) }
+    end
+
+    # The query so far.
+    #
+    # ```rain
+    # require "uri"
+    #
+    # Uri::Params::Builder.new.to_s # => ""
+    # ```
+    def to_s : String = @out.clone
+  end
+end

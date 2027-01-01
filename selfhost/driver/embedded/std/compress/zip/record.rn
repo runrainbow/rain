@@ -1,0 +1,198 @@
+require "../bytes"
+require "./dos_time"
+require "./entry"
+require "./label"
+
+# What stands at the start of an archive's records (APPNOTE 4.3).
+private LOCAL_SIGNATURE = 0x04034B50_u64
+private DESCRIPTOR_SIGNATURE = 0x08074B50_u64
+private CENTRAL_SIGNATURE = 0x02014B50_u64
+private END_SIGNATURE = 0x06054B50_u64
+private END64_SIGNATURE = 0x06064B50_u64
+private LOCATOR_SIGNATURE = 0x07064B50_u64
+
+# The size of a local header, and of one in the directory, before its name.
+private LOCAL_SIZE = 30
+private CENTRAL_SIZE = 46
+
+# The flags that matter here: the data is encrypted; the CRC and sizes come
+# after the data, in a descriptor; the name and comment are UTF-8.
+private ENCRYPTED = 1_u64
+private HAS_DESCRIPTOR = 8_u64
+private UTF8 = 0x800_u64
+
+# The longest name, comment or extra field: their sizes have 16 bits.
+private LONGEST = 65_535
+
+private STORED_METHOD = 0_u64
+private DEFLATED_METHOD = 8_u64
+
+# A field that holds this doesn't fit, and is in the Zip64 extra field
+# instead, whose number is 1.
+private MAX16 = 0xFFFF_u64
+private MAX32 = 0xFFFF_FFFF_u64
+private ZIP64_EXTRA = 1_u64
+
+# The extra fields for a comment and a name in UTF-8, beside those in the
+# header that are in some other character set (APPNOTE 4.6.8 and 4.6.9).
+private UNICODE_COMMENT = 0x6375_u64
+private UNICODE_NAME = 0x7075_u64
+
+# An entry's header, as its local copy and the directory's have it. The
+# name and what follows it stay in the array it was read from.
+private struct Record
+  getter flags : UInt64
+  getter method : UInt64
+  getter clock : UInt64
+  getter date : UInt64
+  getter crc : UInt64
+  # Up to 2^63 - 1; more is an error.
+  property compressed : Int64
+  property size : Int64
+  # Where the local header is. The local header itself doesn't say.
+  property offset : Int64 = 0
+  getter name_at : Int64
+  getter name_size : Int64
+  getter extra_size : Int64
+  getter comment_size : Int64 = 0
+
+  def extra_at : Int64 = @name_at + @name_size
+
+  def comment_at : Int64 = extra_at + @extra_size
+
+  # Where the record ends.
+  def stop : Int64 = comment_at + @comment_size
+
+  def descriptor? : Bool = @flags & HAS_DESCRIPTOR != 0_u64
+
+  def encrypted? : Bool = @flags & ENCRYPTED != 0_u64
+
+  def stored? : Bool = @method == STORED_METHOD
+
+  def name(data : Array(UInt8)) : String = String.from_bytes(data, @name_at, @name_size)
+
+  # Whether an extra field gives the entry another name that some readers
+  # take and others don't. The field is meant for a name in an old character
+  # set, and then it's right that they differ.
+  def two_names?(data : Array(UInt8)) : Bool
+    at = extra_at
+    stop = at + @extra_size
+    while stop - at >= 4
+      size = little(data, at + 2, 2).to_i64
+      return false if size > stop - at - 4
+      if little(data, at, 2) == UNICODE_NAME && size >= 5
+        # Its first five bytes are its version and the CRC of the name in
+        # the header.
+        other = data[at + 9, size - 5]
+        name = data[@name_at, @name_size]
+        return true if other != name && (@flags & UTF8 != 0_u64 || name.all? { |b| b < 128_u8 })
+      end
+      at += 4 + size
+    end
+    false
+  end
+
+  # The entry's public form. An entry with a method that isn't supported
+  # says it's deflated.
+  def entry(data : Array(UInt8)) : Zip::Entry
+    Zip::Entry.new(
+      filename: name(data),
+      compression_method: stored? ? Zip::CompressionMethod::Stored : Zip::CompressionMethod::Deflated,
+      time: time_of_dos(@date, @clock),
+      crc32: @crc,
+      compressed_size: @compressed.to_u64,
+      uncompressed_size: @size.to_u64,
+      extra: data[extra_at, @extra_size],
+      comment: String.from_bytes(data, comment_at, @comment_size),
+      flags: @flags.to_u16,
+      offset: @offset.to_u64,
+    )
+  end
+
+  # The local header whose fixed part is at `at` in `data`. Its name and
+  # extra field needn't be there yet: `with_zip64!` is for when they are.
+  def self.local(data : Array(UInt8), at : Int64) : Record
+    Record.new(
+      flags: little(data, at + 6, 2),
+      method: little(data, at + 8, 2),
+      clock: little(data, at + 10, 2),
+      date: little(data, at + 12, 2),
+      crc: little(data, at + 14, 4),
+      compressed: little(data, at + 18, 4).to_i64,
+      size: little(data, at + 22, 4).to_i64,
+      name_at: at + LOCAL_SIZE,
+      name_size: little(data, at + 26, 2).to_i64,
+      extra_size: little(data, at + 28, 2).to_i64,
+    )
+  end
+
+  # The directory's header whose fixed part is at `at` in `data`.
+  def self.central(data : Array(UInt8), at : Int64) : Record
+    Record.new(
+      flags: little(data, at + 8, 2),
+      method: little(data, at + 10, 2),
+      clock: little(data, at + 12, 2),
+      date: little(data, at + 14, 2),
+      crc: little(data, at + 16, 4),
+      compressed: little(data, at + 20, 4).to_i64,
+      size: little(data, at + 24, 4).to_i64,
+      offset: little(data, at + 42, 4).to_i64,
+      name_at: at + CENTRAL_SIZE,
+      name_size: little(data, at + 28, 2).to_i64,
+      extra_size: little(data, at + 30, 2).to_i64,
+      comment_size: little(data, at + 32, 2).to_i64,
+    )
+  end
+
+  # Takes from the Zip64 extra field what didn't fit in the header: only
+  # that, and in the order it's in there. False if the field doesn't have
+  # it, comes twice, or has a number of 2^63 or more.
+  def with_zip64!(data : Array(UInt8)) : Bool
+    max = MAX32.to_i64
+    return true if @size < max && @compressed < max && @offset < max
+    found = zip64_field(data, extra_at, @extra_size)
+    return false if found.nil?
+    at = found[0]
+    stop = at + found[1]
+    if @size == max
+      @size = number64(data, at, stop) || return false
+      at += 8
+    end
+    if @compressed == max
+      @compressed = number64(data, at, stop) || return false
+      at += 8
+    end
+    if @offset == max
+      @offset = number64(data, at, stop) || return false
+    end
+    true
+  end
+end
+
+# The number in the eight bytes of `data` at `at`; nil if they aren't all
+# before `stop`, or it's 2^63 or more.
+private def number64(data : Array(UInt8), at : Int64, stop : Int64) : Int64?
+  return nil if stop - at < 8
+  value = little(data, at, 8)
+  value > Int64::MAX.to_u64 ? nil : value.to_i64
+end
+
+# Where the contents of the Zip64 field are in an extra field of `size`
+# bytes at `at`, and how many. Nil if it isn't there, or is twice, since
+# readers may take either.
+private def zip64_field(data : Array(UInt8), at : Int64, size : Int64) : {Int64, Int64}?
+  found : {Int64, Int64}? = nil
+  i = at
+  stop = at + size
+  while stop - i >= 4
+    length = little(data, i + 2, 2).to_i64
+    # Some writers pad the extra field with bytes that aren't fields.
+    break if length > stop - i - 4
+    if little(data, i, 2) == ZIP64_EXTRA
+      return nil if !found.nil?
+      found = {i + 4, length}
+    end
+    i += 4 + length
+  end
+  found
+end

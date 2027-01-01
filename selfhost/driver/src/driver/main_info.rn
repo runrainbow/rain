@@ -1,0 +1,158 @@
+# crates/driver/src/main.rs, the commands that read a program and print
+# about it: `explain`, `doc_cmd`, `context_cmd` and `audit_cmd`.
+#
+# How the port differs: the codes' explanations (Rust's `include_str!` of
+# crates/diagnostics/explain/CODE.md) are embedded from a byte copy in
+# `embedded/crates/diagnostics/explain/` (sync_embedded.py; PORTING.md gap
+# 48), and a code's severity is its first letter (as codes.rn's header
+# says).
+require "diagnostics"
+require "mir"
+require "./drop"
+require "./analyze"
+require "./main_cmds"
+require "./iface"
+require "./doc"
+require "./dump"
+require "./audit"
+require "./audit_copies"
+require "./audit_panics"
+
+# The commands that print about a program.
+module MainInfo
+  # Every code's explanation, by file name (`E0101.md`).
+  EXPLAIN = embed("../../embedded/crates/diagnostics/explain/*.md")
+
+  # Code `id`'s explanation, or nil for no such code.
+  #
+  # ```rain
+  # MainInfo.explanation("E0101").nil? # => false
+  # MainInfo.explanation("E9999").nil? # => true
+  # ```
+  def self.explanation(id : String) : String?
+    return nil if Diagnostics::Codes.title(id).nil?
+    name = "#{id}.md"
+    return nil if !MainInfo::EXPLAIN.has_key?(name)
+    MainInfo::EXPLAIN.text(name)
+  end
+
+  # A code's severity as JSON names it.
+  #
+  # ```rain
+  # MainInfo.severity("L0002") # => "warning"
+  # ```
+  def self.severity(id : String) : String
+    return "warning" if id.starts_with?("L")
+    return "panic" if id.starts_with?("R")
+    "error"
+  end
+
+  # `rain explain [CODE]`.
+  def self.explain(code : String?, json : Bool) : Int64
+    if code.nil?
+      if json
+        list = [] of JsonValue
+        Diagnostics::Codes.all.each do |c|
+          list << JsonValue::Obj([{"code", JsonValue::Str(c)}, {"title", JsonValue.opt(Diagnostics::Codes.title(c))}])
+        end
+        puts JsonValue::Obj([{"version", JsonValue::Int(1)}, {"codes", JsonValue::Arr(list)}]).to_s
+      else
+        Diagnostics::Codes.all.each do |c|
+          t = ""
+          if x = Diagnostics::Codes.title(c)
+            t = x
+          end
+          puts "#{c}  #{t}"
+        end
+      end
+      return 0
+    end
+    # `code` is narrowed to a `String` here (PORTING.md gap 25). Codes
+    # are looked up ignoring ASCII case.
+    id = code.clone
+    Diagnostics::Codes.all.each { |c| id = c if c.downcase == code.downcase }
+    text = ""
+    if t = MainInfo.explanation(id)
+      text = t
+    else
+      STDERR.puts("rain explain: no error code `#{code}`; run `rain explain` to list them")
+      return 2
+    end
+    if json
+      v = JsonValue::Obj([
+        {"version", JsonValue::Int(1)},
+        {"code", JsonValue::Str(id)},
+        {"title", JsonValue.opt(Diagnostics::Codes.title(id))},
+        {"severity", JsonValue::Str(MainInfo.severity(id))},
+        {"explanation", JsonValue::Str(text)},
+      ])
+      puts v.to_s
+    else
+      print text
+    end
+    0
+  end
+
+  # `rain doc [--brief] [PATH]`.
+  def self.doc(path : String, brief : Bool, json : Bool) : Int64
+    if !brief
+      STDERR.puts("rain doc without --brief isn't implemented yet; full docs land in M11 (try `rain doc --brief`)")
+      return 2
+    end
+    project = Drops.load(path)
+    program = Analyze.type_check!(mut project, skip_bodies: false)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if p = program
+      if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) == 0
+        if json
+          puts Doc.json(p, 0, nil).to_s
+        else
+          print Doc.text(p, 0, nil)
+        end
+        return 0
+      end
+    end
+    MainCmds.report(project.map, project.diagnostics, json)
+  end
+
+  # `rain audit [--panics | --copies] [PATH]`.
+  def self.audit(path : String, json : Bool, panics : Bool, copies : Bool) : Int64
+    project = Drops.load(path)
+    program = Analyze.type_check!(mut project, skip_bodies: false)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if program.nil? || Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      return MainCmds.report(project.map, project.diagnostics, json)
+    end
+    mir = Mir::Lower.lower(program)
+    # Capability errors are what the audit shows, so only the others stop
+    # it.
+    diags = Mir::Borrowck.check(mir)
+    mir.diags.each { |d| diags << d.clone }
+    if !diags.empty?
+      diags.each { |d| project.diagnostics << d.clone }
+      return MainCmds.report(project.map, project.diagnostics, json)
+    end
+    if copies
+      if json
+        puts AuditCopies.json(project, mir).to_s
+      else
+        print AuditCopies.text(project, mir)
+      end
+      return 0
+    end
+    if panics
+      if json
+        puts AuditPanics.json(project, mir).to_s
+      else
+        print AuditPanics.text(project, mir)
+      end
+      return 0
+    end
+    if json
+      puts Audit.json(project, mir).to_s
+    else
+      print Audit.text(project, mir)
+    end
+    0
+  end
+end

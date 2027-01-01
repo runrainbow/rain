@@ -1,0 +1,112 @@
+# Catching signals (SPEC §14, "Signals"): the program watches TERM, INT,
+# HUP and USR1, sends each to itself and handles it, as dev and release
+# builds alike: with `wait` in the main fiber, in a fiber of a scope while
+# another sends, and in a detached fiber that tells the main one over a
+# channel. Two watchers of one signal both get it; a signal that came
+# before anything waited isn't lost; a watcher dropped gives the signal
+# back to its default; signals no program can catch, and an empty list,
+# are an `IoError`; a child started while TERM is watched still ends on
+# TERM.
+
+def show(r : Int64 | IoError | Cancelled) : String
+  case r
+  in Int64
+    r == Signal::TERM ? "TERM" : r == Signal::INT ? "INT" : r == Signal::HUP ? "HUP" : r == Signal::USR1 ? "USR1" : "signal #{r}"
+  in IoError then "error: #{r.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+def show_check(r : Int64 | Nil | IoError) : String
+  case r
+  in Int64 then show(r)
+  in Nil then "nothing"
+  in IoError then "error: #{r.message}"
+  end
+end
+
+# A watcher moved into a detached fiber, which reports over a channel.
+got = Channel(Int64).new(capacity: 1)
+w3 = Signal.watch([Signal::HUP])
+if w3.is_a?(Signal::Watcher)
+  out = got.share
+  spawn_detached do
+    r = w3.wait
+    _ = out.send(r.is_a?(Int64) ? r : -1_i64)
+  end
+  _ = sleep(20.milliseconds)
+  _ = Process.signal(Signal::HUP, Process.pid)
+  r = got.receive
+  puts "detached got #{show(r.is_a?(Int64) ? r : -1_i64)}"
+end
+
+# Watched here, so the watchers are dropped when it returns.
+def watch_and_handle
+  w = Signal.watch([Signal::TERM, Signal::INT, Signal::HUP, Signal::USR1])
+  case w
+  in IoError then puts "watch failed: #{w.message}"
+  in Signal::Watcher
+    puts "watching #{w.signals.size} signals"
+    puts "before: #{show_check(w.check)}"
+
+    # Sent and waited for in the main fiber.
+    _ = Process.signal(Signal::TERM, Process.pid)
+    puts "main got #{show(w.wait)}"
+    _ = Process.signal(Signal::HUP, Process.pid)
+    puts "main got #{show(w.wait)}"
+
+    # One that came while nothing waited is there for `check`.
+    _ = Process.signal(Signal::USR1, Process.pid)
+    _ = sleep(20.milliseconds)
+    puts "check got #{show_check(w.check)}"
+    puts "then: #{show_check(w.check)}"
+
+    # A fiber waits while another sends.
+    _ = scope do |s|
+      h = s.spawn { w.wait }
+      _ = sleep(20.milliseconds)
+      _ = Process.signal(Signal::INT, Process.pid)
+      r = h.wait
+      puts "fiber got #{show(r)}"
+    end
+
+    # A second watcher of INT: both get it.
+    w2 = Signal.watch([Signal::INT])
+    if w2.is_a?(Signal::Watcher)
+      _ = Process.signal(Signal::INT, Process.pid)
+      puts "first got #{show(w.wait)}"
+      puts "second got #{show(w2.wait)}"
+    end
+
+    # A child started now still ends on TERM: it starts with the signals
+    # this program watches at their default.
+    p = Process.start("sh", ["-c", "kill -TERM $$; echo survived"], output: :pipe)
+    if p.is_a?(Process)
+      out = p.output.read
+      puts "child wrote #{out.inspect}" if out.is_a?(String)
+      st = p.wait
+      puts "child ended by TERM: #{st.exit_signal == Signal::TERM}" if st.is_a?(Process::Status)
+    end
+  end
+end
+
+watch_and_handle
+
+# Signals that can't be caught, and nothing to watch.
+[Signal::KILL, 0_i64, 1000_i64, Signal::PIPE, 20_i64, 11_i64].each do |sig|
+  e = Signal.watch([sig])
+  puts "watch #{sig}: #{e.is_a?(IoError) ? e.message.clone : "watching"}"
+end
+e = Signal.watch([] of Int64)
+puts "watch nothing: #{e.is_a?(IoError) ? e.message.clone : "watching"}"
+
+# Dropped: HUP is back at its default, so a child that inherits it ends
+# on it (this program would too).
+p2 = Process.start("sh", ["-c", "kill -HUP $$; echo survived"], output: :pipe)
+if p2.is_a?(Process)
+  text = p2.output.read
+  puts "child after drop wrote #{text.inspect}" if text.is_a?(String)
+  st = p2.wait
+  puts "child after drop ended by HUP: #{st.exit_signal == Signal::HUP}" if st.is_a?(Process::Status)
+end
+puts "done"

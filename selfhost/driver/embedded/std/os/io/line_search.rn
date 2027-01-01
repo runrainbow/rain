@@ -1,0 +1,134 @@
+require "./utf8"
+
+# Where `byte` is first, from `from` on and before `stop`, or -1. Sixteen
+# bytes are looked at together, with no way out in between, so that the
+# compiler can compare them with one instruction; it needs to know that
+# `from` isn't negative to leave out the check of each index.
+private def byte_index(bytes : Array(UInt8), byte : UInt8, from : Int64, stop : Int64) : Int64
+  return -1 if from < 0
+  i = from
+  last = Math.min(stop, bytes.size)
+  while i + 16 <= last
+    found = 0_u8
+    k = 0
+    while k < 16
+      found = found | (bytes[i + k] == byte ? 1_u8 : 0_u8)
+      k = k &+ 1
+    end
+    break if found != 0_u8
+    i = i &+ 16
+  end
+  while i < last
+    return i if bytes[i] == byte
+    i = i &+ 1
+  end
+  -1
+end
+
+# Looks for the end of one line in bytes that come in pieces. No byte is
+# looked at again when more come, so a line costs time in proportion to its
+# size however it arrives. The delimiter is given with each call rather than
+# kept, so that reading a line copies only the line.
+private struct IoLineSearch
+  # The delimiter's first byte (0 for none) and how many it has. Most
+  # delimiters are one byte, which is then quickly compared.
+  @first : UInt8
+  @length : Int64
+  # The most bytes a line may have, or -1.
+  @limit : Int64
+  # For each beginning of a delimiter of several bytes: how long a shorter
+  # beginning it ends with (Knuth, Morris and Pratt), which is where to go
+  # on after a mismatch.
+  @shorter : Array(Int64)
+  # How many bytes of the line were looked at.
+  @seen : Int64 = 0
+  # How many bytes of the delimiter those end with.
+  @matched : Int64 = 0
+
+  def self.of(delimiter : String, limit : Int64) : IoLineSearch
+    IoLineSearch.new(
+      first: delimiter.empty? ? 0_u8 : delimiter.byte_at(0),
+      length: delimiter.bytesize,
+      limit: limit,
+      shorter: delimiter.bytesize > 1 ? shorter_beginnings(delimiter) : [] of Int64,
+    )
+  end
+
+  private def self.shorter_beginnings(delimiter : String) : Array(Int64)
+    table = [0_i64]
+    length = 0
+    i = 1
+    while i < delimiter.bytesize
+      byte = delimiter.byte_at(i)
+      while length > 0 && delimiter.byte_at(length) != byte
+        length = table[length - 1]
+      end
+      length += 1 if delimiter.byte_at(length) == byte
+      table << length
+      i += 1
+    end
+    table
+  end
+
+  # How many bytes the line that begins at `at` has, its delimiter
+  # included; -1 if only more bytes can tell, which `ended` rules out.
+  def size!(bytes : Array(UInt8), at : Int64, delimiter : String, ended : Bool) : Int64
+    here = Math.max(bytes.size - at, 0)
+    stop = @limit < 0 ? here : Math.min(here, @limit)
+    if @seen < stop
+      found = find!(bytes, at + @seen, at + stop, delimiter)
+      return found - at if found >= 0
+      @seen = stop
+    end
+    return whole_char_size(bytes, at, ended) if @seen == @limit
+    ended ? here : -1
+  end
+
+  # Where the delimiter's end is, from `from` on and before `stop`, or -1.
+  private def find!(bytes : Array(UInt8), from : Int64, stop : Int64, delimiter : String) : Int64
+    return -1 if @length == 0
+    i = from
+    while i < stop
+      if @matched == 0
+        i = byte_index(bytes, @first, i, stop)
+        return -1 if i < 0
+        return i + 1 if @length == 1
+      end
+      byte = bytes[i]
+      while @matched > 0 && delimiter.byte_at(@matched) != byte
+        @matched = @shorter[@matched - 1]
+      end
+      @matched += 1 if delimiter.byte_at(@matched) == byte
+      i += 1
+      return i if @matched == @length
+    end
+    -1
+  end
+
+  # How many of the `size` bytes from `at` are the delimiter at their end. A
+  # `\r` before a `\n` counts too.
+  def ending(bytes : Array(UInt8), at : Int64, size : Int64, delimiter : String) : Int64
+    from = at + size - @length
+    return 0 if from < at
+    if @length == 1
+      return 0 if bytes[from] != @first
+      return @first == 10_u8 && size > 1 && bytes[from - 1] == 13_u8 ? 2 : 1
+    end
+    i = 0
+    while i < @length
+      return 0 if bytes[from + i] != delimiter.byte_at(i)
+      i += 1
+    end
+    @length
+  end
+
+  # The limit's bytes, and those that end the character they break off in.
+  private def whole_char_size(bytes : Array(UInt8), at : Int64, ended : Bool) : Int64
+    lead = cut_char(bytes, at, at + @limit)
+    return @limit if lead < 0
+    size = char_size(bytes[lead])
+    part = char_part(bytes, lead, bytes.size)
+    return -1 if part < size && lead + part == bytes.size && !ended
+    lead + part - at
+  end
+end

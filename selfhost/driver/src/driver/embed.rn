@@ -1,0 +1,402 @@
+# crates/driver/src/embed.rs: `embed("pattern")` and `embed_text("file")`
+# (SPEC §11): finding the files a call names when its drop is loaded.
+# Patterns use `Dir.glob`'s syntax and are relative to the calling file;
+# keys are relative to the pattern's base (its folders before the first
+# glob character). Hidden names, symlinks and anything but regular files
+# are left out, and every file must be inside the drop's folder.
+#
+# How the port differs: Rust's `BTreeMap<String, PathBuf>` of what a
+# pattern found is a list kept sorted by key (`EmbedFound`); patterns and
+# names are matched by `Char`s as Rust's `Vec<char>`s.
+
+require "./paths"
+
+# One embedded file.
+@[Derive(Clone)]
+struct EmbeddedFile
+  # Its path under the pattern's base, with `/` (`css/site.css`).
+  property key : String
+  # Its name in the program: the drop's name, then its path in the drop
+  # (`app/public/css/site.css`).
+  property id : String
+  # Where it is, absolute (dev mode reads it again from here).
+  property path : String
+  # Its contents when the drop was loaded.
+  property bytes : Array(UInt8) = [] of UInt8
+end
+
+# An `embed` or `embed_text` call of a file.
+@[Derive(Clone)]
+struct EmbedCall
+  # The pattern as written.
+  property pattern : String
+  # `embed_text`.
+  property text : Bool
+  # What it matched, sorted by key.
+  property files : Array(EmbeddedFile) = [] of EmbeddedFile
+end
+
+# Why a call can't embed: E0219 (`missing`) or E0220.
+struct EmbedError
+  getter missing : Bool
+  getter message : String
+end
+
+# What `walk` found: keys and paths, kept sorted by key (Rust's
+# `BTreeMap`; a key found again keeps its first entry's place and takes
+# the new path).
+struct EmbedFound
+  property keys : Array(String) = [] of String
+  property paths : Array(String) = [] of String
+
+  # Inserts or replaces `key`.
+  def insert!(key : String, path : String) : Nil
+    lo = 0_i64
+    hi = @keys.size
+    while lo < hi
+      mid = (lo + hi) // 2
+      if @keys[mid] < key
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    if lo < @keys.size && @keys[lo] == key
+      @paths[lo] = path.clone
+      return
+    end
+    @keys.insert!(lo, key.clone)
+    @paths.insert!(lo, path.clone)
+    nil
+  end
+end
+
+# embed.rs's functions.
+#
+# ```rain
+# Embed.is_glob("**/*.css") # => true
+# Embed.matches("*.rn", "a.rn") # => true
+# Embed.expand_braces("{a,b}.c") # => ["a.c", "b.c"]
+# ```
+module Embed
+  # The most patterns `{...}` groups may spell out to.
+  MAX_ALTERNATIVES = 4096_i64
+
+  # An `EmbedError` that isn't "nothing matched".
+  def self.fail(message : String) : EmbedError = EmbedError.new(missing: false, message: message.clone)
+
+  # Whether a pattern segment has glob characters.
+  def self.is_glob(s : String) : Bool = s.includes?("*") || s.includes?("?") || s.includes?("[") || s.includes?("{")
+
+  # The files `pattern` (relative to `dir`) names, for drop `drop` whose
+  # folder is `root`.
+  def self.resolve(dir : String, pattern : String, text : Bool, drop : String, root_in : String) : EmbedCall | EmbedError
+    if pattern.empty? || pattern.starts_with?("/")
+      return Embed.fail("`#{pattern}` isn't a relative path: patterns are relative to this file")
+    end
+    if text && Embed.is_glob(pattern)
+      return Embed.fail("`embed_text` takes one file, and `#{pattern}` is a pattern; use `embed` for several")
+    end
+    shown = Paths.shown(root_in)
+    root = Paths.absolute(root_in)
+    found = EmbedFound.new
+    alternatives = Embed.expand_braces(pattern)
+    if alternatives.nil?
+      return Embed.fail("`#{pattern}` spells out to more than #{Embed::MAX_ALTERNATIVES} patterns")
+    end
+    alternatives.each do |p|
+      segs = p.split("/").reject { |s| s.empty? || s == "." }
+      first_glob = segs.size
+      k = 0
+      while k < segs.size
+        if Embed.is_glob(segs[k])
+          first_glob = k
+          break
+        end
+        k += 1
+      end
+      base_len = first_glob
+      if first_glob == segs.size
+        base_len = segs.size > 0 ? segs.size - 1 : 0_i64
+      end
+      base = dir.clone
+      k = 0
+      while k < base_len
+        base = Paths.join(base, segs[k])
+        k += 1
+      end
+      base = Paths.normalize(base)
+      if !Paths.starts_with?(Paths.absolute(base), root)
+        return Embed.fail("`#{pattern}` reaches outside the drop's folder (`#{shown}`)")
+      end
+      rest = [] of String
+      k = base_len
+      while k < segs.size
+        rest << segs[k]
+        k += 1
+      end
+      Embed.walk(base, rest, 0, "", mut found)
+    end
+    if found.keys.empty?
+      return EmbedError.new(missing: true, message: "`#{pattern}` matches no file")
+    end
+    real_root = root
+    if r = Paths.canonicalize(root)
+      real_root = r
+    end
+    files = [] of EmbeddedFile
+    i = 0
+    while i < found.keys.size
+      path = found.paths[i]
+      inside = false
+      if real = Paths.canonicalize(path)
+        inside = Paths.starts_with?(real, real_root)
+      end
+      if !inside
+        return Embed.fail("`#{Paths.shown(path)}` is outside the drop's folder (`#{shown}`) once symlinks are followed")
+      end
+      bytes = Os.read_bytes(path)
+      e = Os.error
+      if e != 0
+        return Embed.fail("can't read `#{Paths.shown(path)}`: #{Paths.errno_reason(e)}")
+      end
+      if text
+        s = String.from_bytes(bytes)
+        if s.bytesize != bytes.size || s.bytes != bytes
+          return Embed.fail("`#{Paths.shown(path)}` isn't UTF-8 text; use `embed` for bytes")
+        end
+      end
+      apath = Paths.absolute(path)
+      rel = found.keys[i]
+      if Paths.starts_with?(apath, root)
+        rel = Paths.components(apath).skip(Paths.components(root).size).join("/")
+      end
+      files << EmbeddedFile.new(id: "#{drop}/#{rel}", key: found.keys[i], path: apath, bytes: bytes)
+      i += 1
+    end
+    EmbedCall.new(pattern: pattern.clone, text: text, files: files)
+  end
+
+  # Adds the regular files under `at` that match `rest` from index `from`,
+  # keyed by `prefix` and their path below `at`.
+  def self.walk(at : String, rest : Array(String), from : Int64, prefix : String, mut out : EmbedFound) : Nil
+    if from >= rest.size
+      # A pattern without globs: `at` is the file itself.
+      info = File.info(at, follow_symlinks: false)
+      if !info.is_a?(IoError) && info.file?
+        if name = Paths.file_name(at)
+          key = prefix.empty? ? name : prefix.clone
+          out.insert!(key, at)
+        end
+      end
+      return
+    end
+    seg = rest[from]
+    last = from + 1 >= rest.size
+    if seg == "**"
+      # Zero folders, then each folder below.
+      Embed.walk(at, rest, from + 1, prefix, mut out)
+      Embed.children(at).each do |c|
+        if c.dir
+          Embed.walk(c.path, rest, from, Embed.join_key(prefix, c.name), mut out)
+        elsif last && c.file
+          out.insert!(Embed.join_key(prefix, c.name), c.path)
+        end
+      end
+      return
+    end
+    if !Embed.is_glob(seg)
+      path = Paths.join(at, seg)
+      key = Embed.join_key(prefix, seg)
+      info = File.info(path, follow_symlinks: false)
+      if !info.is_a?(IoError)
+        if last && info.file?
+          out.insert!(key, path)
+        elsif !last && info.directory?
+          Embed.walk(path, rest, from + 1, key, mut out)
+        end
+      end
+      return
+    end
+    Embed.children(at).each do |c|
+      if Embed.matches(seg, c.name)
+        if last
+          out.insert!(Embed.join_key(prefix, c.name), c.path) if c.file
+        elsif c.dir
+          Embed.walk(c.path, rest, from + 1, Embed.join_key(prefix, c.name), mut out)
+        end
+      end
+    end
+  end
+
+  # `prefix/name`, or `name` alone.
+  private def self.join_key(prefix : String, name : String) : String = prefix.empty? ? name.clone : "#{prefix}/#{name}"
+
+  # The entries of a folder that aren't hidden or symlinks, sorted by
+  # name.
+  def self.children(at : String) : Array(EmbedChild)
+    out = [] of EmbedChild
+    names = Paths.children(at)
+    return out if names.nil?
+    list = names
+    list.sort!
+    list.each do |name|
+      next if name.starts_with?(".")
+      path = Paths.join(at, name)
+      info = File.info(path, follow_symlinks: false)
+      next if info.is_a?(IoError)
+      next if info.symlink?
+      out << EmbedChild.new(name: name, path: path, dir: info.directory?, file: info.file?)
+    end
+    out
+  end
+
+  # `{a,b}` alternatives, expanded (nested ones too), as `Dir.glob`
+  # does; nil past `MAX_ALTERNATIVES`.
+  def self.expand_braces(p : String) : Array(String)?
+    cs = p.chars
+    open = -1_i64
+    k = 0
+    while k < cs.size
+      if cs[k] == '{'
+        open = k
+        break
+      end
+      k += 1
+    end
+    return [p.clone] if open < 0
+    depth = 0
+    close = -1_i64
+    commas = [] of Int64
+    k = open
+    while k < cs.size
+      c = cs[k]
+      if c == '{'
+        depth += 1
+      elsif c == '}'
+        depth -= 1
+        if depth == 0
+          close = k
+          break
+        end
+      elsif c == ',' && depth == 1
+        commas << k
+      end
+      k += 1
+    end
+    return [p.clone] if close < 0
+    head = Embed.chars_text(cs, 0, open)
+    tail = Embed.chars_text(cs, close + 1, cs.size)
+    cuts = [open]
+    commas.each { |c| cuts << c }
+    cuts << close
+    out = [] of String
+    w = 0
+    while w + 1 < cuts.size
+      alt = Embed.chars_text(cs, cuts[w] + 1, cuts[w + 1])
+      more = Embed.expand_braces("#{head}#{alt}#{tail}")
+      return nil if more.nil?
+      return nil if out.size + more.size > Embed::MAX_ALTERNATIVES
+      more.each { |x| out << x }
+      w += 1
+    end
+    out
+  end
+
+  # The characters `from` to `to` (exclusive) as text.
+  private def self.chars_text(cs : Array(Char), from : Int64, to : Int64) : String
+    out = ""
+    k = from
+    while k < to
+      out << cs[k].to_s
+      k += 1
+    end
+    out
+  end
+
+  # Whether `name` matches one segment: `*`, `?`, `[a-z]` and
+  # `[!a]`/`[^a]`, in linear steps (only the last `*` is kept).
+  def self.matches(pat : String, name : String) : Bool
+    p = pat.chars
+    n = name.chars
+    pi = 0_i64
+    ni = 0_i64
+    star_p = -1_i64
+    star_n = -1_i64
+    while ni < n.size
+      if pi < p.size && p[pi] == '*'
+        while pi < p.size && p[pi] == '*'
+          pi += 1
+        end
+        star_p = pi
+        star_n = ni
+        next
+      end
+      w = pi < p.size ? Embed.element(p, pi, n[ni]) : 0_i64
+      if w > 0
+        pi += w
+        ni += 1
+      elsif star_p >= 0
+        star_n += 1
+        pi = star_p
+        ni = star_n
+      else
+        return false
+      end
+    end
+    while pi < p.size && p[pi] == '*'
+      pi += 1
+    end
+    pi == p.size
+  end
+
+  # How many pattern characters the element at `i` spans when it takes
+  # `c`, or 0.
+  private def self.element(p : Array(Char), i : Int64, c : Char) : Int64
+    x = p[i]
+    if x == '?'
+      return 1
+    end
+    if x == '['
+      endi = -1_i64
+      k = i + 1
+      while k < p.size
+        if p[k] == ']'
+          endi = k
+          break
+        end
+        k += 1
+      end
+      if endi < 0
+        return c == '[' ? 1_i64 : 0_i64
+      end
+      s = i + 1
+      negate = s < endi && (p[s] == '!' || p[s] == '^')
+      s += 1 if negate
+      hit = false
+      k = s
+      while k < endi
+        if k + 2 < endi && p[k + 1] == '-'
+          hit = true if p[k] <= c && c <= p[k + 2]
+          k += 3
+        else
+          hit = true if p[k] == c
+          k += 1
+        end
+      end
+      return hit != negate ? endi + 1 - i : 0_i64
+    end
+    if x == '\\' && i + 1 < p.size
+      return p[i + 1] == c ? 2_i64 : 0_i64
+    end
+    x == c ? 1_i64 : 0_i64
+  end
+end
+
+# A folder entry `children` keeps.
+struct EmbedChild
+  getter name : String
+  getter path : String
+  getter dir : Bool
+  getter file : Bool
+end

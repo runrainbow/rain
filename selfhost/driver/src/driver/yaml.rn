@@ -1,0 +1,548 @@
+# crates/driver/src/yaml.rs: a strict YAML subset with spans on every
+# node, used for `rain.yml` (and `rain.lock`).
+#
+# Accepted: block mappings, block lists, one-line flow lists of scalars
+# (`[a, "b"]`), the empty mapping `{}`, plain / single-quoted /
+# double-quoted scalars, `#` comments and a leading `---`. Everything else
+# (tabs in indentation, anchors, aliases, tags, block scalars, flow
+# mappings with content, multi-line scalars, mappings inside list items,
+# duplicate keys) is an E0801 error, so each manifest has one reading. See
+# `docs/manifest.md`.
+#
+# How the port differs: Rust's `Node`, `Value` and `Entry` are `YamlNode`,
+# `YamlValue` and `YamlEntry` (std has a `yaml` drop); its `parse` is
+# `YamlParse.parse`. Rust's `Result<_, Diagnostic>` is `T | YamlError`,
+# an `Error` holding the diagnostic, so `try` passes it on as `?` does.
+# Rust slices `&str` by byte offsets; the port does the same with
+# `byte_slice`, scanning bytes where Rust scans chars (every character the
+# parser looks for is ASCII, and no byte of a multi-byte character is).
+require "diagnostics"
+
+# A parsed value and the text it came from (Rust's `Node`).
+#
+# ```rain
+# n = YamlParse.parse(0, "a: b\n")
+# n.is_a?(YamlNode) # => true
+# ```
+@[Derive(Clone)]
+struct YamlNode
+  # The value.
+  property value : YamlValue
+  # Source text of the value. Empty for a missing value (`key:`).
+  property span : Diagnostics::Span
+end
+
+# A YAML value (Rust's `Value`).
+@[Derive(Clone)]
+enum YamlValue
+  # `key:` with nothing after it, `~` or `null`.
+  Null
+  # A string; numbers and booleans stay strings until the manifest reads
+  # them.
+  Scalar(s : String)
+  # A list.
+  Seq(items : Array(YamlNode))
+  # A mapping, in source order.
+  Map(entries : Array(YamlEntry))
+
+  # What kind of value this is, for error messages ("a string", "a list").
+  def kind : String
+    case self
+    in Null then "nothing"
+    in Scalar then "a string"
+    in Seq then "a list"
+    in Map then "a mapping"
+    end
+  end
+end
+
+# One `key: value` pair (Rust's `Entry`).
+@[Derive(Clone)]
+struct YamlEntry
+  # The key text, unquoted.
+  property key : String
+  # Where the key is.
+  property key_span : Diagnostics::Span
+  # The value.
+  property value : YamlNode
+end
+
+# A YAML syntax error: Rust's `Err(Diagnostic)`.
+@[Derive(Clone)]
+struct YamlError
+  include Error
+
+  # The E0801 diagnostic.
+  property diagnostic : Diagnostics::Diagnostic
+
+  # The diagnostic's message.
+  def message : String = @diagnostic.message.clone
+end
+
+# One line with content (Rust's `Line`).
+@[Derive(Clone)]
+private struct YamlLine
+  # Its indentation in spaces.
+  getter indent : Int64
+  # Byte offset of `text` in the file.
+  getter start : Int64
+  # Content with comment and trailing whitespace removed; never empty.
+  getter text : String
+end
+
+# yaml.rs's free functions.
+module YamlParse
+  # Parses `text` as a YAML document. Returns the first syntax error.
+  #
+  # ```rain
+  # n = YamlParse.parse(0, "name: app\n")
+  # n.is_a?(YamlNode) # => true
+  # YamlParse.parse(0, "a: [b\n").is_a?(Diagnostics::Diagnostic) # => true
+  # ```
+  def self.parse(file : Int64, text : String) : YamlNode | Diagnostics::Diagnostic
+    r = YamlParse.parse_doc(file, text)
+    case r
+    in YamlError then r.diagnostic.clone
+    in YamlNode then r.clone
+    end
+  end
+
+  # `parse`, with the error as a `YamlError`.
+  def self.parse_doc(file : Int64, text : String) : YamlNode | YamlError
+    lines = try YamlParse.split_lines(file, text)
+    if lines.empty?
+      return YamlNode.new(value: YamlValue::Null, span: Diagnostics::Span.at(file, 0))
+    end
+    p = YamlParser.new(file: file, lines: lines)
+    indent = p.lines[0].indent
+    node = try p.block!(indent)
+    if p.pos < p.lines.size
+      return p.error_at_line(p.pos, "unexpected indentation", "this line doesn't line up with any mapping or list above it")
+    end
+    node
+  end
+
+  # The lines with content, comments and trailing whitespace removed.
+  private def self.split_lines(file : Int64, text : String) : Array(YamlLine) | YamlError
+    lines = [] of YamlLine
+    offset = 0_i64
+    first = true
+    n = text.bytesize
+    while offset < n
+      line_start = offset
+      nl = text.byte_index("\n", offset)
+      line_end = n
+      if found = nl
+        line_end = found + 1
+      end
+      offset = line_end
+      raw = text.byte_slice(line_start, line_end - line_start)
+      # Rust's `trim_end_matches(['\n', '\r'])`.
+      k = raw.bytesize
+      while k > 0 && (raw.byte_at(k - 1) == 10_u8 || raw.byte_at(k - 1) == 13_u8)
+        k -= 1
+      end
+      raw = raw.byte_slice(0, k)
+      body = YamlParse.strip_comment(raw).rstrip
+      i = 0_i64
+      while i < body.bytesize && body.byte_at(i) == 32_u8
+        i += 1
+      end
+      trimmed = body.byte_slice(i, body.bytesize - i)
+      next if trimmed.empty?
+      indent = i
+      if trimmed.byte_at(0) == 9_u8
+        at = line_start + indent
+        tab = Diagnostics::Span.new(file: file, start: at, finish: at + 1)
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0801, "tab in indentation", tab)
+        d.label = "YAML indentation must use spaces"
+        d.fix!("replace the tab with two spaces", tab, "  ", Diagnostics::Applicability::Suggestion)
+        return YamlError.new(diagnostic: d)
+      end
+      if first && indent == 0 && trimmed == "---"
+        first = false
+        next
+      end
+      first = false
+      if trimmed == "---" || trimmed == "..."
+        at = line_start + indent
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0801, "rain.yml must hold a single YAML document", Diagnostics::Span.new(file: file, start: at, finish: at + 3))
+        d.label = "document marker"
+        return YamlError.new(diagnostic: d)
+      end
+      lines << YamlLine.new(indent: indent, start: line_start + indent, text: trimmed)
+    end
+    lines
+  end
+
+  # Removes a `#` comment, respecting quotes. A `#` starts a comment only
+  # at the start of the line or after whitespace.
+  #
+  # ```rain
+  # YamlParse.strip_comment("a: b # c") # => "a: b "
+  # YamlParse.strip_comment("a: 'b # c'") # => "a: 'b # c'"
+  # ```
+  def self.strip_comment(line : String) : String
+    quote = 0_u8
+    prev = 32_u8
+    escaped = false
+    i = 0_i64
+    while i < line.bytesize
+      c = line.byte_at(i)
+      if quote == 34_u8 && escaped
+        escaped = false
+      elsif quote == 34_u8 && c == 92_u8
+        escaped = true
+      elsif quote != 0_u8 && c == quote
+        quote = 0_u8
+      elsif quote != 0_u8
+        nil
+      elsif c == 34_u8 || c == 39_u8
+        quote = c
+      elsif c == 35_u8 && (prev == 32_u8 || prev == 9_u8)
+        return line.byte_slice(0, i)
+      end
+      prev = c
+      i += 1
+    end
+    line.clone
+  end
+
+  # Whether a line is a list item (`-` or `- ...`).
+  def self.is_seq_item(text : String) : Bool = text == "-" || text.starts_with?("- ")
+end
+
+# The parser over the lines (Rust's `Parser`).
+private struct YamlParser
+  getter file : Int64
+  getter lines : Array(YamlLine)
+  getter pos : Int64 = 0
+
+  # An E0801 error at `start..finish`.
+  def error(start : Int64, finish : Int64, message : String) : Diagnostics::Diagnostic
+    Diagnostics::Diagnostic.at(Diagnostics::Codes::E0801, message, Diagnostics::Span.new(file: @file, start: start, finish: finish))
+  end
+
+  # "unexpected indentation" over line `i`, labelled.
+  def error_at_line(i : Int64, message : String, label : String) : YamlError
+    d = error(@lines[i].start, @lines[i].start + @lines[i].text.bytesize, message)
+    d.label = label.clone
+    YamlError.new(diagnostic: d)
+  end
+
+  def block!(indent : Int64) : YamlNode | YamlError
+    if YamlParse.is_seq_item(@lines[@pos].text)
+      seq!(indent)
+    else
+      map!(indent)
+    end
+  end
+
+  # The value of a key or list item whose inline text was empty: a nested
+  # block on the following lines, or null.
+  private def nested!(parent_indent : Int64, at : Int64, allow_same_indent_seq : Bool) : YamlNode | YamlError
+    if @pos < @lines.size
+      next_indent = @lines[@pos].indent
+      if next_indent > parent_indent
+        return block!(next_indent)
+      end
+      if allow_same_indent_seq && next_indent == parent_indent && YamlParse.is_seq_item(@lines[@pos].text)
+        return seq!(parent_indent)
+      end
+    end
+    YamlNode.new(value: YamlValue::Null, span: Diagnostics::Span.at(@file, at))
+  end
+
+  private def map!(indent : Int64) : YamlNode | YamlError
+    start = @lines[@pos].start
+    entries = [] of YamlEntry
+    finish = start
+    while @pos < @lines.size
+      line_indent = @lines[@pos].indent
+      break if line_indent < indent
+      if line_indent > indent
+        return error_at_line(@pos, "unexpected indentation", "indented further than the key above it")
+      end
+      text = @lines[@pos].text
+      line_start = @lines[@pos].start
+      if YamlParse.is_seq_item(text)
+        d = error(line_start, line_start + 1, "expected `key: value`, found a list item")
+        d.label = "a list can't continue a mapping at the same indentation"
+        return YamlError.new(diagnostic: d)
+      end
+      k = try key(text, line_start)
+      key_text = k[0]
+      key_end = k[1]
+      rest_start = k[2]
+      key_span = Diagnostics::Span.new(file: @file, start: line_start, finish: key_end)
+      first_span : Diagnostics::Span? = nil
+      entries.each do |e|
+        if first_span.nil? && e.key == key_text
+          first_span = e.key_span
+        end
+      end
+      if fs = first_span
+        d = error(line_start, key_end, "duplicate key `#{key_text}`")
+        d.label = "repeated here"
+        d.secondary!(fs, "first defined here")
+        return YamlError.new(diagnostic: d)
+      end
+      after = text.byte_slice(rest_start - line_start)
+      rest = after.strip
+      rest_offset = line_start + (text.bytesize - after.lstrip.bytesize)
+      @pos += 1
+      value = if rest.empty?
+                try nested!(indent, key_end + 1, allow_same_indent_seq: true)
+              else
+                try inline(rest, rest_offset)
+              end
+      finish = finish < value.span.finish ? value.span.finish : finish
+      finish = finish < key_end + 1 ? key_end + 1 : finish
+      entries << YamlEntry.new(key: key_text, key_span: key_span, value: value)
+    end
+    YamlNode.new(value: YamlValue::Map(entries), span: Diagnostics::Span.new(file: @file, start: start, finish: finish))
+  end
+
+  # Parses a mapping key. Returns the key, the byte offset where it ends,
+  # and the offset just after its colon.
+  def key(text : String, start : Int64) : {String, Int64, Int64} | YamlError
+    if text.starts_with?("\"") || text.starts_with?("'")
+      q = try quoted(text, start)
+      len = q[1]
+      after = text.byte_slice(len)
+      if !(after.starts_with?(":") && (after.bytesize == 1 || after.byte_slice(1).starts_with?(" ")))
+        return YamlError.new(diagnostic: error(start, start + len, "expected `:` after the key"))
+      end
+      return {q[0], start + len, start + len + 1}
+    end
+    colon = -1_i64
+    i = 0_i64
+    n = text.bytesize
+    while i < n
+      if text.byte_at(i) == 58_u8 && (i + 1 == n || text.byte_at(i + 1) == 32_u8)
+        colon = i
+        break
+      end
+      i += 1
+    end
+    if colon == 0
+      return YamlError.new(diagnostic: error(start, start + 1, "missing key before `:`"))
+    end
+    if colon > 0
+      k = text.byte_slice(0, colon).rstrip
+      try check_plain(k, start)
+      return {k, start + k.bytesize, start + colon + 1}
+    end
+    d = error(start, start + text.bytesize, "expected `key: value`")
+    d.help = "every line in a mapping needs a key followed by `:`"
+    YamlError.new(diagnostic: d)
+  end
+
+  private def seq!(indent : Int64) : YamlNode | YamlError
+    start = @lines[@pos].start
+    items = [] of YamlNode
+    finish = start
+    while @pos < @lines.size
+      line_indent = @lines[@pos].indent
+      if line_indent != indent || !YamlParse.is_seq_item(@lines[@pos].text)
+        if line_indent > indent
+          return error_at_line(@pos, "unexpected indentation", "indented further than the list item above it")
+        end
+        break
+      end
+      text = @lines[@pos].text
+      line_start = @lines[@pos].start
+      rest = text.byte_slice(1).lstrip
+      rest_offset = line_start + (text.bytesize - rest.bytesize)
+      @pos += 1
+      item = if rest.empty?
+               try nested!(indent, line_start + 1, allow_same_indent_seq: false)
+             else
+               if !key(rest, rest_offset).is_a?(YamlError) && !rest.starts_with?("[")
+                 d = error(rest_offset, rest_offset + rest.bytesize, "mappings inside list items aren't supported in rain.yml")
+                 d.help = "use a mapping keyed by name instead of a list"
+                 return YamlError.new(diagnostic: d)
+               end
+               try inline(rest, rest_offset)
+             end
+      finish = finish < item.span.finish ? item.span.finish : finish
+      finish = finish < line_start + 1 ? line_start + 1 : finish
+      items << item
+    end
+    YamlNode.new(value: YamlValue::Seq(items), span: Diagnostics::Span.new(file: @file, start: start, finish: finish))
+  end
+
+  # Parses a value written on the same line as its key or `-`.
+  def inline(text : String, start : Int64) : YamlNode | YamlError
+    span = Diagnostics::Span.new(file: @file, start: start, finish: start + text.bytesize)
+    first = text.empty? ? 32_u8 : text.byte_at(0)
+    if first == 91_u8
+      return flow_seq(text, start)
+    end
+    if first == 123_u8
+      if text == "{}"
+        return YamlNode.new(value: YamlValue::Map([] of YamlEntry), span: span)
+      end
+      d = error(start, start + text.bytesize, "flow mappings aren't supported in rain.yml")
+      d.help = "write the mapping as indented `key: value` lines; only the empty mapping `{}` may be written inline"
+      return YamlError.new(diagnostic: d)
+    end
+    if first == 34_u8 || first == 39_u8
+      q = try quoted(text, start)
+      len = q[1]
+      if len != text.bytesize
+        return YamlError.new(diagnostic: error(start + len, start + text.bytesize, "unexpected text after the closing quote"))
+      end
+      return YamlNode.new(value: YamlValue::Scalar(q[0]), span: span)
+    end
+    try check_plain(text, start)
+    if i = text.byte_index(": ")
+      d = error(start + i, start + i + 1, "unexpected `:` in a value")
+      d.help = "put a nested mapping on its own indented lines, or quote the value"
+      return YamlError.new(diagnostic: d)
+    end
+    if text == "~" || text == "null"
+      return YamlNode.new(value: YamlValue::Null, span: span)
+    end
+    YamlNode.new(value: YamlValue::Scalar(text.clone), span: span)
+  end
+
+  def check_plain(text : String, start : Int64) : Nil | YamlError
+    return nil if text.empty?
+    c = text.byte_at(0)
+    what = ""
+    if c == 38_u8
+      what = "anchors"
+    elsif c == 42_u8
+      what = "aliases"
+    elsif c == 33_u8
+      what = "tags"
+    elsif c == 124_u8 || c == 62_u8
+      what = "block scalars"
+    elsif c == 64_u8 || c == 96_u8 || c == 37_u8
+      what = "values starting with this character"
+    end
+    return nil if what.empty?
+    d = error(start, start + text.bytesize, "#{what} aren't supported in rain.yml")
+    d.help = "quote the value if it's meant as a string"
+    YamlError.new(diagnostic: d)
+  end
+
+  def flow_seq(text : String, start : Int64) : YamlNode | YamlError
+    if !text.ends_with?("]")
+      d = error(start, start + text.bytesize, "unclosed `[`")
+      d.help = "flow lists must open and close on one line"
+      return YamlError.new(diagnostic: d)
+    end
+    inner = text.byte_slice(1, text.bytesize - 2)
+    items = [] of YamlNode
+    item_start = 0_i64
+    quote = 0_u8
+    escaped = false
+    piece_starts = [] of Int64
+    piece_ends = [] of Int64
+    i = 0_i64
+    while i < inner.bytesize
+      c = inner.byte_at(i)
+      if quote == 34_u8 && escaped
+        escaped = false
+      elsif quote == 34_u8 && c == 92_u8
+        escaped = true
+      elsif quote != 0_u8 && c == quote
+        quote = 0_u8
+      elsif quote != 0_u8
+        nil
+      elsif c == 34_u8 || c == 39_u8
+        quote = c
+      elsif c == 44_u8
+        piece_starts << item_start
+        piece_ends << i
+        item_start = i + 1
+      elsif c == 91_u8 || c == 123_u8
+        at = start + 1 + i
+        return YamlError.new(diagnostic: error(at, at + 1, "nested collections in flow lists aren't supported in rain.yml"))
+      end
+      i += 1
+    end
+    piece_starts << item_start
+    piece_ends << inner.bytesize
+    last = piece_starts.size - 1
+    n = 0_i64
+    while n < piece_starts.size
+      a = piece_starts[n]
+      piece = inner.byte_slice(a, piece_ends[n] - a)
+      trimmed = piece.strip
+      offset = start + 1 + a + (piece.bytesize - piece.lstrip.bytesize)
+      if trimmed.empty?
+        # `[]` and a trailing comma are fine; an empty item in the middle
+        # isn't.
+        if n == last && (n > 0 || inner.strip.empty?)
+          n += 1
+          next
+        end
+        return YamlError.new(diagnostic: error(offset, offset + 1, "empty item in list"))
+      end
+      items << try inline(trimmed, offset)
+      n += 1
+    end
+    YamlNode.new(value: YamlValue::Seq(items), span: Diagnostics::Span.new(file: @file, start: start, finish: start + text.bytesize))
+  end
+
+  # Parses a quoted scalar at the start of `text`. Returns the value and
+  # the number of bytes consumed, including both quotes.
+  def quoted(text : String, start : Int64) : {String, Int64} | YamlError
+    quote = text.byte_at(0)
+    out = ""
+    i = 1_i64
+    n = text.bytesize
+    while i < n
+      c = text.byte_at(i)
+      if c == quote
+        if quote == 39_u8 && i + 1 < n && text.byte_at(i + 1) == 39_u8
+          out << "'"
+          i += 2
+          next
+        end
+        return {out, i + 1}
+      end
+      if c == 92_u8 && quote == 34_u8
+        break if i + 1 >= n
+        j = i + 1
+        e = text.byte_at(j)
+        if e == 34_u8
+          out << "\""
+        elsif e == 92_u8
+          out << "\\"
+        elsif e == 47_u8
+          out << "/"
+        elsif e == 110_u8
+          out << "\n"
+        elsif e == 116_u8
+          out << "\t"
+        else
+          ch = text.char_at_byte(j)
+          shown = ""
+          width = 1_i64
+          if cc = ch
+            shown = cc.to_s
+            width = cc.bytesize
+          end
+          at = start + i
+          return YamlError.new(diagnostic: error(at, start + j + width, "unknown escape `\\#{shown}`"))
+        end
+        i = j + 1
+        next
+      end
+      # Copy the whole character (a multi-byte one in one piece).
+      w = 1_i64
+      if ch = text.char_at_byte(i)
+        w = ch.bytesize
+      end
+      out << text.byte_slice(i, w)
+      i += w
+    end
+    d = error(start, start + text.bytesize, "unterminated string")
+    d.label = "missing closing #{quote == 34_u8 ? "\"" : "'"}"
+    YamlError.new(diagnostic: d)
+  end
+end

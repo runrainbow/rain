@@ -1,0 +1,436 @@
+# Reading, writing and closing once the connection is up. What a hostile
+# network or peer does is done here to the TCP connection under a socket.
+require "tls"
+require "./support"
+
+# The system calls that end a connection behind TLS's back.
+lib LibEnd
+  fun shutdown(fd : LibC::Int, how : LibC::Int) : LibC::Int
+  fun close(fd : LibC::Int) : LibC::Int
+  fun setsockopt(fd : LibC::Int, level : LibC::Int, name : LibC::Int, value : UInt8*, size : LibC::UInt) : LibC::Int
+end
+
+# `SOL_SOCKET` and `SO_LINGER`: macOS's numbers, then Linux's.
+LINGER_NUMBERS = [{0xffff_i32, 0x80_i32}, {1_i32, 13_i32}]
+
+def cut(tls : Tls::Socket)
+  unsafe do
+    LibEnd.shutdown(tls.tcp.fd.to_i32, 2_i32)
+  end
+end
+
+# Bytes put on the wire as they are.
+def wire(tls : Tls::Socket, bytes : Array(UInt8))
+  assert_eq(Net.write_bytes(tls.tcp.fd, bytes, 0), bytes.size)
+end
+
+# Two connected sockets on one thread, the server's end and the client's.
+def joined(server : Tls::Context = serving("localhost"), client : Tls::Context = trusting) : {Tls::Socket, Tls::Socket}
+  listener = listening
+  port = listener.port
+  ends = Channel(Tls::Socket).new(1)
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn do
+      tcp = listener.accept
+      tcp.is_a?(TcpStream) ? ends.send(up(Tls::Socket.server(tcp, server, deadline: soon))) : Cancelled.new
+    end
+    asked = up(Tls::Socket.client(connected(listener), client, "localhost"))
+    Pair.new(client: asked)
+  end
+  served = ends.receive
+  panic("no connection") unless r.is_a?(Pair) && served.is_a?(Tls::Socket)
+  {served, r.into_client}
+end
+
+# A socket on its way out of a scope.
+struct Pair
+  @client : Tls::Socket
+
+  def into_client : Tls::Socket = @client
+end
+
+def up(own r : Tls::Socket | Tls::TlsError | Cancelled) : Tls::Socket
+  case r
+  in Tls::Socket then r
+  in Tls::TlsError then panic(r.message)
+  in Cancelled then panic("cancelled")
+  end
+end
+
+def sent(r : Nil | IoError | Cancelled)
+  case r
+  in Nil then nil
+  in IoError then panic(r.message)
+  in Cancelled then panic("cancelled")
+  end
+end
+
+# What a read or write came to, in words.
+def heard(r : String | IoError | Cancelled) : String
+  case r
+  in String then r.clone
+  in IoError then "#{r.kind}: #{r.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+def came(r : Array(UInt8) | IoError | Cancelled) : Array(UInt8)
+  case r
+  in Array(UInt8) then r.clone
+  in IoError then panic(r.message)
+  in Cancelled then panic("cancelled")
+  end
+end
+
+def wrote(r : Nil | IoError | Cancelled) : String
+  case r
+  in Nil then "written"
+  in IoError then "#{r.kind}: #{r.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+CUT_SHORT = "EndOfFile: TLS read failed: the connection ended without TLS's close message, so what came may be cut short"
+READ_BEFORE = "Other: TLS read failed: the connection failed before"
+WRITE_BEFORE = "Other: TLS write failed: the connection failed before"
+
+# Drops a socket now.
+def finish(own tls : Tls::Socket)
+end
+
+test "the end the other side means is an empty read, as often as it's asked" do
+  server, client = joined
+  sent(server.write!("all of it"))
+  finish(server)
+  assert_eq(heard(client.read!(100)), "all of it")
+  3.times do
+    assert_eq(heard(client.read!(100)), "")
+    assert came(client.read_bytes!(100)).empty?
+  end
+end
+
+test "an end without the close message is an error, after what came" do
+  server, client = joined
+  sent(server.write!("part of it"))
+  cut(server)
+  assert_eq(heard(client.read!(100)), "part of it")
+  assert_eq(heard(client.read!(100)), CUT_SHORT)
+  # From then on nothing is asked of OpenSSL.
+  assert_eq(heard(client.read!(100)), READ_BEFORE)
+  assert_eq(wrote(client.write!("more")), WRITE_BEFORE)
+end
+
+test "a record cut in half is an error too" do
+  server, client = joined
+  sent(server.write!("whole"))
+  wire(server, [23_u8, 3_u8, 3_u8, 0_u8, 100_u8, 1_u8, 2_u8, 3_u8])
+  cut(server)
+  assert_eq(heard(client.read!(100)), "whole")
+  assert_eq(heard(client.read!(100)), CUT_SHORT)
+end
+
+test "bytes nobody signed are an error, and end the connection" do
+  server, client = joined
+  sent(server.write!("true"))
+  forged = [23_u8, 3_u8, 3_u8, 0_u8, 40_u8]
+  forged.resize!(45, 7_u8)
+  wire(server, forged)
+  assert_eq(heard(client.read!(100)), "true")
+  assert_eq(heard(client.read!(100)), "Other: TLS read failed: decryption failed or bad record mac")
+  assert_eq(heard(client.read!(100)), READ_BEFORE)
+  assert_eq(wrote(client.write_bytes!([1_u8])), WRITE_BEFORE)
+  # The other side hears why, not a proper end.
+  assert heard(server.read!(100)).includes?("alert bad record mac")
+  finish(client)
+  assert_eq(heard(server.read!(100)), READ_BEFORE)
+end
+
+test "plain text on a TLS connection is an error" do
+  server, client = joined
+  wire(server, "HTTP/1.1 200 OK\r\n\r\nfree money".bytes)
+  assert heard(client.read!(100)).starts_with?("Other: TLS read failed: ")
+end
+
+test "a TCP reset isn't taken for an end" do
+  server, client = joined
+  # SO_LINGER with no time to linger: closing resets.
+  linger = [1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]
+  unsafe do
+    fd = server.tcp.fd.to_i32
+    set = LINGER_NUMBERS.any? do |n|
+      LibEnd.setsockopt(fd, n[0], n[1], linger.to_unsafe, 8_u32) == 0_i32
+    end
+    assert set
+    # Behind the socket's back, so that it can't say goodbye.
+    LibEnd.close(fd)
+  end
+  assert_eq(heard(client.read!(100)), CUT_SHORT)
+  assert_eq(heard(client.read!(100)), READ_BEFORE)
+end
+
+test "at most what was asked for, and never a big buffer for a small record" do
+  server, client = joined
+  sent(server.write_bytes!([1_u8, 2_u8, 3_u8, 4_u8, 5_u8]))
+  assert_eq(came(client.read_bytes!(2)), [1_u8, 2_u8])
+  assert_eq(came(client.read_bytes!(0)), [3_u8])
+  assert_eq(came(client.read_bytes!(-5)), [4_u8])
+  assert_eq(came(client.read_bytes!(9_223_372_036_854_775_807)), [5_u8])
+  sent(server.write!("text"))
+  assert_eq(heard(client.read!(9_223_372_036_854_775_807)), "text")
+  sent(server.write!("text"))
+  assert_eq(heard(client.read!(-9_223_372_036_854_775_807)), "text")
+end
+
+test "a character comes whole however it's cut" do
+  text = "aé€😀b"
+  bytes = text.bytes
+  server, client = joined
+  # Every way to cut it in three.
+  bytes.size.times do |i|
+    (i..bytes.size).each do |j|
+      sent(server.write_bytes!(bytes.first(i)))
+      sent(server.write_bytes!(bytes[i, j - i]))
+      sent(server.write_bytes!(bytes.skip(j)))
+      got = ""
+      while got.bytesize < bytes.size
+        piece = heard(client.read!(1 + (i * j) % 7))
+        assert !piece.empty? && !piece.includes?("\u{fffd}")
+        got << piece
+      end
+      assert_eq(got, text)
+    end
+  end
+end
+
+test "the start of a character that never ends isn't lost" do
+  # A proper end.
+  server, client = joined
+  sent(server.write_bytes!([97_u8, 0xf0_u8, 0x9f_u8]))
+  finish(server)
+  assert_eq(heard(client.read!(100)), "a")
+  assert_eq(heard(client.read!(100)), "\u{fffd}")
+  assert_eq(heard(client.read!(100)), "")
+  # An end that isn't one: the text first, then the error, once.
+  server, client = joined
+  sent(server.write_bytes!([97_u8, 0xe2_u8, 0x82_u8]))
+  cut(server)
+  assert_eq(heard(client.read!(100)), "a")
+  assert_eq(heard(client.read!(100)), "\u{fffd}")
+  assert_eq(heard(client.read!(100)), CUT_SHORT)
+  assert_eq(heard(client.read!(100)), READ_BEFORE)
+  # The same, with the error read as bytes.
+  server, client = joined
+  sent(server.write_bytes!([97_u8, 0xe2_u8]))
+  cut(server)
+  assert_eq(heard(client.read!(100)), "a")
+  assert_eq(heard(client.read!(100)), "\u{fffd}")
+  last = client.read_bytes!(100)
+  assert last.is_a?(IoError) && last.kind == IoError::Kind::EndOfFile
+end
+
+test "what a read for text kept back comes with the next read for bytes" do
+  server, client = joined
+  sent(server.write_bytes!([97_u8, 0xf0_u8, 0x9f_u8, 0x98_u8]))
+  assert_eq(heard(client.read!(100)), "a")
+  assert_eq(came(client.read_bytes!(2)), [0xf0_u8, 0x9f_u8])
+  assert_eq(came(client.read_bytes!(2)), [0x98_u8])
+  sent(server.write_bytes!([5_u8]))
+  assert_eq(came(client.read_bytes!(2)), [5_u8])
+end
+
+test "bytes that aren't text become U+FFFD, and hold nothing up" do
+  server, client = joined
+  sent(server.write_bytes!([0xff_u8, 97_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8]))
+  assert_eq(heard(client.read!(100)), String.from_bytes([0xff_u8, 97_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8]))
+end
+
+test "a read past its deadline loses nothing" do
+  server, client = joined
+  got = client.read!(100, deadline: Time.monotonic + 20.milliseconds)
+  assert got.is_a?(IoError) && got.kind == IoError::Kind::TimedOut
+  # Also inside a character, and inside a record.
+  sent(server.write_bytes!([0xe2_u8, 0x82_u8]))
+  got = client.read!(100, deadline: Time.monotonic + 50.milliseconds)
+  assert got.is_a?(IoError) && got.kind == IoError::Kind::TimedOut
+  sent(server.write_bytes!([0xac_u8]))
+  assert_eq(heard(client.read!(100)), "€")
+  sent(client.write!("still here"))
+  assert_eq(heard(server.read!(100)), "still here")
+end
+
+test "a write that's given up is the last, and the other side can tell" do
+  server, client = joined
+  big = [] of UInt8
+  big.resize!(20_000_000, 120_u8)
+  started = Time.monotonic
+  gone = client.write_bytes!(big, deadline: Time.monotonic + 100.milliseconds)
+  assert Time.monotonic - started < 2.seconds
+  assert gone.is_a?(IoError) && gone.kind == IoError::Kind::TimedOut
+  assert_eq(wrote(client.write!("X")), WRITE_BEFORE)
+  assert_eq(wrote(client.write!("")), WRITE_BEFORE)
+  # Reading goes on.
+  sent(server.write!("can you hear me"))
+  assert_eq(heard(client.read!(100)), "can you hear me")
+  finish(client)
+  # What came is the first part of what was meant, then no proper end.
+  total = 0
+  last = ""
+  while true
+    data = server.read_bytes!(65_536)
+    if data.is_a?(Array(UInt8)) && !data.empty?
+      total += data.size
+      assert data.all? { |b| b == 120_u8 }
+    else
+      last = heard(data.is_a?(Array(UInt8)) ? "a proper end" : data)
+      break
+    end
+  end
+  assert total < big.size
+  assert_eq(last, CUT_SHORT)
+end
+
+test "no close message follows a write that was given up, room or not" do
+  server, client = joined
+  big = [] of UInt8
+  big.resize!(20_000_000, 120_u8)
+  gone = client.write_bytes!(big, deadline: Time.monotonic + 50.milliseconds)
+  assert gone.is_a?(IoError) && gone.kind == IoError::Kind::TimedOut
+  # The other side catches up, so now anything could be sent.
+  last = "nothing"
+  while last == "nothing"
+    data = server.read_bytes!(65_536, deadline: Time.monotonic + 200.milliseconds)
+    last = heard(data) unless data.is_a?(Array(UInt8))
+  end
+  assert_eq(last, "TimedOut: Timed out")
+  finish(client)
+  data = server.read_bytes!(65_536, deadline: soon)
+  assert_eq(heard(data.is_a?(Array(UInt8)) ? "#{data.size} bytes" : data), CUT_SHORT)
+end
+
+test "a write that's cancelled is the last too" do
+  server, client = joined
+  line = Shared.new(client)
+  writer = line.share
+  r = scope(timeout: 100.milliseconds) do |s|
+    s.spawn do
+      big = [] of UInt8
+      big.resize!(20_000_000, 120_u8)
+      _ = writer.borrow_mut.write_bytes!(big)
+      nil
+    end
+    nil
+  end
+  assert r.is_a?(TimeoutError)
+  assert_eq(wrote(line.borrow_mut.write!("X")), WRITE_BEFORE)
+  sent(server.write!("still reading"))
+  assert_eq(heard(line.borrow_mut.read!(100)), "still reading")
+end
+
+test "a read that's cancelled loses nothing" do
+  server, client = joined
+  line = Shared.new(client)
+  reader = line.share
+  r = scope(timeout: 50.milliseconds) do |s|
+    s.spawn do
+      _ = reader.borrow_mut.read!(100)
+      nil
+    end
+    nil
+  end
+  assert r.is_a?(TimeoutError)
+  sent(server.write!("late"))
+  assert_eq(heard(line.borrow_mut.read!(100)), "late")
+end
+
+test "nothing to write is nothing to do" do
+  server, client = joined
+  sent(server.write!(""))
+  sent(server.write_bytes!([] of UInt8))
+  sent(server.write!("x"))
+  assert_eq(heard(client.read!(100)), "x")
+end
+
+def twice(own tls : Tls::Socket, text : String) : Nil | IoError | Cancelled
+  try tls.write!(text)
+  tls.write_bytes!(text.bytes)
+end
+
+test "a lot arrives as it was sent, text and bytes" do
+  server, client = joined
+  text = "0123456789abcdé" * 500_000
+  all = text.bytes
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn(server, text) { |tls, t| twice(tls, t) }
+    seen = [] of UInt8
+    while seen.size < all.size * 2
+      seen.concat!(came(client.read_bytes!(1_000_000)))
+    end
+    assert seen.first(all.size) == all
+    assert seen.skip(all.size) == all
+    nil
+  end
+  assert r.nil?
+end
+
+test "a write to a connection that's gone fails, without a signal" do
+  server, client = joined
+  finish(server)
+  said = ""
+  50.times do
+    said = wrote(client.write!("anyone there?"))
+    break if said != "written"
+    _ = sleep(2.milliseconds)
+  end
+  assert_eq(said, "Other: TLS write failed: the connection closed")
+  assert_eq(wrote(client.write!("hello?")), WRITE_BEFORE)
+  assert_eq(heard(client.read!(100)), "")
+end
+
+test "what came before the other side was gone can be read after a write failed" do
+  server, client = joined
+  sent(server.write!("too large"))
+  finish(server)
+  said = "written"
+  50.times do
+    said = wrote(client.write!("a large upload"))
+    break if said != "written"
+    _ = sleep(2.milliseconds)
+  end
+  assert_eq(said, "Other: TLS write failed: the connection closed")
+  assert_eq(heard(client.read!(100)), "too large")
+  assert_eq(heard(client.read!(100)), "")
+  assert_eq(wrote(client.write!("hello?")), WRITE_BEFORE)
+end
+
+test "a server that says nothing, and a client with a deadline" do
+  listener = listening
+  started = Time.monotonic
+  r = Tls::Socket.client(connected(listener), trusting, "localhost", deadline: started + 100.milliseconds)
+  assert r.is_a?(Tls::TlsError) && r.message == "TLS handshake timed out"
+  assert Time.monotonic - started < 2.seconds
+end
+
+# Writes, and is dropped without having read a thing.
+def pour(own tls : Tls::Socket, count : Int64) : Nil | IoError | Cancelled
+  bytes = [] of UInt8
+  bytes.resize!(count, 121_u8)
+  tls.write_bytes!(bytes)
+end
+
+test "what's written last arrives, though the server's tickets were never read" do
+  20.times do
+    server, client = joined
+    r = scope(timeout: 20.seconds) do |s|
+      s.spawn(client) { |c| pour(c, 200_000) }
+      total = 0
+      while true
+        data = came(server.read_bytes!(65_536))
+        break if data.empty?
+        total += data.size
+        _ = sleep(1.milliseconds)
+      end
+      total
+    end
+    assert_eq(r, 200_000)
+  end
+end

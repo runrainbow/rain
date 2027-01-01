@@ -1,0 +1,913 @@
+# `rain dump` (crates/driver/src/dump.rs): so far the `syntax` layer, and
+# the `hir`, `codec`, `mir` and `ir` layers from a listing of the
+# checker's input (`--input`), since the port has no drop loader yet.
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "codegen"
+require "llvm"
+require "digest"
+require "./caps"
+require "./drop"
+require "./manifest"
+require "./analyze"
+
+# The command line and `rain dump syntax`.
+module Driver
+  # Runs the command line; its exit status.
+  def self.main(args : Array(String)) : Int64
+    if args.size >= 3 && args[0] == "dump" && args[1] == "syntax"
+      return Driver.dump_syntax(args[args.size - 1])
+    end
+    if args.size >= 2 && args[0] == "dump" && !Driver.has_input_flag(args)
+      return Driver.dump_command(args)
+    end
+    if args.size >= 2 && args[0] == "dump" && args[1] == "hir"
+      return Driver.dump_hir_command(args)
+    end
+    if args.size >= 2 && args[0] == "dump" && args[1] == "codec"
+      return Driver.dump_codec_command(args)
+    end
+    if args.size >= 2 && args[0] == "dump" && args[1] == "mir"
+      return Driver.dump_mir_command(args)
+    end
+    if args.size >= 2 && args[0] == "dump" && (args[1] == "ir" || args[1] == "obj")
+      return Driver.dump_mir_command(args)
+    end
+    if args.size >= 2 && args[0] == "dump"
+      STDERR.puts("error: `rain dump #{args[1]}` isn't ported yet")
+      return 3
+    end
+    STDERR.puts("error: only `rain dump syntax PATH`, and `rain dump hir`, `rain dump codec` `rain dump mir` and `rain dump ir` with `--input LISTING PATH`, are ported yet")
+    3
+  end
+
+  # `rain dump hir [--all-drops] [--no-bodies] --input LISTING [PATH]`:
+  # the arguments after `dump hir`. PATH is what the listing was made
+  # from; the port reads only the listing.
+  def self.dump_hir_command(args : Array(String)) : Int64
+    all_drops = false
+    no_bodies = false
+    listing : String? = nil
+    i = 2
+    while i < args.size
+      a = args[i]
+      if a == "--all-drops"
+        all_drops = true
+      elsif a == "--no-bodies"
+        no_bodies = true
+      elsif a == "--input" && i + 1 < args.size
+        listing = args[i + 1]
+        i += 1
+      elsif a.starts_with?("--input=")
+        listing = a.byte_slice(8, a.bytesize - 8)
+      elsif a.starts_with?("-")
+        STDERR.puts("error: unknown option `#{a}` for `rain dump hir`")
+        return 2
+      end
+      i += 1
+    end
+    if path = listing
+      return Driver.dump_hir(path, all_drops: all_drops, no_bodies: no_bodies)
+    end
+    STDERR.puts("error: the port has no loader yet: give `--input LISTING`, what `rain dump input PATH` printed")
+    3
+  end
+
+  # The `hir` layer: reads the listing of the checker's input that
+  # `rain dump input` printed, checks it, and prints the source map's
+  # files and the program as `rain dump hir` does (crates/driver/src/dump.rs,
+  # `Layer::Hir`): only drop 0 unless `all_drops`; `no_bodies` leaves every
+  # body out. The loading diagnostics and the checker's, when there are
+  # errors, go to stderr as human text, with status 1.
+  def self.dump_hir(listing : String, all_drops : Bool, no_bodies : Bool) : Int64
+    text = File.read(listing)
+    if !text.is_a?(String)
+      STDERR.puts("error: can't read #{listing}: #{text.message}")
+      return 1
+    end
+    read = Hir::Listing.parse(text)
+    if read.is_a?(Hir::ListingError)
+      STDERR.puts("error: #{listing}: #{read.message}")
+      return 2
+    end
+    diags = read.diagnostics.clone
+    out = Driver.files(read.input.map)
+    if read.check
+      checked = Hir::Check.check(read.input, skip_bodies: no_bodies)
+      checked.diagnostics.each { |d| diags << d.clone }
+      only : Array(Int64)? = nil
+      only = [0] if !all_drops
+      out << Hir::Dump.program(checked.program, only)
+    end
+    print out
+    if Diagnostics::Render.count(diags, Diagnostics::Severity::Error) > 0
+      STDERR.print(Diagnostics::Render.human(read.input.map, diags))
+      return 1
+    end
+    0
+  end
+
+  # `rain dump codec [--all-drops] --input LISTING [PATH]`: the
+  # arguments after `dump codec`. PATH is what the listing was made
+  # from; the port reads only the listing.
+  def self.dump_codec_command(args : Array(String)) : Int64
+    all_drops = false
+    listing : String? = nil
+    i = 2
+    while i < args.size
+      a = args[i]
+      if a == "--all-drops"
+        all_drops = true
+      elsif a == "--input" && i + 1 < args.size
+        listing = args[i + 1]
+        i += 1
+      elsif a.starts_with?("--input=")
+        listing = a.byte_slice(8, a.bytesize - 8)
+      elsif a.starts_with?("-")
+        STDERR.puts("error: unknown option `#{a}` for `rain dump codec`")
+        return 2
+      end
+      i += 1
+    end
+    if path = listing
+      return Driver.dump_codec(path, all_drops: all_drops)
+    end
+    STDERR.puts("error: the port has no loader yet: give `--input LISTING`, what `rain dump input PATH` printed")
+    3
+  end
+
+  # The `codec` layer (crates/driver/src/dump.rs, `Layer::Codec`): what a
+  # check saves as bytes, in hex. Each checked body as the check cache
+  # and interface files keep it (`NameIndex#encode!`, one index for the
+  # whole program, at the function's definition span): `body KEY HEX`;
+  # then each file's declarations as interface files keep them
+  # (`Strip.strip_file`, `InterfaceFile.encode_tree`): `tree ID HEX`, or
+  # `tree ID -` when a span lies in another file. Only drop 0 unless
+  # `all_drops` (the core library's trees are never printed: Rust's
+  # `project.drops` leaves it out). Errors go to stderr as `dump_hir`'s
+  # do.
+  def self.dump_codec(listing : String, all_drops : Bool) : Int64
+    text = File.read(listing)
+    if !text.is_a?(String)
+      STDERR.puts("error: can't read #{listing}: #{text.message}")
+      return 1
+    end
+    read = Hir::Listing.parse(text)
+    if read.is_a?(Hir::ListingError)
+      STDERR.puts("error: #{listing}: #{read.message}")
+      return 2
+    end
+    diags = read.diagnostics.clone
+    out = Driver.files(read.input.map)
+    if read.check
+      checked = Hir::Check.check(read.input, skip_bodies: false)
+      checked.diagnostics.each { |d| diags << d.clone }
+      Driver.codec_bodies(checked.program, all_drops, mut out)
+      shown = 0
+      read.input.drops.each do |d|
+        if !d.core && (all_drops || shown == 0)
+          shown += 1
+          d.files.each do |f|
+            tree = Hir::Strip.strip_file(f.ast)
+            if bytes = Hir::InterfaceFile.encode_tree(tree, f.id)
+              out << "tree #{f.id} #{Driver.hex(bytes)}\n"
+            else
+              out << "tree #{f.id} -\n"
+            end
+          end
+        end
+      end
+    end
+    print out
+    if Diagnostics::Render.count(diags, Diagnostics::Severity::Error) > 0
+      STDERR.print(Diagnostics::Render.human(read.input.map, diags))
+      return 1
+    end
+    0
+  end
+
+  # `rain dump mir [--all-drops] [--timings] --input LISTING [PATH]`, and
+  # `rain dump ir` with those and `--release`: the arguments after `dump
+  # mir` or `dump ir`. PATH is what the listing was made from; the port
+  # reads only the listing. `--timings` prints how long checking,
+  # lowering, the ownership check, the capability check (and for `ir`,
+  # the IR) took to stderr, as `RAIN_TIMINGS=1` makes the Rust compiler
+  # do (`timing: lower 1.2ms`).
+  def self.dump_mir_command(args : Array(String)) : Int64
+    obj = args[1] == "obj"
+    ir = args[1] == "ir" || obj
+    all_drops = false
+    timings = false
+    release = false
+    listing : String? = nil
+    i = 2
+    while i < args.size
+      a = args[i]
+      if a == "--all-drops"
+        all_drops = true
+      elsif a == "--timings"
+        timings = true
+      elsif a == "--release" && ir
+        release = true
+      elsif a == "--input" && i + 1 < args.size
+        listing = args[i + 1]
+        i += 1
+      elsif a.starts_with?("--input=")
+        listing = a.byte_slice(8, a.bytesize - 8)
+      elsif a.starts_with?("-")
+        STDERR.puts("error: unknown option `#{a}` for `rain dump #{args[1]}`")
+        return 2
+      end
+      i += 1
+    end
+    if path = listing
+      return Driver.dump_mir(path, all_drops: all_drops, timings: timings, ir: ir, release: release, obj: obj)
+    end
+    STDERR.puts("error: the port has no loader yet: give `--input LISTING`, what `rain dump input PATH` printed")
+    3
+  end
+
+  # The `mir` layer (crates/driver/src/dump.rs, `Layer::Mir`, after
+  # main.rs's `analyze_both`): checks the listing's input, lowers it
+  # (`Lower.lower`), checks ownership (`Borrowck.check`, every function
+  # but instances, as the debug Rust compiler checks the standard drops
+  # too), adds what lowering found and the capability errors
+  # (`Caps.check`), sorted by span. With no error, prints the source
+  # map's files and each function's MIR (drop 0's unless `all_drops`),
+  # each followed by an empty line. Otherwise, or when checking doesn't
+  # run, every diagnostic goes to stderr as human text, root causes
+  # marked (`mark_root_causes`), with status 1 and nothing on stdout.
+  #
+  # With `ir`, the `ir` layer (`Layer::Ir`) instead of the MIR: each
+  # codegen unit's LLVM IR (`Codegen.units`, dev flavor unless `release`;
+  # a release build gives drop 0's functions that only their unit calls
+  # internal linkage, `Codegen.internalize`), drop 0's units unless
+  # `all_drops`, each after a `== unit NAME drop D` line.
+  #
+  # With `obj` too, the `obj` layer: in place of each unit's IR, the size
+  # and SHA-256 of the object LLVM makes of it (`Codegen::Emit.compile`,
+  # LLVM's default triple), as `object SIZE HASH`, or `error MESSAGE`.
+  def self.dump_mir(listing : String, all_drops : Bool, timings : Bool, ir : Bool, release : Bool, obj : Bool) : Int64
+    text = File.read(listing)
+    if !text.is_a?(String)
+      STDERR.puts("error: can't read #{listing}: #{text.message}")
+      return 1
+    end
+    read = Hir::Listing.parse(text)
+    if read.is_a?(Hir::ListingError)
+      STDERR.puts("error: #{listing}: #{read.message}")
+      return 2
+    end
+    diags = read.diagnostics.clone
+    if !read.check
+      return Driver.mir_failed(read.input.map, mut diags)
+    end
+    t = Os.clock_mono
+    checked = Hir::Check.check(read.input, skip_bodies: false)
+    t = Driver.timing(timings, "check", t)
+    checked.diagnostics.each { |d| diags << d.clone }
+    if Diagnostics::Render.count(diags, Diagnostics::Severity::Error) > 0
+      return Driver.mir_failed(read.input.map, mut diags)
+    end
+    program = replace(mut checked.program, Hir::Program.new)
+    t = Os.clock_mono
+    mir = Mir::Lower.lower(program)
+    t = Driver.timing(timings, "lower", t)
+    found = Mir::Borrowck.check(mir)
+    t = Driver.timing(timings, "borrowck", t)
+    mir.diags.each { |d| found << d.clone }
+    Driver.caps_check(read.projects, mir).each { |d| found << d.clone }
+    Driver.timing(timings, "capabilities", t)
+    found = Driver.sort_by_span(found)
+    if !found.empty?
+      found.each { |d| diags << d.clone }
+      return Driver.mir_failed(read.input.map, mut diags)
+    end
+    out = Driver.files(read.input.map)
+    if ir
+      t = Os.clock_mono
+      map = replace(mut read.input.map, Diagnostics::SourceMap.new)
+      # `panic: abort` isn't in the listing.
+      abort = false
+      Driver.dump_ir(mir, map, all_drops, release, obj, abort, mut out)
+      Driver.timing(timings, "ir", t)
+      print out
+      return 0
+    end
+    mir.funcs.each do |f|
+      if all_drops || f.drop == 0
+        out << Mir::Print.print_fn(mir, f)
+        out << "\n"
+      end
+    end
+    print out
+    0
+  end
+
+  # The `ir` layer's units and their IR, after the file table in `out`.
+  # `panic: abort` isn't in the listing yet: units unwind, as every input
+  # the port is compared on does.
+  private def self.dump_ir(mir : Mir::Program, own map : Diagnostics::SourceMap, all_drops : Bool, release : Bool, obj : Bool, panic_abort : Bool, mut out : String) : Nil
+    units = Codegen::Codegen.units(mir, map)
+    i = 0
+    while i < units.size
+      units[i].dev = !release
+      units[i].panic_abort = panic_abort
+      i += 1
+    end
+    keep = false
+    if v = ENV["RAIN_KEEP_CHECKS"]?
+      keep = v == "1"
+    end
+    gen = Codegen::Gen.make(map, keep_checks: keep)
+    irs = [] of String
+    units.each { |u| irs << gen.unit_ir!(mir, u) }
+    if release
+      # As a release build of a program does: drop 0's functions that
+      # only their unit calls get internal linkage.
+      own = [] of Int64
+      own_units = [] of Codegen::Unit
+      own_irs = [] of String
+      k = 0
+      while k < units.size
+        if units[k].drop == 0
+          own << k
+          own_units << units[k].clone
+          own_irs << irs[k]
+        end
+        k += 1
+      end
+      Codegen::Codegen.internalize(mir, own_units, mut own_irs)
+      k = 0
+      while k < own.size
+        irs[own[k]] = own_irs[k]
+        k += 1
+      end
+    end
+    if obj && !ENV["RAIN_PORT_OBJECTS"]?.nil?
+      # What a link of these objects needs (native.rs's `link_flags` and
+      # `links`), for the script that links them (`object_line`).
+      mir.link_flags.each { |fl| fl.split.each { |w| STDERR.puts("link #{w}") } }
+      mir.links.each { |l| STDERR.puts("link -l#{l}") }
+    end
+    k = 0
+    while k < units.size
+      if all_drops || units[k].drop == 0
+        out << "== unit #{units[k].name} drop #{units[k].drop}\n"
+        if obj
+          out << Driver.object_line(irs[k], units[k], release)
+        else
+          out << irs[k]
+          out << "\n" if !irs[k].ends_with?("\n")
+        end
+      end
+      k += 1
+    end
+  end
+
+  # With `on`, prints how long the phase `name` took since `start` (an
+  # `Os.clock_mono` reading) to stderr; the reading now.
+  private def self.timing(on : Bool, name : String, start : Int64) : Int64
+    now = Os.clock_mono
+    if on
+      tenths = (now - start) // 100000
+      STDERR.puts("timing: #{name} #{tenths // 10}.#{tenths % 10}ms")
+    end
+    now
+  end
+
+  # `Caps.check`.
+  private def self.caps_check(projects : Array(Hir::ListingProject), mir : Mir::Program) : Array(Diagnostics::Diagnostic) = Caps.check(projects, mir)
+
+  # The `obj` layer's line for one unit (dump.rs's `object_line`). With
+  # `RAIN_PORT_OBJECTS=DIR` (the port's own, until it builds programs in
+  # stage 5), the object is also kept as `DIR/HASH.o`, HASH the SHA-256
+  # of the unit's IR, and reused from there, and its path is printed to
+  # stderr as `object PATH`, so a script can link what the port made.
+  private def self.object_line(ir : String, u : Codegen::Unit, release : Bool) : String
+    opts = Codegen::Options.new(dev: !release, panic_abort: u.panic_abort)
+    dir = ""
+    if d = ENV["RAIN_PORT_OBJECTS"]?
+      dir = d
+    end
+    path = ""
+    if !dir.empty?
+      path = "#{dir}/#{Digest::Sha256.hexdigest(ir)}#{release ? "-r" : "-d"}.o"
+      kept = File.read_bytes(path)
+      if kept.is_a?(Array(UInt8))
+        STDERR.puts("object #{path}")
+        return "object #{kept.size} #{Digest::Sha256.hexdigest_bytes(kept)}\n"
+      end
+    end
+    r = Codegen::Emit.compile(ir, u.name, opts)
+    if r.is_a?(Llvm::CompileError)
+      return "error #{r.message}\n"
+    end
+    if !path.empty?
+      _ = File.write_bytes(path, r)
+      STDERR.puts("object #{path}")
+    end
+    "object #{r.size} #{Digest::Sha256.hexdigest_bytes(r)}\n"
+  end
+
+  # The `mir` layer's failure: every diagnostic on stderr, root causes
+  # marked; status 1.
+  private def self.mir_failed(map : Diagnostics::SourceMap, mut diags : Array(Diagnostics::Diagnostic)) : Int64
+    Driver.mark_root_causes(mut diags)
+    STDERR.print(Diagnostics::Render.human(map, diags))
+    1
+  end
+
+  # main.rs's `mark_root_causes`: of the syntax errors (`E01xx`), only the
+  # first in each file is a root cause.
+  def self.mark_root_causes(mut diags : Array(Diagnostics::Diagnostic)) : Nil
+    seen = [] of Int64
+    i = 0
+    while i < diags.size
+      if diags[i].code.starts_with?("E01")
+        if s = diags[i].span
+          if seen.includes?(s.file)
+            diags[i].root_cause = false
+          else
+            seen << s.file
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  # Rust's stable `sort_by_key(|d| d.span.map(|s| (s.file, s.start,
+  # s.end)))`: no span first, then by file, start and end, keeping the
+  # order of equal keys (a merge sort).
+  def self.sort_by_span(own ds : Array(Diagnostics::Diagnostic)) : Array(Diagnostics::Diagnostic)
+    return ds if ds.size < 2
+    mid = ds.size // 2
+    left = [] of Diagnostics::Diagnostic
+    right = [] of Diagnostics::Diagnostic
+    i = 0
+    ds.each do |d|
+      if i < mid
+        left << d.clone
+      else
+        right << d.clone
+      end
+      i += 1
+    end
+    left = Driver.sort_by_span(left)
+    right = Driver.sort_by_span(right)
+    out = [] of Diagnostics::Diagnostic
+    a = 0
+    b = 0
+    while a < left.size || b < right.size
+      if b >= right.size || (a < left.size && Driver.span_key_le(left[a], right[b]))
+        out << left[a].clone
+        a += 1
+      else
+        out << right[b].clone
+        b += 1
+      end
+    end
+    out
+  end
+
+  # Whether `x`'s span key is at most `y`'s (nil first).
+  private def self.span_key_le(x : Diagnostics::Diagnostic, y : Diagnostics::Diagnostic) : Bool
+    if xs = x.span
+      if ys = y.span
+        return xs.file < ys.file if xs.file != ys.file
+        return xs.start < ys.start if xs.start != ys.start
+        return xs.finish <= ys.finish
+      end
+      return false
+    end
+    true
+  end
+
+  # Each checked body of `p` (drop 0's unless `all_drops`) that saves,
+  # as `body KEY HEX` lines.
+  private def self.codec_bodies(p : Hir::Program, all_drops : Bool, mut out : String) : Nil
+    names = Hir::NameIndex.new
+    i = 0
+    while i < p.funcs.size
+      if (all_drops || p.funcs[i].drop == 0) && i < p.def_spans.size
+        if def_span = p.def_spans[i]
+          id = Hir::FuncId.new(i)
+          if bytes = names.encode!(p, id, def_span)
+            out << "body #{p.func_key(id)} #{Driver.hex(bytes)}\n"
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  # Bytes as lowercase hex, two digits each.
+  #
+  # ```rain
+  # Driver.hex([0_u8, 171_u8, 16_u8]) # => "00ab10"
+  # ```
+  def self.hex(bytes : Array(UInt8)) : String
+    digits = "0123456789abcdef"
+    out = ""
+    bytes.each do |b|
+      out << digits.byte_slice((b >> 4_u8).to_i64, 1)
+      out << digits.byte_slice((b & 15_u8).to_i64, 1)
+    end
+    out
+  end
+
+  # The source map's files, one per line: `file ID NAME`.
+  #
+  # ```rain
+  # map = Diagnostics::SourceMap.new
+  # map.add!("a.rn", "")
+  # Driver.files(map) # => "file 0 a.rn\n"
+  # ```
+  def self.files(map : Diagnostics::SourceMap) : String
+    out = ""
+    i = 0
+    while i < map.size
+      out << "file #{i} #{map.name(i)}\n"
+      i += 1
+    end
+    out
+  end
+
+  # `rain dump syntax PATH`: a `.rn` file, or every `.rn` file under a
+  # folder in path order, each parsed on its own as file 0.
+  def self.dump_syntax(path : String) : Int64
+    paths = [] of String
+    if File.directory?(path)
+      Driver.rn_files(path, mut paths)
+      paths.sort! { |a, b| Driver.compare_paths(a, b) }
+    else
+      paths << path.clone
+    end
+    out = ""
+    paths.each do |p|
+      text = File.read(p)
+      if text.is_a?(String)
+        out << Driver.syntax_file(p, text)
+      else
+        STDERR.puts("error: can't read #{p}: #{text.message}")
+        return 1
+      end
+    end
+    print out
+    0
+  end
+
+  # Every `.rn` file under `dir`, as Rust's `Path::join` names them.
+  private def self.rn_files(dir : String, mut out : Array(String)) : Nil
+    entries = Dir.children(dir)
+    return if !entries.is_a?(Array(String))
+    entries.each do |e|
+      p = dir.ends_with?("/") ? "#{dir}#{e}" : "#{dir}/#{e}"
+      if File.directory?(p)
+        Driver.rn_files(p, mut out)
+      elsif p.ends_with?(".rn")
+        out << p
+      end
+    end
+  end
+
+  # Orders paths as Rust's `PathBuf` does: component by component.
+  #
+  # ```rain
+  # Driver.compare_paths("a/b.rn", "a-b/c.rn") # => -1
+  # ```
+  def self.compare_paths(a : String, b : String) : Int32
+    x = a.split("/").reject { |s| s.empty? || s == "." }
+    y = b.split("/").reject { |s| s.empty? || s == "." }
+    i = 0
+    while i < x.size && i < y.size
+      c = x[i] <=> y[i]
+      return c if c != 0
+      i += 1
+    end
+    x.size <=> y.size
+  end
+
+  # One file's `syntax` dump.
+  def self.syntax_file(name : String, text : String) : String
+    map = Diagnostics::SourceMap.new
+    id = map.add!(name, text)
+    out = "== file #{name}\n== tokens\n"
+    lexed = Syntax::Lexer.lex(id, text)
+    lexed.tokens.each { |t| Driver.token(mut out, 0, t) }
+    lexed.comments.each { |c| out << "comment @#{c.span.start}-#{c.span.finish}\n" }
+    parsed = Syntax::Parser.parse(id, text)
+    out << "== ast complete #{parsed.complete}\n"
+    out << Syntax::Dump.file(parsed.file)
+    out << "\n"
+    diags = parsed.errors.clone
+    if parsed.complete
+      Syntax::Naming.check(parsed.file).each { |d| diags << d.clone }
+    end
+    out << "== diagnostics\n"
+    out << Diagnostics::Render.json(map, diags)
+    out << "\n"
+    out << "== fmt\n"
+    formatted = Syntax::Fmt.format_source(id, text)
+    if formatted.is_a?(String)
+      out << formatted
+    else
+      out << "error: #{formatted.message}\n"
+    end
+    out
+  end
+
+  # One token, and those inside its interpolations one level deeper.
+  private def self.token(mut out : String, depth : Int64, t : Syntax::Token) : Nil
+    head = case t.tok
+           in Ident(s) then "ident #{s}"
+           in Const(s) then "const #{s}"
+           in Field(s) then "field #{s}"
+           in Label(s) then "label #{s}"
+           in Kw(k) then "kw #{k}"
+           in Int(s) then "int #{s}"
+           in Float(s) then "float #{s}"
+           in CharTok(c) then "char #{Syntax::RustDebug.char(c)}"
+           in Str then "str"
+           in Heredoc(_, body) then "heredoc body @#{body.start}-#{body.finish}"
+           in Symbol(s) then "symbol #{s}"
+           in RegexTok(source, flags) then "regex #{Syntax::RustDebug.str(source)} #{Syntax::RustDebug.str(flags)}"
+           in Magic(s) then "magic #{s}"
+           in AnnotationStart then "annotation"
+           in Op(o) then "op #{o}"
+           in Newline then "newline"
+           in Eof then "eof"
+           end
+    flags = ""
+    flags = " s" if t.space_before
+    flags = "#{flags} l" if t.line_start
+    out << "  " * depth
+    out << "#{head} @#{t.span.start}-#{t.span.finish}#{flags}\n"
+    case t.tok
+    in Str(parts) then Driver.parts(mut out, depth, parts)
+    in Heredoc(parts, _) then Driver.parts(mut out, depth, parts)
+    else
+      nil
+    end
+  end
+
+  private def self.parts(mut out : String, depth : Int64, parts : Array(Syntax::LexPart)) : Nil
+    parts.each do |p|
+      case p
+      in Text(s)
+        out << "  " * (depth + 1)
+        out << "text #{Syntax::RustDebug.str(s)}\n"
+      in Interp(ts)
+        out << "  " * (depth + 1)
+        out << "interp\n"
+        ts.each { |t| Driver.token(mut out, depth + 2, t) }
+      end
+    end
+  end
+
+  # Whether the arguments give `--input LISTING`.
+  private def self.has_input_flag(args : Array(String)) : Bool
+    args.each { |a| return true if a == "--input" || a.starts_with?("--input=") }
+    false
+  end
+
+  # `rain dump LAYER [PATH] [--all-drops] [--release] [--no-bodies]`,
+  # loading PATH (default `.`) with the port's own loader (dump.rs's
+  # `run`).
+  def self.dump_command(args : Array(String)) : Int64
+    layer = args[1]
+    known = ["ast", "hir", "mir", "ir", "obj", "codec", "input", "diagnostics"]
+    if !known.includes?(layer)
+      STDERR.puts("error: `rain dump #{layer}` isn't ported yet")
+      return 3
+    end
+    all_drops = false
+    release = false
+    no_bodies = false
+    path = "."
+    i = 2
+    while i < args.size
+      a = args[i]
+      if a == "--all-drops"
+        all_drops = true
+      elsif a == "--release"
+        release = true
+      elsif a == "--no-bodies"
+        no_bodies = true
+      elsif a == "--timings"
+        nil
+      elsif a.starts_with?("-")
+        STDERR.puts("error: unknown option `#{a}` for `rain dump #{layer}`")
+        return 2
+      else
+        path = a
+      end
+      i += 1
+    end
+    return Driver.dump_input(path) if layer == "input"
+    Driver.dump_run(layer, path, all_drops: all_drops, release: release, no_bodies: no_bodies)
+  end
+
+  # dump.rs's `run` for every layer but `syntax` and `input`.
+  def self.dump_run(layer : String, path : String, all_drops : Bool, release : Bool, no_bodies : Bool) : Int64
+    project = Drops.load_from_source(path, tests: false)
+    out = ""
+    if layer == "ast"
+      out << Driver.files(project.map)
+      i = 0
+      while i < project.drops.size
+        break if i > 0 && !all_drops
+        project.drops[i].files.each do |f|
+          out << "== file #{f.id} #{project.drops[i].name}\n"
+          out << Syntax::Dump.file(f.ast)
+          out << "\n"
+        end
+        i += 1
+      end
+      print out
+      return Driver.dump_status(project)
+    end
+    if layer == "hir"
+      program = Analyze.type_check!(mut project, skip_bodies: no_bodies)
+      out << Driver.files(project.map)
+      if p = program
+        only : Array(Int64)? = nil
+        only = [0] if !all_drops
+        out << Hir::Dump.program(p, only)
+      end
+      print out
+      return Driver.dump_status(project)
+    end
+    if layer == "codec"
+      program = Analyze.type_check!(mut project, skip_bodies: false)
+      out << Driver.files(project.map)
+      if p = program
+        Driver.codec_bodies(p, all_drops, mut out)
+        i = 0
+        while i < project.drops.size
+          break if i > 0 && !all_drops
+          project.drops[i].files.each do |f|
+            tree = Hir::Strip.strip_file(f.ast)
+            if bytes = Hir::InterfaceFile.encode_tree(tree, f.id)
+              out << "tree #{f.id} #{Driver.hex(bytes)}\n"
+            else
+              out << "tree #{f.id} -\n"
+            end
+          end
+          i += 1
+        end
+      end
+      print out
+      return Driver.dump_status(project)
+    end
+    mir = Mir::Program.new
+    analyzed = Analyze.analyze_into!(mut project, mut mir)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if layer == "diagnostics"
+      out << Driver.files(project.map)
+      out << Diagnostics::Render.json(project.map, project.diagnostics)
+      print out
+      return 0
+    end
+    if !analyzed
+      STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+      return 1
+    end
+    out << Driver.files(project.map)
+    if layer == "mir"
+      mir.funcs.each do |f|
+        if all_drops || f.drop == 0
+          out << Mir::Print.print_fn(mir, f)
+          out << "\n"
+        end
+      end
+      print out
+      return 0
+    end
+    map = replace(mut project.map, Diagnostics::SourceMap.new)
+    Driver.dump_ir(mir, map, all_drops, release, layer == "obj", project.main_panic_abort, mut out)
+    print out
+    0
+  end
+
+  # 1 with the project's diagnostics on stderr when it has errors (the
+  # dump printed what it could), else 0.
+  private def self.dump_status(project : Project) : Int64
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+      return 1
+    end
+    0
+  end
+
+  # A string in the input listing: its length in bytes, `:`, the bytes.
+  #
+  # ```rain
+  # Driver.lp("abc") # => "3:abc"
+  # ```
+  def self.lp(s : String) : String = "#{s.bytesize}:#{s}"
+
+  private def self.span_text(s : Diagnostics::Span) : String = "#{s.file} #{s.start} #{s.finish}"
+
+  private def self.opt_text(o : String?) : String
+    if s = o
+      return "1 #{Driver.lp(s)}"
+    end
+    "0"
+  end
+
+  # One diagnostic in the listing.
+  def self.diag_text(d : Diagnostics::Diagnostic) : String
+    sp = "0"
+    if s = d.span
+      sp = "1 #{Driver.span_text(s)}"
+    end
+    out = "diag #{Driver.lp(d.code)} #{Driver.lp(d.message)} span #{sp} label #{Driver.opt_text(d.label)} secondary #{d.secondary.size}"
+    d.secondary.each { |l| out << " #{Driver.span_text(l.span)} #{Driver.lp(l.message)}" }
+    out << " notes #{d.notes.size}"
+    d.notes.each { |n| out << " #{Driver.lp(n)}" }
+    out << " help #{Driver.opt_text(d.help)} fix "
+    if f = d.fix
+      out << "1 #{Driver.lp(f.message)} #{f.applicability.name} #{f.edits.size}"
+      f.edits.each { |e| out << " #{Driver.span_text(e.span)} #{Driver.lp(e.replacement)}" }
+    else
+      out << "0"
+    end
+    out << " root #{d.root_cause ? 1 : 0}\n"
+    out
+  end
+
+  # One project drop in the listing, for the capability check.
+  def self.project_text(d : LoadedDrop) : String
+    out = "project #{Driver.lp(d.name)} std #{d.std ? 1 : 0} manifest "
+    if m = d.manifest
+      out << "1 caps #{Driver.caps_text(m.capabilities)} deps #{m.dependencies.size}"
+      m.dependencies.each do |dep|
+        out << " #{Driver.lp(dep.name)} #{Driver.span_text(dep.name_span)} #{Driver.caps_text(dep.capabilities)}"
+      end
+    else
+      out << "0"
+    end
+    out << "\n"
+    out
+  end
+
+  private def self.caps_text(cs : Array(Capability)) : String
+    s = cs.size.to_s
+    cs.each { |c| s << " #{c.name}" }
+    s
+  end
+
+  # `rain dump input PATH`: the type checker's input as a listing, as
+  # dump.rs's `input` prints it. Checking runs exactly when `rain dump
+  # hir` would check.
+  def self.dump_input(path : String) : Int64
+    project = Drops.load_from_source(path, tests: false)
+    check = Analyze.checks?(project)
+    out = "rain-input 1\n"
+    i = 0
+    while i < project.map.size
+      f = project.map.file(i)
+      out << "file #{i} #{Driver.lp(f.name)} #{Driver.lp(f.text)}\n"
+      i += 1
+    end
+    out << "check #{check ? 1 : 0}\n"
+    if check
+      core = Analyze.take_core!(mut project)
+      input = Analyze.hir_input!(mut project, mut core)
+      input.drops.each do |d|
+        out << "drop #{Driver.lp(d.name)} #{Driver.lp(d.namespace)} core #{d.core ? 1 : 0} files #{d.files.size}\n"
+        d.files.each do |f|
+          out << "dfile #{f.id} requires #{f.requires.size}"
+          f.requires.each { |x| out << " #{x}" }
+          out << " drop_requires #{f.drop_requires.size}"
+          f.drop_requires.each { |x| out << " #{x}" }
+          out << " templates #{f.templates.size}"
+          f.templates.each { |t| out << " #{Driver.lp(t.path)} #{t.file}" }
+          out << " embeds #{f.embeds.size}"
+          f.embeds.each do |e|
+            out << " #{Driver.lp(e.pattern)} #{e.text ? 1 : 0} #{e.files.size}"
+            e.files.each { |x| out << " #{Driver.lp(x.key)} #{Driver.lp(x.id)}" }
+          end
+          out << "\n"
+        end
+      end
+      main = "-"
+      if m = input.main_drop
+        main = m.to_s
+      end
+      out << "main_drop #{main}\n"
+      project.drops.each { |d| out << Driver.project_text(d) }
+      input.embeds.each do |e|
+        out << "embedded #{Driver.lp(e.id)} #{Driver.lp(e.path)} #{Driver.lp(Driver.hex(e.bytes))}\n"
+      end
+    end
+    project.diagnostics.each { |d| out << Driver.diag_text(d) }
+    out << "end\n"
+    print out
+    0
+  end
+end

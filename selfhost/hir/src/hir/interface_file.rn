@@ -1,0 +1,499 @@
+# The binary half of an interface file (docs/interfaces.md;
+# crates/hir/src/interface_file.rs): what a program that requires a drop
+# loads instead of the drop's source.
+#
+#     "RAINIFC" FORMAT                       8 bytes
+#     header length (u32 LE), checksum (u64 LE), header (postcard)
+#     then three sections, each: length (u64 LE), checksum (u64 LE), bytes
+#       trees     each file's declarations (`Strip.strip_file`), postcard,
+#                 spans as offsets in the file
+#       records   each function's check-cache record (text hash, the generic
+#                 and yielding code it depends on, capabilities)
+#       bodies    each function's checked body (`NameIndex#encode!`)
+#
+# Reading treats the bytes as untrusted. Each part is checked against its
+# checksum before it's decoded, and decoding fails rather than panics on
+# anything malformed: lengths past the end, trees nested too deeply, spans
+# outside their file. A checksum guards against damage, not against a
+# file crafted to pass it; what a crafted file can still do is in
+# docs/interfaces.md, "Safety".
+#
+# Names that differ from the Rust ones: Rust's `File` (a name the port
+# can't take: it's the standard library's) is `InterfaceFile`, and the
+# module's free functions are its class methods (`InterfaceFile.encode`,
+# `.encode_tree`, `.decode_tree`, `.checksum`, `.read`) and its constants
+# (`FORMAT`, `MAGIC`, `MAX_SIZE`). `Refs` (an `Rc<[Rc<str>]>`) is an
+# `Array(String)`, `SavedBody` a `{String, String, Array(UInt8)}`, and the
+# tuples in `Header#deps` and `Record#uses` are tuples. Full interface
+# files are written by the driver (not ported yet), so only
+# `encode_tree` is compared with the Rust compiler's output (`rain dump
+# codec`); the rest is tested by round trips (test/interface_file_test.rn).
+
+require "diagnostics"
+require "syntax"
+require "./postcard"
+require "./ast_codec"
+
+# What identifies the drop and what it was made from, read first.
+@[Derive(Clone, Eq)]
+struct Header
+  # The compiler build that wrote it (`cache::compiler_id`).
+  property compiler : String
+  # The drop's name and namespace.
+  property drop : String
+  # Its namespace (`Json` for `json`).
+  property namespace : String
+  # A standard drop or the core library, embedded in the compiler.
+  property std : Bool
+  # The hash of every file's path and text, `rain.yml` included.
+  property source_hash : String
+  # The hash of everything a dependent's check depends on: each file's
+  # declarations other drops can reach (`public_view`) without positions,
+  # requires and embedded files, and the manifest.
+  property interface_hash : String
+  # The same with every declaration, private ones included: what the
+  # drop's own records are keyed by.
+  property decl_hash : String
+  # The hash of everything else: the bodies left out.
+  property body_hash : String
+  # The hash of its `rain.yml`, if it has one.
+  property manifest_hash : String? = nil
+  # Its files, entry first, in the order loading reaches them.
+  property files : Array(FileMeta) = [] of FileMeta
+  # Every drop it depends on (transitively, the core library too), with
+  # the interface hash it was checked against.
+  property deps : Array({String, String}) = [] of {String, String}
+  # The fingerprint its records were made under: its own declarations'
+  # hash and its dependencies' interface hashes.
+  property fingerprint : String
+  # Return, block and constant types its bodies inferred, hashed.
+  property inferred : String
+end
+
+# One of a drop's files.
+@[Derive(Clone, Eq)]
+struct FileMeta
+  # Its path inside the drop's folder (`src/geo.rn`), or inside the
+  # compiler (`std/json/json.rn`).
+  property path : String
+  # The hash of its text.
+  property text_hash : String
+end
+
+# A function's record, as `rain check`'s cache keeps it.
+@[Derive(Clone, Eq)]
+struct Record
+  # The hash of its text, `def` to `end`.
+  property hash : String
+  # Generic and yielding functions it calls, by key.
+  property deps : Array(String) = [] of String
+  # Generic functions whose instances its lowered code reaches, by key.
+  property insts : Array(String) = [] of String
+  # Capabilities it uses, by name.
+  property caps : Array(String) = [] of String
+  # Its first use of each: capability, start and end relative to the
+  # function's start, and what it calls.
+  property uses : Array({String, Int64, Int64, String}) = [] of {String, Int64, Int64, String}
+  # What its body names after name resolution (`f:KEY`, `t:drop|Type`,
+  # `c:drop|NAME`), for the definition index (docs/index.md).
+  property refs : Array(String) = [] of String
+end
+
+# Everything an interface file holds.
+@[Derive(Clone)]
+struct Contents
+  # The header.
+  property header : Header? = nil
+  # Each file's stripped tree, as `InterfaceFile.encode_tree` makes it.
+  property trees : Array(Array(UInt8)) = [] of Array(UInt8)
+  # Each function's record, by key.
+  property records : Array({String, Record}) = [] of {String, Record}
+  # Each function's checked body: its key, the text hash it was saved
+  # under, and the body (`NameIndex#encode!`).
+  property bodies : Array({String, String, Array(UInt8)}) = [] of {String, String, Array(UInt8)}
+end
+
+# An interface file read and checked (Rust's `interface_file::File`): its
+# header, and its sections, each decoded when asked for once its checksum
+# matches.
+#
+# ```rain
+# InterfaceFile.read([1_u8, 2_u8]).nil? # => true
+# InterfaceFile.checksum([] of UInt8) # => 11400714814019112807
+# InterfaceFile.checksum([1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8]) # => 3127098184567763004
+# ```
+struct InterfaceFile
+  # The format's version: the eighth byte. Bump it whenever what's
+  # written changes. 3: records keep what each function names (`refs`,
+  # the definition index's dependencies).
+  FORMAT = 3_u8
+
+  # The largest file read (a drop's interface is a few MB at most).
+  MAX_SIZE = 268435456
+
+  # The header.
+  getter header : Header
+  getter bytes : Array(UInt8)
+  # Where each section's bytes are, how many, and their checksum.
+  getter sections : Array({Int64, Int64, UInt64}) = [] of {Int64, Int64, UInt64}
+
+  # The first seven bytes: "RAINIFC".
+  #
+  # ```rain
+  # String.from_bytes(InterfaceFile.magic) # => "RAINIFC"
+  # ```
+  def self.magic : Array(UInt8) = [82_u8, 65_u8, 73_u8, 78_u8, 73_u8, 70_u8, 67_u8]
+
+  # A file's stripped tree, saved: nil if a span in it lies in another
+  # file.
+  #
+  # ```rain
+  # p = Syntax::Parser.parse(2, "def f : Int64\n  1\nend\n")
+  # InterfaceFile.encode_tree(p.file, 2).nil? # => false
+  # InterfaceFile.encode_tree(p.file, 3).nil? # => true
+  # ```
+  def self.encode_tree(tree : Syntax::AstFile, file : Int64) : Array(UInt8)?
+    w = PostcardWriter.new(spans: Diagnostics::SpanCodec.in_file(file, nil))
+    w.ast_file!(tree)
+    return nil if w.spans.outside
+    w.bytes.clone
+  end
+
+  # The bytes of an interface file holding `c` (whose header must be
+  # set).
+  #
+  # ```rain
+  # InterfaceFile.encode(Contents.new).nil? # => true
+  # ```
+  def self.encode(c : Contents) : Array(UInt8)?
+    h = c.header
+    return nil if h.nil?
+    header = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    InterfaceFile.write_header(mut header, h)
+    out = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    out.raw!(InterfaceFile.magic)
+    out.byte!(FORMAT)
+    n = header.bytes.size.to_u64
+    4.times { |i| out.byte!(((n >> (i * 8).to_u64) & 0xff_u64).to_u8) }
+    out.u64_le!(InterfaceFile.checksum(header.bytes))
+    out.raw!(header.bytes)
+    trees = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    trees.len!(c.trees.size)
+    c.trees.each { |t| trees.byte_array!(t) }
+    InterfaceFile.section!(mut out, trees.bytes)
+    records = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    records.len!(c.records.size)
+    c.records.each do |r|
+      records.str!(r[0])
+      InterfaceFile.write_record(mut records, r[1])
+    end
+    InterfaceFile.section!(mut out, records.bytes)
+    bodies = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    bodies.len!(c.bodies.size)
+    c.bodies.each do |b|
+      bodies.str!(b[0])
+      bodies.str!(b[1])
+      bodies.byte_array!(b[2])
+    end
+    InterfaceFile.section!(mut out, bodies.bytes)
+    out.bytes.clone
+  end
+
+  # A section: its length and checksum (each a `u64` LE), then its bytes.
+  private def self.section!(mut out : PostcardWriter, s : Array(UInt8)) : Nil
+    out.u64_le!(s.size.to_u64)
+    out.u64_le!(InterfaceFile.checksum(s))
+    out.raw!(s)
+  end
+
+  # `Header`'s derived `Serialize`.
+  private def self.write_header(mut w : PostcardWriter, h : Header) : Nil
+    w.str!(h.compiler)
+    w.str!(h.drop)
+    w.str!(h.namespace)
+    w.bool!(h.std)
+    w.str!(h.source_hash)
+    w.str!(h.interface_hash)
+    w.str!(h.decl_hash)
+    w.str!(h.body_hash)
+    if m = h.manifest_hash
+      w.some!
+      w.str!(m)
+    else
+      w.none!
+    end
+    w.len!(h.files.size)
+    h.files.each do |f|
+      w.str!(f.path)
+      w.str!(f.text_hash)
+    end
+    w.len!(h.deps.size)
+    h.deps.each do |d|
+      w.str!(d[0])
+      w.str!(d[1])
+    end
+    w.str!(h.fingerprint)
+    w.str!(h.inferred)
+  end
+
+  # `Record`'s derived `Serialize`.
+  private def self.write_record(mut w : PostcardWriter, r : Record) : Nil
+    w.str!(r.hash)
+    InterfaceFile.write_strs(mut w, r.deps)
+    InterfaceFile.write_strs(mut w, r.insts)
+    InterfaceFile.write_strs(mut w, r.caps)
+    w.len!(r.uses.size)
+    r.uses.each do |u|
+      w.str!(u[0])
+      w.u32!(u[1])
+      w.u32!(u[2])
+      w.str!(u[3])
+    end
+    InterfaceFile.write_strs(mut w, r.refs)
+  end
+
+  private def self.write_strs(mut w : PostcardWriter, ss : Array(String)) : Nil
+    w.len!(ss.size)
+    ss.each { |s| w.str!(s) }
+  end
+
+  # A checksum of `bytes`: fast, to tell damage (a flipped bit, a file
+  # cut short) from what was written.
+  def self.checksum(bytes : Array(UInt8)) : UInt64
+    prime = 0x0100_0000_01b3_u64
+    h = 0x9e37_79b9_7f4a_7c15_u64 ^ bytes.size.to_u64
+    words = bytes.size // 8
+    i = 0
+    while i < words
+      w = 0_u64
+      8.times { |k| w = w | (bytes[i * 8 + k].to_u64 << (k * 8).to_u64) }
+      h = InterfaceFile.rotl29((h ^ w) &* prime)
+      i += 1
+    end
+    j = words * 8
+    while j < bytes.size
+      h = InterfaceFile.rotl29((h ^ bytes[j].to_u64) &* prime)
+      j += 1
+    end
+    h ^ (h >> 31_u64)
+  end
+
+  private def self.rotl29(x : UInt64) : UInt64 = (x << 29_u64) | (x >> 35_u64)
+
+  # A little-endian number of `n` bytes at `at`, if they're there.
+  private def self.le(bytes : Array(UInt8), at : Int64, n : Int64) : UInt64?
+    return nil if at + n > bytes.size
+    v = 0_u64
+    n.times { |k| v = v | (bytes[at + k].to_u64 << (k * 8).to_u64) }
+    v
+  end
+
+  # `n` bytes of `bytes` from `start`.
+  private def self.slice(bytes : Array(UInt8), start : Int64, n : Int64) : Array(UInt8)
+    out = [] of UInt8
+    i = 0
+    while i < n
+      out << bytes[start + i]
+      i += 1
+    end
+    out
+  end
+
+  # Reads an interface file: nil if it isn't one of this format, its
+  # header is damaged, or a section runs past the end.
+  def self.read(own bytes : Array(UInt8)) : InterfaceFile?
+    return nil if bytes.size > MAX_SIZE || bytes.size < 8
+    magic = InterfaceFile.magic
+    k = 0
+    while k < 7
+      return nil if bytes[k] != magic[k]
+      k += 1
+    end
+    return nil if bytes[7] != FORMAT
+    at = 8_i64
+    n = InterfaceFile.le(bytes, at, 4)
+    return nil if n.nil?
+    at += 4
+    sum = InterfaceFile.le(bytes, at, 8)
+    return nil if sum.nil?
+    at += 8
+    len = n.to_i64
+    return nil if len > bytes.size - at
+    hb = InterfaceFile.slice(bytes, at, len)
+    at += len
+    return nil if InterfaceFile.checksum(hb) != sum
+    r = PostcardReader.new(bytes: hb, spans: Diagnostics::SpanCodec.unset)
+    hd = InterfaceFile.read_header(mut r)
+    return nil if hd.is_a?(PostcardError)
+    sections = [] of {Int64, Int64, UInt64}
+    3.times do
+      sn = InterfaceFile.le(bytes, at, 8)
+      return nil if sn.nil?
+      at += 8
+      ssum = InterfaceFile.le(bytes, at, 8)
+      return nil if ssum.nil?
+      at += 8
+      return nil if sn > (bytes.size - at).to_u64
+      sections << {at, sn.to_i64, ssum}
+      at += sn.to_i64
+    end
+    return nil if at != bytes.size
+    InterfaceFile.new(header: hd, bytes: bytes, sections: sections)
+  end
+
+  # `Header`'s derived `Deserialize`.
+  private def self.read_header(mut r : PostcardReader) : Header | PostcardError
+    compiler = try r.str!
+    drop = try r.str!
+    namespace = try r.str!
+    std = try r.bool!
+    source_hash = try r.str!
+    interface_hash = try r.str!
+    decl_hash = try r.str!
+    body_hash = try r.str!
+    manifest_hash : String? = nil
+    manifest_hash = try r.str! if try r.option!
+    n = try r.len!
+    files = [] of FileMeta
+    i = 0
+    while i < n
+      path = try r.str!
+      files << FileMeta.new(path: path, text_hash: try r.str!)
+      i += 1
+    end
+    n = try r.len!
+    deps = [] of {String, String}
+    i = 0
+    while i < n
+      a = try r.str!
+      deps << {a, try r.str!}
+      i += 1
+    end
+    fingerprint = try r.str!
+    inferred = try r.str!
+    Header.new(compiler: compiler, drop: drop, namespace: namespace, std: std, source_hash: source_hash, interface_hash: interface_hash, decl_hash: decl_hash, body_hash: body_hash, manifest_hash: manifest_hash, files: files, deps: deps, fingerprint: fingerprint, inferred: inferred)
+  end
+
+  # `Record`'s derived `Deserialize`.
+  private def self.read_record(mut r : PostcardReader) : Record | PostcardError
+    hash = try r.str!
+    deps = try InterfaceFile.read_strs(mut r)
+    insts = try InterfaceFile.read_strs(mut r)
+    caps = try InterfaceFile.read_strs(mut r)
+    n = try r.len!
+    uses = [] of {String, Int64, Int64, String}
+    i = 0
+    while i < n
+      cap = try r.str!
+      start = try r.u32!
+      finish = try r.u32!
+      uses << {cap, start, finish, try r.str!}
+      i += 1
+    end
+    refs = try InterfaceFile.read_strs(mut r)
+    Record.new(hash: hash, deps: deps, insts: insts, caps: caps, uses: uses, refs: refs)
+  end
+
+  private def self.read_strs(mut r : PostcardReader) : Array(String) | PostcardError
+    n = try r.len!
+    out = [] of String
+    i = 0
+    while i < n
+      out << (try r.str!)
+      i += 1
+    end
+    out
+  end
+
+  # Section `i`'s bytes, if they match their checksum.
+  private def section(i : Int64) : Array(UInt8)?
+    s = InterfaceFile.slice(@bytes, @sections[i][0], @sections[i][1])
+    return nil if InterfaceFile.checksum(s) != @sections[i][2]
+    s
+  end
+
+  # Each file's saved tree, still encoded (`InterfaceFile.decode_tree`
+  # decodes one).
+  def trees : Array(Array(UInt8))?
+    s = section(0)
+    return nil if s.nil?
+    r = PostcardReader.new(bytes: s, spans: Diagnostics::SpanCodec.unset)
+    t = InterfaceFile.read_trees(mut r)
+    return nil if t.is_a?(PostcardError)
+    t
+  end
+
+  private def self.read_trees(mut r : PostcardReader) : Array(Array(UInt8)) | PostcardError
+    n = try r.len!
+    out = [] of Array(UInt8)
+    i = 0
+    while i < n
+      out << (try r.byte_array!)
+      i += 1
+    end
+    out
+  end
+
+  # The functions' records.
+  def records : Array({String, Record})?
+    s = section(1)
+    return nil if s.nil?
+    r = PostcardReader.new(bytes: s, spans: Diagnostics::SpanCodec.unset)
+    t = InterfaceFile.read_records(mut r)
+    return nil if t.is_a?(PostcardError)
+    t
+  end
+
+  private def self.read_records(mut r : PostcardReader) : Array({String, Record}) | PostcardError
+    n = try r.len!
+    out = [] of {String, Record}
+    i = 0
+    while i < n
+      key = try r.str!
+      out << {key, try InterfaceFile.read_record(mut r)}
+      i += 1
+    end
+    out
+  end
+
+  # The saved bodies.
+  def bodies : Array({String, String, Array(UInt8)})?
+    s = section(2)
+    return nil if s.nil?
+    r = PostcardReader.new(bytes: s, spans: Diagnostics::SpanCodec.unset)
+    t = InterfaceFile.read_bodies(mut r)
+    return nil if t.is_a?(PostcardError)
+    t
+  end
+
+  private def self.read_bodies(mut r : PostcardReader) : Array({String, String, Array(UInt8)}) | PostcardError
+    n = try r.len!
+    out = [] of {String, String, Array(UInt8)}
+    i = 0
+    while i < n
+      key = try r.str!
+      hash = try r.str!
+      out << {key, hash, try r.byte_array!}
+      i += 1
+    end
+    out
+  end
+
+  # A saved tree for the file `file` whose text today is `text`: nil if
+  # it doesn't decode, or a span doesn't fit `text`.
+  #
+  # ```rain
+  # text = "def f : Int64\n  1\nend\n"
+  # bytes = InterfaceFile.encode_tree(Syntax::Parser.parse(2, text).file, 2)
+  # if b = bytes
+  #   InterfaceFile.decode_tree(b, 7, text).nil? # => false
+  #   InterfaceFile.decode_tree(b, 7, "def").nil? # => true
+  # end
+  # ```
+  def self.decode_tree(bytes : Array(UInt8), file : Int64, text : String) : Syntax::AstFile?
+    r = PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.in_file(file, text))
+    t = r.ast_file!
+    return nil if t.is_a?(PostcardError)
+    t
+  end
+end

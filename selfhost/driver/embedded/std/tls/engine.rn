@@ -1,0 +1,405 @@
+# One `SSL`, OpenSSL's side of a connection: every call that can wait or
+# fail goes through here, so that what it said is read in one place, right
+# after it.
+
+require "./lib"
+require "./error"
+require "./names"
+require "./context"
+
+# What an OpenSSL call that moves bytes came to.
+private enum Step
+  # It's done.
+  Done
+  # The same call again once the connection can be read, or written.
+  WantRead
+  WantWrite
+  # The other side's close message has come: a proper end.
+  Closed
+  # The connection ended without one, or was reset.
+  Cut
+  # Something was wrong with what came, or in OpenSSL. `Engine#reason` has it.
+  Failed
+end
+
+# An `SSL *`, which it frees. It never waits: the caller does, between
+# calls. OpenSSL's error queue belongs to the thread, on which other
+# fibers run during a wait, so each call here clears it first, reads it
+# right after, and leaves it empty.
+private struct Engine
+  private(drop) new
+
+  # OpenSSL's names for these numbers are in <openssl/ssl.h>, <openssl/bio.h>
+  # and <openssl/x509v3.h>.
+  private CTRL_SET_SERVER_NAME = 55_i32
+  private CTRL_SET_MIN_VERSION = 123_i32
+  private NO_TICKETS = 1_u64 << 14_u64
+  private BIO_SET_EMPTY_RETURN = 130_i32
+  # Names only from the alternative names, `*` only for a whole label.
+  private NAME_RULES = 0x24_u32
+  # SSL_R_UNEXPECTED_EOF_WHILE_READING in ERR_LIB_SSL, as ERR_PACK packs them.
+  private UNEXPECTED_END = (20_u64 << 23_u64) | 294_u64
+
+  @ssl : UInt64
+  # OpenSSL's word for what failed last.
+  getter reason : String = ""
+  # The memory a server's first bytes are read from; 0 once they're used up.
+  @replay : UInt64 = 0
+
+  def finalize
+    unsafe do
+      LibSsl.ssl_free(@ssl)
+      LibCrypto.err_clear_error
+    end
+  end
+
+  # ----- Setting up -----
+
+  # Reads and writes this descriptor. False if OpenSSL has no memory.
+  def attach!(fd : Int64) : Bool
+    good = false
+    unsafe do
+      good = LibSsl.set_fd(@ssl, fd.to_i32) == 1
+    end
+    good
+  end
+
+  # Reads `first`, what has already come, and then the descriptor.
+  def attach_after!(mut first : Array(UInt8), fd : Int64) : Bool
+    good = false
+    unsafe do
+      bio = LibCrypto.bio_new(LibCrypto.bio_s_mem)
+      if bio != 0
+        # Empty means "not yet", not "the end".
+        not_yet : LibC::Long = -1
+        LibCrypto.bio_ctrl(bio, BIO_SET_EMPTY_RETURN, not_yet, 0_u64)
+        good = LibCrypto.bio_write_bytes(bio, first.to_unsafe, first.size.to_i32) == first.size.to_i32
+        good = LibSsl.set_wfd(@ssl, fd.to_i32) == 1 if good
+        # The `SSL` owns it from here.
+        LibSsl.set0_rbio(@ssl, bio)
+        @replay = bio
+      end
+    end
+    good
+  end
+
+  # When the first bytes are used up, goes over to the descriptor: true if
+  # it did, and the call that wanted to read is to be made again.
+  def past_first_bytes!(fd : Int64) : Bool
+    return false if @replay == 0
+    good = false
+    unsafe do
+      good = LibCrypto.bio_ctrl_pending(@replay) == 0 && LibSsl.set_rfd(@ssl, fd.to_i32) == 1
+    end
+    @replay = 0 if good
+    good
+  end
+
+  # Whether the bytes given to `attach_after!` are still being read.
+  def replaying? : Bool = @replay != 0
+
+  # Asks the server for this name (SNI).
+  def ask_for!(host : String) : Bool
+    good = false
+    unsafe do
+      # TLSEXT_NAMETYPE_host_name.
+      kind : LibC::Long = 0
+      good = LibSsl.ctrl_string(@ssl, CTRL_SET_SERVER_NAME, kind, host) == 1
+    end
+    good
+  end
+
+  # Has the handshake fail unless the server's certificate is for `peer`.
+  def check_for!(peer : PeerName) : Bool
+    address = peer.address.clone
+    good = false
+    unsafe do
+      param = LibSsl.get0_param(@ssl)
+      LibCrypto.x509_verify_param_set_hostflags(param, NAME_RULES)
+      if address.empty?
+        good = LibSsl.set1_host(@ssl, peer.host) == 1
+      else
+        good = LibCrypto.x509_verify_param_set1_ip(param, address.to_unsafe, address.size.to_u64) == 1
+      end
+    end
+    good
+  end
+
+  # Speaks no older version than `version` (OpenSSL's number for it).
+  def at_least!(version : LibC::Long) : Bool
+    good = false
+    unsafe do
+      good = LibSsl.ctrl(@ssl, CTRL_SET_MIN_VERSION, version, 0_u64) == 1
+    end
+    good
+  end
+
+  # Shows the certificate of `context`, and checks clients as it does.
+  def take_over!(context : Context) : Nil | TlsError = context.take_over(@ssl)
+
+  # Ties the tickets a server gives out to a context and the name asked
+  # for: one brings a client back only where both are the same.
+  def tickets_for!(context : Context, name : String?) : Bool
+    label = "#{context.id} ".bytes
+    label.concat!(name.bytes) if name
+    # The most a session's context can be is 32 bytes, what SHA-256 gives.
+    id = [] of UInt8
+    id.resize!(32, 0_u8)
+    good = false
+    unsafe do
+      LibCrypto.sha256(label.to_unsafe, label.size.to_u64, id.to_unsafe)
+      good = LibSsl.set_session_id_context(@ssl, id.to_unsafe, 32_u32) == 1
+    end
+    good
+  end
+
+  # Gives out no tickets, and takes none.
+  def no_tickets! : Bool
+    good = false
+    unsafe do
+      LibSsl.set_options(@ssl, NO_TICKETS)
+      good = LibSsl.set_num_tickets(@ssl, 0_u64) == 1
+    end
+    good
+  end
+
+  # Whether the other side's certificate is checked: as the context said
+  # when this was made, whatever it says now.
+  def checking? : Bool
+    mode = 0_i32
+    unsafe do
+      mode = LibSsl.get_verify_mode(@ssl)
+    end
+    mode != 0
+  end
+
+  # ----- What a handshake came to -----
+
+  # Whether the other side showed a certificate that passed every check.
+  def peer_verified? : Bool
+    good = false
+    unsafe do
+      # X509_V_OK is 0, and also what it says when there's no certificate.
+      good = LibSsl.get0_peer_certificate(@ssl) != 0 && LibSsl.get_verify_result(@ssl) == 0
+    end
+    good
+  end
+
+  # Whether the other side showed a certificate at all.
+  def peer_certificate? : Bool
+    shown = false
+    unsafe do
+      shown = LibSsl.get0_peer_certificate(@ssl) != 0
+    end
+    shown
+  end
+
+  # The hash of the other side's certificate that ties a login to this
+  # connection; empty when it has none (see `Socket#server_end_point`).
+  def end_point : Array(UInt8)
+    digest_nid = 0_i32
+    key_nid = 0_i32
+    bits = 0_i32
+    flags = 0_u32
+    size = 0_u32
+    # The longest hash OpenSSL makes (EVP_MAX_MD_SIZE).
+    hash = [] of UInt8
+    hash.resize!(64, 0_u8)
+    unsafe do
+      certificate = LibSsl.get0_peer_certificate(@ssl)
+      if certificate != 0 && LibCrypto.x509_get_signature_info(certificate, pointerof(digest_nid), pointerof(key_nid), pointerof(bits), pointerof(flags)) == 1 && digest_nid != 0
+        # NID_md5 and NID_sha1 give way to NID_sha256.
+        digest_nid = 672_i32 if digest_nid == 4 || digest_nid == 64
+        digest = LibCrypto.evp_get_digestbyname(LibCrypto.obj_nid2sn(digest_nid))
+        if digest == 0 || LibCrypto.x509_digest(certificate, digest, hash.to_unsafe, pointerof(size)) != 1
+          size = 0_u32
+        end
+      end
+      LibCrypto.err_clear_error
+    end
+    hash.resize!(size.to_i64, 0_u8)
+    hash
+  end
+
+  # Whether the server's certificate is for `peer`, asked again now. The
+  # handshake has checked it already; this makes sure it did, since
+  # OpenSSL has more than one way to be told not to.
+  def peer_is?(peer : PeerName) : Bool
+    address = peer.address.clone
+    good = false
+    unsafe do
+      certificate = LibSsl.get0_peer_certificate(@ssl)
+      if certificate != 0
+        if address.empty?
+          good = LibCrypto.x509_check_host(certificate, peer.host, peer.host.bytesize.to_u64, NAME_RULES, 0_u64) == 1
+        else
+          good = LibCrypto.x509_check_ip(certificate, address.to_unsafe, address.size.to_u64, 0_u32) == 1
+        end
+      end
+    end
+    good
+  end
+
+  # Whether the session came from an earlier connection.
+  def resumed? : Bool
+    resumed = false
+    unsafe do
+      resumed = LibSsl.session_reused(@ssl) != 0
+    end
+    resumed
+  end
+
+  # The name OpenSSL saw the client ask for; nil for none.
+  def server_name : String?
+    name : String? = nil
+    unsafe do
+      text = LibSsl.get_servername(@ssl, 0_i32)
+      name = String.from_c(text) unless text.null?
+    end
+    name
+  end
+
+  # Why a certificate was refused, in OpenSSL's words; "" if none was.
+  def refusal : String
+    text = ""
+    unsafe do
+      code = LibSsl.get_verify_result(@ssl)
+      if code != 0
+        words = LibCrypto.x509_verify_cert_error_string(code)
+        text = String.from_c(words) unless words.null?
+      end
+    end
+    text
+  end
+
+  def protocol : String?
+    bytes = [] of UInt8
+    unsafe do
+      data = Pointer(UInt8).null
+      size = 0_u32
+      LibSsl.get0_alpn_selected(@ssl, pointerof(data), pointerof(size))
+      i = 0
+      while !data.null? && i < size.to_i64
+        bytes << data[i]
+        i += 1
+      end
+    end
+    bytes.empty? ? nil : String.from_bytes(bytes)
+  end
+
+  def version : String
+    text = ""
+    unsafe do
+      name = LibSsl.get_version(@ssl)
+      text = String.from_c(name) unless name.null?
+    end
+    text
+  end
+
+  def cipher : String
+    text = ""
+    unsafe do
+      cipher = LibSsl.get_current_cipher(@ssl)
+      if cipher != 0
+        name = LibSsl.cipher_get_name(cipher)
+        text = String.from_c(name) unless name.null?
+      end
+    end
+    text
+  end
+
+  # ----- Moving bytes -----
+
+  # As much of the handshake as can be done now.
+  def handshake!(server : Bool) : Step
+    step = Step::Done
+    unsafe do
+      LibCrypto.err_clear_error
+      result = server ? LibSsl.accept(@ssl) : LibSsl.connect(@ssl)
+      step = outcome!(result) if result != 1
+    end
+    step
+  end
+
+  # Waits for nothing and takes nothing, but has OpenSSL decrypt the next
+  # record: how many bytes can be taken now, or why none.
+  def available! : Int64 | Step
+    size = 0_i64
+    step = Step::Done
+    unsafe do
+      size = LibSsl.pending(@ssl).to_i64
+      if size <= 0
+        LibCrypto.err_clear_error
+        byte = 0_u8
+        result = LibSsl.peek(@ssl, pointerof(byte), 1_i32)
+        if result > 0
+          size = LibSsl.pending(@ssl).to_i64
+        else
+          step = outcome!(result)
+        end
+      end
+    end
+    step == Step::Done ? size : step
+  end
+
+  # Takes `size` of the bytes `available!` found.
+  def take!(size : Int64) : Array(UInt8) | Step
+    data = [] of UInt8
+    data.resize!(size, 0_u8)
+    step = Step::Done
+    unsafe do
+      LibCrypto.err_clear_error
+      result = LibSsl.read(@ssl, data.to_unsafe, size.to_i32)
+      if result > 0
+        data.resize!(result.to_i64, 0_u8)
+      else
+        step = outcome!(result)
+      end
+    end
+    step == Step::Done ? data : step
+  end
+
+  # Encrypts and sends all of `data`, which is at most 2 GiB, or says what
+  # it waits for. Then the next call must have the same `data`: a record
+  # may be half on its way.
+  def send!(mut data : Array(UInt8)) : Step
+    step = Step::Done
+    unsafe do
+      LibCrypto.err_clear_error
+      result = LibSsl.write(@ssl, data.to_unsafe, data.size.to_i32)
+      step = outcome!(result) if result <= 0
+    end
+    step
+  end
+
+  # Sends the close message if it can go now.
+  def close!
+    unsafe do
+      LibCrypto.err_clear_error
+      LibSsl.shutdown(@ssl)
+      LibCrypto.err_clear_error
+    end
+  end
+
+  # What a call that returned `result` and didn't succeed came to. Called
+  # right after it.
+  private def outcome!(result : Int32) : Step
+    error = 0_i32
+    unsafe do
+      error = LibSsl.get_error(@ssl, result)
+    end
+    code = TlsError.queue_code
+    @reason = ""
+    case error
+    when 2_i32 then Step::WantRead
+    when 3_i32 then Step::WantWrite
+    when 6_i32 then Step::Closed
+    # A failed system call: the connection is gone.
+    when 5_i32 then Step::Cut
+    else
+      return Step::Cut if code.to_u64 == UNEXPECTED_END
+      @reason = TlsError.reason_for(code)
+      Step::Failed
+    end
+  end
+end

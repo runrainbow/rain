@@ -1,0 +1,399 @@
+require "../http"
+require "tls"
+require "./errors"
+require "./url"
+require "./request"
+require "./inbound"
+require "./response"
+require "./text"
+
+# An open connection, and its descriptor to ask about it.
+private struct Link
+  @conn : Http::Connection
+  getter fd : Int64
+
+  # Whether the connection can be used again: the server hasn't ended it,
+  # and nothing has come that no request asked for (which would be read as
+  # the next request's answer).
+  def idle? : Bool
+    state = Net.peek_state(@fd)
+    return state == 0 if !@conn.tls?
+    return false if state < 0
+    # Over TLS, what waits on the socket may be only a new session ticket,
+    # and what doesn't may still wait in OpenSSL. A read that may not wait
+    # tells: it runs out of time when there's nothing for us.
+    got = @conn.read_bytes(1, deadline: Time.monotonic)
+    got.is_a?(IoError) && got.kind == IoError::Kind::TimedOut
+  end
+
+  def into_conn : Http::Connection = @conn
+end
+
+# A connection that ended, or failed, before anything of an answer came.
+private struct Unanswered
+  @why : ClientError | IoError
+
+  # The error it is when the request isn't sent again.
+  def into_why : ClientError | IoError = @why
+end
+
+# An HTTP/1.1 client for one host, over TCP, TLS (`tls:`) or a Unix socket
+# (`Client.unix`). It keeps its connection for the next request when the
+# server does, and opens another when that has ended meanwhile. One fiber
+# uses it at a time; dropping it closes the connection.
+#
+# - `timeout` is how long a request may take, from looking up the host to
+#   the last byte of the answer (30 seconds unless given); past it the
+#   answer is a `TimeoutError`. nil: no limit.
+# - `max_body` is the most bytes of a response's body it reads (16 MiB
+#   unless given); a longer one is a `ClientError`. nil: no limit.
+# - `deny_private: true` is for a host that comes from someone else: it
+#   connects only when every address the host has is a public one
+#   (`IpAddress#global?`), and then to one of those it checked. So a URL
+#   can't reach this machine or the network behind it, however its address
+#   is written and whatever its name's next lookup says.
+#
+# No redirect is followed: a `location` is for the caller to check and ask
+# for. Any status is a response, not an error. What a request is made of is
+# checked before anything is sent.
+#
+# When a kept connection ends before anything of the answer has come, the
+# request may or may not have reached the server. GET, HEAD, PUT, DELETE,
+# OPTIONS and TRACE, which do the same twice as once, are sent again, once,
+# on a new connection. Others are an error for the caller to decide on.
+#
+# ```rain
+# require "http"
+#
+# listener = TcpListener.bind("127.0.0.1", 0)
+# server = Http::Server.new { |req| Http::Response.text("you asked for #{req.path}") }
+# if listener.is_a?(TcpListener)
+#   port = listener.port
+#   r = scope do |s|
+#     s.spawn { server.serve(listener) }
+#     s.spawn do
+#       client = Http::Client.new("127.0.0.1", port, timeout: 5.seconds)
+#       page = client.get!("/a")
+#       puts page.body if page.is_a?(Http::Response) # prints "you asked for /a"
+#       IoError.other("done")
+#     end
+#     nil
+#   end
+# end
+# ```
+struct Client
+  # The host it talks to, as given: a name or an address.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80).host # => "example.com"
+  # ```
+  getter host : String
+  # The port it connects to.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80).port # => 80
+  # ```
+  getter port : Int64
+  # What it trusts over TLS; nil for a client that sends plain HTTP.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80).tls.nil? # => true
+  # ```
+  getter tls : Tls::Context? = nil
+  # How long a request may take; nil for no limit.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80).timeout == 30.seconds # => true
+  # ```
+  getter timeout : Duration? = 30.seconds
+  # The Unix socket it connects to instead of the host; nil for none.
+  #
+  # ```rain
+  # Http::Client.unix("/run/app.sock").socket_path # => "/run/app.sock"
+  # ```
+  getter socket_path : String? = nil
+  # The most bytes of a body it reads; nil for no limit.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80, max_body: 1000).max_body # => 1000
+  # ```
+  getter max_body : Int64? = 16_777_216
+  # Whether it refuses hosts with an address that isn't public.
+  #
+  # ```rain
+  # Http::Client.new("example.com", 80, deny_private: true).deny_private # => true
+  # ```
+  getter deny_private : Bool = false
+  # The connection the last request left open.
+  @kept : Link? = nil
+
+  # A client for the server listening on the Unix socket at `path`, such
+  # as Docker's.
+  #
+  # ```rain
+  # client = Http::Client.unix("/nonexistent/app.sock")
+  # client.get!("/version").is_a?(IoError) # => true
+  # ```
+  def self.unix(path : String, timeout : Duration? = 30.seconds, max_body : Int64? = 16_777_216) : Client
+    Client.new("localhost", 80, timeout: timeout, socket_path: path.clone, max_body: max_body)
+  end
+
+  # A client for the host and port of an `http` or `https` URL; its path is
+  # ignored.
+  #
+  # ```rain
+  # client = Http::Client.from_url("http://example.com:8080/a")
+  # client.is_a?(Http::Client) ? client.port : 0 # => 8080
+  # Http::Client.from_url("http://a b/").is_a?(Http::ClientError) # => true
+  # ```
+  def self.from_url(url : String, deny_private : Bool = false) : Client | ClientError | Tls::TlsError
+    place = try read_url(url)
+    Client.for_place(place, deny_private)
+  end
+
+  private def self.for_place(place : Place, deny_private : Bool) : Client | Tls::TlsError
+    context = place.secure ? try Tls::Context.client : nil
+    Client.new(place.host, place.port, tls: context, deny_private: deny_private)
+  end
+
+  # Asks for a URL, on a connection of its own.
+  #
+  # ```rain
+  # Http::Client.get("http://127.0.0.1:1/").is_a?(IoError) # => true
+  # Http::Client.get("http://127.0.0.1:1/", deny_private: true).is_a?(Http::ClientError) # => true
+  # ```
+  def self.get(url : String, headers : Hash(String, String) = {} of String => String, deny_private : Bool = false) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    Client.exec("GET", url, headers, deny_private: deny_private)
+  end
+
+  # Posts `body`, or `bytes`, to a URL, on a connection of its own.
+  #
+  # ```rain
+  # Http::Client.post("http://127.0.0.1:1/", "a=1").is_a?(IoError) # => true
+  # ```
+  def self.post(url : String, body : String = "", headers : Hash(String, String) = {} of String => String, deny_private : Bool = false, bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    Client.exec("POST", url, headers, body, deny_private: deny_private, bytes: bytes)
+  end
+
+  # Makes a request of any method to a URL, on a connection of its own.
+  #
+  # ```rain
+  # r = Http::Client.exec("DELETE", "http://127.0.0.1:1/a", {"x-reason" => "old"})
+  # r.is_a?(IoError) # => true
+  # ```
+  def self.exec(method : String, url : String, headers : Hash(String, String), body : String = "", deny_private : Bool = false, bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    place = try read_url(url)
+    client = try Client.for_place(place, deny_private)
+    client.exec!(method, place.target, headers, body, bytes)
+  end
+
+  # Asks for `path` (with its query, percent-encoded).
+  #
+  # ```rain
+  # client = Http::Client.unix("/nonexistent/app.sock")
+  # client.get!("/items?page=2", {"accept" => "application/json"}).is_a?(IoError) # => true
+  # client.get!("no slash").is_a?(Http::ClientError) # => true
+  # ```
+  def get!(path : String, headers : Hash(String, String) = {} of String => String) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("GET", path, headers)
+  end
+
+  # Asks for the status and headers `get!` would have; the body is empty.
+  #
+  # ```rain
+  # Http::Client.unix("/nonexistent/app.sock").head!("/").is_a?(IoError) # => true
+  # ```
+  def head!(path : String, headers : Hash(String, String) = {} of String => String) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("HEAD", path, headers)
+  end
+
+  # Asks the server to delete what's at `path`.
+  #
+  # ```rain
+  # Http::Client.unix("/nonexistent/app.sock").delete!("/items/1").is_a?(IoError) # => true
+  # ```
+  def delete!(path : String, headers : Hash(String, String) = {} of String => String) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("DELETE", path, headers)
+  end
+
+  # Posts `body`, or `bytes`, to `path`. Nothing says what it is unless
+  # `headers` has a `content-type`.
+  #
+  # ```rain
+  # client = Http::Client.unix("/nonexistent/app.sock")
+  # client.post!("/items", "{}", {"content-type" => "application/json"}).is_a?(IoError) # => true
+  # client.post!("/items", bytes: [1_u8, 255_u8]).is_a?(IoError) # => true
+  # ```
+  def post!(path : String, body : String = "", headers : Hash(String, String) = {} of String => String, bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("POST", path, headers, body, bytes)
+  end
+
+  # Puts `body`, or `bytes`, at `path`.
+  #
+  # ```rain
+  # Http::Client.unix("/nonexistent/app.sock").put!("/items/1", "{}").is_a?(IoError) # => true
+  # ```
+  def put!(path : String, body : String = "", headers : Hash(String, String) = {} of String => String, bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("PUT", path, headers, body, bytes)
+  end
+
+  # Changes what's at `path` as `body`, or `bytes`, says.
+  #
+  # ```rain
+  # Http::Client.unix("/nonexistent/app.sock").patch!("/items/1", "{}").is_a?(IoError) # => true
+  # ```
+  def patch!(path : String, body : String = "", headers : Hash(String, String) = {} of String => String, bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    exec!("PATCH", path, headers, body, bytes)
+  end
+
+  # Makes a request of any method. The body is `body` or `bytes`, not both.
+  # `host`, `user-agent` and `content-length` are added unless `headers`
+  # has them.
+  #
+  # ```rain
+  # client = Http::Client.unix("/nonexistent/app.sock")
+  # client.exec!("OPTIONS", "*", {} of String => String).is_a?(IoError) # => true
+  # client.exec!("GET", "/", {"x-a" => "1\r\nx-b: 2"}).is_a?(Http::ClientError) # => true
+  # ```
+  def exec!(method : String, path : String, headers : Hash(String, String), body : String = "", bytes : Array(UInt8) = [] of UInt8) : Http::Response | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    if !body.empty? && !bytes.empty?
+      return ClientError.new("Give a request's body as `body` or as `bytes`, not both")
+    end
+    try check_server
+    host = host_field(@host, @port, secure: !@tls.nil?, local: !@socket_path.nil?)
+    head = try make_head(method, path, host, headers, body.bytesize + bytes.size)
+    deadline = deadline_in(@timeout)
+    return TimeoutError.new if passed?(deadline)
+    link = @kept.take!
+    if link && link.idle?
+      answer = attempt!(link, method, head, body, bytes, deadline)
+      case answer
+      in Unanswered
+        return answer.into_why if !idempotent?(method)
+      in Http::Response, ClientError, IoError, Cancelled, TimeoutError then return answer
+      end
+    end
+    fresh = try connect(deadline)
+    answer = attempt!(fresh, method, head, body, bytes, deadline)
+    case answer
+    in Unanswered then answer.into_why
+    in Http::Response, ClientError, IoError, Cancelled, TimeoutError then answer
+    end
+  end
+
+  # Closes the connection, if one is open. The client can be used again.
+  #
+  # ```rain
+  # client = Http::Client.new("example.com", 80)
+  # client.close!
+  # client.host # => "example.com"
+  # ```
+  def close!
+    @kept = nil
+  end
+
+  # Whether what the client was made with can be connected to safely.
+  private def check_server : Nil | ClientError
+    if @socket_path.nil?
+      return ClientError.new("Not a port from 1 to 65535: #{@port}") if @port < 1 || @port > 65_535
+      return host?(@host) ? nil : not_a_host(quoted_url(@host))
+    end
+    return ClientError.new("A client can't use TLS over a Unix socket") if !@tls.nil?
+    return ClientError.new("A Unix socket isn't a public address (deny_private)") if @deny_private
+    nil
+  end
+
+  # Sends a request on `link` and reads the answer. The connection is kept
+  # when it can take another.
+  private def attempt!(own link : Link, method : String, head : Head, body : String, bytes : Array(UInt8), deadline : Duration?) : Http::Response | Unanswered | Failure
+    fd = link.fd
+    conn = link.into_conn
+    sent = send_request(conn, head.text, body, bytes, deadline)
+    return sent if sent.is_a?(Cancelled)
+    return TimeoutError.new if sent.is_a?(IoError) && passed?(deadline)
+    from = Inbound.new(conn, deadline)
+    # Also when writing failed: a server may refuse a large body without
+    # reading it all, and its answer says more than the failure.
+    heading = read_heading!(mut from)
+    case heading
+    in Heading then nil
+    in ClientError, IoError
+      return heading if from.answered
+      return Unanswered.new(sent.is_a?(IoError) ? sent : heading)
+    in Cancelled, TimeoutError then return heading
+    end
+    ending = try heading.ending(method)
+    content = try read_body!(mut from, ending, @max_body)
+    if sent.nil? && !head.last && heading.keeps?(method, ending) && !from.unread?
+      @kept = Link.new(from.into_conn, fd)
+    end
+    heading.into_response(content)
+  end
+
+  # Opens a connection within what's left until `deadline`.
+  private def connect(deadline : Duration?) : Link | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    host = @host
+    port = @port
+    tls = @tls
+    socket_path = @socket_path
+    deny_private = @deny_private
+    if d = deadline
+      return TimeoutError.new if passed?(deadline)
+      # Not before that check: from a time far enough back there's no
+      # `Duration` to now.
+      left = d - Time.monotonic
+      # Looking up a name, connecting and TLS take no deadline.
+      scope(timeout: left) do |s|
+        opening = s.spawn { Client.open(host, port, tls, socket_path, deny_private) }
+        opening.wait
+      end
+    else
+      Client.open(host, port, tls, socket_path, deny_private)
+    end
+  end
+
+  private(drop) def self.open(host : String, port : Int64, tls : Tls::Context?, socket_path : String?, deny_private : Bool) : Link | ClientError | Tls::TlsError | IoError | Cancelled
+    if path = socket_path
+      stream = try UnixStream.connect(path)
+      fd = stream.fd
+      return Link.new(Http::Connection.unix(stream), fd)
+    end
+    tcp = deny_private ? try Client.connect_public(host, port) : try TcpStream.connect(host, port)
+    fd = tcp.fd
+    if context = tls
+      # The name is the one asked for, also when the address was looked up
+      # and checked here.
+      return Link.new(Http::Connection.tls(try Tls::Socket.client(tcp, context, host)), fd)
+    end
+    Link.new(Http::Connection.tcp(tcp), fd)
+  end
+
+  # A connection to one of the host's addresses, all of which must be
+  # public. They're looked up once, here, and the connection is made to an
+  # address, not to the name: another lookup could say something else.
+  private def self.connect_public(host : String, port : Int64) : TcpStream | ClientError | IoError | Cancelled
+    addresses = try Dns.resolve(host)
+    addresses.each do |a|
+      if !a.global?
+        why = IpAddress.parse(host).nil? ? "it resolves to #{a}, which isn't a public address" : "not a public address"
+        return ClientError.new("Refused to connect to #{quoted(host)}: #{why} (deny_private)")
+      end
+    end
+    failed : IoError | Nil = nil
+    addresses.each do |a|
+      stream = TcpStream.connect_ip(a, port)
+      return stream if !stream.is_a?(IoError)
+      failed = stream
+    end
+    failed || IoError.other("unknown host")
+  end
+end
+
+# The time `timeout` from now; nil for no limit.
+private def deadline_in(timeout : Duration?) : Duration?
+  if limit = timeout
+    Duration.new(Time.monotonic.nanoseconds.saturating_add(limit.nanoseconds))
+  else
+    nil
+  end
+end

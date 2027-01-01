@@ -1,0 +1,102 @@
+# Numbers from a request read with a range (SPEC §9, 2026-11-06),
+# over real HTTP: every hostile value gets
+# a 400 naming the field, never a 500. `/old` reads the page as
+# handler_panics.rn does, `s.to_i64` and then `(page - 1) * 20`: the same
+# hostile page is a panic there (500).
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# The status line and body of the reply to one request.
+def once(port : Int64, path : String) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  sent = conn.write("GET #{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+  return "closed" if sent.is_a?(IoError)
+  return sent if sent.is_a?(Cancelled)
+  reply = ""
+  while true
+    chunk = conn.read(4096)
+    return chunk if chunk.is_a?(Cancelled)
+    break if chunk.is_a?(IoError) || chunk.empty?
+    reply << chunk
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  return "no reply" if head_end < 0
+  reply[0, head_end].split("\r\n")[0] + " " + reply[head_end + 4, reply.size - head_end - 4]
+end
+
+def attacks(port : Int64) : Stop | IoError | Cancelled
+  [
+    "/items?page=1",
+    "/items?page=1000&per=100",
+    "/items?page=7&per=3",
+    "/items",
+    "/items?page=",
+    "/items?page=abc",
+    "/items?page=1e3",
+    "/items?page=%2B5",
+    "/items?page=+5",
+    "/items?page=%205",
+    "/items?page=5.0",
+    "/items?page=0",
+    "/items?page=1001",
+    "/items?page=-9223372036854775808",
+    "/items?page=-9223372036854775807",
+    "/items?page=99999999999999999999",
+    "/items?page=-99999999999999999999",
+    "/items?page=2&per=0",
+    "/items?page=2&per=101",
+    "/items?page=2&per=-9223372036854775808",
+    "/old?page=2",
+    "/old?page=-9223372036854775807",
+  ].each do |path|
+    puts "#{path}: #{try once(port, path)}"
+  end
+  Stop.new
+end
+
+# The page as handler_panics.rn reads it: any Int64.
+def old_page(path : String) : Int64
+  text = Http::Params.get(path, "page")
+  return 1_i64 if text.nil?
+  n = text.to_i64
+  n.nil? ? 1_i64 : n
+end
+
+server = Http::Server.new do |req|
+  if req.path.starts_with?("/old")
+    Http::Response.text("offset #{(old_page(req.path) - 1) * 20}")
+  else
+    page = req.int("page", 1..1000)
+    per = req.int("per", 1..100, default: 20)
+    if page.is_a?(Http::BadRequest)
+      Http::Response.text(page.message, 400)
+    elsif per.is_a?(Http::BadRequest)
+      Http::Response.text(per.message, 400)
+    else
+      Http::Response.text("offset #{(page - 1) * per}")
+    end
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| attacks(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

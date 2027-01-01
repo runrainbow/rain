@@ -1,0 +1,147 @@
+# How the HTTP server frames requests and responses on one connection:
+# pipelined requests in one write, a request split across writes (in its
+# head and in its body), bodies, keep-alive and `connection: close`,
+# HTTP/1.0 with and without keep-alive, bodiless statuses, cookies, bytes,
+# and responses large enough to be written apart from their head (the
+# reply buffer the connection reuses must not leak a long reply into a
+# short one).
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# Reads until `n` whole responses have come (each by its content-length),
+# or the server closes; returns each as "status line | headers | body".
+def responses(conn : TcpStream, n : Int64) : Array(String) | IoError | Cancelled
+  got = [] of String
+  buf = ""
+  closed = false
+  while got.size < n
+    head_end = buf.byte_index("\r\n\r\n")
+    if head_end.nil?
+      if closed
+        got << "(closed)"
+        return got
+      end
+      chunk = try conn.read(65536)
+      closed = chunk.empty?
+      buf << chunk
+    else
+      head = buf.byte_slice(0, head_end)
+      length = 0
+      lines = head.split("\r\n")
+      lines.each do |line|
+        if line.starts_with?("content-length: ")
+          v = line.byte_slice(16).to_i64
+          length = v if v
+        end
+      end
+      while buf.bytesize < head_end + 4 + length && !closed
+        chunk = try conn.read(65536)
+        closed = chunk.empty?
+        buf << chunk
+      end
+      body = buf.byte_slice(head_end + 4, length)
+      shown = body.bytesize > 40 ? "#{body.byte_slice(0, 20)}...(#{body.bytesize} bytes)" : body
+      others = [] of String
+      lines.each { |l| others << l.clone unless l.starts_with?("HTTP/") }
+      got << "#{lines[0]} | #{others.join(", ")} | #{shown}"
+      buf = buf.byte_slice(head_end + 4 + length)
+    end
+  end
+  got
+end
+
+def show(conn : TcpStream, n : Int64) : Nil | IoError | Cancelled
+  (try responses(conn, n)).each { |r| puts r }
+  nil
+end
+
+# Whether the server has closed the connection (a read gives nothing).
+def state(conn : TcpStream) : String | IoError | Cancelled
+  rest = try conn.read(100)
+  rest.empty? ? "closed" : "open: #{rest}"
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  puts "-- pipelined"
+  a = try TcpStream.connect("127.0.0.1", port)
+  try a.write("GET /one HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabcGET /two HTTP/1.1\r\nHost: x\r\n\r\n")
+  try show(a, 3)
+
+  puts "-- split head and body"
+  try a.write("POST /echo HTTP/1.1\r\nHo")
+  _ = sleep(5.milliseconds)
+  try a.write("st: x\r\nContent-Le")
+  _ = sleep(5.milliseconds)
+  try a.write("ngth: 11\r\n\r\nhello")
+  _ = sleep(5.milliseconds)
+  try a.write(" world")
+  try show(a, 1)
+
+  puts "-- a long reply, then a short one"
+  try a.write("GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /medium HTTP/1.1\r\nHost: x\r\n\r\nGET /one HTTP/1.1\r\nHost: x\r\n\r\n")
+  try show(a, 3)
+
+  puts "-- bodiless, cookies, bytes"
+  try a.write("GET /empty HTTP/1.1\r\nHost: x\r\n\r\nGET /cookies HTTP/1.1\r\nHost: x\r\n\r\nGET /bytes HTTP/1.1\r\nHost: x\r\n\r\n")
+  try show(a, 3)
+
+  puts "-- connection: close"
+  try a.write("GET /one HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n")
+  try show(a, 1)
+  puts try state(a)
+
+  puts "-- HTTP/1.0"
+  b = try TcpStream.connect("127.0.0.1", port)
+  try b.write("GET /one HTTP/1.0\r\n\r\n")
+  try show(b, 1)
+  puts try state(b)
+  c = try TcpStream.connect("127.0.0.1", port)
+  try c.write("GET /one HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /two HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+  try show(c, 2)
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  case req.path
+  when "/echo"
+    Http::Response.text("#{req.method} #{req.body}")
+  when "/big"
+    Http::Response.text("b" * 70000)
+  when "/medium"
+    Http::Response.text("m" * 9000)
+  when "/empty"
+    Http::Response.text("", 204)
+  when "/cookies"
+    r = Http::Response.text("crumbs")
+    r.cookies["a"] = "1"
+    r.cookies["b"] = "2"
+    r
+  when "/bytes"
+    Http::Response.binary([82_u8, 110_u8, 33_u8], "application/octet-stream")
+  else
+    Http::Response.text("page #{req.path} (#{req.version})")
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

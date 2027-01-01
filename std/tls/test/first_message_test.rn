@@ -1,0 +1,152 @@
+# The client's first message, written by hand: what the server reads from
+# it itself, before OpenSSL does, can't be read in two ways.
+require "tls"
+require "./support"
+
+# A number in `width` bytes, big-endian.
+def big_endian(n : Int64, width : Int64) : Array(UInt8)
+  out = [] of UInt8
+  i = width - 1
+  while i >= 0
+    out << ((n >> (i * 8)) & 255).to_u8
+    i -= 1
+  end
+  out
+end
+
+# `content` with its length in `width` bytes in front.
+def counted(content : Array(UInt8), width : Int64) : Array(UInt8) = big_endian(content.size, width) + content
+
+def extension(kind : Int64, content : Array(UInt8)) : Array(UInt8) = big_endian(kind, 2) + counted(content, 2)
+
+# A server_name extension with these entries, each a kind and a name.
+def server_name(name : String) : Array(UInt8) = extension(0, counted([0_u8] + counted(name.bytes, 2), 2))
+
+# What a TLS 1.2 client needs to say to be answered: groups, signatures.
+def needed : Array(UInt8)
+  groups = extension(10, counted([0_u8, 29_u8, 0_u8, 23_u8], 2))
+  signatures = extension(13, counted([4_u8, 3_u8, 8_u8, 4_u8], 2))
+  groups + signatures
+end
+
+# The whole message in one record. `extensions` nil leaves them out, length
+# and all; `more` follows the message in the same record.
+def hello(extensions : Array(UInt8)?, more : Array(UInt8) = [] of UInt8) : Array(UInt8)
+  body = [3_u8, 3_u8]
+  body.concat!(("r" * 32).bytes)
+  body.concat!([0_u8])
+  body.concat!(counted([0xc0_u8, 0x2b_u8, 0xc0_u8, 0x2f_u8], 2))
+  body.concat!([1_u8, 0_u8])
+  body.concat!(counted(extensions, 2)) if extensions
+  message = [1_u8] + counted(body, 3) + more
+  [22_u8, 3_u8, 1_u8] + counted(message, 2)
+end
+
+ANSWERED = "TLS handshake timed out"
+MALFORMED = "TLS handshake failed: the client's first message is malformed"
+
+test "well-formed first messages are answered, and the name is read right" do
+  asked = Shared.new([] of String)
+  names = asked.share
+  ctx = serving("localhost")
+  ctx.on_server_name!(->(name : String) : Tls::Context? {
+    names.borrow_mut << name.clone
+    nil
+  })
+  long = "a" * 250 + ".test"
+  ["localhost", "LocalHost", "localhost.", "a_b-c.test", "127.0.0.1", long].each do |name|
+    assert_eq(server_meets(hello(server_name(name) + needed), Finish::Wait, ctx, 50.milliseconds), ANSWERED)
+  end
+  assert_eq(asked.borrow.join(" "), "localhost localhost localhost a_b-c.test 127.0.0.1 #{long}")
+  # The last of the extensions, with an empty unknown one between.
+  assert_eq(server_meets(hello(needed + extension(4242, [] of UInt8) + server_name("last.test")), Finish::Wait, ctx, 50.milliseconds), ANSWERED)
+  assert_eq(asked.borrow.size, 7)
+  # Without a name nobody is asked, nor without any extensions: then
+  # it's OpenSSL that finds nothing to sign with.
+  assert_eq(server_meets(hello(nil), Finish::Wait, ctx, 50.milliseconds), "TLS handshake failed: no shared cipher")
+  assert_eq(server_meets(hello(needed), Finish::Wait, ctx, 50.milliseconds), ANSWERED)
+  assert_eq(asked.borrow.size, 7)
+end
+
+test "a server name in no proper form ends the handshake, and picks nothing" do
+  asked = Shared.new(Atomic(Int64).new(0))
+  count = asked.share
+  ctx = serving("localhost")
+  ctx.on_server_name!(->(name : String) : Tls::Context? {
+    count.borrow.add(1)
+    nil
+  })
+  entry = [0_u8] + counted("a.test".bytes, 2)
+  other = [0_u8] + counted("b.test".bytes, 2)
+  bad = [
+    # Two names, in one list and in two extensions.
+    extension(0, counted(entry + other, 2)),
+    server_name("a.test") + server_name("b.test"),
+    server_name("a.test") + server_name("a.test"),
+    # Lengths that don't add up: list, name, extension.
+    extension(0, big_endian(entry.size + 1, 2) + entry),
+    extension(0, big_endian(entry.size - 1, 2) + entry),
+    extension(0, counted([0_u8, 0_u8, 200_u8] + "a.test".bytes, 2)),
+    extension(0, counted([0_u8, 0_u8, 5_u8] + "a.test".bytes, 2)),
+    extension(0, counted(entry, 2) + [0_u8]),
+    extension(0, [] of UInt8),
+    extension(0, [0_u8]),
+    extension(0, [0_u8, 0_u8]),
+    # Another kind of name, none at all, and names that aren't.
+    extension(0, counted([1_u8] + counted("a.test".bytes, 2), 2)),
+    server_name(""),
+    server_name("."),
+    server_name("a.test\u0000.b.test"),
+    server_name("a test"),
+    server_name("a.test\n"),
+    server_name("bücher.test"),
+    server_name("a" * 256),
+  ]
+  bad.each do |extensions|
+    said = server_meets(hello(extensions + needed), Finish::Wait, ctx, 100.milliseconds)
+    assert_eq(said, MALFORMED)
+  end
+  assert_eq(asked.borrow.get, 0)
+end
+
+test "a first message that's put together wrong ends the handshake" do
+  ctx = serving("localhost")
+  good = hello(server_name("localhost") + needed)
+  bad = [
+    # Something after the message, in the same record.
+    hello(needed, more: [0_u8]),
+    hello(needed, more: [1_u8, 0_u8, 0_u8, 0_u8]),
+    # Extensions that aren't in the message, but come right after it.
+    hello(nil, more: counted(server_name("a.test"), 2)),
+    # An extension cut off, and one that claims more than there is.
+    hello(needed + [0_u8, 1_u8, 0_u8]),
+    hello(needed + [0_u8, 1_u8, 255_u8, 255_u8]),
+    # A server's message, and another record in between.
+    good.first(5) + [2_u8] + good.skip(6),
+    [22_u8, 3_u8, 1_u8, 0_u8, 1_u8, 1_u8, 21_u8, 3_u8, 1_u8, 0_u8, 2_u8, 1_u8, 0_u8],
+    # SSL 2's form of it.
+    [128_u8, 46_u8, 1_u8, 3_u8, 1_u8],
+    # An empty record in the middle.
+    [22_u8, 3_u8, 1_u8, 0_u8, 1_u8, 1_u8, 22_u8, 3_u8, 1_u8, 0_u8, 0_u8],
+  ]
+  bad.each do |bytes|
+    said = server_meets(bytes, Finish::Wait, ctx, 100.milliseconds)
+    assert_eq(said, MALFORMED)
+  end
+end
+
+fuzz "a server meets any first bytes without a panic" do |data : Array(UInt8)|
+  ctx = serving("localhost")
+  said = server_meets(data, Finish::Close, ctx)
+  assert said.starts_with?("TLS handshake ")
+  # The same bytes in the place of the extensions.
+  said = server_meets(hello(data.first(60_000)), Finish::Close, ctx)
+  assert said.starts_with?("TLS handshake ")
+  nil
+end
+
+fuzz "a client meets any answer without a panic" do |data : Array(UInt8)|
+  said = client_meets(data)
+  assert said.starts_with?("TLS handshake failed: ")
+  nil
+end

@@ -1,0 +1,533 @@
+# crates/driver/src/main.rs, the parts a build and a run need, as library
+# functions taking the checked program, its MIR and the source map
+# (`rain build`, `rain run` and `rain setup` call them once the loader is
+# in): `codegen_options`, `missing_c_functions`, `report_build_error`,
+# `report_compile_errors`, `record_units`, `print_build_report`,
+# `default_output`, `run_binary`, `run_record`, `run_native`,
+# `wasm_grants`, `exec_native`, `parse_raw_panic(_at)`,
+# `panic_diagnostic` and `setup`; with panic.rs's `Panic`.
+#
+# How the port differs: Rust's process-wide settings (`FAST`, `TARGET`,
+# `PANIC_FLAG`, `PROGRAM_ARGS`) are a `BuildSettings` value the caller
+# passes (Rain has no mutable globals, gap 45). `setup` takes the build to run as a block, since
+# loading a drop from a path is the loader's (stage 5a).
+
+require "json"
+require "diagnostics"
+require "hir"
+require "mir"
+require "codegen"
+require "./cache"
+require "./native"
+require "./build_record"
+require "./wasm"
+require "./manifest"
+require "./caps"
+
+# How compile errors and panics are reported (Rust's `Format`).
+@[Derive(Eq, Clone)]
+enum ReportFormat
+  Human
+  Json
+end
+
+# What Rust keeps in process-wide settings for a build or run: the dev
+# flavor (`--fast`, `FAST`), the WASM target (`TARGET`), `panic: abort`
+# (`PANIC_FLAG`, else the main drop's rain.yml), AddressSanitizer, and the
+# program's arguments (`PROGRAM_ARGS`).
+#
+# ```rain
+# BuildSettings.new.wasm # => false
+# ```
+@[Derive(Clone)]
+struct BuildSettings
+  property dev : Bool = false
+  property wasm : Bool = false
+  property panic_abort : Bool = false
+  # `--panic` as given (`abort` true), which the main drop's rain.yml
+  # stands in for when nil.
+  property panic_flag : Bool? = nil
+  property sanitize : Bool = false
+  property args : Array(String) = [] of String
+end
+
+# A runtime panic as `rain` reads it from a native program's raw report
+# (panic.rs's `Panic`).
+@[Derive(Clone)]
+struct RawPanic
+  # The R-code.
+  property code : String
+  # What happened.
+  property message : String
+  # Where.
+  property span : Diagnostics::Span
+  # Values involved, as `name = value` text.
+  property values : Array(String) = [] of String
+  # The call stack, innermost first: function name and the location in it.
+  property stack : Array({String, Diagnostics::Span}) = [] of {String, Diagnostics::Span}
+  # A label at the location (a panic inside a drop).
+  property label : String? = nil
+  # A second place to point at, and its message.
+  property secondary : {Diagnostics::Span, String}? = nil
+end
+
+# main.rs's build and run functions.
+module BuildCmd
+  # Exit code for a runtime panic, as in Rust.
+  PANIC_EXIT = 101_i64
+
+  # The code generation options of a build (Rust's `codegen_options`).
+  def self.codegen_options(s : BuildSettings) : Codegen::Options
+    triple : String? = nil
+    if s.wasm
+      triple = Native::WASM_TRIPLE
+    else
+      triple = Native.cc_triple
+    end
+    Codegen::Options.new(sanitize_address: s.sanitize, triple: triple, dev: s.dev, inspect: false, relative_sites: false, panic_abort: s.panic_abort)
+  end
+
+  # The C functions a failed native link couldn't find, as E0906 at their
+  # declarations, from the linker's message: empty when it names none of
+  # the program's C functions.
+  def self.missing_c_functions(externs : Array(Mir::ExternFn), links : Array(String), err : String) : Array(Diagnostics::Diagnostic)
+    libs = "no libraries are linked"
+    if !links.empty?
+      libs = "linked: #{links.map { |l| "`#{l}`" }.join(", ")}"
+    end
+    lines = err.split("\n").map { |l| l.strip }
+    seen = [] of String
+    out = [] of Diagnostics::Diagnostic
+    externs.each do |f|
+      name = f.c_name
+      undefined = lines.any? { |l| l.starts_with?("\"_#{name}\", referenced from") || l.includes?("undefined reference to `#{name}'") || l.ends_with?("undefined symbol: #{name}") }
+      k = "#{name} #{f.span.start}"
+      if undefined && !seen.includes?(k)
+        seen << k
+        d = Diagnostics::Diagnostic.at("E0906", "C function `#{name}` wasn't found (#{libs})", f.span)
+        d.help = "check the C name, and link its library with `@[Link(\"name\")]` on the `lib` block"
+        out << d
+      end
+    end
+    # Rust's stable sort by (file, start).
+    i = 1
+    while i < out.size
+      j = i
+      while j > 0 && BuildCmd.later(out[j - 1], out[j])
+        t = out[j - 1].clone
+        out[j - 1] = out[j].clone
+        out[j] = t
+        j -= 1
+      end
+      i += 1
+    end
+    out
+  end
+
+  private def self.later(a : Diagnostics::Diagnostic, b : Diagnostics::Diagnostic) : Bool
+    if x = a.span
+      if y = b.span
+        return x.file > y.file if x.file != y.file
+        return x.start > y.start
+      end
+      return true
+    end
+    false
+  end
+
+  # Reports a failed native build: as E0906 diagnostics when the link
+  # couldn't find C functions, else the error. Adds them to `diags`.
+  def self.report_build_error(map : Diagnostics::SourceMap, mut diags : Array(Diagnostics::Diagnostic), mir : Mir::Program, err : String, format : ReportFormat) : Nil
+    missing = BuildCmd.missing_c_functions(mir.externs, mir.links, err)
+    if missing.empty?
+      STDERR.puts("error: #{err}")
+    else
+      missing.each { |d| diags << d.clone }
+      BuildCmd.report_compile_errors(map, diags, format)
+    end
+    nil
+  end
+
+  # Prints compile errors for `run` and `build` (to stderr: stdout
+  # belongs to the program).
+  def self.report_compile_errors(map : Diagnostics::SourceMap, diags : Array(Diagnostics::Diagnostic), format : ReportFormat) : Nil
+    case format
+    in Json then STDERR.print(Diagnostics::Render.json(map, diags))
+    in Human
+      STDERR.print(Diagnostics::Render.human(map, diags))
+      n = Diagnostics::Render.count(diags, Diagnostics::Severity::Error)
+      if n > 0
+        STDERR.puts("error: #{n} error#{n == 1 ? "" : "s"}; run `rain explain <code>` for details")
+      end
+    end
+    nil
+  end
+
+  # The units a build report lists, as the build record keeps them.
+  def self.record_units(report : Report) : Array(RecordUnit)
+    report.units.map { |u| RecordUnit.new(name: u.name, drop: u.drop, from_library: u.from_library) }
+  end
+
+  # `rain build --format=json`'s report, as serde_json prints Rust's (keys
+  # sorted). `compiled` is empty when the build kept its output.
+  def self.print_build_report(output : String, units : Array(RecordUnit), compiled : Array(Bool)) : Nil
+    out = "{\"diagnostics\":[],\"output\":#{Diagnostics::Render.json_string(output)},\"size\":"
+    info = File.info(output)
+    if info.is_a?(File::Info)
+      out << info.size.to_s
+    else
+      out << "null"
+    end
+    out << ",\"units\":["
+    i = 0
+    units.each do |u|
+      out << "," if i > 0
+      c = i < compiled.size ? compiled[i] : false
+      out << "{\"compiled\":#{c},\"drop\":#{Diagnostics::Render.json_string(u.drop)},\"from_library\":#{u.from_library},\"name\":#{Diagnostics::Render.json_string(u.name)}}"
+      i += 1
+    end
+    out << "],\"version\":1}"
+    puts out
+    nil
+  end
+
+  # `bin/NAME` in a drop, `./NAME` for a single file: `name` is the main
+  # drop's, `root` the folder of its `rain.yml` (nil for none; drop.rs's
+  # `find_manifest`).
+  #
+  # ```rain
+  # BuildCmd.default_output("a.rn", "a", nil) # => "a"
+  # BuildCmd.default_output(".", "app", ".") # => "./bin/app"
+  # ```
+  def self.default_output(path : String, name : String, root : String?) : String
+    return name.clone if path.ends_with?(".rn")
+    if r = root
+      return Cache.join(Cache.join(r, "bin"), name)
+    end
+    name.clone
+  end
+
+  # Where `rain run` builds the program at `path` (drop `name`): in the
+  # cache, one place per program and flavor (`Native.slot`), which a
+  # rebuild replaces. The place is marked used.
+  def self.run_binary(name : String, path : String, opts : Codegen::Options, wasm : Bool) : String
+    abs = path.clone
+    real = File.realpath(path)
+    abs = real if real.is_a?(String)
+    slot = Cache.join(Cache.join(Native.cache_dir, "run"), Native.slot("run", abs, opts))
+    Cache.used(slot)
+    bin = Cache.join(slot, name)
+    bin = "#{bin}.wasm" if wasm
+    bin
+  end
+
+  # The file beside a WASM module `rain run` built listing the
+  # capabilities its code uses, which decide what Wasmtime gives it.
+  #
+  # ```rain
+  # BuildCmd.wasm_grants("a/b.wasm") # => "a/b.grants"
+  # ```
+  def self.wasm_grants(bin : String) : String
+    if bin.ends_with?(".wasm")
+      return "#{bin.byte_slice(0, bin.bytesize - 5)}.grants"
+    end
+    "#{bin}.grants"
+  end
+
+  # The capabilities a WASM module's code uses, by name, sorted, joined
+  # by spaces (what `run_native` writes beside it).
+  def self.wasm_grant_list(projects : Array(Hir::ListingProject), mir : Mir::Program) : String
+    used = [] of String
+    Caps.infer(projects, mir).each do |uses|
+      i = 0
+      while i < uses.size
+        if !uses[i].nil?
+          n = Capability.all[i].name
+          used << n if !used.includes?(n)
+        end
+        i += 1
+      end
+    end
+    used.sort!
+    used.join(" ")
+  end
+
+  # Builds the program into the cache and runs it (Rust's `run_native`):
+  # `grants` is the WASM module's capability list. Its exit status.
+  def self.run_native(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, mut diags : Array(Diagnostics::Diagnostic), name : String, path : String, format : ReportFormat, s : BuildSettings, grants : String, record : BuildRecord?) : Int64
+    opts = BuildCmd.codegen_options(s)
+    bin = BuildCmd.run_binary(name, path, opts, s.wasm)
+    2.times do
+      if s.wasm
+        dir = Cache.parent(bin)
+        _ = Dir.mkdir_p(dir) if !dir.empty?
+        _ = File.write(BuildCmd.wasm_grants(bin), grants)
+      end
+      built = s.wasm ? Native.build_wasm(hir, mir, map, bin, opts) : Native.build(hir, mir, map, bin, opts)
+      if built.is_a?(BuildFail)
+        BuildCmd.report_build_error(map, mut diags, mir, built.message, format)
+        return 1
+      end
+      if r = record
+        r.save(built.output_hash, BuildCmd.record_units(built))
+      end
+      if code = BuildCmd.exec_native(map, bin, format, s)
+        return code
+      end
+      Native.timing_note("the binary was removed before it started; building again")
+    end
+    STDERR.puts("error: can't run #{bin}: it was removed as soon as it was built")
+    1
+  end
+
+  # Runs a native binary `rain run` built, passing the program's
+  # arguments. With human reports `rain run` becomes the program (`exec`);
+  # with JSON reports the program is a child whose raw panic reports are
+  # turned into diagnostics. Nil when the binary is gone.
+  def self.exec_native(map : Diagnostics::SourceMap, bin : String, format : ReportFormat, s : BuildSettings) : Int64?
+    program = bin.clone
+    args = [] of String
+    if s.wasm
+      grants = ""
+      g = File.read(BuildCmd.wasm_grants(bin))
+      grants = g if g.is_a?(String)
+      has = grants.split
+      program = "wasmtime"
+      args << "run"
+      args << "--dir=." if has.includes?("fs.read") || has.includes?("fs.write")
+      if has.includes?("env")
+        args << "-S"
+        args << "inherit-env"
+      end
+      args << bin.clone
+    end
+    s.args.each { |a| args << a }
+    if format == ReportFormat::Human
+      e = Process.exec(program, args)
+      return nil if !File.exists?(bin)
+      STDERR.puts("error: can't run #{bin}: #{e.message}")
+      return 1
+    end
+    env = {} of String => String
+    env["RAIN_PANIC_RAW"] = "1"
+    child = Process.start(program, args, env: env, output: Process::Redirect::Inherit, error: Process::Redirect::Pipe)
+    if child.is_a?(IoError)
+      return nil if !File.exists?(bin)
+      STDERR.puts("error: can't run #{bin}: #{child.message}")
+      return 1
+    end
+    err = [] of UInt8
+    while true
+      chunk = child.error.read_bytes(65536)
+      break if chunk.is_a?(IoError) || chunk.empty?
+      chunk.each { |b| err << b }
+    end
+    status = child.wait
+    if !status.is_a?(Process::Status)
+      STDERR.puts("error: can't wait for #{bin}")
+      return 1
+    end
+    rest = String.from_bytes(err)
+    while !rest.empty?
+      line = rest
+      if k = rest.byte_index("\n")
+        line = rest.byte_slice(0, k + 1)
+        rest = rest.byte_slice(k + 1, rest.bytesize - k - 1)
+      else
+        rest = ""
+      end
+      prefix = "\u{1e}rain-panic "
+      if line.starts_with?(prefix)
+        raw = line.byte_slice(prefix.bytesize, line.bytesize - prefix.bytesize)
+        while raw.ends_with?("\n")
+          raw = raw.byte_slice(0, raw.bytesize - 1)
+        end
+        if p = BuildCmd.parse_raw_panic(map, raw)
+          STDERR.print(Diagnostics::Render.json(map, [BuildCmd.panic_diagnostic(map, p)]))
+        else
+          STDERR.print(line)
+        end
+      else
+        STDERR.print(line)
+      end
+    end
+    status.exit_signal != 0 ? 1 : status.exit_code
+  end
+
+  # Parses a panic a native binary reported with `RAIN_PANIC_RAW` set
+  # (runtime/rain_rt.c, `panic_exit`).
+  def self.parse_raw_panic(map : Diagnostics::SourceMap, raw : String) : RawPanic?
+    BuildCmd.parse_raw_panic_at(map, raw, {} of String => Diagnostics::Span)
+  end
+
+  # `parse_raw_panic` for a program whose positions may be relative to
+  # their functions: a frame with a key (its function's symbol) found in
+  # `start_of` counts `start` and `end` from that function's span.
+  def self.parse_raw_panic_at(map : Diagnostics::SourceMap, raw : String, start_of : Hash(String, Diagnostics::Span)) : RawPanic?
+    r = RawReader.new(text: raw.clone)
+    code_text = r.field!
+    return nil if code_text.nil?
+    code = code_text.upcase
+    return nil if Diagnostics::Codes.title(code).nil?
+    message = r.field!
+    values = r.field!
+    label = r.field!
+    sec_file = r.field!
+    sec_start = r.number!
+    sec_end = r.number!
+    sec_label = r.field!
+    return nil if message.nil? || values.nil? || label.nil? || sec_file.nil? || sec_start.nil? || sec_end.nil? || sec_label.nil?
+    sec_id : Int64? = nil
+    if !sec_file.empty?
+      sec_id = BuildCmd.find_file(map, sec_file)
+      return nil if sec_id.nil?
+    end
+    n = r.number!
+    return nil if n.nil? || n < 0
+    stack = [] of {String, Diagnostics::Span}
+    top_base : Diagnostics::Span? = nil
+    i = 0
+    while i < n
+      name = r.field!
+      fname = r.field!
+      return nil if name.nil? || fname.nil?
+      file = BuildCmd.find_file(map, fname)
+      return nil if file.nil?
+      start = r.number!
+      stop = r.number!
+      key = r.field!
+      return nil if start.nil? || stop.nil? || key.nil? || start < 0 || stop < 0
+      base : Diagnostics::Span? = nil
+      if !key.empty?
+        if b = start_of[key]?
+          base = b if b.file == file
+        end
+      end
+      shift = 0_i64
+      if bb = base
+        shift = bb.start
+      end
+      top_base = base if i == 0
+      stack << {name, Diagnostics::Span.new(file: file, start: shift + start, finish: shift + stop)}
+      i += 1
+    end
+    return nil if stack.empty?
+    secondary : {Diagnostics::Span, String}? = nil
+    if sid = sec_id
+      shift = 0_i64
+      if tb = top_base
+        shift = tb.start if tb.file == sid
+      end
+      sa = sec_start + shift
+      sb = sec_end + shift
+      sa = 0 if sa < 0
+      sb = 0 if sb < 0
+      secondary = {Diagnostics::Span.new(file: sid, start: sa, finish: sb), sec_label}
+    end
+    vals = [] of String
+    vals << values if !values.empty?
+    lab : String? = nil
+    lab = label if !label.empty?
+    RawPanic.new(code: code, message: message, span: stack[0][1], values: vals, stack: stack, label: lab, secondary: secondary)
+  end
+
+  # The source map's file named `name` (Rust's `SourceMap::find`).
+  private def self.find_file(map : Diagnostics::SourceMap, name : String) : Int64?
+    i = 0
+    while i < map.size
+      return i if map.name(i) == name
+      i += 1
+    end
+    nil
+  end
+
+  # A runtime panic as a diagnostic (Rust's `panic_diagnostic`): long
+  # stacks keep the innermost 8 frames and the outermost 2.
+  def self.panic_diagnostic(map : Diagnostics::SourceMap, p : RawPanic) : Diagnostics::Diagnostic
+    d = Diagnostics::Diagnostic.at(p.code, p.message, p.span)
+    if l = p.label
+      d.label = l
+    end
+    if s = p.secondary
+      d.secondary!(s[0], s[1])
+    end
+    p.values.each { |v| d.note!("values: #{v}") }
+    n = p.stack.size
+    i = 0
+    while i < n
+      if n > 12 && i >= 8 && i < n - 2
+        d.note!("... #{n - 10} more frames ...") if i == 8
+      else
+        span = p.stack[i][1]
+        lc = map.line_col(span.file, span.start)
+        d.note!("in `#{p.stack[i][0]}` at #{map.name(span.file)}:#{lc.line}:#{lc.col}")
+      end
+      i += 1
+    end
+    d
+  end
+
+  # `rain setup`: precompiles the standard library and runtime into the
+  # cache, dev and release flavors (only release with a sanitizer), by
+  # building a program that requires every standard drop. `build` builds
+  # a file to an output (`dev` for the dev flavor) and returns its exit
+  # status.
+  def self.setup(std_drops : Array(String), sanitize : Bool, & : (String, String, Bool) -> Int64) : Int64
+    start = Os.clock_mono
+    dir = Cache.join(Native.cache_dir, "setup-#{Process.pid}")
+    made = Dir.mkdir_p(dir)
+    if made.is_a?(IoError)
+      STDERR.puts("error: can't create #{dir}: #{made.message}")
+      return 1
+    end
+    src = ""
+    std_drops.each { |n| src << "require \"#{n}\"\n" }
+    src << "puts \"ready\"\n"
+    file = Cache.join(dir, "setup.rn")
+    w = File.write(file, src)
+    if w.is_a?(IoError)
+      STDERR.puts("error: can't write #{file}: #{w.message}")
+      return 1
+    end
+    code = 0_i64
+    flavors = sanitize ? [false] : [true, false]
+    flavors.each do |dev|
+      if code == 0
+        code = yield(file, Cache.join(dir, dev ? "setup-dev" : "setup"), dev)
+      end
+    end
+    _ = Os.remove_tree(dir)
+    if code == 0
+      tenths = (Os.clock_mono - start) // 100000000
+      STDERR.puts("rain setup: the standard library and runtime are compiled (#{tenths // 10}.#{tenths % 10} s)")
+    end
+    code
+  end
+end
+
+# Reads a raw panic report's fields: `N:TEXT` strings and `N ` numbers.
+private struct RawReader
+  @text : String
+  @pos : Int64 = 0
+
+  # A `LENGTH:BYTES` field.
+  def field! : String?
+    k = @text.byte_index(":", @pos)
+    return nil if k.nil?
+    n = @text.byte_slice(@pos, k - @pos).to_i64
+    return nil if n.nil? || n < 0
+    start = k + 1
+    return nil if start + n > @text.bytesize
+    @pos = start + n
+    @text.byte_slice(start, n)
+  end
+
+  # A number followed by a space (it may be negative).
+  def number! : Int64?
+    k = @text.byte_index(" ", @pos)
+    return nil if k.nil?
+    v = @text.byte_slice(@pos, k - @pos).to_i64
+    @pos = k + 1
+    v
+  end
+end

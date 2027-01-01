@@ -1,0 +1,197 @@
+# Tokens: reading and writing them, and when they end.
+require "oauth2"
+require "./helper"
+require "json"
+
+NOW = Time.utc(2027, 1, 1)
+
+def read(text : String) : AccessToken | Oauth2::TokenError = AccessToken.from_json_at(text, NOW)
+
+def why(text : String) : String
+  r = read(text)
+  r.is_a?(Oauth2::TokenError) ? r.message.clone : "a token"
+end
+
+# The token with `expires_in` as given, or panics.
+def lasting(expires_in : String) : AccessToken
+  r = read("{\"access_token\":\"abc\",\"expires_in\":#{expires_in}}")
+  r.is_a?(AccessToken) ? r : panic(r.message)
+end
+
+test "every member" do
+  t = read("{\"id_token\":\"e.y.J\", \"access_token\":\"abc\", \"token_type\":\"BeArEr\", \"expires_in\":3600, \"refresh_token\":\"r\", \"scope\":\"a b\", \"more\": {\"x\": [1, null]}}")
+  if t.is_a?(AccessToken)
+    assert_eq(t.access_token, "abc")
+    assert_eq(t.token_type, "Bearer")
+    assert_eq(t.expires_in, 3600)
+    assert_eq(t.refresh_token, "r")
+    assert_eq(t.scope, "a b")
+    ends = t.expires_at
+    assert(!ends.nil? && ends == NOW + 1.hours)
+    assert_eq(t.extra, {"id_token" => "\"e.y.J\"", "more" => "{\"x\":[1,null]}"})
+    assert_eq(t.to_json, "{\"token_type\":\"bearer\",\"access_token\":\"abc\",\"expires_in\":3600,\"refresh_token\":\"r\",\"scope\":\"a b\"}")
+    assert_eq(AccessToken.bearer("abc").to_json, "{\"token_type\":\"bearer\",\"access_token\":\"abc\"}")
+  else
+    panic(t.message)
+  end
+end
+
+test "nulls are nothing" do
+  t = read("{\"access_token\":\"abc\",\"token_type\":null,\"expires_in\":null,\"refresh_token\":null,\"scope\":null}")
+  assert(t.is_a?(AccessToken) && t.refresh_token.nil? && t.scope.nil? && t.expires_at.nil? && t.extra.empty?)
+end
+
+test "what isn't a token" do
+  assert(why("").starts_with?("The token response isn't JSON: "))
+  assert(why("{\"access_token\":\"abc\"").starts_with?("The token response isn't JSON: "))
+  assert_eq(why("[\"abc\"]"), "The token response isn't a JSON object")
+  assert_eq(why("\"abc\""), "The token response isn't a JSON object")
+  ["{}", "{\"access_token\":\"\"}", "{\"access_token\":null}", "{\"access_token\":[\"abc\"]}", "{\"Access_Token\":\"abc\"}"].each { |t| assert_eq(why(t), "Missing access token") }
+  assert_eq(why("{\"access_token\":\"abc\",\"refresh_token\":5}"), "The refresh_token in the token response isn't text")
+  assert_eq(why("{\"access_token\":\"abc\",\"scope\":[\"a\"]}"), "The scope in the token response isn't text")
+end
+
+test "no error repeats the token" do
+  ["{\"access_token\":\"hunter2", "{\"access_token\":\"hunter2\"} hunter2", "{\"access_token\":hunter2}", "{\"access_token\":\"hunter2\\n\"}", "{\"access_token\":\"abc\",\"token_type\":\"hunter2 hunter2\"}", "{\"hunter2", "hunter2"].each do |t|
+    told = why(t)
+    assert(told != "a token" && !told.includes?("hunter2"))
+  end
+end
+
+test "a token that would leave its header" do
+  ["a\\r\\nx: y", "a\\nb", "a\\u0000", "a b", " abc", "abc ", "\\t", "é", "a\\u007f", "a\\u0085b", "\\ud83d\\ude00", "a\\u2028b"].each do |t|
+    assert_eq(why("{\"access_token\":\"#{t}\"}"), "The access token isn't visible ASCII")
+  end
+  all = ""
+  code = 33
+  while code < 127
+    all << String.from_bytes([code.to_u8])
+    code += 1
+  end
+  t = read("{\"access_token\":#{Json.quote(all)}}")
+  assert(t.is_a?(AccessToken) && t.authorization_header == "Bearer " + all)
+end
+
+test "types" do
+  ["mac", "MAC", "bearer2", "N_A"].each { |t| assert_eq(why("{\"access_token\":\"abc\",\"token_type\":\"#{t}\"}"), "Unknown token_type in access token json: " + t) }
+  ["", "bearer ", "Bearer\\n", "\\u001b[2J", "b" * 33, "http://x/y"].each { |t| assert_eq(why("{\"access_token\":\"abc\",\"token_type\":\"#{t}\"}"), "Unknown token_type in access token json: (not a type's name)") }
+  assert_eq(why("{\"access_token\":\"abc\",\"token_type\":1}"), "Unknown token_type in access token json: (not text)")
+  # K is the Kelvin sign's look-alike elsewhere; here, a dotless i and a long s.
+  assert(why("{\"access_token\":\"abc\",\"token_type\":\"bea\\u0280er\"}") != "a token")
+end
+
+test "a member twice" do
+  ["{\"access_token\":\"a\",\"access_token\":\"b\"}", "{\"access_token\":\"a\",\"x\":{\"x\":1},\"x\":2}", "{\"access_token\":\"a\",\"\\u0061ccess_token\":\"b\"}", "{\"expires_in\":1,\"access_token\":\"a\",\"expires_in\":99}"].each do |t|
+    assert_eq(why(t), "The token response names a member twice")
+  end
+  # Not twice in one object.
+  ["{\"access_token\":\"a\",\"x\":{\"access_token\":\"b\",\"y\":[1,2,{}]},\"z\":[[],[]]}", "{\"access_token\":\"a,\\\\\",\"\\\",{\":\",,\\\"\"}", " { \"access_token\" : \"a\" } "].each { |t| assert(why(t) != "The token response names a member twice") }
+end
+
+test "how long it lasts, however it's written" do
+  assert_eq(lasting("\"3600\"").expires_in, 3600)
+  assert_eq(lasting("3599.9").expires_in, 3599)
+  assert_eq(lasting("\"3599.9\"").expires_in, 3599)
+  assert_eq(lasting("3.6e3").expires_in, 3600)
+  assert_eq(lasting("0").expires_in, 0)
+  assert(lasting("0").expired_at?(NOW, 0.seconds))
+  assert_eq(lasting("-0.5").expires_in, -1)
+  assert_eq(lasting("-5").expires_in, -5)
+  assert(lasting("-5").expired_at?(NOW, 0.seconds))
+  assert(!lasting("-5").expired_at?(NOW - 6.seconds, 0.seconds))
+  ["9223372036854775807", "9223372036854775808", "99999999999999999999999", "1e300", "\"1e300\"", "9223372037"].each do |huge|
+    t = lasting(huge)
+    ends = t.expires_at
+    assert(!ends.nil? && ends.since(NOW) == Duration::MAX)
+    assert(!t.expired_at?(NOW, 0.seconds))
+    assert(t.expired_at?(NOW, Duration::MAX))
+  end
+  ["-9223372036854775808", "-1e300"].each { |t| assert(lasting(t).expired_at?(NOW, 0.seconds)) }
+end
+
+test "an end that can't be read isn't none" do
+  ["\"\"", "\"soon\"", "\"never\"", "\"0x10\"", "\"+5\"", "\"1_000\"", "\"36OO\"", "\"\\\"5\\\"\"", "\"null\"", "\"[1]\"", "true", "false", "[]", "[3600]", "{}", "\"NaN\"", "\"1e999\""].each do |odd|
+    assert_eq(why("{\"access_token\":\"abc\",\"expires_in\":#{odd}}"), "The expires_in in the token response isn't a number")
+  end
+  assert(why("{\"access_token\":\"abc\",\"expires_in\":1e999}").starts_with?("The token response isn't JSON: "))
+  assert(why("{\"access_token\":\"abc\",\"expires_in\":NaN}").starts_with?("The token response isn't JSON: "))
+end
+
+test "ends of time" do
+  spans = [0.seconds, 1.seconds, -(1.seconds), Duration::MAX, Duration::MIN, Duration.new(Int64::MIN), Duration.new(1)]
+  times = [Time.from_seconds(Int64::MIN, 0), Time.from_seconds(Int64::MIN, 5), Time.from_seconds(Int64::MAX, 999_999_999), Time.from_seconds(Int64::MAX, 0), Time.from_seconds(0, 0), NOW.clone]
+  lengths = [Int64::MIN, -1, 0, 1, Int64::MAX]
+  times.each do |begun|
+    lengths.each do |length|
+      t = AccessToken.at(begun, "abc", length, nil, nil)
+      times.each do |now|
+        spans.each { |margin| _ = t.expired_at?(now, margin) }
+      end
+      assert(t.expired_at?(begun, 0.seconds) == (length <= 0) || begun == Time.from_seconds(Int64::MAX, 999_999_999))
+      _ = t.inspect
+    end
+  end
+  assert(!AccessToken.bearer("abc").expired_at?(Time.from_seconds(Int64::MAX, 0), Duration::MAX))
+end
+
+test "margins" do
+  t = AccessToken.at(NOW, "abc", 100, nil, nil)
+  assert(!t.expired_at?(NOW, 99.seconds))
+  assert(t.expired_at?(NOW, 100.seconds))
+  assert(!t.expired_at?(NOW + 100.seconds, -(1.seconds)))
+  assert(t.expired_at?(NOW, Duration::MAX))
+  assert(!t.expired_at?(NOW, Duration::MIN))
+  assert(!t.expired_at?(NOW, Duration.new(Int64::MIN)))
+end
+
+property "saturating additions agree with plain ones where those fit" do |start : Int32, length : Int32, later : Int32, margin : Int32|
+  begun = NOW + start.to_i64.seconds
+  t = AccessToken.at(begun, "abc", length.to_i64, nil, nil)
+  now = NOW + later.to_i64.seconds
+  sum = later.to_i64 + margin.to_i64
+  t.expired_at?(now, margin.to_i64.seconds) == (sum >= start.to_i64 + length.to_i64)
+end
+
+test "one authorization header, whatever there was" do
+  headers = {"Authorization" => "a", "authorization" => "b", "AUTHORIZATION" => "c", "x-authorization" => "d"}
+  AccessToken.bearer("abc").authenticate(mut headers)
+  assert_eq(headers, {"x-authorization" => "d", "authorization" => "Bearer abc"})
+end
+
+test "a refresh token to keep" do
+  assert(AccessToken.bearer("abc").keeping_refresh_token(nil).refresh_token.nil?)
+  assert_eq(AccessToken.bearer("abc", refresh_token: "").keeping_refresh_token("old").refresh_token.clone, "old")
+end
+
+test "inspect shows no secrets, and no more than it should" do
+  t = AccessToken.at(NOW, "hunter2", 60, "hunter3", "a\e[2J" + "s" * 1000)
+  t.extra["id_token"] = "hunter4"
+  t.extra["\n\u202e" + "n" * 1000] = "hunter5"
+  20.times { |i| t.extra["name#{i}"] = "hunter6" }
+  told = t.inspect
+  assert(!told.includes?("hunter"))
+  assert(told.includes?("access_token: [hidden]") && told.includes?("refresh_token: [hidden]") && told.includes?("\"id_token\""))
+  assert(!told.includes?("\e") && !told.includes?("\n") && !told.includes?("\u202e"))
+  assert(told.bytesize < 900)
+end
+
+test "a megabyte of anything is read in a moment" do
+  many = "{\"access_token\":\"a\""
+  40_000.times { |i| many << ",\"member#{i}\":[#{i}]" }
+  [
+    "{\"access_token\":\"a\",\"expires_in\":#{"9" * 1_000_000}}",
+    "{\"access_token\":\"a\",\"expires_in\":\"#{"9" * 1_000_000}\"}",
+    "{\"access_token\":\"a\",\"expires_in\":0.#{"9" * 1_000_000}}",
+    "{\"access_token\":\"a\",\"token_type\":\"#{"\\u0000" * 170_000}\"}",
+    "{\"access_token\":\"a\",\"x\":\"#{"\\\\" * 500_000}\"}",
+    "{\"access_token\":\"#{"a" * 1_000_000}\"}",
+    many + "}",
+    many,
+  ].each do |text|
+    taken = Time.measure do
+      t = read(text)
+      _ = t.is_a?(AccessToken) ? t.inspect : t.message
+    end
+    assert(taken < 1.seconds)
+  end
+end

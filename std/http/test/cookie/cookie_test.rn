@@ -1,0 +1,197 @@
+# What a cookie may hold, how it changes, and how it's written.
+require "http"
+require "./helper"
+
+test "names are tokens" do
+  # RFC 9110's marks, and nothing else of ASCII.
+  allowed = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  code = 0
+  while code < 128
+    c = code.chr.to_s
+    assert_eq({code, Cookie.valid_name?("a" + c)}, {code, allowed.includes?(c)})
+    code += 1
+  end
+  assert(!Cookie.valid_name?(""))
+  assert(!Cookie.valid_name?("é"))
+end
+
+test "values are printable ASCII without four marks" do
+  code = 0
+  while code < 128
+    c = code.chr.to_s
+    assert_eq({code, Cookie.valid_value?(c)}, {code, code >= 32 && code < 127 && !"\",;\\".includes?(c)})
+    code += 1
+  end
+  assert(Cookie.valid_value?(""))
+  assert(!Cookie.valid_value?("\u{80}"))
+end
+
+test "each argument has its own message" do
+  assert_eq(wrong(Cookie.create("", "v")), "Invalid cookie name")
+  assert_eq(wrong(Cookie.create("n", ";")), "Invalid cookie value")
+  assert_eq(wrong(Cookie.create("n", "v", path: "")), "Invalid cookie path")
+  assert_eq(wrong(Cookie.create("n", "v", domain: "a..b")), "Invalid cookie domain")
+  assert_eq(wrong(Cookie.create("n", "v", extension: " x")), "Invalid cookie extension")
+  assert_eq(wrong(Cookie.create("n", "v", max_age: -(1.nanoseconds))), "Invalid max_age")
+  assert(wrong(Cookie.create("__Secure-n", "v", secure: false)).includes?("__Secure-"))
+  assert(wrong(Cookie.create("__Host-n", "v", path: "/a")).includes?("__Host-"))
+end
+
+test "domains are host names or IPv4 addresses" do
+  label = "a" * 63
+  long = [label, label, label, "b" * 61].join(".")
+  assert_eq(long.size, 253)
+  ["example.com", ".example.com", "localhost", "a-b.c", "3com.com", "xn--bcher-kva.example", "1.2.3.4", "0.0.0.255", "EXAMPLE.com", "4.example", label, long, "." + long].each do |d|
+    assert_eq({d, wrong(Cookie.create("n", "v", domain: d))}, {d, ""})
+  end
+  ["", ".", "..", "..a", "a..b", "a.", ".a.", "-a.b", "a-.b", "a.-", "-", "a_b", "a b", "a:80", "[::1]", "a/b", "é.fr", "\u{212A}.com", "1.2.3", "1.2.3.256", "1.2.3.4.5", "01.2.3.4", "1.2.3.04", "a.1", "99999999999999999999", label + "a", long + "c", "a.b\n"].each do |d|
+    assert_eq({d, wrong(Cookie.create("n", "v", domain: d))}, {d, "Invalid cookie domain"})
+  end
+end
+
+test "paths and extensions" do
+  ["/", "/a b", "x", "/a,\"\\"].each { |p| assert_eq(wrong(Cookie.create("n", "v", path: p)), "") }
+  ["", " /", "/ ", "\t/", "/;", "/\u{7f}", "/é", "/\n"].each { |p| assert_eq(wrong(Cookie.create("n", "v", path: p)), "Invalid cookie path") }
+  ["Partitioned", "Priority=High", "a b", "=x"].each { |x| assert_eq(wrong(Cookie.create("n", "v", extension: x)), "") }
+  ["", " x", "x ", "x;y", "é", "x\r\ny"].each { |x| assert_eq(wrong(Cookie.create("n", "v", extension: x)), "Invalid cookie extension") }
+end
+
+test "a header has every attribute in order" do
+  c = good(Cookie.create("n", "v", path: "/p", expires: Time.unix(784_111_777), domain: "example.com", secure: true, http_only: true, samesite: Cookie::SameSite::None, extension: "Partitioned", max_age: 90_500.milliseconds))
+  line = "n=v; domain=example.com; path=/p; expires=Sun, 06 Nov 1994 08:49:37 GMT; max-age=90; Secure; HttpOnly; SameSite=None; Partitioned"
+  assert_eq(c.to_set_cookie_header, line)
+  assert_eq(c.to_s, line)
+  assert_eq(c.inspect, "Http::Cookie[\"#{line}\"]")
+  assert_eq(c.to_cookie_header, "n=v")
+  assert_eq(reread(line), line)
+end
+
+# Unquoted, a browser would send another value back.
+test "spaces at a value's ends are kept by quotes" do
+  [" x", "x ", " ", "  a b  "].each do |v|
+    c = good(Cookie.create("n", v, path: "/"))
+    assert_eq(c.to_set_cookie_header, "n=\"#{v}\"; path=/")
+    assert_eq(reread(c.to_set_cookie_header), c.to_s)
+    assert_eq(c.to_cookie_header, "n=#{v}")
+  end
+  assert_eq(good(Cookie.create("n", "a b")).to_s, "n=a b")
+end
+
+test "a setter that would break a rule changes nothing" do
+  c = good(Cookie.create("__Host-id", "1"))
+  assert(wrong(c.path!("/app")).includes?("__Host-"))
+  assert(wrong(c.path!(nil)).includes?("__Host-"))
+  assert(wrong(c.domain!("example.com")).includes?("__Host-"))
+  assert(wrong(c.secure!(secure: false)).includes?("__Host-"))
+  assert_eq(wrong(c.path!("")), "Invalid cookie path")
+  assert_eq(wrong(c.domain!("a_b")), "Invalid cookie domain")
+  assert_eq(wrong(c.name!("a b")), "Invalid cookie name")
+  assert_eq(wrong(c.value!("a,b")), "Invalid cookie value")
+  assert_eq(c.to_s, "__Host-id=1; path=/; Secure")
+  assert(c.name!("id").nil? && c.path!(nil).nil? && c.secure!(secure: false).nil? && c.domain!("example.com").nil?)
+  # `secure` was said to be false, so a prefix doesn't turn it on.
+  assert(wrong(c.name!("__Secure-id")).includes?("__Secure-"))
+  assert(wrong(c.name!("__HOST-id")).includes?("__Host-"))
+  assert_eq(c.to_s, "id=1; domain=example.com")
+end
+
+test "a prefix given with a new name sets what was left out" do
+  c = good(Cookie.create("id", "1"))
+  assert(c.name!("__secure-id").nil?)
+  assert_eq(c.to_s, "__secure-id=1; Secure")
+  # Read from a request, where nothing is said of either.
+  sent = Cookie.parse_cookies("id=1; __Host-a=2")
+  assert_eq(sent[1].to_s, "__Host-a=2; path=/; Secure")
+  assert(sent[0].name!("__Host-id").nil?)
+  assert_eq(sent[0].to_s, "__Host-id=1; path=/; Secure")
+  d = good(Cookie.create("id", "1", domain: "example.com"))
+  assert(!d.name!("__Host-id").nil?)
+  assert_eq(d.to_s, "id=1; domain=example.com")
+end
+
+test "the plain properties" do
+  c = Cookie.parse_cookies("a=1")[0].clone
+  assert(c.path.nil? && c.domain.nil? && c.extension.nil? && c.max_age.nil? && c.expires.nil? && c.samesite.nil?)
+  assert(!c.secure && !c.http_only)
+  c.http_only = true
+  c.samesite = Cookie::SameSite::Strict
+  c.expires = Time.unix(0)
+  assert_eq(c.to_s, "a=1; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict")
+  c.http_only = false
+  c.samesite = nil
+  c.expires = nil
+  assert_eq(c.to_s, "a=1")
+end
+
+test "expiry" do
+  made = Time.unix(1000)
+  c = good(Cookie.create("a", "1", expires: Time.unix(5000), max_age: 60.seconds, creation_time: made))
+  assert(c.expiration_time == Time.unix(1060))
+  assert(!c.expired?(Time.unix(1059)) && c.expired?(Time.unix(1060)) && c.expired?(Time.unix(1061)))
+  assert(c.max_age!(nil).nil?)
+  assert(c.expiration_time == Time.unix(5000))
+  assert(!c.expired?(Time.unix(4999)) && c.expired?(Time.unix(5000)))
+  c.expires = nil
+  assert(c.expiration_time.nil? && !c.expired?)
+  assert(c.max_age!(Duration.zero).nil?)
+  # Zero is expired even before the cookie was made.
+  assert(c.expired?(Time.unix(0)))
+  d = good(Cookie.create("__Host-a", "1"))
+  d.expire!
+  assert(d.expired?(Time.unix(-1)))
+  assert_eq(d.to_s, "__Host-a=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; Secure")
+end
+
+test "times keep their nanoseconds and their place" do
+  there = Time::Location.fixed("Here", 3600)
+  at = (Time.utc(1997, 5, 22) + 7.nanoseconds).in(there)
+  c = good(Cookie.create("a", "1", expires: at.clone, creation_time: at.clone)).clone
+  assert(c.creation_time == at)
+  assert_eq(c.creation_time.location.name, "Here")
+  assert_eq(c.creation_time.nanosecond, 7)
+  e = c.expires
+  assert(!e.nil? && e == at && e.location.name == "Here")
+  # Now, when nothing is said.
+  began = Time.utc
+  now = good(Cookie.create("a", "1")).creation_time
+  assert(now > began && now < Time.utc)
+end
+
+test "equality is of what a browser is told" do
+  a = good(Cookie.create("a", "1", path: "/", expires: Time.unix(9), max_age: 1.seconds, creation_time: Time.unix(1)))
+  b = good(Cookie.create("a", "1", path: "/", expires: Time.unix(9).in(Time::Location.fixed(3600)), secure: false))
+  assert(a == b && !(a != b))
+  # Whether or not there's anything but the pair.
+  assert(Cookie.parse_cookies("a=1")[0] == good(Cookie.create("a", "1")))
+  plain = good(Cookie.create("a", "1"))
+  [good(Cookie.create("b", "1")), good(Cookie.create("a", "2")), good(Cookie.create("a", "1", path: "/")), good(Cookie.create("a", "1", domain: "x.y")), good(Cookie.create("a", "1", extension: "x")), good(Cookie.create("a", "1", expires: Time.unix(0))), good(Cookie.create("a", "1", secure: true)), good(Cookie.create("a", "1", http_only: true)), good(Cookie.create("a", "1", samesite: Cookie::SameSite::Lax))].each do |other|
+    assert(plain != other && !(plain == other))
+  end
+end
+
+test "pairs of a request" do
+  assert_eq(pairs("a=1;b=2 ;\t c =  3\t; d=e=f; g="), ["a=1", "b=2", "c=3", "d=e=f", "g="])
+  assert_eq(pairs("a=\"1 2\"; b=\"\"; c=\" x \"; d=\"; e=\"\"\"; f=a\"b"), ["a=1 2", "b=", "c= x "])
+  assert_eq(pairs("a; ;; b=1; =; c d=2; e=\u{1}; f=é; g=1,2; h=%41"), ["b=1", "h=%41"])
+  assert_eq(pairs("a=1; a=2"), ["a=1", "a=2"])
+  assert_eq(pairs(""), [] of String)
+end
+
+test "attributes of a response's line" do
+  assert_eq(reread("a=1; PATH = /x ;;domain=.Example.COM; secure=no; hTTpOnly ; SameSite = \tnone"), "a=1; domain=example.com; path=/x; Secure; HttpOnly; SameSite=None")
+  # The last that can be read.
+  assert_eq(reread("a=1; Path=/x; Path=/y; Path=; Path; Domain=a.b; Domain=c.d; Domain=_; SameSite=Lax; SameSite=x"), "a=1; domain=c.d; path=/y; SameSite=Lax")
+  assert_eq(reread("a=1; Max-Age=5; Max-Age=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Expires=never"), "a=1; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=5")
+  assert_eq(reread("a=1; Priority=Low;  Partitioned ; \u{1}"), "a=1; Partitioned")
+  assert_eq(reread("a=1; Priority = High"), "a=1; Priority = High")
+  assert_eq(reread("a=\"b c\"; Path=/"), "a=b c; path=/")
+  ["", ";", "a", "a; Path=/", "=1", "a=1,b=2", "a=\"b;c\"", " ; a=1"].each { |line| assert_eq({line, reread(line)}, {line, "nil"}) }
+end
+
+test "max-age" do
+  {"0" => "0", "1" => "1", "007" => "7", "34559999" => "34559999", "34560000" => "34560000", "34560001" => "34560000", "9223372036854775808" => "34560000", "-1" => "0", "-0" => "0", "-99999999999999999999" => "0"}.each do |text, seconds|
+    assert_eq({text, reread("a=1; Max-Age=" + text)}, {text, "a=1; max-age=" + seconds})
+  end
+  ["", "-", "+1", "--1", "1.5", "1 2", "1s", "0x1", "\"1\"", "１"].each { |text| assert_eq({text, reread("a=1; Max-Age=" + text)}, {text, "a=1"}) }
+  assert_eq(Cookie::MAX_AGE_LIMIT, 400 * 86_400)
+end

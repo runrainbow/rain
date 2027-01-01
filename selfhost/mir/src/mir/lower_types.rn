@@ -1,0 +1,561 @@
+# crates/mir/src/lower.rs, part 2 of 10: concrete types (Rust lines
+# 506-960: `nil` through `dyn_index`): checked types as `Lty`, unions in
+# canonical order, type names, MIR types, and the struct, interface and
+# proc-interface instances they create. See lower.rn for how the port is
+# shaped. Rust's `nil` is `nil_lty` (`nil` is a keyword); its
+# `std::cmp::Ordering` is an `Int32` (-1, 0, 1). The `match` guards on a
+# type's kind are a `case` on a copy of the kind.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+
+struct Lowerer
+  # `Nil` as a concrete type.
+  def nil_lty : Lty
+    if i = @hir.prims.index_of(Hir::Prim::Nil)
+      return Lty::Named(@hir.prims.values[i])
+    end
+    panic("the core library has Nil")
+  end
+
+  # A checked type as a concrete one.
+  def lty(t : Hir::Ty, env : Hir::SortedMap(Hir::ParamId, Lty)) : Lty
+    case t
+    in Hir::Ty::Named(id) then Lty::Named(id)
+    in Hir::Ty::App(a)
+      args = [] of Lty
+      @hir.apps[a.index][1].each { |x| args << lty(x, env) }
+      Lty::App(@hir.apps[a.index][0], args)
+    in Hir::Ty::Union
+      ms = [] of Lty
+      @hir.union_members(t).each { |m| ms << lty(m, env) }
+      union(ms)
+    in Hir::Ty::Param(p)
+      if i = env.index_of(p)
+        return env.values[i].clone
+      end
+      Lty::Opaque(p)
+    in Hir::Ty::Proc(p)
+      all = [] of Lty
+      @hir.procs[p.index].params.each { |x| all << lty(x, env) }
+      all << lty(@hir.procs[p.index].ret, env)
+      Lty::Proc(all, @hir.procs[p.index].muts.clone)
+    in Hir::Ty::Error, Hir::Ty::Never then nil_lty
+    in Hir::Ty::Int(v) then Lty::Int(v)
+    end
+  end
+
+  # A union in canonical order (flattened, sorted by `order`, `Nil` last,
+  # no duplicates); a single member is that member.
+  def union(own members : Array(Lty)) : Lty
+    nl = nil_lty
+    flat = [] of Lty
+    members.each { |m| Lowerer.lt_flatten(m, mut flat) }
+    flat.sort! { |a, b| lt_union_cmp(a, b, nl) }
+    out = [] of Lty
+    flat.each { |m| out << m.clone if out.empty? || out[out.size - 1] != m }
+    return out[0].clone if out.size == 1
+    Lty::Union(out)
+  end
+
+  # `union`'s flattening of one member.
+  private def self.lt_flatten(m : Lty, mut flat : Array(Lty)) : Nil
+    case m
+    in Lty::Union(ms) then ms.each { |x| flat << x.clone }
+    else
+      flat << Lowerer.lt_same(m)
+    end
+  end
+
+  # A copy of `t` (`t.clone` where `case` has narrowed it).
+  def self.lt_same(t : Lty) : Lty = t.clone
+
+  # `union`'s sort: `Nil` last, then `order`.
+  private def lt_union_cmp(a : Lty, b : Lty, nl : Lty) : Int32
+    an = a == nl
+    bn = b == nl
+    if an != bn
+      return an ? 1 : -1
+    end
+    order(a, b)
+  end
+
+  # The order of a union's members: by what each type is (its drop's
+  # name, its name, then its type arguments in turn), never by its id.
+  # Rust's `Ordering` is an `Int32` (-1, 0, 1).
+  def order(a : Lty, b : Lty) : Int32
+    case a
+    in Lty::Named(x)
+      case b
+      in Lty::Named(y) then return lt_named(x, y)
+      else
+      end
+    in Lty::App(x, xs)
+      case b
+      in Lty::App(y, ys)
+        o = lt_named(x, y)
+        return o if o != 0
+        return lt_all(xs, ys)
+      else
+      end
+    in Lty::Union(xs)
+      case b
+      in Lty::Union(ys) then return lt_all(xs, ys)
+      else
+      end
+    in Lty::Proc(xs, m)
+      case b
+      in Lty::Proc(ys, n)
+        o = lt_all(xs, ys)
+        return o if o != 0
+        i = 0
+        while i < m.size && i < n.size
+          return m[i] ? 1 : -1 if m[i] != n[i]
+          i += 1
+        end
+        return m.size <=> n.size
+      else
+      end
+    in Lty::Opaque(x)
+      case b
+      in Lty::Opaque(y) then return x.index <=> y.index
+      else
+      end
+    in Lty::Int(x)
+      case b
+      in Lty::Int(y) then return x <=> y
+      else
+      end
+    end
+    Lowerer.lt_rank(a) <=> Lowerer.lt_rank(b)
+  end
+
+  # `order`'s `rank`: the variant's place.
+  private def self.lt_rank(t : Lty) : Int64
+    case t
+    in Lty::Named then 0_i64
+    in Lty::App then 1_i64
+    in Lty::Union then 2_i64
+    in Lty::Opaque then 3_i64
+    in Lty::Proc then 4_i64
+    in Lty::Int then 5_i64
+    end
+  end
+
+  # `order`'s `named`: drop name, type name, then id.
+  private def lt_named(x : Hir::TypeId, y : Hir::TypeId) : Int32
+    o = @hir.drops[@hir.types[x.index].drop] <=> @hir.drops[@hir.types[y.index].drop]
+    return o if o != 0
+    o = @hir.types[x.index].name <=> @hir.types[y.index].name
+    return o if o != 0
+    x.index <=> y.index
+  end
+
+  # `order`'s `all`: element by element, then by length.
+  private def lt_all(xs : Array(Lty), ys : Array(Lty)) : Int32
+    i = 0
+    while i < xs.size && i < ys.size
+      o = order(xs[i], ys[i])
+      return o if o != 0
+      i += 1
+    end
+    xs.size <=> ys.size
+  end
+
+  # A type's name in the program: a type of another drop than the main
+  # one (and not the core library) carries its drop's namespace, as
+  # source code would write it (`Http::Request`). A second type of a name
+  # that's still taken, as when the main drop defines a `File`, is written
+  # with its drop's own name (`app::File`), as no source names it.
+  def type_name(id : Hir::TypeId) : String
+    name = Lower.plain_type_name(@hir, id)
+    return "#{@hir.drops[@hir.types[id.index].drop]}::#{name}" if @second_of_a_name.includes?(id.index)
+    name
+  end
+
+  # Whether `o` holds `v` (Rust's `Some(v) == o`).
+  private def lt_opt_is(o : Int64?, v : Int64) : Bool
+    if x = o
+      return x == v
+    end
+    false
+  end
+
+  # A concrete type as Rain writes it: `Box(Int64)`, `String?`.
+  def lty_name(t : Lty) : String
+    case t
+    in Lty::Named(id) then type_name(id)
+    in Lty::App(id, args) then "#{type_name(id)}(#{args.map { |a| lty_name(a) }.join(", ")})"
+    in Lty::Union(ms)
+      if ms.size == 2 && ms[1] == nil_lty
+        return "#{lty_name(ms[0])}?"
+      end
+      ms.map { |m| lty_name(m) }.join(" | ")
+    in Lty::Opaque(p) then @hir.params[p.index].name.clone
+    in Lty::Int(v) then v.to_s
+    in Lty::Proc(all, muts)
+      ps = [] of String
+      i = 0
+      while i < all.size - 1
+        ps << lty_name(all[i])
+        i += 1
+      end
+      "(#{Syntax::Print.proc_params(ps, muts).join(", ")}) -> #{lty_name(all[all.size - 1])}"
+    end
+  end
+
+  # The MIR type of a concrete type, creating struct instances as needed.
+  def mir_ty!(t : Lty) : Ty
+    case t
+    in Lty::Named(id)
+      kind = @hir.types[id.index].kind
+      case kind
+      in Hir::TypeKind::Primitive(p)
+        case p
+        in Hir::Prim::Arena then return Ty::Arena
+        in Hir::Prim::Scope then return Ty::Scope
+        in Hir::Prim::Lock then return Ty::Lock
+        in Hir::Prim::Void then return Ty::Prim(Prim::Nil)
+        in Hir::Prim::Scheduler, Hir::Prim::Net, Hir::Prim::Os then return Ty::Prim(Prim::Nil)
+        else
+          return Ty::Prim(Lower.prim(p))
+        end
+      in Hir::TypeKind::Struct
+        # An abstract class's values are its subclasses': interface
+        # values (SPEC §3, §5).
+        return Ty::Dyn(dyn_index!(id, [] of Lty)) if @hir.types[id.index].is_abstract
+        return Ty::Struct(struct_index!(id, [] of Lty))
+      in Hir::TypeKind::Module then return Ty::Dyn(dyn_index!(id, [] of Lty))
+      in Hir::TypeKind::Enum
+        # An enum is laid out as the union of its variants, in
+        # declaration order (kept whole inside other unions).
+        vs = @hir.types[id.index].variants.clone
+        ms = [] of Ty
+        vs.each { |v| ms << mir_ty!(Lty::Named(v)) }
+        return Ty::Union(ms)
+      else
+        return Ty::Prim(Prim::Nil)
+      end
+    in Lty::App(id, args)
+      kind = @hir.types[id.index].kind
+      case kind
+      in Hir::TypeKind::Primitive(p)
+        case p
+        in Hir::Prim::Array then return Ty::Array(Box.new(mir_ty!(args[0])))
+        in Hir::Prim::StaticArray
+          n : Int64? = nil
+          case args[1]
+          in Lty::Int(k) then n = k
+          else
+          end
+          return Ty::StaticArray(Box.new(mir_ty!(args[0])), n)
+        in Hir::Prim::Shared then return Ty::Shared(Box.new(mir_ty!(args[0])))
+        in Hir::Prim::Weak then return Ty::Weak(Box.new(mir_ty!(args[0])))
+        in Hir::Prim::Atomic then return Ty::Atomic(Box.new(mir_ty!(args[0])))
+        in Hir::Prim::Fiber then return Ty::Fiber(Box.new(mir_ty!(args[0])))
+        in Hir::Prim::Pointer then return Ty::Ptr(Box.new(mir_ty!(args[0])))
+        else
+        end
+      in Hir::TypeKind::Module then return Ty::Dyn(dyn_index!(id, args.clone))
+      else
+      end
+      Ty::Struct(struct_index!(id, args.clone))
+    in Lty::Union(ms)
+      out = [] of Ty
+      ms.each { |m| out << mir_ty!(m) }
+      Ty::Union(out)
+    in Lty::Opaque(p) then Ty::Param(p.index)
+    in Lty::Proc(all, muts) then Ty::Dyn(proc_dyn!(all.clone, muts.clone))
+    in Lty::Int
+      # Never a value's type: integers are only type arguments.
+      Ty::Prim(Prim::Nil)
+    end
+  end
+
+  # A checked type as MIR, with these generic arguments.
+  def ty!(t : Hir::Ty, env : Hir::SortedMap(Hir::ParamId, Lty)) : Ty
+    l = lty(t, env)
+    mir_ty!(l)
+  end
+
+  # The MIR struct for a struct with these type arguments.
+  def struct_index!(id : Hir::TypeId, own args : Array(Lty)) : Int64
+    key = "A#{id.index}(#{Lty.keys(args)})"
+    if i = @structs[key]?
+      return i
+    end
+    name = args.empty? ? type_name(id) : lty_name(Lty::App(id, args.clone))
+    idx = @out.structs.size
+    @structs[key] = idx
+    @making_structs += 1
+    cls = @hir.types[id.index].is_class
+    @out.structs << StructDef.new(name: name, needs_drop: cls, heap: cls)
+    env = lt_env(id, args)
+    fields = [] of {String, Ty}
+    nf = @hir.types[id.index].fields.size
+    fi = 0
+    while fi < nf
+      fname = @hir.types[id.index].fields[fi].name
+      fty = @hir.types[id.index].fields[fi].ty
+      fields << {fname, ty!(fty, env)}
+      fi += 1
+    end
+    # Its own `finalize`, or the nearest ancestor's (compiled for it).
+    fin = lt_finalize_of(id)
+    fin_inherited = false
+    a = @hir.types[id.index].parent
+    while fin.nil?
+      if x = a
+        fin = lt_finalize_of(x)
+        fin_inherited = !fin.nil?
+        up = @hir.types[x.index].parent
+        a = up
+      else
+        break
+      end
+    end
+    concrete = !args.any? { |t| Lowerer.has_opaque(t) }
+    finalizer : FnId? = nil
+    if f = fin
+      if concrete && fin_inherited
+        finalizer = instance!(f, [Lty::Named(id)])
+      elsif concrete
+        finalizer = instance!(f, args.clone)
+      end
+    end
+    is_copy = !cls && fin.nil? && fields.all? { |f| @out.is_copy(f[1]) }
+    # A class's object is freed when it's dropped, whatever its fields.
+    needs_drop = cls || !fin.nil? || fields.any? { |f| @out.needs_drop(f[1]) }
+    # `ArrayIterator`'s array is a lent copy of the one `Array#each` was
+    # called on (SPEC §14, "Iterators"), and `DequeIterator`'s deque of
+    # the one `Deque#each` was: they own nothing.
+    tname = @hir.types[id.index].name
+    lent_copy = (tname == "ArrayIterator" || tname == "DequeIterator") && lt_opt_is(@hir.core_drop, @hir.types[id.index].drop)
+    needs_drop = needs_drop && !lent_copy
+    @out.structs[idx].fields = fields
+    @out.structs[idx].is_copy = is_copy
+    @out.structs[idx].finalizer = finalizer
+    @out.structs[idx].needs_drop = needs_drop
+    @unsettled << idx if !needs_drop && !lent_copy
+    @making_structs -= 1
+    settle_drops! if @making_structs == 0
+    idx
+  end
+
+  # A type that holds itself (`Map(value : Hash(String, Value))` in the
+  # enum `Value`) is looked at while the types inside it are still
+  # unfinished, and those say they need no drop: now that all are finished,
+  # each is asked again, until none changes.
+  private def settle_drops!
+    left = @unsettled.clone
+    @unsettled.clear!
+    changed = true
+    while changed
+      changed = false
+      rest = [] of Int64
+      left.each do |i|
+        if @out.structs[i].fields.any? { |f| @out.needs_drop(f[1]) }
+          @out.structs[i].needs_drop = true
+          changed = true
+        else
+          rest << i
+        end
+      end
+      left = rest
+    end
+  end
+
+  # Type `id`'s generic parameters with these arguments (Rust's `zip`).
+  private def lt_env(id : Hir::TypeId, args : Array(Lty)) : Hir::SortedMap(Hir::ParamId, Lty)
+    env = Hir::SortedMap(Hir::ParamId, Lty).new
+    i = 0
+    while i < @hir.types[id.index].params.size && i < args.size
+      env[@hir.types[id.index].params[i]] = args[i].clone
+      i += 1
+    end
+    env
+  end
+
+  # Type `t`'s own `finalize` method, if it has one.
+  private def lt_finalize_of(t : Hir::TypeId) : Hir::FuncId?
+    if i = @hir.types[t.index].methods.index_of("finalize")
+      return nil if @hir.types[t.index].methods.values[i].empty?
+      return @hir.types[t.index].methods.values[i][0]
+    end
+    nil
+  end
+
+  # Whether a concrete type mentions an opaque parameter.
+  def self.has_opaque(t : Lty) : Bool
+    case t
+    in Lty::Opaque then true
+    in Lty::Int, Lty::Named then false
+    in Lty::App(_, a) then a.any? { |x| Lowerer.has_opaque(x) }
+    in Lty::Union(a) then a.any? { |x| Lowerer.has_opaque(x) }
+    in Lty::Proc(a, _) then a.any? { |x| Lowerer.has_opaque(x) }
+    end
+  end
+
+  # The interface standing for proc type `all` (parameters, then the
+  # return type): one slot, `call`, borrowing its arguments, those of its
+  # `mut` parameters for writing.
+  def proc_dyn!(own all : Array(Lty), own muts : Array(Bool)) : Int64
+    key = Lty.proc_key(all, muts)
+    if d = @proc_dyns[key]?
+      return d
+    end
+    idx = @out.dyns.size
+    @proc_dyns[key] = idx
+    name = lty_name(Lty::Proc(all.clone, muts.clone))
+    @out.dyns << DynDef.new(name: name)
+    @dyn_slots << [] of Hir::FuncId
+    params = [] of {Ty, ParamKind}
+    i = 0
+    while i < all.size - 1
+      params << {mir_ty!(all[i]), muts[i] ? ParamKind::Mut : ParamKind::Read}
+      i += 1
+    end
+    ret = mir_ty!(all[all.size - 1])
+    slot = DynSlot.new(name: "call", self_kind: ParamKind::Read, params: params, ret: ret)
+    @out.dyns[idx].slots = [slot]
+    idx
+  end
+
+  # Whether a concrete type is an interface value's.
+  def is_dyn(t : Lty) : Bool
+    case t
+    in Lty::Named(id) then lt_dyn_type(id)
+    in Lty::App(id, _) then lt_dyn_type(id)
+    else
+      false
+    end
+  end
+
+  # Whether type `id` is an interface or an abstract class.
+  private def lt_dyn_type(id : Hir::TypeId) : Bool
+    @hir.types[id.index].kind == Hir::TypeKind::Module || @hir.types[id.index].is_abstract
+  end
+
+  # Whether a checked type is an abstract class.
+  def abstract_class(t : Hir::Ty) : Hir::TypeId?
+    case t
+    in Hir::Ty::Named(id)
+      return id if @hir.types[id.index].is_abstract
+      nil
+    else
+      nil
+    end
+  end
+
+  # The MIR index of interface `id` (with type arguments `args`) as a
+  # value type, adding it on first use.
+  def dyn_index!(id : Hir::TypeId, own args : Array(Lty)) : Int64
+    key = "A#{id.index}(#{Lty.keys(args)})"
+    if i = @dyns[key]?
+      return i
+    end
+    idx = @out.dyns.size
+    @dyns[key] = idx
+    name = args.empty? ? type_name(id) : lty_name(Lty::App(id, args.clone))
+    @out.dyns << DynDef.new(name: name)
+    # Reserved now: working out the slots' types can add other
+    # interfaces (one named in a parameter or the return type), which
+    # must land after this one in both lists.
+    @dyn_slots << [] of Hir::FuncId
+    env = lt_env(id, args)
+    funcs = [] of Hir::FuncId
+    if @hir.types[id.index].is_abstract
+      # An abstract class: every method a subclass may implement or
+      # override, its own and its ancestors', and the getters of fields a
+      # copy can be made of.
+      if s = @hir.types[id.index].self_param
+        env[s] = Lty::Named(id)
+      end
+      a : Hir::TypeId? = id
+      while true
+        x = Hir::TypeId.new(0)
+        if y = a
+          x = y
+        else
+          break
+        end
+        own = lt_methods(x)
+        own.sort!
+        own.each do |f|
+          if lt_slot(f) && !lt_shadowed(funcs, f)
+            funcs << f
+          end
+        end
+        a = @hir.types[x.index].parent
+      end
+    else
+      lt_methods(id).each do |f|
+        case @hir.funcs[f.index].body
+        in Hir::FuncBody::Abstract then funcs << f
+        else
+          funcs << f if @replaced.includes?(f.index)
+        end
+      end
+      funcs.sort!
+    end
+    slots = [] of DynSlot
+    funcs.each do |f|
+      params = [] of {Ty, ParamKind}
+      np = @hir.funcs[f.index].params.size
+      pi = 0
+      while pi < np
+        pty = @hir.funcs[f.index].params[pi].ty
+        mode = @hir.funcs[f.index].params[pi].mode
+        params << {ty!(pty, env), Lower.param_kind(mode)}
+        pi += 1
+      end
+      rty = @hir.funcs[f.index].ret
+      ret = ty!(rty, env)
+      slots << DynSlot.new(name: @hir.funcs[f.index].name, self_kind: Lower.self_kind_of(@hir, f), params: params, ret: ret)
+    end
+    @out.dyns[idx].slots = slots
+    @dyn_slots[idx] = funcs
+    idx
+  end
+
+  # Every method of type `t`, by name then in each name's order (Rust's
+  # `methods.values().flatten()`).
+  private def lt_methods(t : Hir::TypeId) : Array(Hir::FuncId)
+    out = [] of Hir::FuncId
+    @hir.types[t.index].methods.values.each { |v| v.each { |f| out << f } }
+    out
+  end
+
+  # Whether an abstract class's method `f` is a slot: code a subclass
+  # may override (not `finalize`), or a getter of a copy or a `String`.
+  private def lt_slot(f : Hir::FuncId) : Bool
+    case @hir.funcs[f.index].body
+    in Hir::FuncBody::Abstract, Hir::FuncBody::Code, Hir::FuncBody::Missing
+      # A body `rain check`'s cache left out counts as there: the slots
+      # are what a full check makes.
+      @hir.funcs[f.index].name != "finalize"
+    in Hir::FuncBody::Getter
+      r = @hir.funcs[f.index].ret
+      case r
+      in Hir::Ty::Named(t)
+        return true if @hir.types[t.index].is_copy
+      else
+      end
+      if i = @hir.prims.index_of(Hir::Prim::String)
+        return r == Hir::Ty::Named(@hir.prims.values[i])
+      end
+      false
+    else
+      false
+    end
+  end
+
+  # Whether a method of the same name and arity is already a slot.
+  private def lt_shadowed(funcs : Array(Hir::FuncId), f : Hir::FuncId) : Bool
+    funcs.any? { |g| @hir.funcs[g.index].name == @hir.funcs[f.index].name && @hir.funcs[g.index].params.size == @hir.funcs[f.index].params.size }
+  end
+end

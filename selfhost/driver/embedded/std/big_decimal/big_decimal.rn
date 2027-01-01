@@ -1,0 +1,592 @@
+# Decimal numbers, exact: for money, rates and measurements.
+
+require "./parse_error"
+require "./reader"
+require "./tens"
+require "big_int"
+require "big_rational"
+
+# A decimal number of any size: a whole number `value` and a `scale`, how
+# many of its digits come after the point. `19.99` is 1999 at 2. The scale
+# is kept: `1.50` stays 150 at 2, though it's equal to `1.5`.
+#
+# `+`, `-` and `*` are exact. `/` has 100 digits more than the numbers it's
+# given unless the answer is shorter; `div` takes another number of them.
+#
+# How long the work takes goes with the number of digits, and some methods
+# take that number: `**`, `div`, `round`, `scale_to` and `format`. Past 10
+# million digits they panic with `Number too big`, but a program should set a
+# much lower limit of its own for a count that comes from a request.
+#
+# A value doesn't change: every method returns a new one. Dividing by zero
+# panics. Text from outside doesn't: `parse` returns an error.
+#
+# ```rain
+# require "big_decimal"
+#
+# price = BigDecimal.from(1999, scale: 2)
+# (price * BigDecimal.from(3)).to_s # => "59.97"
+# ```
+struct BigDecimal
+  include Comparable(BigDecimal)
+  include Hashable
+  include Printable
+  include Inspectable
+  include Equatable
+  include Clone
+
+  private new
+
+  # How many more digits after the point `/` works out than the numbers
+  # have.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal::DEFAULT_PRECISION # => 100
+  # ```
+  DEFAULT_PRECISION = 100_i64
+
+  # The largest exponent `parse` reads, either way, when the number is
+  # written with one digit before the point. Without a limit a few bytes
+  # could ask for gigabytes.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal::MAX_EXPONENT # => 1024
+  # ```
+  MAX_EXPONENT = 1024_i64
+
+  # The most digits `parse` reads unless told otherwise.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal::MAX_DIGITS # => 5000
+  # ```
+  MAX_DIGITS = 5000_i64
+
+  # All the number's digits as a whole number, with its sign.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-1999, scale: 2).value # => -1999
+  # ```
+  getter value : BigInt
+  # How many of them come after the point, never below zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-1999, scale: 2).scale # => 2
+  # ```
+  getter scale : Int64
+
+  # `value` / 10 ** `scale`. Panics if the scale is negative.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(1999, scale: 2) # => 19.99
+  # ```
+  def self.from(value : Int64, scale : Int64 = 0) : BigDecimal = BigDecimal.of(BigInt.from(value), scale)
+
+  # `value` / 10 ** `scale`. Panics if the scale is negative.
+  #
+  # ```rain
+  # require "big_int"
+  # require "big_decimal"
+  #
+  # BigDecimal.of(BigInt.from(5), 3) # => 0.005
+  # ```
+  def self.of(value : BigInt, scale : Int64 = 0) : BigDecimal
+    panic("Negative scale: #{scale}") if scale < 0
+    BigDecimal.new(value: value.clone, scale: scale)
+  end
+
+  # The number written in `text`: a `+` or `-` if you like, digits with at
+  # most one point among them, and, if you like, an exponent: `e` or `E`, a
+  # sign or none, and digits. A single `_` may stand between two digits.
+  #
+  # More than `max_digits` digits before the exponent are an error (`nil`
+  # reads any number), not counting zeros in front, and so is an exponent past `MAX_EXPONENT`. For a zero
+  # that's the exponent as written, and its digits after the point.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.parse("19.99") # => 19.99
+  # BigDecimal.parse("-1.5e3") # => -1500.0
+  # BigDecimal.parse("1..2").is_a?(BigDecimal::ParseError) # => true
+  # ```
+  def self.parse(text : String, max_digits : Int64? = MAX_DIGITS) : BigDecimal | ParseError
+    read = Reader.read(text, max_digits || Int64::MAX, MAX_EXPONENT)
+    return read if read.is_a?(ParseError)
+    value, scale = read
+    BigDecimal.new(value: value, scale: scale)
+  end
+
+  # The number that the shortest text for `f` says, which isn't always
+  # exactly `f`. Panics if `f` is infinite or not a number.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from_f64(0.1) # => 0.1
+  # ```
+  def self.from_f64(f : Float64) : BigDecimal
+    panic("Can only construct from a finite number") unless f.finite?
+    n = parse(f.to_s)
+    panic(n.message) if n.is_a?(ParseError)
+    n
+  end
+
+  # `r` with up to `precision` digits after the point, rounded down.
+  #
+  # ```rain
+  # require "big_decimal"
+  # require "big_rational"
+  #
+  # BigDecimal.from_rational(BigRational.from(1, 3), precision: 5) # => 0.33333
+  # ```
+  def self.from_rational(r : BigRational, precision : Int64 = DEFAULT_PRECISION) : BigDecimal
+    BigDecimal.of(r.numerator).div(BigDecimal.of(r.denominator), precision)
+  end
+
+  # The sum, exact.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(10, scale: 2) + BigDecimal.from(2) # => 2.1
+  # ```
+  def +(other : BigDecimal) : BigDecimal = with_same_scale(other) { |a, b| a + b }
+
+  # The difference, exact.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(10, scale: 2) - BigDecimal.from(2) # => -1.9
+  # ```
+  def -(other : BigDecimal) : BigDecimal = with_same_scale(other) { |a, b| a - b }
+
+  # What the block makes of both values at the larger scale, at that scale.
+  private def with_same_scale(other : BigDecimal, & : (BigInt, BigInt) -> BigInt) : BigDecimal
+    gap = @scale - other.@scale
+    if gap == 0
+      BigDecimal.new(value: yield(@value, other.@value), scale: @scale)
+    elsif gap > 0
+      BigDecimal.new(value: yield(@value, Tens.pad(other.@value, gap)), scale: @scale)
+    else
+      BigDecimal.new(value: yield(Tens.pad(@value, -gap), other.@value), scale: other.@scale)
+    end
+  end
+
+  # The number with its sign turned round.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # -BigDecimal.from(15, scale: 1) # => -1.5
+  # ```
+  def - : BigDecimal = BigDecimal.new(value: -@value, scale: @scale)
+
+  # The product, exact.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(15, scale: 1) * BigDecimal.from(15, scale: 1) # => 2.25
+  # ```
+  def *(other : BigDecimal) : BigDecimal
+    scale = @scale.checked_add(other.@scale) || panic("Number too big")
+    BigDecimal.new(value: @value * other.@value, scale: scale)
+  end
+
+  # The quotient, as `div` gives it with `DEFAULT_PRECISION`. Panics if
+  # `other` is zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(1) / BigDecimal.from(8) # => 0.125
+  # ```
+  def /(other : BigDecimal) : BigDecimal = div(other)
+
+  # The quotient rounded down to a whole number: toward negative infinity.
+  # Panics if `other` is zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-75, scale: 1) // BigDecimal.from(2) # => -4.0
+  # ```
+  def //(other : BigDecimal) : BigDecimal
+    panic("Division by zero") if other.zero?
+    BigDecimal.new(value: with_same_scale(other) { |a, b| a // b }.value.clone, scale: 0)
+  end
+
+  # What's left after `//`, exact: zero, or with the sign of `other`. Panics
+  # if `other` is zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(75, scale: 1) % BigDecimal.from(2) # => 1.5
+  # ```
+  def %(other : BigDecimal) : BigDecimal
+    panic("Division by zero") if other.zero?
+    with_same_scale(other) { |a, b| a % b }
+  end
+
+  # The quotient with up to `precision` digits after the point, and those that
+  # `self` has more than `other`. If the exact quotient fits, that's the
+  # answer, without zeros at the end that aren't needed. If not, it's rounded
+  # down: toward negative infinity. Panics if `other` is zero or `precision`
+  # negative or over 10 million.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(2).div(BigDecimal.from(3), 5) # => 0.66666
+  # BigDecimal.from(3).div(BigDecimal.from(4), 5) # => 0.75
+  # ```
+  def div(other : BigDecimal, precision : Int64 = DEFAULT_PRECISION) : BigDecimal
+    panic("Precision must be non-negative") if precision < 0
+    panic("Division by zero") if other.zero?
+    return clone if zero?
+    panic("Number too big") if precision > Tens::MOST
+    divisor, dropped = Tens.strip(other.@value, other.@scale)
+    divisor_scale = other.@scale - dropped
+    least = Math.max(@scale - divisor_scale, 0)
+    # Enough zeros behind `self` for the quotient to have all its digits.
+    places = (divisor_scale - (@scale - least)).saturating_add(precision)
+    quotient, rest = Tens.pad(@value, places).divmod(divisor)
+    unless rest.zero?
+      scale = least.checked_add(precision) || panic("Number too big")
+      return BigDecimal.new(value: quotient, scale: scale)
+    end
+    short, zeros = Tens.strip(quotient, precision)
+    scale = least.checked_add(precision - zeros) || panic("Number too big")
+    BigDecimal.new(value: short, scale: scale)
+  end
+
+  # The number to the power `exponent`, exact. For a negative one it's 1
+  # divided by that, as `/` gives it. Anything to the power 0 is 1, zero too.
+  # 0, 1 and -1 keep their scale. Panics for zero to a negative power, and if
+  # the result would have more than 10 million digits.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(15, scale: 1) ** 2 # => 2.25
+  # BigDecimal.from(2) ** -2 # => 0.25
+  # ```
+  def **(exponent : Int64) : BigDecimal
+    one = BigDecimal.from(1)
+    # The smallest exponent has no opposite. The next even one does, and only
+    # 1 and -1 to such a power aren't too big.
+    return one / self ** (exponent == Int64::MIN ? Int64::MAX - 1 : -exponent) if exponent < 0
+    return one if exponent == 0
+    return exponent.odd? ? clone : abs if zero? || abs == one
+    return clone if exponent == 1
+    scale = @scale.checked_mul(exponent) || panic("Number too big")
+    # The value is at least 2 to the power of one bit less than it has.
+    digits = (@value.bit_length - 1).to_f64 * 0.30102 * exponent.to_f64
+    panic("Number too big") if digits > Tens::MOST.to_f64
+    BigDecimal.new(value: @value ** exponent, scale: scale)
+  end
+
+  # The number without its sign.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).abs # => 1.5
+  # ```
+  def abs : BigDecimal = BigDecimal.new(value: @value.abs, scale: @scale)
+
+  # -1, 0 or 1 for a number below zero, zero, or above.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).sign # => -1
+  # ```
+  def sign : Int64 = @value.sign
+
+  # Whether it's zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(0, scale: 2).zero? # => true
+  # ```
+  def zero? : Bool = @value.zero?
+
+  # Whether it's below zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-1).negative? # => true
+  # ```
+  def negative? : Bool = @value.negative?
+
+  # Whether it's a whole number, whatever its scale.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(100, scale: 2).integer? # => true
+  # ```
+  def integer? : Bool
+    # As many factors 2 as 10 ** scale has are needed, and a number no shorter.
+    return true if zero?
+    return false if @value.trailing_zeros_count < @scale || Tens.length(@value) < @scale
+    @value.divisible_by?(Tens.power(@scale))
+  end
+
+  # The same number with `scale` digits after the point; those that don't fit
+  # are dropped, rounding down: toward negative infinity. Panics if `scale` is
+  # negative, or over 10 million more than it was.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(1239, scale: 3).scale_to(2) # => 1.23
+  # BigDecimal.from(5).scale_to(2).scale # => 2
+  # ```
+  def scale_to(scale : Int64) : BigDecimal
+    panic("Negative scale: #{scale}") if scale < 0
+    value = scale < @scale ? Tens.drop(@value, @scale - scale, RoundingMode::ToNegative) : Tens.pad(@value, scale - @scale)
+    BigDecimal.new(value: value, scale: scale)
+  end
+
+  # The next whole number up, or the number itself.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).ceil # => -1.0
+  # ```
+  def ceil : BigDecimal = round(mode: :to_positive)
+
+  # The next whole number down, or the number itself.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).floor # => -2.0
+  # ```
+  def floor : BigDecimal = round(mode: :to_negative)
+
+  # The number without what comes after the point.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).trunc # => -1.0
+  # ```
+  def trunc : BigDecimal = round(mode: :to_zero)
+
+  # Rounded to `digits` places after the point, or before it when that's
+  # negative. `mode` says which number to take when two are as near, or another
+  # direction. A number without more places than that stays as it is. Panics
+  # if that takes more than 10 million zeros before the point.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(2345, scale: 3).round(2) # => 2.34
+  # BigDecimal.from(2345, scale: 3).round(2, mode: :ties_away) # => 2.35
+  # BigDecimal.from(1250).round(-2) # => 1200.0
+  # ```
+  def round(digits : Int64 = 0, mode : RoundingMode = :ties_even) : BigDecimal
+    return clone if digits >= @scale
+    value = Tens.drop(@value, @scale.saturating_sub(digits), mode)
+    return BigDecimal.new(value: value, scale: digits) if digits >= 0
+    BigDecimal.new(value: Tens.pad(value, digits.saturating_mul(-1)), scale: 0)
+  end
+
+  # -1, 0 or 1 as `self` is less than, equal to or more than `other`,
+  # whatever their scales.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(150, scale: 2) <=> BigDecimal.from(15, scale: 1) # => 0
+  # ```
+  def <=>(other : BigDecimal) : Int32
+    gap = @scale - other.@scale
+    return @value <=> other.@value if gap == 0 || zero? || sign != other.sign
+    return -(other <=> self) if gap < 0
+    # `other` needs `gap` zeros more, each over 3.3219 bits. When that makes
+    # it longer than `self`, they aren't needed.
+    if other.@value.bit_length.to_f64 - 1.0 + gap.to_f64 * 3.3219 > @value.bit_length.to_f64
+      return sign > 0 ? -1_i32 : 1_i32
+    end
+    @value <=> Tens.times(other.@value, gap)
+  end
+
+  # Whether both are the same number, whatever their scales.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(150, scale: 2) == BigDecimal.from(15, scale: 1) # => true
+  # ```
+  def ==(other : BigDecimal) : Bool = (self <=> other) == 0
+
+  # Adds the number to a hasher. Equal numbers hash alike, whatever their
+  # scales.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(150, scale: 2).hash == BigDecimal.from(15, scale: 1).hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    # Without zeros at the end each number has one form.
+    value, dropped = Tens.strip(@value, Int64::MAX)
+    value.hash(mut h)
+    h.write!(value.zero? ? 0 : @scale - dropped)
+  end
+
+  # A copy.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(15, scale: 1).clone # => 1.5
+  # ```
+  def clone : BigDecimal = BigDecimal.new(value: @value.clone, scale: @scale)
+
+  # The number as text that reads back as the same number: as short as can
+  # be, with at least one digit after the point. From 1e16 and below 1e-4 it
+  # has an exponent.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(150, scale: 2).to_s # => "1.5"
+  # BigDecimal.from(12, scale: 6).to_s # => "1.2e-5"
+  # ```
+  def to_s : String
+    return "0.0" if zero?
+    all = @value.abs.to_s
+    digits = all.rstrip("0")
+    # The number is 0.`digits` times 10 ** `point`.
+    point = all.bytesize - @scale
+    sign = negative? ? "-" : ""
+    if point < -3 || point > 16
+      more = digits.bytesize > 1 ? digits.byte_slice(1) : "0"
+      "#{sign}#{digits.byte_slice(0, 1)}.#{more}e#{point > 0 ? "+" : "-"}#{(point - 1).abs}"
+    elsif point <= 0
+      "#{sign}0.#{"0" * -point}#{digits}"
+    elsif point >= digits.bytesize
+      "#{sign}#{digits}#{"0" * (point - digits.bytesize)}.0"
+    else
+      "#{sign}#{digits.byte_slice(0, point)}.#{digits.byte_slice(point)}"
+    end
+  end
+
+  # The number as text, as `to_s` gives it.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(150, scale: 2).inspect # => "1.5"
+  # ```
+  def inspect : String = to_s
+
+  # The number for people to read: rounded to exactly `decimal_places` digits
+  # after `separator`, and with `delimiter` between groups of three before it.
+  # A negative number of places rounds before the point and shows none. Panics
+  # for more than 10 million of them.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(123456789, scale: 2).format(2) # => "1,234,567.89"
+  # BigDecimal.from(12345, scale: 1).format(2, delimiter: ".", separator: ",") # => "1.234,50"
+  # ```
+  def format(decimal_places : Int64, delimiter : String = ",", separator : String = ".", mode : RoundingMode = :ties_even) : String
+    panic("Number too big") if decimal_places > Tens::MOST
+    places = Math.max(decimal_places, 0)
+    value = round(decimal_places, mode).scale_to(places).value.clone
+    digits = value.abs.to_s.rjust(places + 1, '0')
+    whole = digits.bytesize - places
+    text = value.negative? ? "-" : ""
+    # The first group has one to three digits.
+    at = (whole - 1) % 3 + 1
+    text << digits.byte_slice(0, at)
+    while at < whole
+      text << delimiter
+      text << digits.byte_slice(at, 3)
+      at += 3
+    end
+    if places > 0
+      text << separator
+      text << digits.byte_slice(whole)
+    end
+    text
+  end
+
+  # The whole part: rounded toward zero.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).to_big_i # => -1
+  # ```
+  def to_big_i : BigInt = Tens.drop(@value, @scale, RoundingMode::ToZero)
+
+  # The whole part as an `Int64`: rounded toward zero. Panics when it doesn't
+  # fit.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(-15, scale: 1).to_i64 # => -1
+  # ```
+  def to_i64 : Int64 = to_big_i.to_i64
+
+  # The number as a fraction, exactly.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(15, scale: 1).to_big_r # => 3/2
+  # ```
+  def to_big_r : BigRational
+    return BigRational.from(0) if zero?
+    BigRational.of(@value, Tens.power(@scale))
+  end
+
+  # The nearest `Float64`, the one with an even last bit when two are as
+  # near. Infinite past `Float64`'s range.
+  #
+  # ```rain
+  # require "big_decimal"
+  #
+  # BigDecimal.from(15, scale: 1).to_f64 # => 1.5
+  # ```
+  def to_f64 : Float64
+    return 0.0 if zero?
+    # A power of ten has over 3.3219 bits for each zero. Under 2 ** -1100 a
+    # number is nothing to a float, and the power isn't needed.
+    return negative? ? -0.0 : 0.0 if @value.bit_length.to_f64 + 1100.0 < @scale.to_f64 * 3.3219
+    power = Tens.power(@scale)
+    # The quotient, as a whole number with more bits than a float has. Its
+    # last bit also says whether there's more, so it's rounded right, and
+    # only once: by the fraction, which knows about the smallest floats.
+    up = Math.max(power.bit_length - @value.bit_length + 64, 0)
+    quotient, rest = (@value.clone << up).divmod(power)
+    quotient = quotient | BigInt.from(1) unless rest.zero?
+    (BigRational.of(quotient, BigInt.from(1)) >> up).to_f64
+  end
+end

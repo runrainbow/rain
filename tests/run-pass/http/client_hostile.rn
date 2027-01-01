@@ -1,0 +1,119 @@
+# timeout: 120
+# `Http::Client` against servers an attacker runs (HTTP security review
+# 2026-11-04): a chunk size that overflowed `size + 2` and ended the
+# program, lenient chunk sizes, trailers and
+# informational responses without end (H-06), lengths and statuses that
+# aren't plain digits, a header repeated thousands of times (H-22), a
+# status line with terminal escapes in it (H-56), a body past the default
+# `max_body` (H-08), and URLs read differently from browsers (H-67, H-69).
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} #{r.bytes.size} bytes [#{r.body.size > 40 ? r.body[0, 40] : r.body.clone}]"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.kind}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# Answers each connection's first request with the next of `answers`
+# (read as they come from the channel), then closes it.
+def serve(listener : TcpListener, answers : Channel(String)) : Nil | IoError | Cancelled
+  while true
+    a = answers.receive
+    return nil unless a.is_a?(String)
+    conn = try listener.accept
+    text = ""
+    while !text.includes?("\r\n\r\n")
+      chunk = try conn.read(4096)
+      break if chunk.empty?
+      text << chunk
+    end
+    _ = conn.write(a)
+  end
+  nil
+end
+
+def ask(port : Int64, answers : Channel(String), answer : String) : String
+  _ = answers.send(answer.clone)
+  show(Http::Client.get("http://127.0.0.1:#{port}/"))
+end
+
+def run(port : Int64, answers : Channel(String)) : Stop
+  chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+  puts "-- chunk sizes"
+  puts ask(port, answers, chunked + "7fffffffffffffff\r\nabc")
+  puts ask(port, answers, chunked + "fffffffffffffffff\r\nabc")
+  puts ask(port, answers, chunked + "1_0\r\n0123456789abcdef\r\n0\r\n\r\n")
+  puts ask(port, answers, chunked + "-0\r\n\r\n")
+  puts ask(port, answers, chunked + "+3\r\nabc\r\n0\r\n\r\n")
+  puts ask(port, answers, chunked + "3;name=value\r\nabc\r\n0\r\n\r\n")
+  trailers = ""
+  101.times { |i| trailers << "x-#{i}: v\r\n" }
+  puts ask(port, answers, chunked + "3\r\nabc\r\n0\r\n" + trailers + "\r\n")
+  puts "-- informational responses"
+  puts ask(port, answers, "HTTP/1.1 100 Continue\r\n\r\n" * 32 + "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+  puts ask(port, answers, "HTTP/1.1 100 Continue\r\n\r\n" * 33 + "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+  puts "-- lengths and statuses"
+  puts ask(port, answers, "HTTP/1.1 200 OK\r\ncontent-length: +2\r\n\r\nok")
+  puts ask(port, answers, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-length: 3\r\n\r\nok!")
+  puts ask(port, answers, "HTTP/1.1 2_0 OK\r\ncontent-length: 2\r\n\r\nok")
+  puts ask(port, answers, "HTTP/1.1 \e]0;pwned\a\e[2J\r\n\r\n")
+  many = ""
+  7_000.times { |_| many << "x-a: b\r\n" }
+  t = Time.monotonic
+  r = ask(port, answers, "HTTP/1.1 200 OK\r\n" + many + "content-length: 2\r\n\r\nok")
+  puts "#{r} (7,000 repeats in under 2 s: #{Time.monotonic - t < 2.seconds})"
+  puts "-- default limits"
+  c = Http::Client.new("127.0.0.1", port)
+  puts "timeout #{c.timeout.inspect}, max_body #{c.max_body.inspect}"
+  puts ask(port, answers, "HTTP/1.1 200 OK\r\ncontent-length: 16777217\r\n\r\n")
+  puts ask(port, answers, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + "x" * 16_777_300)
+  puts "-- URLs"
+  _ = answers.send("HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nreached")
+  puts show(Http::Client.get("http://a@b@127.0.0.1:#{port}/"))
+  [
+    "http://127.0.0.1:1\\@good.example/",
+    "http://127.0.0.1:1_0/",
+    "http://127.0.0.1:-1/",
+    "http://127.0.0.1:0/",
+    "http://127.0.0.1:65536/",
+    "http://[not-ipv6]/",
+    "http://[::1]x/",
+    "http://bücher.example/",
+    "http://a\u{FF0E}example/",
+    "http://a b/",
+    "http://a%2fb/",
+  ].each { |u| puts show(Http::Client.get(u)) }
+  Stop.new
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  answers = Channel(String).new(capacity: 1)
+  r = scope(timeout: 100.seconds) do |s|
+    s.spawn { serve(listener, answers) }
+    s.spawn { run(port, answers) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

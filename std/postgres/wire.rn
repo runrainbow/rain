@@ -1,0 +1,362 @@
+require "tls"
+require "./errors"
+require "./bytes"
+
+# How much a read asks for: a few of the server's 8 KiB buffers.
+private READ_SIZE = 65_536
+# How much is gathered before it's sent, when a message is larger.
+private SEND_SIZE = 262_144
+# How much of a large message is given room before any of it has come.
+private FIRST_ROOM = 1_048_576
+# The largest message taken before the login is done. What a server sends
+# until then is names, settings, a nonce or an error, each well under 2
+# KiB.
+private LOGIN_MAX = 8_192
+# The most any message has: PostgreSQL's own limit on one value is 1 GB,
+# and this is far from what the four bytes of a length can say.
+private MESSAGE_MAX = 1_073_741_824
+
+# One connection's bytes, in messages: a letter that says what it is, a
+# length in four bytes that counts itself, and that much less four.
+#
+# Received bytes stay where the read put them: `data` holds them, and the
+# message `receive!` found is `data` from `from` up to `stop`. Several
+# messages usually come in one read, so most cost no copy and no call to
+# the system. A failure closes the connection at once; every later call
+# says so.
+private struct Wire
+  @link : TcpStream | Tls::Socket | Nil
+  @io_timeout : Duration?
+  getter max_message : Int64
+  # Whether the login is done, so messages may be large, and an error the
+  # server sent holds nothing secret.
+  @settled : Bool = false
+
+  @out : Array(UInt8) = [] of UInt8
+
+  getter data : Array(UInt8) = [] of UInt8
+  # Where the first byte not yet handed out is.
+  @at : Int64 = 0
+  # The letter of the message received.
+  getter kind : Int64 = 0
+  getter from : Int64 = 0
+  getter stop : Int64 = 0
+
+  def self.over(own link : TcpStream, io_timeout : Duration?, max_message : Int64) : Wire
+    Wire.new(link: link, io_timeout: io_timeout, max_message: max_message > MESSAGE_MAX ? MESSAGE_MAX : max_message)
+  end
+
+  def open? : Bool = !@link.nil?
+
+  def tls? : Bool = @link.is_a?(Tls::Socket)
+
+  def cipher : String
+    link = @link
+    link.is_a?(Tls::Socket) ? link.cipher : ""
+  end
+
+  # The hash of the server's certificate that a login is tied to TLS by;
+  # nil without TLS, and for a certificate that has none.
+  def server_end_point : Array(UInt8)?
+    link = @link
+    link.is_a?(Tls::Socket) ? link.server_end_point : nil
+  end
+
+  # Whether bytes have come that no message has used.
+  def unread? : Bool = @at < @data.size
+
+  def close!
+    @link = nil
+  end
+
+  # Gives up the connection because of `why`.
+  def fail!(own why : PostgresError) : PostgresError
+    close!
+    why
+  end
+
+  private def deadline : Duration?
+    if limit = @io_timeout
+      Time.monotonic + limit
+    else
+      nil
+    end
+  end
+
+  def settle!
+    @settled = true
+  end
+
+  # ----- TLS -----
+
+  # Asks whether the server speaks TLS: its answer is one byte with no
+  # message around it, and it must be all there is. Bytes that come with it
+  # were put there to be taken for the server's once the connection is
+  # private.
+  def ask_for_tls! : UInt8 | PostgresError | Cancelled
+    put_int!(8, 4)
+    # 1234 and 5679, which stand where a login has the protocol's version.
+    put_int!(80_877_103, 4)
+    try flush!
+    got = try read_some!(READ_SIZE, deadline)
+    if got.size > 1 && (got[0] == 83_u8 || got[0] == 78_u8)
+      return fail!(PostgresError.protocol("the server sent more than its answer about TLS before TLS began"))
+    end
+    got[0]
+  end
+
+  # Runs TLS over the connection from here on.
+  def start_tls!(context : Tls::Context, host : String, verify_name : Bool) : Nil | PostgresError | Cancelled
+    link = @link.take!
+    case link
+    in TcpStream
+      made = Tls::Socket.client(link, context, host, verify_name: verify_name)
+      case made
+      in Tls::Socket then @link = made
+      in Tls::TlsError then return PostgresError.of(PostgresError::Kind::Tls, printable(made.message, 300))
+      in Cancelled then return made
+      end
+    in Tls::Socket, Nil then return PostgresError.usage("the connection is closed")
+    end
+    nil
+  end
+
+  # ----- sending -----
+
+  # Begins a message with `size` bytes after its length, all of which the
+  # `put` calls that follow must add.
+  def begin_message!(letter : UInt8, size : Int64)
+    @out << letter
+    put_int!(size + 4, 4)
+  end
+
+  # The low `width` bytes of `n`, the highest first.
+  def put_int!(n : Int64, width : Int64)
+    i = width
+    while i > 0
+      i -= 1
+      @out << ((n >> (i * 8)) & 255).to_u8
+    end
+  end
+
+  def put_byte!(b : UInt8)
+    @out << b
+  end
+
+  # Adds all of `bytes`, sending what's gathered whenever it's a lot, so a
+  # large value isn't held a second time.
+  def put_bytes!(bytes : Array(UInt8)) : Nil | PostgresError | Cancelled
+    from = 0
+    while from < bytes.size
+      n = bytes.size - from
+      n = SEND_SIZE if n > SEND_SIZE
+      append_run(bytes, from, n, mut @out)
+      from += n
+      try flush! if @out.size >= SEND_SIZE
+    end
+    nil
+  end
+
+  # Adds text; short text goes byte by byte, which needs no copy of it.
+  def put_text!(text : String) : Nil | PostgresError | Cancelled
+    if text.bytesize > 64
+      return put_bytes!(text.bytes)
+    end
+    i = 0
+    while i < text.bytesize
+      @out << text.byte_at(i)
+      i += 1
+    end
+    nil
+  end
+
+  # Adds text and the zero byte that ends it; the caller has checked that
+  # there's none inside.
+  def put_ended!(text : String) : Nil | PostgresError | Cancelled
+    try put_text!(text)
+    @out << 0_u8
+    nil
+  end
+
+  # Sends what's been put.
+  def flush! : Nil | PostgresError | Cancelled
+    try send_out!
+    @out.clear!
+    nil
+  end
+
+  private def send_out! : Nil | PostgresError | Cancelled
+    limit = deadline
+    sent = case @link
+           in TcpStream then @link.write_bytes(@out, limit)
+           in Tls::Socket then @link.write_bytes!(@out, limit)
+           in Nil then return PostgresError.usage("the connection is closed")
+           end
+    case sent
+    in Nil then nil
+    in Cancelled
+      close!
+      sent
+    in IoError
+      why = PostgresError.from_io(PostgresError::Kind::Io, "sending to the server", sent)
+      parting = parting_error!
+      fail!(parting || why)
+    end
+  end
+
+  # Sends what's been put, then overwrites it: a message that held a
+  # password or a proof of one.
+  def flush_secret! : Nil | PostgresError | Cancelled
+    sent = send_out!
+    @out.wipe!
+    @out.clear!
+    sent
+  end
+
+  # ----- receiving -----
+
+  # More bytes from the server, at most `max`, waiting for some to come.
+  private def read_some!(max : Int64, limit : Duration?) : Array(UInt8) | PostgresError | Cancelled
+    got = case @link
+          in TcpStream then @link.read_bytes(max, limit)
+          in Tls::Socket then @link.read_bytes!(max, limit)
+          in Nil then return PostgresError.usage("the connection is closed")
+          end
+    case got
+    in Array(UInt8)
+      return fail!(PostgresError.of(PostgresError::Kind::Io, "the server closed the connection")) if got.empty?
+      got
+    in Cancelled
+      close!
+      got
+    in IoError then fail!(PostgresError.from_io(PostgresError::Kind::Io, "waiting for the server", got))
+    end
+  end
+
+  # Adds what comes next to the unread bytes of `data`, which move to its
+  # front: a read's worth at most, since a longer message is gathered by
+  # `gather!`.
+  private def fill!(limit : Duration?) : Nil | PostgresError | Cancelled
+    more = try read_some!(READ_SIZE, limit)
+    if @at < @data.size
+      kept = slice_run(@data, @at, @data.size - @at)
+      append_run(more, 0, more.size, mut kept)
+      @data = kept
+    else
+      @data = more
+    end
+    @at = 0
+    nil
+  end
+
+  # How many bytes follow the length at `@at`, which must be there, once
+  # they've been checked against the limits.
+  private def body_size! : Int64 | PostgresError
+    n = big(@data, @at + 1, 4) - 4
+    if n < 0
+      return fail!(PostgresError.protocol("the server sent a message with a length that can't be"))
+    end
+    if !@settled && n > LOGIN_MAX
+      return fail!(PostgresError.of(PostgresError::Kind::TooLarge, "the server sent a message larger than a login has (#{LOGIN_MAX} bytes)"))
+    end
+    if n > @max_message
+      return fail!(PostgresError.of(PostgresError::Kind::TooLarge, "the server sent a message larger than max_message (#{@max_message} bytes)"))
+    end
+    n
+  end
+
+  # Why the server ended the connection, when it said so before it did.
+  # Only an error that says it's the last is taken for one.
+  private def parting_error! : PostgresError?
+    return nil if !@settled
+    while true
+      if ready?
+        take_ready!
+        next if @kind != 69
+        error = server_error(@data, scan)
+        return error.server? && error.fatal? ? error.parting : nil
+      end
+      # What it said last has come already.
+      return nil if @data.size - @at > READ_SIZE || fill!(Time.monotonic + 50.milliseconds).is_a?(PostgresError | Cancelled)
+    end
+    nil
+  end
+
+  # Whether a whole message is in `data` already. It's false for one with
+  # something wrong: `receive!` sees to those.
+  def ready? : Bool
+    return false if @data.size - @at < 5
+    n = big(@data, @at + 1, 4) - 4
+    n >= 0 && n <= @data.size - @at - 5 && n <= @max_message
+  end
+
+  # The letter of the message `ready?` saw.
+  def next_kind : Int64 = @data[@at].to_i64
+
+  # Moves on to the message `ready?` saw.
+  def take_ready!
+    @kind = @data[@at].to_i64
+    @from = @at + 5
+    @stop = @at + 1 + big(@data, @at + 1, 4)
+    @at = @stop
+  end
+
+  # Waits for the next message: its letter in `kind`, the rest in `data`
+  # from `from` up to `stop`.
+  def receive! : Nil | PostgresError | Cancelled
+    while @data.size - @at < 5
+      try fill!(deadline)
+    end
+    n = try body_size!
+    if n > @data.size - @at - 5
+      return gather!(n) if n > READ_SIZE
+      while n > @data.size - @at - 5
+        try fill!(deadline)
+      end
+    end
+    take_ready!
+    nil
+  end
+
+  # Puts a large message of `size` bytes together at the front of a new
+  # `data`. Room is made as the bytes come, twice what has come at most
+  # (from `FIRST_ROOM` up), so a length that only claims to be large costs
+  # little.
+  private def gather!(size : Int64) : Nil | PostgresError | Cancelled
+    @kind = @data[@at].to_i64
+    whole = slice_run(@data, @at + 5, @data.size - @at - 5)
+    filled = whole.size
+    @data = [] of UInt8
+    @at = 0
+    while filled < size
+      left = size - filled
+      part = try read_some!(left < SEND_SIZE ? left : SEND_SIZE, deadline)
+      if filled + part.size > whole.size
+        room = filled * 2 > FIRST_ROOM ? filled * 2 : FIRST_ROOM
+        whole.resize!(room < size ? room : size, 0_u8)
+      end
+      copy_run(part, 0, part.size, mut whole, filled)
+      filled += part.size
+    end
+    @data = whole
+    @from = 0
+    @stop = size
+    @at = size
+    nil
+  end
+
+  # A walk through the message.
+  def scan : Scan = Scan.new(at: @from, stop: @stop)
+
+  # Whether the message has nothing after its length.
+  def bare? : Bool = @from == @stop
+
+  # Gives away `data`, all but the bytes nothing has used yet.
+  def take_data! : Array(UInt8)
+    rest = slice_run(@data, @at, @data.size - @at)
+    @at = 0
+    @from = 0
+    @stop = 0
+    replace(mut @data, rest)
+  end
+end

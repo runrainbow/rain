@@ -1,0 +1,261 @@
+# Values, results and errors, against a real server.
+require "postgres"
+require "./fake"
+require "./helper"
+require "./live"
+
+test "every built-in type has the server's name for it" do
+  c = connected(live || return)
+  known = 0
+  rows!(mut c, "select oid, typname from pg_type where oid < 10000 and typrelid = 0 and typtype in ('b', 'r', 'm') and typname !~ '^_?pg_' order by oid").each do |row|
+    oid = row.int64(0)
+    name = row.string(1)
+    if oid.is_a?(Int64) && name.is_a?(String)
+      r = c.query!("select null::\"#{name}\"")
+      if r.is_a?(Result)
+        assert_eq(r.columns[0].type_oid, oid)
+        assert_eq(r.columns[0].type_name, name)
+        known += 1
+      end
+    end
+  end
+  STDERR.puts("#{known} types")
+  assert(known > 100)
+  _ = run!(mut c, "create type pg_temp.mood as enum ('ok')")
+  r = c.query!("select 'ok'::pg_temp.mood, void_in('')")
+  assert(r.is_a?(Result) && r.columns[0].type_name == r.columns[0].type_oid.to_s && r.columns[1].type_name == "void")
+end
+
+test "numbers go there and back" do
+  c = connected(live || return)
+  [0, 1, -1, 9_223_372_036_854_775_807, -9_223_372_036_854_775_807 - 1].each do |n|
+    row = row!(mut c, "select $1::int8, $1::text", [n] of Value)
+    assert(row.int64(0) == n && row.string(1) == n.to_s && row.value(0) == n)
+  end
+  floats = [0.0, -0.0, 1.5, 0.1, -123.456, 1e300, 5e-324, 1.7976931348623157e308, 123456789012345680.0, 3.141592653589793, 1.0 / 3.0, 1e22, 1e23, 1e-7]
+  floats.each do |x|
+    row = row!(mut c, "select $1::float8, $1::float8 = $2::float8", [x, x] of Value)
+    back = row.float64(0)
+    assert(back.is_a?(Float64) && back == x && row.bool(1) == true)
+  end
+  row = row!(mut c, "select $1::float8, $2::float8, $3::float8", [1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0] of Value)
+  nan = row.float64(2)
+  assert(row.float64(0) == 1.0 / 0.0 && row.float64(1) == -1.0 / 0.0 && nan.is_a?(Float64) && nan != nan)
+  row = row!(mut c, "select 1.10::numeric, 12345678901234567890::numeric, 2::int2, 1.5::float4, 'NaN'::numeric")
+  assert(row.string(0) == "1.10" && row.float64(0) == 1.1 && row.value(0) == "1.10")
+  big = row.int64(1)
+  assert(big.is_a?(PostgresError) && big.kind == PostgresError::Kind::Value && row.string(1) == "12345678901234567890")
+  assert(row.value(2) == 2 && row.value(3) == 1.5 && row.int64(3).is_a?(PostgresError))
+end
+
+test "random floats go there and back" do
+  c = connected(live || return)
+  # The server makes them and says whether it gets them back.
+  bad = 0
+  rows!(mut c, "select ((random() - 0.5) * 10::float8 ^ (random() * 600 - 300)::int)::float8 from generate_series(1, 3000)").each do |row|
+    x = row.float64(0)
+    text = row.string(0)
+    if x.is_a?(Float64) && text.is_a?(String)
+      bad += 1 if one!(mut c, "select ($1::float8 = $2::text::float8)::text", [x, text] of Value) != "true"
+    else
+      bad += 1
+    end
+  end
+  assert_eq(bad, 0)
+end
+
+test "text and bytes" do
+  c = connected(live || return)
+  ["", "it's", "\\x41", "a\nb\tc", "h\u{E9}llo \u{4E16}\u{754C} \u{1F600}", "x" * 200_000].each do |s|
+    row = row!(mut c, "select $1::text, length($1::text), $1::varchar", [s.clone] of Value)
+    assert(row.string(0) == s && row.int64(1) == s.size && row.value(2) == s)
+  end
+  every = [] of UInt8
+  256.times { |i| every << i.to_u8 }
+  ["hex", "escape"].each do |form|
+    _ = run!(mut c, "set bytea_output = '#{form}'")
+    [every.clone, [] of UInt8, [92_u8, 120_u8], [92_u8], [0_u8]].each do |b|
+      row = row!(mut c, "select $1::bytea, octet_length($1::bytea)", [b.clone] of Value)
+      assert(row.bytes(0) == b && row.int64(1) == b.size && row.value(0) == b)
+    end
+  end
+  # Bytes are sent as the type's own binary form, which for text is itself.
+  assert_eq(one!(mut c, "select $1::text", ["hi".bytes] of Value), "hi")
+  e = refused!(mut c, "select $1::text", ["a\0b"] of Value)
+  assert(e.kind == PostgresError::Kind::Usage && c.usable?)
+  assert(refused!(mut c, "select 1\0").kind == PostgresError::Kind::Usage)
+end
+
+test "dates, uuid, json, arrays and enums as text" do
+  c = connected(live || return)
+  row = row!(mut c, "select $1::date, $2::uuid, $3::jsonb, $4::int[], $5::timestamptz at time zone 'utc'", ["2026-12-28", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "{\"a\": [1, null]}", "{1,2,3}", "2026-12-28 10:00:00+01"] of Value)
+  assert(row.string(0) == "2026-12-28" && row.value(1) == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" && row.string(2) == "{\"a\": [1, null]}")
+  assert(row.string(3) == "{1,2,3}" && row.string(4) == "2026-12-28 09:00:00")
+end
+
+test "NULL, bool and columns by name" do
+  c = connected(live || return)
+  row = row!(mut c, "select null::int as a, true as b, false as c, 1 as a, 2 as \"odd \"\"name\"")
+  assert(row.null?("a") && row.null?(0) && !row.null?(1) && row.null?("none") && row.null?(9))
+  assert(row.int64_or_nil(0).nil? && row.value(0).nil? && row.string_or_nil(0).nil? && row.bytes_or_nil(0).nil? && row.bool_or_nil(0).nil? && row.float64_or_nil(0).nil?)
+  assert(row.bool("b") == true && row.bool("c") == false && row.value("b") == true && row.bool(3) == true)
+  assert(row.string("b") == "t" && row.column_index("a") == 0 && row.column_name(4) == "odd \"name" && row.column_name(5) == "")
+  missing = row.int64("none")
+  assert(missing.is_a?(PostgresError) && missing.to_s == "Postgres value error: there's no column named \"none\"")
+  # More columns than are looked through one by one, some named alike.
+  wide = row!(mut c, "select #{(0...1600).map { |i| "#{i} as c#{i % 1500}" }.join(", ")}")
+  assert(wide.size == 1600 && wide.int64("c1499") == 1499 && wide.int64("c99") == 99 && wide.int64(1599) == 1599)
+  assert_eq(rows!(mut c, "select from generate_series(1, 3)").size, 3)
+end
+
+test "results of every kind" do
+  c = connected(live || return)
+  _ = run!(mut c, "create temp table r (id int primary key, t text)")
+  assert_eq(run!(mut c, "insert into r select i, 'x' from generate_series(1, 100) i").affected_rows, 100)
+  assert_eq(run!(mut c, "delete from r where id > 90").affected_rows, 10)
+  assert_eq(run!(mut c, "merge into r using (values (1), (500)) v(id) on r.id = v.id when matched then update set t = 'm' when not matched then insert values (v.id, 'n')").affected_rows, 2)
+  assert_eq(run!(mut c, "select * from r").tag, "SELECT 91")
+  assert_eq(run!(mut c, "select * from r").affected_rows, 0)
+  assert_eq(run!(mut c, "-- nothing").tag, "")
+  assert_eq(run!(mut c, "do $$ begin raise notice 'hello'; raise warning 'there'; end $$").tag, "DO")
+  # Exactly one statement.
+  e = refused!(mut c, "select 1; drop table r")
+  assert_eq(e.sql_state, "42601")
+  assert_eq(one!(mut c, "select count(*) from r"), "91")
+  r = c.query!("select id, id + 1 as next from r")
+  if r.is_a?(Result)
+    assert(r.columns[0].table_oid > 0 && r.columns[1].table_oid == 0 && r.columns[1].name == "next" && r.column_index("none").nil?)
+  end
+  # Rows left unread don't get in the way of what comes next.
+  assert_eq(one!(mut c, "select 'next'"), "next")
+end
+
+test "errors leave the connection usable" do
+  c = connected(live || return)
+  _ = run!(mut c, "create temp table parent (id int primary key)")
+  _ = run!(mut c, "create temp table child (id int not null, parent int references parent deferrable initially deferred, n int check (n > 0))")
+  e = refused!(mut c, "insert into child values (null, 1, 1)")
+  assert(e.sql_state == "23502" && e.column == "id" && e.table == "child")
+  assert_eq(refused!(mut c, "insert into child values (1, null, -1)").constraint, "child_n_check")
+  # A deferred constraint fails where the statement is already done.
+  e = refused!(mut c, "insert into child values (1, 7, 1)")
+  assert(e.sql_state == "23503" && e.constraint == "child_parent_fkey")
+  _ = run!(mut c, "begin")
+  _ = run!(mut c, "insert into child values (1, 7, 1)")
+  assert_eq(refused!(mut c, "commit").sql_state, "23503")
+  assert(!c.in_transaction?)
+  e = refused!(mut c, "selec 1")
+  assert(e.to_s == "Postgres server error 42601: syntax error at or near \"selec\"")
+  # An error after some rows.
+  r = c.query!("select 100 / (50 - i) from generate_series(1, 100) i")
+  assert(r.is_a?(Result))
+  given = 0
+  while row = c.next_row!
+    if row.is_a?(Row)
+      given += 1
+    else
+      assert(row.is_a?(PostgresError) && row.sql_state == "22012")
+      break
+    end
+  end
+  assert_eq(given, 49)
+  assert(!c.rows_pending? && c.next_row!.nil?)
+  # The same when nobody reads them: the next command says so.
+  _ = c.query!("select 100 / (50000 - i) from generate_series(1, 100000) i")
+  assert_eq(refused!(mut c, "select 1").sql_state, "22012")
+  assert_eq(one!(mut c, "select 'on'"), "on")
+end
+
+test "COPY is refused, and the connection goes on" do
+  c = connected(live || return)
+  _ = run!(mut c, "create temp table k (id int)")
+  ["copy k from stdin", "copy (select i from generate_series(1, 5000) i) to stdout", "copy k to stdout"].each do |sql|
+    e = refused!(mut c, sql)
+    assert_eq(e.to_s, "Postgres usage error: COPY to or from the client isn't supported")
+    assert(c.usable? && !c.in_transaction?)
+    assert_eq(one!(mut c, "select 'on'"), "on")
+  end
+end
+
+test "notifications and settings are passed over" do
+  c = connected(live || return)
+  _ = run!(mut c, "listen news")
+  _ = run!(mut c, "notify news, 'one'")
+  _ = run!(mut c, "set application_name = 'other'")
+  assert_eq(one!(mut c, "select 'on'"), "on")
+  e = refused!(mut c, "set client_encoding = 'LATIN1'")
+  assert(e.kind == PostgresError::Kind::Protocol && !c.usable?)
+  assert(refused!(mut c, "select 1").to_s.starts_with?("Postgres usage error: the connection is closed"))
+end
+
+test "the server ends the connection" do
+  server = live || return
+  c = connected(server)
+  d = connected(server)
+  _ = run!(mut d, "select pg_terminate_backend($1)", [c.process_id] of Value)
+  _ = sleep(200.milliseconds)
+  e = refused!(mut c, "select 1")
+  assert(e.kind == PostgresError::Kind::Io && e.sql_state == "57P01" && !c.usable?)
+end
+
+test "time limits and cancelling end the connection" do
+  server = live || return
+  o = server.clone
+  o.io_timeout = 300.milliseconds
+  c = connected(o)
+  e = refused!(mut c, "select pg_sleep(5)")
+  assert(e.kind == PostgresError::Kind::Timeout && !c.usable?)
+  d = connected(server)
+  r = scope(timeout: 300.milliseconds) do |_|
+    got = d.exec!("select pg_sleep(5)")
+    got.is_a?(Result)
+  end
+  assert(!r.is_a?(Bool))
+  assert(!d.usable?)
+end
+
+test "limits on size" do
+  server = live || return
+  o = server.clone
+  o.max_message = 100_000
+  c = connected(o)
+  e = refused!(mut c, "select length($1::text)", ["x" * 200_000] of Value)
+  assert(e.kind == PostgresError::Kind::TooLarge && c.usable?)
+  assert_eq(one!(mut c, "select length(repeat('x', 90000))"), "90000")
+  e = refused!(mut c, "select repeat('x', 200000)")
+  assert(e.kind == PostgresError::Kind::TooLarge && !c.usable?)
+  d = connected(server)
+  all = d.query_all!("select repeat('x', 1000) from generate_series(1, 5000)", max_bytes: 1_000_000)
+  assert(all.is_a?(PostgresError) && all.kind == PostgresError::Kind::TooLarge && d.usable?)
+  assert_eq(one!(mut d, "select 'on'"), "on")
+  # 30 MB there and back.
+  large = "y" * 30_000_000
+  assert_eq(one!(mut d, "select $1::text", [large.clone] of Value).bytesize, 30_000_000)
+  STDERR.puts("30 MB there and back: #{peak_memory // 1_000_000} MB at most")
+  assert(peak_memory < 400_000_000)
+end
+
+test "65,535 parameters, and no more" do
+  c = connected(live || return)
+  many = [] of Value
+  65_535.times { |i| many << i }
+  assert_eq(one!(mut c, "select cardinality(array[#{(1..65_535).map { |i| "$#{i}::int8" }.join(",")}])", many), "65535")
+  many << 1
+  e = refused!(mut c, "select 1", many)
+  assert(e.kind == PostgresError::Kind::Usage && c.usable?)
+end
+
+test "statements are forgotten when closed, and belong to one connection" do
+  server = live || return
+  c = connected(server)
+  d = connected(server)
+  s = c.prepare!("select $1::text")
+  if s.is_a?(Postgres::Statement)
+    assert(d.execute!(s, ["x"] of Value).is_a?(PostgresError))
+    assert_eq(one!(mut c, "select count(*) from pg_prepared_statements where name like 'rain%'"), "1")
+    _ = c.close_statement!(s)
+    _ = c.close_statement!(s)
+    assert_eq(one!(mut c, "select count(*) from pg_prepared_statements where name like 'rain%'"), "0")
+  end
+  assert(c.prepare!("selec").is_a?(PostgresError) && c.usable?)
+end

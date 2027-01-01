@@ -1,0 +1,354 @@
+# crates/codegen_llvm/src/ir.rs, part 3 of 7: Rust lines 2509-2779, the
+# free functions after `Module`: `plain_memory`, `may_finalize`,
+# `owned_drops`, `needs_cleanup`, `live_at`, `live_sets` and `reachable`
+# (the exit plan's types, lines 2824-2879, are in ir.rn). Also `big`'s
+# inner `has` (`Ir.has_static`) and a few small helpers the port adds.
+#
+# Rust's `Vec<u64>` bit sets are `Array(UInt64)`: local `l` is bit
+# `l % 64` of word `l / 64`.
+
+require "diagnostics"
+require "mir"
+require "./ir"
+
+module Ir
+  # Whether `t` is the primitive `pr` (`*t == Ty::Prim(pr)` in Rust; a
+  # variant built from a constant path in an argument is PORTING.md gap
+  # 30).
+  def self.is_prim(t : Mir::Ty, pr : Mir::Prim) : Bool
+    case t
+    in Mir::Ty::Prim(x) then return x == pr
+    else
+    end
+    false
+  end
+
+  # The kind of a parameter local (`Param(k)` or `SelfParam(k)`), or nil.
+  def self.param_kind(k : Mir::LocalKind) : Mir::ParamKind?
+    case k
+    in Mir::LocalKind::Param(x) then return x
+    in Mir::LocalKind::SelfParam(x) then return x
+    else
+    end
+    nil
+  end
+
+  # Whether some statement of `f` is a `ScopeEnter` (`which` 0), an
+  # `ArenaEnter` (1) or an `AllocAt` (2): Rust's `f.blocks.iter().any(|b|
+  # b.stmts.iter().any(|(s, _)| matches!(s, ...)))`.
+  def self.has_stmt(f : Mir::Function, which : Int64) : Bool
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        return true if Ir.stmt_is(st.s, which)
+      end
+    end
+    false
+  end
+
+  # One statement of `has_stmt`.
+  def self.stmt_is(s : Mir::Statement, which : Int64) : Bool
+    case s
+    in Mir::Statement::ScopeEnter(_, _, _) then return which == 0
+    in Mir::Statement::ArenaEnter(_) then return which == 1
+    in Mir::Statement::AllocAt(_) then return which == 2
+    else
+    end
+    false
+  end
+
+  # `Module::big`'s `has`: whether a value of type `t` holds a
+  # `StaticArray` inline.
+  def self.has_static(p : Mir::Program, t : Mir::Ty, mut seen : Array(Int64)) : Bool
+    case t
+    in Mir::Ty::StaticArray(_, _) then return true
+    in Mir::Ty::Union(ms)
+      ms.each { |m| return true if Ir.has_static(p, m, mut seen) }
+      return false
+    in Mir::Ty::Struct(s)
+      return false if p.structs[s].heap
+      return false if seen.includes?(s)
+      seen << s
+      p.structs[s].fields.each { |fd| return true if Ir.has_static(p, fd[1], mut seen) }
+      return false
+    else
+    end
+    false
+  end
+
+  # Whether a value of this type is memory that only Rain code writes, and
+  # only through a `mut` borrow or ownership: none of its bytes (its own,
+  # not what its pointers reach) is changed through a read-only borrow or
+  # by the runtime on another fiber's behalf. See `Gen#param_attrs`.
+  def self.plain_memory(p : Mir::Program, ty : Mir::Ty, mut seen : Array(Int64)) : Bool
+    case ty
+    in Mir::Ty::Prim(_) then return true
+    in Mir::Ty::Array(_) then return true
+    in Mir::Ty::Dyn(_) then return true
+    in Mir::Ty::Ptr(_) then return true
+    in Mir::Ty::Struct(s)
+      # A class's value is a pointer to its object.
+      return true if p.structs[s].heap
+      return true if seen.includes?(s)
+      seen << s
+      p.structs[s].fields.each { |fd| return false if !Ir.plain_memory(p, fd[1], mut seen) }
+      return true
+    in Mir::Ty::Union(ms)
+      ms.each { |m| return false if !Ir.plain_memory(p, m, mut seen) }
+      return true
+    in Mir::Ty::StaticArray(e, _) then return Ir.plain_memory(p, e.value, mut seen)
+    else
+    end
+    false
+  end
+
+  # Whether dropping a value of this type may run a `finalize` method.
+  def self.may_finalize(p : Mir::Program, ty : Mir::Ty, mut seen : Array(Int64)) : Bool
+    case ty
+    in Mir::Ty::Struct(s)
+      return false if seen.includes?(s)
+      seen << s
+      return true if !p.structs[s].finalizer.nil?
+      p.structs[s].fields.each { |fd| return true if Ir.may_finalize(p, fd[1], mut seen) }
+      return false
+    in Mir::Ty::Union(ms)
+      ms.each { |m| return true if Ir.may_finalize(p, m, mut seen) }
+      return false
+    in Mir::Ty::Array(e) then return Ir.may_finalize(p, e.value, mut seen)
+    in Mir::Ty::StaticArray(e, _) then return Ir.may_finalize(p, e.value, mut seen)
+    # A box may hold any type.
+    in Mir::Ty::Dyn(_) then return true
+    in Mir::Ty::Shared(t) then return Ir.may_finalize(p, t.value, mut seen)
+    # Dropping a handle may drop the fiber's value.
+    in Mir::Ty::Fiber(t) then return Ir.may_finalize(p, t.value, mut seen)
+    else
+    end
+    false
+  end
+
+  # The locals a landing pad drops: those the function owns (as its exit
+  # drops them, lowering's `ret`) whose type needs dropping.
+  def self.owned_drops(p : Mir::Program, f : Mir::Function) : Array(Int64)
+    out = [] of Int64
+    i = 0
+    while i < f.locals.size
+      if Ir.owned_kind(f.locals[i].kind) && p.needs_drop(f.locals[i].ty)
+        out << i
+      end
+      i += 1
+    end
+    out
+  end
+
+  # `Var`, `Temp`, `Param(Own)` or `SelfParam(Own)`.
+  private def self.owned_kind(k : Mir::LocalKind) : Bool
+    case k
+    in Mir::LocalKind::Var then return true
+    in Mir::LocalKind::Temp then return true
+    in Mir::LocalKind::Param(x) then return x == Mir::ParamKind::Own
+    in Mir::LocalKind::SelfParam(x) then return x == Mir::ParamKind::Own
+    else
+    end
+    false
+  end
+
+  # Whether a panic unwinding through the function has something to do
+  # there: values to drop, scopes to end or arena blocks to leave.
+  def self.needs_cleanup(p : Mir::Program, f : Mir::Function) : Bool
+    !Ir.owned_drops(p, f).empty? || Ir.has_stmt(f, 0) || Ir.has_stmt(f, 1)
+  end
+
+  # For each local: whether it may hold a value to drop at any of the
+  # statements `at` (block, index; a block's length for its terminator),
+  # those where the function may unwind. A landing pad drops only those.
+  def self.live_at(p : Mir::Program, f : Mir::Function, at : Array({Int64, Int64})) : Array(Bool)
+    n = f.locals.size
+    words = (n + 63) // 64
+    all = [] of UInt64
+    words.times { all << 0_u64 }
+    Ir.live_sets(p, f, at).each do |here|
+      k = 0
+      while k < words && k < here.size
+        all[k] = all[k] | here[k]
+        k += 1
+      end
+    end
+    out = [] of Bool
+    l = 0
+    while l < n
+      out << ((all[l // 64] >> (l % 64).to_u64) & 1_u64 == 1_u64)
+      l += 1
+    end
+    out
+  end
+
+  # Sets or clears bit `l` of `bits`.
+  private def self.set_bit(mut bits : Array(UInt64), l : Int64, on : Bool) : Nil
+    mask = 1_u64 << (l % 64).to_u64
+    if on
+      bits[l // 64] = bits[l // 64] | mask
+    else
+      bits[l // 64] = bits[l // 64] & ~mask
+    end
+  end
+
+  # What one statement writes (`assigned`, only tracked locals) and
+  # clears.
+  private def self.effect(s : Mir::Statement, tracked : Array(Bool)) : {Array(Int64), Array(Int64)}
+    assigned = [] of Int64
+    cleared = [] of Int64
+    case s
+    in Mir::Statement::Assign(pl, _) then assigned << pl.local.index
+    in Mir::Statement::ScopeEnter(pl, _, _) then assigned << pl.local.index
+    in Mir::Statement::ScopeLeave(_, status, failed)
+      assigned << status.local.index
+      failed.each do |fp|
+        if q = fp
+          assigned << q.local.index
+        end
+      end
+    in Mir::Statement::Drop(pl, _, _)
+      cleared << pl.local.index if pl.fields.empty?
+    else
+    end
+    s.operands.each do |o|
+      case o
+      in Mir::Operand::RefMut(pl) then assigned << pl.local.index
+      in Mir::Operand::Move(pl, _)
+        cleared << pl.local.index if pl.fields.empty?
+      else
+      end
+    end
+    kept = [] of Int64
+    assigned.each { |l| kept << l if tracked[l] }
+    {kept, cleared}
+  end
+
+  # Applies one statement's effect to `bits`.
+  private def self.apply(mut bits : Array(UInt64), e : {Array(Int64), Array(Int64)}) : Nil
+    e[0].each { |l| Ir.set_bit(mut bits, l, on: true) }
+    e[1].each { |l| Ir.set_bit(mut bits, l, on: false) }
+  end
+
+  # `live_at` for each of the statements `at` (sorted) on its own: the
+  # locals that may hold a value to drop there, as bits. A forward "maybe
+  # assigned" analysis over the MIR: a statement's writes count from its
+  # start, and a `mut` borrow counts as a write; only dropping or moving
+  # the whole local clears it, after the statement.
+  def self.live_sets(p : Mir::Program, f : Mir::Function, at : Array({Int64, Int64})) : Array(Array(UInt64))
+    n = f.locals.size
+    sets = [] of Array(UInt64)
+    return sets if at.empty?
+    words = (n + 63) // 64
+    tracked = [] of Bool
+    f.locals.each { |l| tracked << p.needs_drop(l.ty) }
+    # Each statement's writes and clears, worked out once.
+    effects = [] of Array({Array(Int64), Array(Int64)})
+    f.blocks.each do |b|
+      row = [] of {Array(Int64), Array(Int64)}
+      b.stmts.each { |st| row << Ir.effect(st.s, tracked) }
+      effects << row
+    end
+    zero = [] of UInt64
+    words.times { zero << 0_u64 }
+    # What may hold a value at each block's start: the parameters, which
+    # the caller passed in, at the entry.
+    entry = [] of Array(UInt64)?
+    f.blocks.size.times { entry << nil }
+    first = zero.clone
+    i = 0
+    while i < f.params && i < n
+      Ir.set_bit(mut first, i, tracked[i])
+      i += 1
+    end
+    entry[0] = first
+    queued = [] of Bool
+    f.blocks.size.times { queued << false }
+    work = [0_i64]
+    queued[0] = true
+    while !work.empty?
+      b = work[work.size - 1]
+      work.pop!
+      queued[b] = false
+      bits = zero.clone
+      if eb = entry[b]
+        bits = eb.clone
+      end
+      effects[b].each { |e| Ir.apply(mut bits, e) }
+      Ir.succs(f.blocks[b].term).each do |t|
+        changed = false
+        if old = entry[t]
+          merged = old.clone
+          k = 0
+          while k < words
+            changed = true if (bits[k] & ~merged[k]) != 0_u64
+            merged[k] = merged[k] | bits[k]
+            k += 1
+          end
+          entry[t] = merged
+        else
+          entry[t] = bits.clone
+          changed = true
+        end
+        if changed && !queued[t]
+          queued[t] = true
+          work << t
+        end
+      end
+    end
+    # `at` is sorted: each block is walked once.
+    k = 0
+    while k < at.size
+      b = at[k][0]
+      if eb = entry[b]
+        bits = eb.clone
+        j = 0
+        while k < at.size && at[k][0] == b
+          stop = at[k][1]
+          lim = stop < effects[b].size ? stop : effects[b].size
+          while j < lim
+            Ir.apply(mut bits, effects[b][j])
+            j += 1
+          end
+          # Its own writes count from its start.
+          here = bits.clone
+          if stop < effects[b].size
+            effects[b][stop][0].each { |l| Ir.set_bit(mut here, l, on: true) }
+          end
+          sets << here
+          k += 1
+        end
+      else
+        while k < at.size && at[k][0] == b
+          sets << zero.clone
+          k += 1
+        end
+      end
+    end
+    sets
+  end
+
+  # The blocks a terminator goes to.
+  def self.succs(t : Mir::Terminator) : Array(Int64)
+    case t
+    in Mir::Terminator::Goto(to) then return [to.index]
+    in Mir::Terminator::If(_, a, c) then return [a.index, c.index]
+    else
+    end
+    [] of Int64
+  end
+
+  # Blocks reachable from the entry.
+  def self.reachable(f : Mir::Function) : Array(Bool)
+    seen = [] of Bool
+    f.blocks.size.times { seen << false }
+    work = [0_i64]
+    while !work.empty?
+      b = work[work.size - 1]
+      work.pop!
+      next if seen[b]
+      seen[b] = true
+      Ir.succs(f.blocks[b].term).each { |t| work << t }
+    end
+    seen
+  end
+end

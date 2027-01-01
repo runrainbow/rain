@@ -1,0 +1,186 @@
+require "./any"
+require "./bytes"
+require "./error"
+require "./reader/block"
+require "./reader/places"
+require "./reader/properties"
+require "./reader/anchors"
+
+# Reads the documents of a text, byte by byte and straight into trees.
+#
+# Each method that reads something begins where `@at` is and leaves it just
+# after what it read; `next!` goes on from there to what comes next. At the
+# first thing that's wrong it stops: `@at` goes to the text's end, so every
+# loop finds nothing more, and `error` says what it was.
+private struct Reader
+  @text : String
+  # Where the next byte to read is.
+  @at : Int64 = 0
+  # Where the line that's in begins.
+  @line : Int64 = 0
+  # Whether a line break came since the last thing read, so what's next is
+  # the first on its line.
+  @broke : Bool = true
+  # Where a tab came since then, on this line, or -1.
+  @tab : Int64 = -1
+  @depth : Int64 = 0
+  # Whether it's in a flow collection.
+  @in_flow : Bool = false
+  # What a line in a flow collection must be indented by.
+  @flow_indent : Int64 = 0
+  # The next character that's allowed in quotes only, or -1.
+  @odd : Int64 = -1
+  # Whether what's read is an explicit key, so has to be a scalar, and gives
+  # its text.
+  @as_key : Bool = false
+  # Whether the last key read is a plain `<<`.
+  @merge : Bool = false
+  @anchors : Hash(String, Anchor) = {} of String => Anchor
+  # How many nodes anchors and aliases have copied.
+  @copied : Int64 = 0
+  # What was wrong, or "".
+  @wrong : String = ""
+  @wrong_at : Int64 = 0
+
+  # Whether a document may begin without a `---`: the first, and one after
+  # a `...`.
+  @open : Bool = true
+  # What the handles that `%TAG` lines name stand for in this document.
+  @handles : Hash(String, String) = {} of String => String
+
+  # What the documents of `text` hold, or the first thing wrong with it.
+  def self.documents(text : String) : Array(Any) | ParseError
+    r = Reader.new(text: text.clone)
+    r.begin!
+    values = [] of Any
+    while r.document!
+      values << r.value!
+    end
+    r.end!
+    r.failed? ? r.error : values
+  end
+
+  # Goes past a byte order mark, and looks for characters YAML doesn't
+  # allow.
+  private(drop) def begin! : Nil
+    if @text.bytes_at?(0, BYTE_ORDER_MARK)
+      @at = BYTE_ORDER_MARK.bytesize
+      @line = @at
+    end
+    return if ordinary?(@text)
+    control = control_in(@text)
+    if control >= 0
+      stop!("control characters are not allowed", control)
+    else
+      @odd = odd_from(@text, @at)
+    end
+  end
+
+  # At the text's end: stops if there was an odd character outside quotes.
+  private(drop) def end! : Nil
+    stop!("this character is only allowed in quotes", @odd) if @odd >= 0
+  end
+
+  # Goes to the content of the next document, past the directives and the
+  # `---` before it. False if there's no other.
+  private(drop) def document! : Bool
+    while true
+      b = next!
+      if b == 0
+        return false if @at >= @text.bytesize
+        marker = byte_of(@text, @at)
+        took!(@at + 3)
+        if marker == MINUS
+          @open = false
+          return true
+        end
+        rest_of_line!("a document's end")
+        @open = true
+      elsif b == PERCENT && @open
+        directives!
+      else
+        @open = false
+        return true
+      end
+    end
+    false
+  end
+
+  # The document's value.
+  private(drop) def value! : Any
+    first = next!
+    value = node!(-1, compact: false, level: false)
+    if next! != 0
+      if !@broke
+        after_value!
+      elsif first == OPEN_BRACKET || first == OPEN_BRACE
+        stop!(NO_DOCUMENT, @at)
+      elsif value.is_a?(Any::Hash)
+        stop!(BAD_MAPPING_INDENT, @at)
+      elsif value.is_a?(Any::Array)
+        stop!(BAD_SEQUENCE_INDENT, @at)
+      else
+        stop!(NO_DOCUMENT, @at)
+      end
+    end
+    @anchors.clear!
+    @handles.clear!
+    value
+  end
+
+  # Reads the lines that begin with a `%`, up to the `---` that has to
+  # follow them.
+  private def directives! : Nil
+    versioned = false
+    while next! == PERCENT && @at == @line
+      from = @at &+ 1
+      words = words!(from)
+      case words[0]? || ""
+      when "YAML"
+        version = words[1]? || ""
+        if versioned || words.size != 2 || !version.starts_with?("1.") || version.byte_slice(2).to_i64.nil?
+          stop!("found an unsupported or repeated %YAML directive", from &- 1)
+        end
+        versioned = true
+      when "TAG"
+        handle = words[1]? || ""
+        if words.size != 3 || !handle?(handle) || @handles.has_key?(handle)
+          stop!("found an invalid or repeated %TAG directive", from &- 1)
+        else
+          @handles[handle] = words[2]
+        end
+      end
+    end
+    stop!(NO_DOCUMENT, @at) unless next! == 0 && byte_of(@text, @at) == MINUS
+  end
+
+  # The words of the line from `from` on, up to a comment. Goes to the
+  # line's end.
+  private def words!(from : Int64) : Array(String)
+    words = [] of String
+    at = from
+    while true
+      b = byte_of(@text, at)
+      break if b == 0 || break?(b) || b == HASH
+      stop = at
+      while !blank?(byte_of(@text, stop))
+        stop += 1
+      end
+      words << @text.byte_slice(at, stop - at) if stop > at
+      at = white_end(stop)
+    end
+    at = line_end(at)
+    took!(at)
+    words
+  end
+end
+
+# `!`, `!!` or `!name!`.
+private def handle?(text : String) : Bool
+  text.starts_with?("!") && text.ends_with?("!") && !text.byte_slice(1).chomp("!").includes?("!")
+end
+
+private NO_DOCUMENT = "did not find expected <document start>"
+private BYTE_ORDER_MARK = "\u{feff}"
+private BAD_MAPPING_INDENT = "bad indentation of a mapping entry"
+private BAD_SEQUENCE_INDENT = "bad indentation of a sequence entry"

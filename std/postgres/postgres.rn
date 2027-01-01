@@ -1,0 +1,73 @@
+# A client for PostgreSQL 14 and later (`require "postgres"`, the
+# `Postgres` namespace), written in Rain from PostgreSQL's protocol
+# documentation: statements with parameters, prepared statements, rows that
+# stream, TLS, and logging in with SCRAM-SHA-256.
+#
+#     c = try Postgres.connect(try Postgres::Options.parse(url))
+#     try c.query!("select id, name from people where age > $1", [30] of Postgres::Value)
+#     while row = try c.next_row!
+#       puts "#{try row.int64("id")}: #{try row.string("name")}"
+#     end
+#     c.close!
+#
+# The server isn't trusted: over TCP its certificate must name the host
+# unless the options say otherwise, everything it sends is checked before
+# it's used, and it can't ask for the password where others could read it.
+
+require "tls"
+require "uri"
+require "base64"
+require "crypto"
+require "digest"
+require "./errors"
+require "./bytes"
+require "./options"
+require "./wire"
+require "./type_names"
+require "./columns"
+require "./value"
+require "./rows"
+require "./trust"
+require "./scram"
+require "./login"
+require "./connection"
+
+# Connects to the server `options` name and logs in. An error of kind
+# `Server` is the server's own (a wrong password, an unknown database);
+# the other kinds say what the driver couldn't do, or wouldn't.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::PostgresError)
+#   c.kind == Postgres::PostgresError::Kind::Connect # => true
+# end
+# ```
+def connect(options : Options) : Connection | PostgresError | Cancelled
+  # These go into the login followed by a zero byte, so one inside would
+  # end them early and be read as what comes next.
+  if [options.user, options.password, options.database || "", options.application_name].any? { |text| text.includes?("\0") }
+    return PostgresError.usage("a user name, password, database or application name can't have a zero byte in it")
+  end
+  return PostgresError.usage("the user name is empty") if options.user.empty?
+  return PostgresError.usage("max_message must be at least 1") if options.max_message < 1
+  return PostgresError.usage("the port must be from 1 to 65535") if options.port < 1 || options.port > 65_535
+  if options.tls_mode == SslMode::VerifyCa && options.ssl_ca.nil?
+    return PostgresError.usage("sslmode=verify-ca needs sslrootcert, since the system's authorities sign certificates for anybody: name yours, or use verify-full")
+  end
+  made = if limit = options.connect_timeout
+           scope(timeout: limit) do |s|
+             opening = s.spawn { Connection.open(options.clone) }
+             opening.wait
+           end
+         else
+           Connection.open(options.clone)
+         end
+  case made
+  in TimeoutError then PostgresError.of(PostgresError::Kind::Timeout, "connecting took longer than connect_timeout")
+  in PostgresError then made
+  in Connection then made
+  in Cancelled then made
+  end
+end

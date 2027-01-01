@@ -1,0 +1,2003 @@
+# The checked program (crates/hir/src/program.rs): type, function and
+# constant tables plus typed bodies. This is what lowering to MIR consumes.
+#
+# Names and shapes that differ from the Rust ones:
+# - The ids (`TypeId`, `FuncId`, `ConstId`, `LocalId`, `ParamId`, `AppId`,
+#   `ProcId`, `UnionId`) are copy structs whose `index` is Rust's `.0`:
+#   `TypeId.new(3)`, `t.index`. A `FileId` is an `Int64`, as in the
+#   diagnostics port; a `usize` is an `Int64`.
+# - Rust's `i128` (integer literals, `Prim#int_range`) is `I128`, a sign
+#   and a `UInt64` magnitude: every value from `Int64`'s minimum to
+#   `UInt64`'s maximum.
+# - Fields named like keywords get a prefix: `TypeDef#is_private`,
+#   `is_class`; `FuncDef#is_private`, `ConstDef#is_private`;
+#   `ExprKind::If`'s `then_expr`. `TypeKind::Abstract`... are as in Rust.
+# - Methods that change the program end in `!`: `array_of!`, `union_of!`,
+#   `app!`, `proc_of!`, `subst!`; `union_of!` takes an `Array(Ty)`.
+# - Rust's `Program::ty(id)` and `func(id)` return borrows, which Rain
+#   can't: index the tables instead (`p.types[t.index].name`), or pass the
+#   element to a helper method.
+# - `iterator_cache` (a `OnceLock` in Rust) is filled by
+#   `cache_iterator!`; until then `iterator_type` searches every time,
+#   which gives the same answer.
+# - `Expr::children` is `Expr#each_child` (it yields; Rain can't return an
+#   array of borrows), and `for_each_child_mut` is `map_children!`, which
+#   rebuilds the kind from what the block returns for each child, since a
+#   part a pattern binds can't be changed in place.
+# - `test_key` and `shared_capture_help`, free functions in Rust, are
+#   `Program.test_key` and `Program.shared_capture_help`.
+#
+# BTreeMap and BTreeSet: the tables Rust iterates in key order are
+# `SortedMap`/`SortedSet` (sorted_map.rn: sorted arrays found by binary
+# search), so they iterate in the same order: `TypeDef#methods` and
+# `class_methods`, `free_funcs`, `prims`, `requires`, `splats` and the
+# sets of functions (`skipped`, `loaded`, ...). The interning tables Rust
+# only looks things up in (`app_ids`, `union_ids`, `proc_ids`) are a
+# `Hash` keyed by the types' text (`Ty#tid`, `Program.tys_key`), since an
+# `Array` isn't `Hashable`; nothing iterates them.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./input"
+
+# Index of a type in `Program#types`.
+#
+# ```rain
+# TypeId.new(3).index # => 3
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+struct TypeId
+  include Comparable(TypeId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a function in `Program#funcs`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct FuncId
+  include Comparable(FuncId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a constant in `Program#consts`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct ConstId
+  include Comparable(ConstId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a local variable in a `Body`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct LocalId
+  include Comparable(LocalId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a generic type parameter in `Program#params`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct ParamId
+  include Comparable(ParamId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a generic type instance in `Program#apps`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct AppId
+  include Comparable(AppId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# A generic type parameter: `T` in `struct Box(T)` or `forall T :
+# Comparable(T)`, or the implicit `Self` of an interface.
+@[Derive(Clone)]
+struct GenericParam
+  # Name as written (`Self` for an interface's own type).
+  property name : String
+  # Interfaces it must include (`Comparable(T)`), checked where it's
+  # instantiated; its methods come from these.
+  property constraints : Array(Ty) = [] of Ty
+  # An integer parameter (`N : Int64`, SPEC §5): it stands for a number,
+  # given as `Ty::Int`, not for a type.
+  property int : Bool = false
+  # Declaration.
+  property span : Diagnostics::Span
+end
+
+# Index of a proc type in `Program#procs`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct ProcId
+  include Comparable(ProcId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a union in `Program#unions`.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct UnionId
+  include Comparable(UnionId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# A type. Ordered as Rust's derived `Ord`: by variant, then payload.
+#
+# ```rain
+# Ty::Named(TypeId.new(2)) < Ty::Union(UnionId.new(0)) # => true
+# Ty::Int(16).tid # => "#16"
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+enum Ty
+  include Comparable(Ty)
+
+  # A named type: primitive or struct.
+  Named(id : TypeId)
+  # A union of two or more types (`A | B`, `T?`), interned: its members
+  # are `Program#union_members`.
+  Union(id : UnionId)
+  # A generic type parameter, inside the generic code that declares it.
+  Param(id : ParamId)
+  # A generic type with arguments: `Box(Int64)`, `Comparable(T)`.
+  App(id : AppId)
+  # A proc type, interned: `Int64 -> Int64` (`Program#procs`).
+  Proc(id : ProcId)
+  # The type of an expression that already has an error. Accepted
+  # everywhere, so one mistake is reported once.
+  Error
+  # The type of `return`, `break` and `next`: never produces a value.
+  Never
+  # An integer type argument: the `16` of `StaticArray(UInt8, 16)`, or
+  # what an integer parameter stands for (SPEC §5).
+  Int(value : Int64)
+
+  # No Rust method: the type as its table entry names it (`T3`, `U1`,
+  # `P0`, `A2`, `R4`, `!` for never, `?` for error, `#16`), as
+  # `rain dump hir` prints it (dump.rs, `tid`) and the interning tables
+  # key it.
+  def tid : String
+    case self
+    in Named(id) then "T#{id.index}"
+    in Union(u) then "U#{u.index}"
+    in Param(p) then "P#{p.index}"
+    in App(a) then "A#{a.index}"
+    in Proc(r) then "R#{r.index}"
+    in Error then "?"
+    in Never then "!"
+    in Int(v) then "##{v}"
+    end
+  end
+end
+
+# Rust's `i128`, as the checker uses it: integer literals and the ranges
+# of the integer types, from `Int64`'s minimum to `UInt64`'s maximum. A
+# sign and a magnitude; zero is never negative.
+#
+# ```rain
+# I128.from_i64(-5).to_s # => "-5"
+# I128.from_u64(18446744073709551615_u64).to_s # => "18446744073709551615"
+# I128.from_i64(-1) < I128.from_u64(0_u64) # => true
+# ```
+@[Derive(Eq, Hash, Clone)]
+struct I128
+  include Comparable(I128)
+
+  # Below zero.
+  getter negative : Bool
+  # The absolute value.
+  getter magnitude : UInt64
+
+  # The value of an `Int64`.
+  def self.from_i64(v : Int64) : I128
+    return I128.new(negative: false, magnitude: v.to_u64) if v >= 0
+    I128.new(negative: true, magnitude: (-(v + 1)).to_u64 + 1_u64)
+  end
+
+  # The value of a `UInt64`.
+  def self.from_u64(v : UInt64) : I128 = I128.new(negative: false, magnitude: v)
+
+  # As Rust prints an `i128`.
+  def to_s : String = @negative ? "-#{@magnitude}" : @magnitude.to_s
+
+  # Rust's order.
+  def <=>(other : I128) : Int32
+    if @negative != other.negative
+      return @negative ? -1 : 1
+    end
+    c = @magnitude <=> other.magnitude
+    @negative ? -c : c
+  end
+end
+
+# Primitive types the compiler represents directly.
+#
+# ```rain
+# Prim::UInt8.name # => "UInt8"
+# Prim.from_name("Arena") == Prim::Arena # => true
+# Prim.all.size # => 28
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+enum Prim
+  include Comparable(Prim)
+
+  Int32
+  Int64
+  Int8
+  Int16
+  UInt8
+  UInt16
+  UInt32
+  UInt64
+  Float32
+  Float64
+  Bool
+  Char
+  Nil
+  String
+  # `Array(T)`, generic.
+  Array
+  # `Shared(T)`: several owners, reference counted.
+  Shared
+  # `Weak(T)`: a handle to a `Shared` value that doesn't own it.
+  Weak
+  # `Atomic(T)`: an `Int32`, `Int64` or `Bool` changed atomically.
+  Atomic
+  # `Arena`: memory for the values of `use` blocks, reused.
+  Arena
+  # `Fiber(T)`: a handle to a spawned fiber, whose `wait` returns a `T`.
+  Fiber
+  # `Scope`: the `s` of `scope do |s|`, only for `s.spawn`.
+  Scope
+  # `Scheduler`: the scheduler's operations (class methods only).
+  Scheduler
+  # `Net`: socket operations (class methods only).
+  Net
+  # `Os`: files, the environment, clocks (class methods only).
+  Os
+  # `Lock`: mutual exclusion between fibers on several threads, for
+  # short sections that don't block.
+  Lock
+  # `Pointer(T)`, written `T*`: a raw pointer, used only in `unsafe`.
+  Pointer
+  # `Void`: what an opaque C pointer (`Void*`) points at.
+  Void
+  # `StaticArray(T, N)`: `N` values of `T` stored inline (SPEC §4).
+  StaticArray
+
+  # Every primitive (Rust's `Prim::ALL`), in this order.
+  def self.all : ::Array(Prim) = [Prim::Int32, Prim::Int64, Prim::Int8, Prim::Int16, Prim::UInt8, Prim::UInt16, Prim::UInt32, Prim::UInt64, Prim::Float32, Prim::Float64, Prim::Bool, Prim::Char, Prim::Nil, Prim::String, Prim::Array, Prim::Shared, Prim::Weak, Prim::Atomic, Prim::Arena, Prim::Fiber, Prim::Scope, Prim::Scheduler, Prim::Net, Prim::Os, Prim::Lock, Prim::Pointer, Prim::Void, Prim::StaticArray]
+
+  # Its name in source (also what Rust's `{:?}` prints).
+  def name : ::String
+    case self
+    in Int32 then "Int32"
+    in Int64 then "Int64"
+    in Int8 then "Int8"
+    in Int16 then "Int16"
+    in UInt8 then "UInt8"
+    in UInt16 then "UInt16"
+    in UInt32 then "UInt32"
+    in UInt64 then "UInt64"
+    in Float32 then "Float32"
+    in Float64 then "Float64"
+    in Bool then "Bool"
+    in Char then "Char"
+    in Nil then "Nil"
+    in String then "String"
+    in Array then "Array"
+    in Shared then "Shared"
+    in Weak then "Weak"
+    in Atomic then "Atomic"
+    in Arena then "Arena"
+    in Fiber then "Fiber"
+    in Scope then "Scope"
+    in Scheduler then "Scheduler"
+    in Net then "Net"
+    in Os then "Os"
+    in Lock then "Lock"
+    in Pointer then "Pointer"
+    in Void then "Void"
+    in StaticArray then "StaticArray"
+    end
+  end
+
+  # The primitive with this name.
+  def self.from_name(name : ::String) : Prim?
+    Prim.all.each do |p|
+      return p if p.name == name
+    end
+    nil
+  end
+
+  # Integer types with their range.
+  #
+  # ```rain
+  # Prim::Int8.int_range.nil? # => false
+  # ```
+  def int_range : {I128, I128}?
+    case self
+    in Int8 then {I128.from_i64(-128), I128.from_i64(127)}
+    in Int16 then {I128.from_i64(-32768), I128.from_i64(32767)}
+    in Int32 then {I128.from_i64(-2147483648), I128.from_i64(2147483647)}
+    in Int64 then {I128.from_i64(-9223372036854775807 - 1), I128.from_i64(9223372036854775807)}
+    in UInt8 then {I128.from_i64(0), I128.from_i64(255)}
+    in UInt16 then {I128.from_i64(0), I128.from_i64(65535)}
+    in UInt32 then {I128.from_i64(0), I128.from_i64(4294967295)}
+    in UInt64 then {I128.from_i64(0), I128.from_u64(18446744073709551615_u64)}
+    else
+      nil
+    end
+  end
+
+  # Whether this is a float type (Rust's `is_float`).
+  def float? : ::Bool = self == Prim::Float64 || self == Prim::Float32
+
+  # The integer type for a literal suffix (`i8`, `u64`).
+  def self.from_suffix(s : ::String) : Prim?
+    return Prim::Int8 if s == "i8"
+    return Prim::Int16 if s == "i16"
+    return Prim::Int32 if s == "i32"
+    return Prim::Int64 if s == "i64"
+    return Prim::UInt8 if s == "u8"
+    return Prim::UInt16 if s == "u16"
+    return Prim::UInt32 if s == "u32"
+    return Prim::UInt64 if s == "u64"
+    nil
+  end
+end
+
+# What kind of type a `TypeDef` is.
+@[Derive(Eq, Clone)]
+enum TypeKind
+  # A primitive from the core layer.
+  Primitive(prim : Prim)
+  # A `struct`.
+  Struct
+  # A `module`: only a namespace in M2.
+  Module
+  # A `lib` block: C functions, called as class methods (`LibC.abs(x)`).
+  Lib
+  # An `enum`: one of its variants, each a hidden struct (in
+  # `TypeDef#variants`). An enum behaves like the union of its variants:
+  # narrowed by `case ... in`, and laid out as a tag and payload.
+  Enum
+  # A declaration from a later milestone. Its uses type as `Ty::Error`,
+  # so only the declaration itself is reported.
+  Unsupported
+end
+
+# A field of a struct.
+@[Derive(Clone)]
+struct FieldDef
+  # Name without `@`.
+  property name : String
+  # Type.
+  property ty : Ty
+  # Default value, evaluated when `new` isn't given one.
+  property default : Expr? = nil
+  # `getter`/`setter`/`property`; nil for a private field.
+  property accessor : Syntax::AccessorKind? = nil
+  # `private(drop) getter`: the accessors are drop-private.
+  property accessor_drop : Bool = false
+  # Declaration.
+  property span : Diagnostics::Span
+  # Where its default is written, if it has one: code calling `new`
+  # without it gets a copy, so `rain check`'s cache counts its text.
+  property default_span : Diagnostics::Span? = nil
+
+  # Whether code outside the type may pass this field to `new`:
+  # `same_drop` when that code is in the type's drop (a field with
+  # `private(drop)` accessors counts as public only there).
+  def settable_from_outside(same_drop : Bool) : Bool = (!@accessor.nil? && (same_drop || !@accessor_drop)) || @default.nil?
+end
+
+# A struct, primitive or module.
+@[Derive(Clone)]
+struct TypeDef
+  # Full name, e.g. `Geometry::Point`; for a dependency, prefixed with its namespace.
+  property name : String
+  # What it is.
+  property kind : TypeKind
+  # Fields in declaration order.
+  property fields : Array(FieldDef) = [] of FieldDef
+  # Instance methods by name; several entries are overloads by arity.
+  property methods : SortedMap(String, Array(FuncId)) = SortedMap(String, Array(FuncId)).new
+  # Class methods (`def self.x`, and the generated `new`) by name.
+  property class_methods : SortedMap(String, Array(FuncId)) = SortedMap(String, Array(FuncId)).new
+  # `private new` (or `private(drop) new`).
+  property private_new : Bool = false
+  # `private(drop) new`: the drop's code may construct it.
+  property new_drop : Bool = false
+  # Declared `private`: visible only in its drop (SPEC §3). Rust's `private`.
+  property is_private : Bool = false
+  # Generic parameters (`struct Box(T)`, `module Comparable(T)`).
+  property params : Array(ParamId) = [] of ParamId
+  # For a module: its implicit `Self` parameter, the type that includes
+  # it, inside its instance methods.
+  property self_param : ParamId? = nil
+  # Interfaces it includes (`include Comparable(Version)`).
+  property includes : Array(Ty) = [] of Ty
+  # For an enum: its variants' structs, in declaration order.
+  property variants : Array(TypeId) = [] of TypeId
+  # For a variant's struct: its enum and position.
+  property variant_of : {TypeId, Int64}? = nil
+  # Copied implicitly instead of moved: primitives except `String`, and
+  # structs made only of such types (SPEC §1).
+  property is_copy : Bool = false
+  # A `class`: a struct whose value owns a heap object, never copied.
+  # Rust's `class`.
+  property is_class : Bool = false
+  # `abstract class`.
+  property is_abstract : Bool = false
+  # The class it inherits from (`class Circle < Shape`).
+  property parent : TypeId? = nil
+  # A C struct, declared in a `lib` block: C layout, C-typed fields.
+  property c_struct : Bool = false
+  # Drop index.
+  property drop : Int64
+  # First declaration.
+  property span : Diagnostics::Span
+end
+
+# Who a function belongs to.
+@[Derive(Eq, Clone)]
+enum Owner
+  # A top-level or module function.
+  Free
+  # An instance method of the type.
+  Instance(id : TypeId)
+  # A class method of the type (`def self.x`, `new`).
+  Class(id : TypeId)
+end
+
+# A parameter.
+@[Derive(Clone)]
+struct ParamDef
+  # Name.
+  property name : String
+  # Type.
+  property ty : Ty
+  # `mut` / `own`.
+  property mode : Syntax::Mode
+  # Default value; nil means the argument is required.
+  property default : Expr? = nil
+end
+
+# What a function's body is.
+@[Derive(Clone)]
+enum FuncBody
+  # Ordinary code.
+  Code(body : Body)
+  # Supplied by the compiler (`@[Intrinsic]`).
+  Intrinsic
+  # The generated memberwise `new` of a struct.
+  Constructor(id : TypeId)
+  # A generated getter for this field of the owner.
+  Getter(field : Int64)
+  # A generated setter for this field of the owner.
+  Setter(field : Int64)
+  # Not checked because of earlier errors, or not checked yet.
+  Missing
+  # A C function from a `lib` block: index into `Program#externs`.
+  Extern(index : Int64)
+  # An interface's `abstract def`: each including type supplies it.
+  Abstract
+end
+
+# What a method's block receives and returns (`& : T -> U`). A `Nil`
+# return means the block's value is ignored.
+@[Derive(Clone)]
+struct BlockSig
+  # Types of the values each `yield` passes.
+  property params : Array(Ty) = [] of Ty
+  # Which of them are `mut`: lent so the block may change them.
+  property muts : Array(Bool) = [] of Bool
+  # What the block returns to the `yield`.
+  property ret : Ty
+
+  # Whether parameter `i` is `mut`.
+  def mut?(i : Int64) : Bool = i < @muts.size && @muts[i]
+end
+
+# A proc type: `(A, mut B) -> C`.
+@[Derive(Clone)]
+struct ProcTy
+  # Its parameters' types.
+  property params : Array(Ty)
+  # Which of them are `mut`: lent so the proc may change them.
+  property muts : Array(Bool)
+  # Its return type.
+  property ret : Ty
+end
+
+# How a block's or a proc's parameter may use what it's lent (SPEC §8).
+@[Derive(Clone)]
+enum BlockUse
+  # It only reads it.
+  Read
+  # It's lent `mut`, but the block didn't write `mut`, so it only reads
+  # it.
+  Offered
+  # `|mut x|`: it may change it.
+  Mut
+end
+
+# A block passed to a call: its parameters (locals of the caller's body)
+# and its body, which may run any number of times.
+@[Derive(Clone)]
+struct BlockArg
+  # Locals bound to what each `yield` passes; lent, like getters.
+  property params : Array(LocalId) = [] of LocalId
+  # How each of them may use what it's lent.
+  property uses : Array(BlockUse) = [] of BlockUse
+  # The body; its value is what `yield` returns.
+  property body : Expr
+  # From `{`/`do` to `}`/`end`.
+  property span : Diagnostics::Span
+end
+
+# A C function declared in a `lib` block.
+@[Derive(Clone)]
+struct ExternDef
+  # The C symbol.
+  property c_name : String
+  # Declared with `...`.
+  property variadic : Bool = false
+  # `@[NoOutside]`: its drop says calling it doesn't reach the world
+  # outside the program, so `rain test --cached` doesn't count it as `ffi`
+  # (it still needs the capability).
+  property no_outside : Bool = false
+end
+
+# A function or method.
+@[Derive(Clone)]
+struct FuncDef
+  # Name, e.g. `+`, `add_line!`, `new`.
+  property name : String
+  # Owner.
+  property owner : Owner
+  # Parameters.
+  property params : Array(ParamDef) = [] of ParamDef
+  # Return type.
+  property ret : Ty
+  # Its own generic parameters (`forall T`), after its owner's.
+  property type_params : Array(ParamId) = [] of ParamId
+  # The block it yields to (`& : T -> U`), if it takes one.
+  property block : BlockSig? = nil
+  # Body.
+  property body : FuncBody = FuncBody::Missing
+  # `private`: type-private for a method (only the type's own methods
+  # call it), drop-private for a function. Also set for `private(drop)`.
+  # Rust's `private`.
+  property is_private : Bool = false
+  # `private(drop)`: a method, accessor or `new` any code in its drop
+  # calls (SPEC §3).
+  property private_drop : Bool = false
+  # Drop index.
+  property drop : Int64
+  # File it's declared in.
+  property file : Int64
+  # The name in the declaration.
+  property span : Diagnostics::Span
+
+  # Fewest arguments a call may pass.
+  def min_args : Int64 = @params.count { |p| p.default.nil? }
+
+  # Most arguments a call may pass.
+  def max_args : Int64 = @params.size
+end
+
+# A constant.
+@[Derive(Clone)]
+struct ConstDef
+  # Full name.
+  property name : String
+  # Type of the value.
+  property ty : Ty
+  # Value.
+  property value : Expr? = nil
+  # Drop index.
+  property drop : Int64
+  # Declaration.
+  property span : Diagnostics::Span
+  # Made by the compiler, not declared: a regex literal compiled once
+  # (SPEC §15). Left out of docs, interfaces and lookups by name.
+  property hidden : Bool = false
+  # `private NAME = value`: visible only in its drop (SPEC §3). Rust's
+  # `private`.
+  property is_private : Bool = false
+  # Where a hidden constant is kept rather than lent (`re = /x/`), the
+  # method making the copy that's kept (`Regex#clone`).
+  property keep_by : FuncId? = nil
+end
+
+# A function C can call (`@[Export]`, SPEC §12).
+@[Derive(Clone)]
+struct ExportDef
+  # The Rain function.
+  property func : FuncId
+  # Its C name.
+  property name : String
+  # The annotation.
+  property span : Diagnostics::Span
+end
+
+# A local variable.
+@[Derive(Clone)]
+struct LocalDef
+  # Name.
+  property name : String
+  # Type.
+  property ty : Ty
+  # Where it was declared.
+  property span : Diagnostics::Span
+  # First assigned in an `if`, `unless` or `while` condition: when the
+  # value is a place (a variable, a field, an element, a getter's
+  # field), the variable is lent from it rather than owning it; only a
+  # temporary moves in (SPEC §4).
+  property binding : Bool = false
+  # Bound by a `case ... in` pattern: always lent, a name for part of
+  # the subject.
+  property pattern : Bool = false
+end
+
+# A checked function body.
+@[Derive(Clone)]
+struct Body
+  # Parameters come first, in order, then other locals.
+  property locals : Array(LocalDef) = [] of LocalDef
+  # The code.
+  property expr : Expr
+  # Where execution leaves the body when it reaches the end: the `end`
+  # keyword, the expression of a one-line `def`, or the program's last
+  # statement. Drops at the end of the function are reported here.
+  property exit : Diagnostics::Span
+  # Its contract, checked (SPEC §3, "Contracts"); nil without one.
+  property contracts : Contracts? = nil
+
+  # Every function the code or its contract calls directly, in order.
+  def calls(mut out : Array(FuncId)) : Nil
+    @expr.calls(mut out)
+    clauses.each { |e| e.calls(mut out) }
+  end
+
+  # The expressions of its contract, inherited clauses' too.
+  def clauses : Array(Expr)
+    if c = @contracts
+      return c.exprs
+    end
+    [] of Expr
+  end
+end
+
+# A checked contract clause (SPEC §3, "Contracts").
+@[Derive(Clone)]
+struct Clause
+  # `expects`, `ensures` or `invariant`.
+  property kind : Syntax::ClauseKind
+  # Marked `dev`, or in a drop whose contracts are dev-only in release
+  # builds: checked only in dev builds.
+  property dev : Bool
+  # The condition, a `Bool`.
+  property cond : Expr
+  # The panic report's message: the clause as written, its own message, and
+  # who broke it.
+  property report : String
+  # The whole clause.
+  property span : Diagnostics::Span
+end
+
+# A function's contract, checked in its body's scope.
+@[Derive(Clone)]
+struct Contracts
+  # Checked on entry, in groups: the call is accepted when every clause of
+  # one group holds. One group per method the function inherits `expects`
+  # from, then its own (an override accepts what its parent does, and maybe
+  # more: Eiffel's rule). A type's hidden invariant method has its
+  # `invariant` clauses here, in one group.
+  property expects : Array(Array(Clause)) = [] of Array(Clause)
+  # `old(...)` values: the local each is kept in and the expression,
+  # evaluated on entry after `expects`.
+  property olds : Array({LocalId, Expr}) = [] of {LocalId, Expr}
+  # The local `result` names in `ensures` clauses: the value being returned.
+  property result : LocalId? = nil
+  # Checked at every return, its own and inherited ones alike.
+  property ensures : Array(Clause) = [] of Clause
+  # The type's hidden invariant method, called with `self` after the
+  # `ensures` clauses: set for a public method that may change its value
+  # (`!` methods, setters, `<<`, `[]=`).
+  property invariant : FuncId? = nil
+
+  # Every expression in it: the clauses' conditions and the `old(...)`
+  # values.
+  def exprs : Array(Expr)
+    out = [] of Expr
+    @expects.each { |g| g.each { |c| out << c.cond.clone } }
+    @olds.each { |o| out << o[1].clone }
+    @ensures.each { |c| out << c.cond.clone }
+    out
+  end
+end
+
+# A typed expression.
+@[Derive(Clone)]
+struct Expr
+  # What it does.
+  property kind : ExprKind
+  # Its type.
+  property ty : Ty
+  # Source.
+  property span : Diagnostics::Span
+end
+
+# What keeps a proc, for messages about what it captured: a variable
+# used after it moved into the proc, changed inside it, or borrowed
+# (SPEC §8). Recorded when the proc is written as a call's argument or
+# given to it as a block, or put in a variable that is then passed to a
+# call.
+#
+# ```rain
+# k = KeptBy.new(call: {"Http::Server.new", "handler"}, block: true)
+# k.phrase # => "the block that `Http::Server.new` keeps (its `handler`)"
+# KeptBy.new(var: "handler").phrase # => "the proc in `handler`"
+# ```
+@[Derive(Eq, Clone)]
+struct KeptBy
+  # The call that keeps it, as source names it, and the parameter it's
+  # passed as: `Http::Server.new` and `handler`.
+  property call : {String, String}? = nil
+  # The variable it was put in first (`handler = ->(...) { ... }`).
+  property var : String? = nil
+  # Written as a block given to the call, not `->`.
+  property block : Bool = false
+
+  # "the block that `Http::Server.new` keeps (its `handler`)", "the
+  # proc in `handler`", or "a proc".
+  def phrase : String
+    if c = @call
+      return "the #{noun} that `#{c[0]}` keeps (its `#{c[1]}`)"
+    end
+    if v = @var
+      return "the proc in `#{v}`"
+    end
+    "a proc"
+  end
+
+  # "block" or "proc".
+  def noun : String = @block ? "block" : "proc"
+
+  # The call that keeps it: `Http::Server.new`.
+  def keeper : String?
+    if c = @call
+      return c[0].clone
+    end
+    nil
+  end
+
+  # Where an example's first line goes: "# before `Http::Server.new`",
+  # or "# before `handler = ->`" for a proc put in a variable first.
+  def before : String
+    if v = @var
+      return "# before `#{v} = ->`"
+    end
+    if c = keeper
+      return "# before `#{c}`"
+    end
+    "# before the #{noun}"
+  end
+
+  # Why a variable it captured is gone: it owns its captures.
+  def why_owns : String
+    if c = keeper
+      return "`#{c}` keeps the #{noun} to run later, so the #{noun} owns what it captures (SPEC §8)"
+    end
+    "a proc owns what it captures (SPEC §8)"
+  end
+
+  # Why it can't change what it captured: it may run many times.
+  def why_reads_only : String
+    if c = keeper
+      return "`#{c}` keeps the #{noun} to run later, maybe many times at once, so it only reads what it captured (SPEC §8)"
+    end
+    "a proc may run many times, so it only reads what it captured (SPEC §8)"
+  end
+end
+
+# How to keep using variables a proc captures, for `rain fix` (E0301,
+# E0305): copy each before the statement that makes the proc and use the
+# copy inside it. Recorded only where the edit is sure to read right.
+@[Derive(Eq, Clone)]
+struct CopyFix
+  # Where the copy goes: the start of the statement that makes the proc.
+  property at : Diagnostics::Span
+  # That statement's indentation, for the line after the copy.
+  property indent : String
+  # Each captured variable whose type can be cloned, and every place
+  # the proc names it, where the copy's name goes.
+  property mentions : Array({String, Array(Diagnostics::Span)}) = [] of {String, Array(Diagnostics::Span)}
+
+  # The edits that copy `name` before the statement and use the copy
+  # inside the proc: `name_copy = name.clone`. Nil when the proc doesn't
+  # name it in a way the fix can change.
+  def edits(name : String) : Array({Diagnostics::Span, String})?
+    @mentions.each do |m|
+      if m[0] == name
+        copy = "#{name}_copy"
+        out = [{@at, "#{copy} = #{name}.clone\n#{@indent}"}]
+        m[1].each { |s| out << {s, copy} }
+        return out
+      end
+    end
+    nil
+  end
+end
+
+# Typed expression kinds. Operators are calls to their methods; `case`,
+# `unless`, `? :` and compound assignment are desugared. Variants and
+# fields are Rust's, in Rust's order; `If`'s `then` is `then_expr`, and
+# `Int` holds an `I128`.
+@[Derive(Clone)]
+enum ExprKind
+  # Integer literal of the expression's type.
+  Int(value : I128)
+  # Float literal.
+  Float(value : Float64)
+  # `true` / `false`.
+  Bool(value : Bool)
+  # Char literal.
+  Char(value : Char)
+  # `nil`.
+  Nil
+  # String literal.
+  Str(value : String)
+  # String interpolation: each part is a `String`.
+  Interp(parts : Array(Expr))
+  # Read a local.
+  Local(id : LocalId)
+  # Declare or assign a local.
+  Assign(id : LocalId, value : Box(Expr))
+  # `self`.
+  SelfRef
+  # Read field `index` of `recv`.
+  Field(recv : Box(Expr), index : Int64)
+  # Write field `index` of `recv`.
+  SetField(recv : Box(Expr), index : Int64, value : Box(Expr))
+  # Call a function. `args` follow the parameters; nil uses the default.
+  # `targs` are the type arguments for `Program#generic_params` of the
+  # function: its owner's, then its own (empty for a non-generic one).
+  # `block` is the block, for a method that yields.
+  Call(func : FuncId, recv : Box(Expr)?, args : Array(Expr?), targs : Array(Ty), block : Box(BlockArg)?)
+  # `yield args`: run the block of the method being defined; the value
+  # is the block's. `muts` says which values are lent `mut`.
+  Yield(args : Array(Expr), muts : Array(Bool))
+  # The `puts` builtin; the argument is already a `String`.
+  Puts(value : Box(Expr)?)
+  # The `assert` builtin: panics unless the `Bool` is true.
+  Assert(cond : Box(Expr))
+  # The `panic` builtin: panics (R0112) with the `String`; its type is
+  # `Never`.
+  Panic(message : Box(Expr))
+  # `assert_eq(actual, expected)`: panics unless `cond` (`actual ==
+  # expected`) is true, showing both values (already converted to
+  # `String`); `quote`: the values are strings, shown quoted.
+  AssertEq(cond : Box(Expr), actual : Box(Expr), expected : Box(Expr), quote : Bool)
+  # Read a constant.
+  Const(id : ConstId)
+  # The value of an integer type parameter (`N`, SPEC §5): an `Int64`
+  # known once the generic code is compiled for its arguments.
+  IntParam(id : ParamId)
+  # An array literal; the elements are moved in.
+  ArrayLit(elems : Array(Expr))
+  # Convert a value to the expression's type, a union: a member becomes
+  # that member of the union, and a union is re-tagged (to a wider
+  # union, or to a narrower one that flow typing proved it fits).
+  Convert(value : Box(Expr))
+  # A value as an interface value of type `Expr#ty`: boxed where it's
+  # kept, lent where it's borrowed (SPEC §5).
+  Dyn(value : Box(Expr))
+  # `->(x : T) { body }` (SPEC §8): a proc owning the captured locals,
+  # moved in where it's made. Its parameters and the locals its body
+  # declares are the locals numbered `locals[0]...locals[1]`. `kept_by`:
+  # what keeps it, when that's known; `copy_fix`: for `rain fix`, how to
+  # copy what it captures instead. `uses`: how each parameter may use what
+  # it's lent.
+  Proc(params : Array(LocalId), uses : Array(BlockUse), captures : Array(LocalId), locals : {Int64, Int64}, body : Box(Expr), kept_by : KeptBy?, copy_fix : CopyFix?)
+  # `super(args)`: the call (a `Call` on `self`) runs the parent's method
+  # itself, never a subclass's override.
+  Super(call : Box(Expr))
+  # `arena do ... end`, or `a.use do ... end` with an explicit arena
+  # (borrowed): the body's allocations use an arena, released (or reset)
+  # at the end (SPEC §10). The value is the body's, kept outside it.
+  Arena(arena : Box(Expr)?, body : Box(Expr))
+  # The body of `scope do |s| ... end` (SPEC §9), run with `scope` (a
+  # `Scope` local) as a new scope; then it waits for the scope's fibers
+  # and sets `status`: 0 if all went well, 1 if `timeout` ran out, `2 +
+  # i` if spawn site `i` failed and nothing waited for it, its handle
+  # then in `failed[i]` (sites whose values can't fail have none). `errs`:
+  # the `Error` members of the body's type, which cancel the scope's
+  # fibers. `parallel: true`: its fibers are spread over the threads.
+  Scope(timeout : Box(Expr)?, parallel : Bool, scope : LocalId, body : Box(Expr), status : LocalId, failed : Array(LocalId?), errs : Array(Int64))
+  # `s.spawn(args) { |params| body }` (SPEC §9): a new fiber in the
+  # scope, running the body; a `Fiber(T)` handle. Like a proc, the body
+  # is a function of its own: its parameters, then the locals it
+  # declares, are `locals[0]...locals[1]`. It reads its captures in
+  # place; `args` move in, as the parameters. `site`: which spawn of the
+  # scope's block this is; `errs`: the `Error` members of the body's type.
+  Spawn(scope : LocalId, parallel : Bool, site : Int64, args : Array(Expr), params : Array(LocalId), captures : Array(LocalId), locals : {Int64, Int64}, body : Box(Expr), errs : Array(Int64))
+  # `array.par_map { |x| body }` (SPEC §9): the body for each element,
+  # each in its own fiber, the values in order: an `Array`. The array is
+  # borrowed; `param` is the element, lent.
+  ParMap(array : Box(Expr), param : LocalId, captures : Array(LocalId), locals : {Int64, Int64}, body : Box(Expr))
+  # `spawn_detached { body }` (SPEC §9): a fiber outside any scope,
+  # which owns what it captures (moved in, like a proc's).
+  Detach(captures : Array(LocalId), locals : {Int64, Int64}, body : Box(Expr))
+  # `pointerof(x)` as an argument of a C call: a pointer to the local,
+  # which the call may change (SPEC §12).
+  PointerOf(id : LocalId)
+  # `array.to_unsafe` as an argument of a C call: a pointer to the
+  # array's elements (the array is lent for writing).
+  ArrayPointer(array : Box(Expr))
+  # `sizeof(T)`: the C size of a C type, an `Int64`.
+  SizeOf(ty : Ty)
+  # Waits for the fiber and moves its value out (the handle is consumed).
+  Wait(fiber : Box(Expr))
+  # Waits for the fiber whose handle is borrowed; whether it failed.
+  Join(fiber : Box(Expr))
+  # `p.call(args)`, or `p.call_catching(args)` (`catching`): a panic
+  # inside the call unwinds only to it, whose value is then a `Panic`
+  # (SPEC §7). The proc and the arguments are borrowed.
+  ProcCall(recv : Box(Expr), args : Array(Expr), catching : Bool)
+  # Whether a union value currently holds one of these members (indices
+  # into its type's members). A `Bool`.
+  IsMember(value : Box(Expr), members : Array(Int64))
+  # `if`.
+  If(cond : Box(Expr), then_expr : Box(Expr), els : Box(Expr)?)
+  # `while` (an `until` is a `while` with a negated condition).
+  While(cond : Box(Expr), body : Box(Expr))
+  # Statements; the value is the last one's.
+  Block(stmts : Array(Expr))
+  # `&&`.
+  And(lhs : Box(Expr), rhs : Box(Expr))
+  # `||`.
+  Or(lhs : Box(Expr), rhs : Box(Expr))
+  # `!`.
+  Not(value : Box(Expr))
+  # `return`.
+  Return(value : Box(Expr)?)
+  # `break`; `block`: inside a block, the value is the call's result (it
+  # leaves the block's call rather than a loop).
+  Break(value : Box(Expr)?, block : Bool)
+  # `next`; `block`: ends a run of a block (whose value goes to `yield`)
+  # rather than a loop iteration.
+  Next(value : Box(Expr)?, block : Bool)
+  # Placeholder for code with errors.
+  Error
+end
+
+# A `test` block.
+@[Derive(Clone)]
+struct TestDef
+  # The test's name.
+  property name : String
+  # Its body as a function.
+  property func : FuncId
+  # Drop index.
+  property drop : Int64
+  # The `test` block.
+  property span : Diagnostics::Span
+  # `test`, `property` or `fuzz`.
+  property kind : Syntax::TestKind
+  # For a property: a function that draws the same inputs and prints
+  # them (`name = value` lines), for reporting a failing case.
+  property describe : FuncId? = nil
+end
+
+# The whole checked program. `Program.new` is Rust's `Program::default()`.
+#
+# ```rain
+# p = Program.new
+# p.drops.size # => 0
+# Program.test_key("app", "adds") # => "app|test \"adds\""
+# ```
+@[Derive(Clone)]
+struct Program
+  # Drop names, by drop index.
+  property drops : Array(String) = [] of String
+  # Each drop's files, entry first.
+  property drop_files : Array(Array(Int64)) = [] of Array(Int64)
+  # Each drop's direct dependencies (drop indices, sorted), not counting
+  # the core library, which every drop uses.
+  property drop_deps : Array(Array(Int64)) = [] of Array(Int64)
+  # The core library's drop index.
+  property core_drop : Int64? = nil
+  # Each drop's namespace, by drop index (`Http` for `http`).
+  property namespaces : Array(String) = [] of String
+  # The drop whose entry file is the program's `main`.
+  property main_drop : Int64? = nil
+  # Types.
+  property types : Array(TypeDef) = [] of TypeDef
+  # Functions.
+  property funcs : Array(FuncDef) = [] of FuncDef
+  # Constants.
+  property consts : Array(ConstDef) = [] of ConstDef
+  # Top-level functions of each drop by name (overloads by arity).
+  property free_funcs : Array(SortedMap(String, Array(FuncId))) = [] of SortedMap(String, Array(FuncId))
+  # The entry file's statements, as a function with no parameters.
+  property main : FuncId? = nil
+  # `test` blocks, each as a function with no parameters, in source order.
+  property tests : Array(TestDef) = [] of TestDef
+  # Primitive types.
+  property prims : SortedMap(Prim, TypeId) = SortedMap(Prim, TypeId).new
+  # C functions from `lib` blocks.
+  property externs : Array(ExternDef) = [] of ExternDef
+  # C libraries to link (`@[Link("m")]`), in first-seen order.
+  property links : Array(String) = [] of String
+  # Each `ldflags:` string of `@[Link(..., ldflags: "-L/dir")]`, in
+  # first-seen order without repeats.
+  property link_flags : Array(String) = [] of String
+  # Each `@[Link]` annotation: its drop, where it is and the library.
+  # Linking a library runs its code, so each counts as a use of `ffi`
+  # (SPEC §12).
+  property link_uses : Array({Int64, Diagnostics::Span, String}) = [] of {Int64, Diagnostics::Span, String}
+  # `@[Export]` functions: each, with its C name.
+  property exports : Array(ExportDef) = [] of ExportDef
+  # Generic type parameters.
+  property params : Array(GenericParam) = [] of GenericParam
+  # Interned generic instances: the generic type and its arguments.
+  property apps : Array({TypeId, Array(Ty)}) = [] of {TypeId, Array(Ty)}
+  # Instance lookup, by `Program.app_key` (Rust's key is the pair itself).
+  property app_ids : Hash(String, AppId) = {} of String => AppId
+  # Interned unions: sorted, distinct members, none a union, `Nil` last.
+  property unions : Array(Array(Ty)) = [] of Array(Ty)
+  # Union lookup by members, by `Program.tys_key` of them.
+  property union_ids : Hash(String, UnionId) = {} of String => UnionId
+  # Interned proc types: parameter types and return type.
+  property procs : Array(ProcTy) = [] of ProcTy
+  # Proc type lookup, by `Program.proc_key`.
+  property proc_ids : Hash(String, ProcId) = {} of String => ProcId
+  # Each function's whole definition (`def` through `end`, a test
+  # block, or the entry file's statements for `main`), by `FuncId`; nil
+  # for generated ones.
+  property def_spans : Array(Diagnostics::Span?) = [] of Diagnostics::Span?
+  # Functions whose bodies a body cache left unchecked.
+  property skipped : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions whose bodies a build loaded from the check cache instead
+  # of checking them.
+  property loaded : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions whose bodies the body cache said are unchanged and were
+  # clean: those left out, those loaded, and those checked anyway.
+  property unchanged : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions of drops loaded from their interface files whose bodies
+  # were loaded from there.
+  property from_interface : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions of drops loaded from their interface files whose saved
+  # bodies couldn't be loaded: the check is incomplete.
+  property unloadable : SortedSet(FuncId) = SortedSet(FuncId).new
+  # The methods derives wrote, as source, by type (`rain query expand`).
+  property derived : Array({TypeId, String}) = [] of {TypeId, String}
+  # The core `Iterator` interface, once `cache_iterator!` looked it up.
+  property iterator_cache : TypeId? = nil
+  # What a method of a generic type requires of the type's parameters
+  # (`def join(sep : String) : String forall T : Printable` in
+  # `Array(T)`): each owner parameter, and a parameter holding the
+  # constraints. Callers must satisfy them; the body may rely on them.
+  property requires : SortedMap(FuncId, Array({ParamId, ParamId})) = SortedMap(FuncId, Array({ParamId, ParamId})).new
+  # Functions with a splat parameter (`*parts : String`), by its index:
+  # the parameter is an `Array`, and a call gathers the positional
+  # arguments from there into one.
+  property splats : SortedMap(FuncId, Int64) = SortedMap(FuncId, Int64).new
+  # Every file `embed` and `embed_text` put into the program, by id.
+  property embeds : Array(Embedded) = [] of Embedded
+  # The contract clauses each function declares, as written (SPEC §3,
+  # "Contracts"): checked again in each method that inherits them.
+  property contracts : SortedMap(FuncId, Array(Syntax::Expr)) = SortedMap(FuncId, Array(Syntax::Expr)).new
+  # What each method inherits its contract from: the parent class's method
+  # it overrides, and the interface methods it implements.
+  property contract_parents : SortedMap(FuncId, Array(FuncId)) = SortedMap(FuncId, Array(FuncId)).new
+  # Each type's hidden invariant method, for types whose values have an
+  # `invariant` (their own or a parent class's).
+  property invariants : SortedMap(TypeId, FuncId) = SortedMap(TypeId, FuncId).new
+  # Drops whose contracts run only in dev builds (`contracts: release:
+  # dev-only` in `rain.yml`).
+  property contracts_dev_only : SortedSet(Int64) = SortedSet(Int64).new
+
+  # A name for each function that stays the same between checks while
+  # its declaration does: `drop|Type#method/arity`, `drop|Type.new/1`,
+  # `drop|name/arity`, `drop|main`, `drop|test "name"`; a method that
+  # takes a block ends in `&` (`core|Range#step/1&`), so it doesn't share
+  # its name with the one that doesn't.
+  def func_keys : Array(String)
+    keys = [] of String
+    i = 0
+    while i < @funcs.size
+      keys << func_key(FuncId.new(i))
+      i += 1
+    end
+    @tests.each do |t|
+      keys[t.func.index] = Program.test_key(@drops[t.drop], t.name)
+    end
+    if m = @main
+      keys[m.index] = "#{@drops[@funcs[m.index].drop]}|main"
+    end
+    keys
+  end
+
+  # `func_keys` for an ordinary function (not `main` or a test).
+  def func_key(id : FuncId) : String = key_of(@funcs[id.index])
+
+  private def key_of(f : FuncDef) : String
+    n = f.params.size
+    amp = f.block.nil? ? "" : "&"
+    case f.owner
+    in Free then "#{@drops[f.drop]}|#{f.name}/#{n}#{amp}"
+    in Instance(t) then "#{@drops[f.drop]}|#{@types[t.index].name}##{f.name}/#{n}#{amp}"
+    in Class(t) then "#{@drops[f.drop]}|#{@types[t.index].name}.#{f.name}/#{n}#{amp}"
+    end
+  end
+
+  # The type of a primitive. Panics if the core layer wasn't loaded.
+  def prim(p : Prim) : Ty
+    if t = @prims[p]?
+      return Ty::Named(t)
+    end
+    panic("no primitive #{p.name}: the core layer wasn't loaded")
+  end
+
+  # `Array(t)`.
+  def array_of!(t : Ty) : Ty
+    a = @prims[Prim::Array]?
+    if a.nil?
+      panic("no primitive Array: the core layer wasn't loaded")
+    end
+    app!(a, [t])
+  end
+
+  # The element type, if `ty` is an `Array(T)`.
+  def array_elem(ty : Ty) : Ty?
+    if h = head(ty)
+      return h[1][0] if @types[h[0].index].kind == TypeKind::Primitive(Prim::Array)
+    end
+    nil
+  end
+
+  # The element type and size, if `ty` is a `StaticArray(T, N)`; the
+  # size is `Ty::Int` or an integer parameter.
+  def static_array_parts(ty : Ty) : {Ty, Ty}?
+    if h = head(ty)
+      return {h[1][0], h[1][1]} if @types[h[0].index].kind == TypeKind::Primitive(Prim::StaticArray)
+    end
+    nil
+  end
+
+  # Whether `ty` stands for an integer rather than a type: an integer
+  # argument or an integer parameter (SPEC §5).
+  def is_int_arg(ty : Ty) : Bool
+    case ty
+    in Int then true
+    in Param(p) then @params[p.index].int
+    else
+      false
+    end
+  end
+
+  # The primitive a type is, if any.
+  def prim_of(ty : Ty) : Prim?
+    case ty
+    in Named(id)
+      case @types[id.index].kind
+      in Primitive(p) then return p
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+  end
+
+  # The core `Iterator(T)` interface (std/core/iterator.rn), if loaded.
+  def iterator_type : TypeId?
+    if t = @iterator_cache
+      return t
+    end
+    if core = @core_drop
+      i = 0
+      while i < @types.size
+        if @types[i].name == "Iterator" && @types[i].drop == core && @types[i].kind == TypeKind::Module
+          return TypeId.new(i)
+        end
+        i += 1
+      end
+    end
+    nil
+  end
+
+  # No Rust method: fills `iterator_cache` (Rust's `OnceLock` fills
+  # itself on the first lookup that finds it).
+  def cache_iterator!
+    @iterator_cache = iterator_type
+  end
+
+  # Whether type `t` is `Iterator` or includes it.
+  def is_iterator_type(t : TypeId) : Bool
+    it = iterator_type
+    return false if it.nil?
+    return true if t == it
+    @types[t.index].includes.any? do |inc|
+      h = head(inc)
+      !h.nil? && h[0] == it
+    end
+  end
+
+  # Whether values of `ty` are iterators (a type including `Iterator`).
+  def is_iterator(ty : Ty) : Bool
+    if h = head(ty)
+      return is_iterator_type(h[0])
+    end
+    false
+  end
+
+  # Whether a method takes `self` by value (SPEC §1.11): one named
+  # `into_...`, and every method an iterator gets
+  # from `Iterator` or writes in its place, but those ending in `!`:
+  # `it.select { ... }` and `it.to_a` use `it` up.
+  def takes_self(f : FuncId) : Bool
+    name = @funcs[f.index].name
+    return true if name.starts_with?("into_")
+    return false if name.ends_with?("!") || name.ends_with?("=")
+    t = TypeId.new(0)
+    case @funcs[f.index].owner
+    in Instance(x) then t = x
+    else
+      return false
+    end
+    it = iterator_type
+    return false if it.nil?
+    return true if t == it
+    return false if !is_iterator_type(t)
+    n = @funcs[f.index].params.size
+    if i = @types[it.index].methods.index_of(name)
+      return @types[it.index].methods.values[i].any? { |m| @funcs[m.index].params.size == n }
+    end
+    false
+  end
+
+  # The union of some types: nested unions are flattened, duplicates
+  # and `Never` dropped, and a single member is that member. `Error`
+  # anywhere gives `Error`.
+  def union_of!(tys : Array(Ty)) : Ty
+    nil_id = @prims[Prim::Nil]?
+    members = [] of Ty
+    tys.each do |t|
+      case t
+      in Union(u) then @unions[u.index].each { |m| members << m }
+      in Never then nil
+      else
+        members << t
+      end
+    end
+    return Ty::Error if tys.includes?(Ty::Error)
+    members.sort! { |a, b| Program.nil_last(a, b, nil_id) }
+    distinct = [] of Ty
+    members.each do |m|
+      distinct << m if distinct.empty? || distinct[distinct.size - 1] != m
+    end
+    # Every variant of one enum (and nothing else) is that enum.
+    if distinct.size > 0
+      case distinct[0]
+      in Named(v)
+        if vo = @types[v.index].variant_of
+          all = @types[vo[0].index].variants.map { |x| Ty::Named(x) }
+          return Ty::Named(vo[0]) if all == distinct
+        end
+      else
+        nil
+      end
+    end
+    # Every concrete subclass of an abstract class is that class (the
+    # nearest such ancestor).
+    if distinct.size > 0
+      case distinct[0]
+      in Named(c)
+        if @types[c.index].is_class
+          if x = covering_ancestor(@types[c.index].parent, distinct)
+            return Ty::Named(x)
+          end
+        end
+      else
+        nil
+      end
+    end
+    return Ty::Never if distinct.empty?
+    return distinct[0] if distinct.size == 1
+    key = Program.tys_key(distinct)
+    if found = @union_ids[key]?
+      return Ty::Union(found)
+    end
+    id = UnionId.new(@unions.size)
+    @unions << distinct
+    @union_ids[key] = id
+    Ty::Union(id)
+  end
+
+  # `a` or its nearest ancestor whose concrete subclasses are exactly
+  # `members` (`union_of!`'s loop up the parents).
+  private def covering_ancestor(a : TypeId?, members : Array(Ty)) : TypeId?
+    if x = a
+      return x if subclasses(x).map { |s| Ty::Named(s) } == members
+      return covering_ancestor(@types[x.index].parent, members)
+    end
+    nil
+  end
+
+  # No Rust function: the order `union_of!` sorts members in, Rust's
+  # `sort_by_key(|t| (Some(*t) == nil, *t))`: `Nil` last, the rest by
+  # `Ty`'s order.
+  def self.nil_last(a : Ty, b : Ty, nil_id : TypeId?) : Int32
+    an = false
+    bn = false
+    if n = nil_id
+      an = a == Ty::Named(n)
+      bn = b == Ty::Named(n)
+    end
+    return (an ? 1 : -1) if an != bn
+    a <=> b
+  end
+
+  # A union's members, an enum's variants, an abstract class's concrete
+  # subclasses, or the type itself.
+  def union_members(ty : Ty) : Array(Ty)
+    case ty
+    in Union(u) then return @unions[u.index].clone
+    in Named(t)
+      if @types[t.index].kind == TypeKind::Enum
+        return @types[t.index].variants.map { |v| Ty::Named(v) }
+      end
+      if @types[t.index].is_abstract
+        return subclasses(t).map { |c| Ty::Named(c) }
+      end
+      return [ty]
+    else
+      return [ty]
+    end
+  end
+
+  # Whether values of this type are one of several members: a union, an
+  # enum, or an abstract class.
+  def is_union(ty : Ty) : Bool
+    case ty
+    in Union then true
+    in Named(t) then @types[t.index].kind == TypeKind::Enum || @types[t.index].is_abstract
+    else
+      false
+    end
+  end
+
+  # The generic instance `t(args)`, interned.
+  def app!(t : TypeId, own args : Array(Ty)) : Ty
+    return Ty::Error if args.includes?(Ty::Error)
+    key = Program.app_key(t, args)
+    if found = @app_ids[key]?
+      return Ty::App(found)
+    end
+    id = AppId.new(@apps.size)
+    @apps << {t, args}
+    @app_ids[key] = id
+    Ty::App(id)
+  end
+
+  # No Rust function: the key `app_ids` finds `t(args)` by.
+  #
+  # ```rain
+  # Program.app_key(TypeId.new(3), [Ty::Never, Ty::Int(2)]) # => "T3 ! #2"
+  # ```
+  def self.app_key(t : TypeId, args : Array(Ty)) : String = "T#{t.index} #{Program.tys_key(args)}"
+
+  # No Rust function: the key `union_ids` finds members by, and part of
+  # the other keys: each type's `tid`, joined by spaces.
+  def self.tys_key(tys : Array(Ty)) : String = tys.map { |t| t.tid }.join(" ")
+
+  # No Rust function: the key `proc_ids` finds a proc type by.
+  def self.proc_key(t : ProcTy) : String
+    marks = t.muts.map { |m| m ? "m" : "-" }.join
+    "#{Program.tys_key(t.params)} #{marks} -> #{t.ret.tid}"
+  end
+
+  # The generic parameters a function's code can mention: its owner's
+  # (a generic struct's, or an interface's `Self` and its own), then
+  # its `forall`s.
+  def generic_params(f : FuncId) : Array(ParamId)
+    out = [] of ParamId
+    case @funcs[f.index].owner
+    in Instance(t) then owner_params(t, mut out)
+    in Class(t) then owner_params(t, mut out)
+    in Free then nil
+    end
+    @funcs[f.index].type_params.each { |p| out << p }
+    out
+  end
+
+  private def owner_params(t : TypeId, mut out : Array(ParamId)) : Nil
+    if s = @types[t.index].self_param
+      out << s
+    end
+    @types[t.index].params.each { |p| out << p }
+  end
+
+  # The named type a type is, with its generic arguments (`Box(Int64)`
+  # is `Box` with `[Int64]`).
+  def head(ty : Ty) : {TypeId, Array(Ty)}?
+    case ty
+    in Named(t) then return {t, [] of Ty}
+    in App(a) then return {@apps[a.index][0], @apps[a.index][1].clone}
+    else
+      return nil
+    end
+  end
+
+  # The proc type a value of `t` would be: `t` itself, or the one proc
+  # type among a union's members (`(A -> B)?`).
+  def proc_parts(t : Ty) : ProcTy?
+    case t
+    in Proc(p) then return @procs[p.index].clone
+    else
+      nil
+    end
+    return nil if !is_union(t)
+    procs = [] of ProcId
+    union_members(t).each do |m|
+      case m
+      in Proc(p) then procs << p
+      else
+        nil
+      end
+    end
+    return nil if procs.size != 1
+    @procs[procs[0].index].clone
+  end
+
+  # The parameters of `fid` a block given to a call could be the proc
+  # for (SPEC §8): its proc (or nilable proc) parameters that `filled`
+  # doesn't cover, those without a default and those with one, by
+  # index. A type's generated `new` called from outside the type
+  # leaves out fields that can't be set from outside.
+  def block_candidates(fid : FuncId, filled : Int64 -> Bool, outside_ctor : Bool, same_drop : Bool) : {Array(Int64), Array(Int64)}
+    required = [] of Int64
+    optional = [] of Int64
+    fi = fid.index
+    i = 0
+    while i < @funcs[fi].params.size
+      skip = filled.call(i) || proc_parts(@funcs[fi].params[i].ty).nil?
+      if !skip && outside_ctor
+        case @funcs[fi].body
+        in Constructor(t)
+          skip = !@types[t.index].fields[i].settable_from_outside(same_drop)
+        else
+          nil
+        end
+      end
+      if !skip
+        if @funcs[fi].params[i].default.nil?
+          required << i
+        else
+          optional << i
+        end
+      end
+      i += 1
+    end
+    {required, optional}
+  end
+
+  # The one parameter a block would fill when given to a call of `fid`
+  # with no other arguments, if there is one (a method that yields
+  # takes the block for its `yield` instead): `handler` for
+  # `Http::Server.new`. For `rain context` and `rain doc --brief`,
+  # which note that the method keeps the block.
+  def kept_block_param(fid : FuncId) : String?
+    return nil if !@funcs[fid.index].block.nil?
+    c = block_candidates(fid, ->(_i : Int64) { false }, outside_ctor: true, same_drop: false)
+    i = -1
+    if c[0].size == 1
+      i = c[0][0]
+    elsif c[0].empty? && c[1].size == 1
+      i = c[1][0]
+    else
+      return nil
+    end
+    @funcs[fid.index].params[i].name.clone
+  end
+
+  # The proc type taking `params` and returning `ret`, interned. `muts`
+  # says which parameters are `mut`: none, when left out.
+  def proc_of!(own params : Array(Ty), ret : Ty, own muts : Array(Bool) = [] of Bool) : Ty
+    return Ty::Error if params.includes?(Ty::Error) || ret == Ty::Error
+    while muts.size < params.size
+      muts << false
+    end
+    t = ProcTy.new(params: params, muts: muts, ret: ret)
+    key = Program.proc_key(t)
+    if found = @proc_ids[key]?
+      return Ty::Proc(found)
+    end
+    id = ProcId.new(@procs.size)
+    @procs << t
+    @proc_ids[key] = id
+    Ty::Proc(id)
+  end
+
+  # Replaces generic parameters by the types `map` gives them.
+  def subst!(ty : Ty, map : SortedMap(ParamId, Ty)) : Ty
+    return ty if map.empty?
+    case ty
+    in Param(p)
+      if r = map[p]?
+        return r
+      end
+      return ty
+    in App(a)
+      t = @apps[a.index][0]
+      args = @apps[a.index][1].clone
+      out = [] of Ty
+      i = 0
+      while i < args.size
+        out << subst!(args[i], map)
+        i += 1
+      end
+      return app!(t, out)
+    in Union
+      ms = union_members(ty)
+      out = [] of Ty
+      i = 0
+      while i < ms.size
+        out << subst!(ms[i], map)
+        i += 1
+      end
+      return union_of!(out)
+    in Proc(p)
+      ps = @procs[p.index].params.clone
+      muts = @procs[p.index].muts.clone
+      r = @procs[p.index].ret
+      out = [] of Ty
+      i = 0
+      while i < ps.size
+        out << subst!(ps[i], map)
+        i += 1
+      end
+      r2 = subst!(r, map)
+      return proc_of!(out, r2, muts)
+    else
+      return ty
+    end
+  end
+
+  # Whether a type mentions any generic parameter.
+  def has_params(ty : Ty) : Bool
+    case ty
+    in Param then true
+    in App(a) then @apps[a.index][1].any? { |x| has_params(x) }
+    in Union(u) then @unions[u.index].any? { |x| has_params(x) }
+    in Proc(p) then @procs[p.index].params.any? { |x| has_params(x) } || has_params(@procs[p.index].ret)
+    else
+      false
+    end
+  end
+
+  # Whether `ty` is or contains `part`.
+  def mentions(ty : Ty, part : Ty) : Bool
+    return true if ty == part
+    case ty
+    in App(a) then @apps[a.index][1].any? { |x| mentions(x, part) }
+    in Union(u) then @unions[u.index].any? { |x| mentions(x, part) }
+    in Proc(p) then @procs[p.index].params.any? { |x| mentions(x, part) } || mentions(@procs[p.index].ret, part)
+    else
+      false
+    end
+  end
+
+  # The interface a value type is (`Shape`, `Container(Int64)`), if it's
+  # one; an abstract class counts, since its values are its subclasses'.
+  def interface_of(ty : Ty) : TypeId?
+    if h = head(ty)
+      t = h[0]
+      return t if @types[t.index].kind == TypeKind::Module || @types[t.index].is_abstract
+    end
+    nil
+  end
+
+  # Whether a type is an abstract class.
+  def is_abstract_class(ty : Ty) : Bool
+    case ty
+    in Named(t) then @types[t.index].is_abstract
+    else
+      false
+    end
+  end
+
+  # The concrete classes that inherit from `t`, directly or not, in
+  # declaration order (all in `t`'s drop, SPEC §3).
+  def subclasses(t : TypeId) : Array(TypeId)
+    out = [] of TypeId
+    c = 0
+    while c < @types.size
+      if !@types[c].is_abstract && @types[c].is_class && inherits(@types[c].parent, t)
+        out << TypeId.new(c)
+      end
+      c += 1
+    end
+    out
+  end
+
+  # Whether `parent` or one of its ancestors is `t`.
+  private def inherits(parent : TypeId?, t : TypeId) : Bool
+    if x = parent
+      return true if x == t
+      return inherits(@types[x.index].parent, t)
+    end
+    false
+  end
+
+  # Whether every member of `a` is a member of `b`.
+  def is_subtype(a : Ty, b : Ty) : Bool
+    bm = flat_members(b)
+    flat_members(a).all? { |t| bm.includes?(t) }
+  end
+
+  # A type's members with every enum among them expanded to its
+  # variants: what values of it can be.
+  def flat_members(ty : Ty) : Array(Ty)
+    out = [] of Ty
+    union_members(ty).each do |m|
+      several = false
+      case m
+      in Named(t) then several = @types[t.index].kind == TypeKind::Enum || @types[t.index].is_abstract
+      else
+        nil
+      end
+      if several && m != ty
+        union_members(m).each { |x| out << x }
+      else
+        out << m
+      end
+    end
+    out
+  end
+
+  # Whether a type is nilable: a union with `Nil` among its members.
+  def is_nilable(ty : Ty) : Bool
+    case ty
+    in Union then union_members(ty).includes?(prim(Prim::Nil))
+    else
+      false
+    end
+  end
+
+  # The enum this type is, if it's one.
+  def enum_of(ty : Ty) : TypeId?
+    case ty
+    in Named(t)
+      return t if @types[t.index].kind == TypeKind::Enum
+      return nil
+    else
+      return nil
+    end
+  end
+
+  # A type as Rain source writes it: `Int64`, `String?`, `Int64 | String`.
+  def ty_name(ty : Ty) : String = ty_name_from(ty, nil)
+
+  # Type `id`'s name as code in drop `from` writes it: a type of
+  # another drop (not the core library) gets that drop's namespace
+  # (`Json::Any`) unless its name already starts with it.
+  def qualified_name(id : TypeId, from : Int64) : String
+    d = @types[id.index].drop
+    return @types[id.index].name.clone if d < 0 || d >= @namespaces.size
+    ns = @namespaces[d]
+    name = @types[id.index].name.clone
+    if d == from || @core_drop == d || name == ns || name.starts_with?("#{ns}::")
+      name
+    else
+      "#{ns}::#{name}"
+    end
+  end
+
+  # A proc's or a block's type as written: `(A, mut B) -> C`, with types
+  # named as `ty_name_from` does.
+  def proc_name(params : Array(Ty), muts : Array(Bool), ret : Ty, from : Int64?) : String
+    args = Syntax::Print.proc_params(params.map { |x| ty_name_from(x, from) }, muts)
+    simple = params.size == 1
+    if simple
+      case params[0]
+      in Proc, Union then simple = false
+      else
+        nil
+      end
+    end
+    return "#{args[0]} -> #{ty_name_from(ret, from)}" if simple
+    "(#{args.join(", ")}) -> #{ty_name_from(ret, from)}"
+  end
+
+  # `ty_name`, with types named as drop `from` writes them
+  # (`qualified_name`) when given.
+  def ty_name_from(ty : Ty, from : Int64?) : String
+    case ty
+    in Named(id) then return name_from(id, from)
+    in Param(p) then return @params[p.index].name.clone
+    in App(a)
+      t = @apps[a.index][0]
+      args = @apps[a.index][1]
+      parts = args.map { |x| ty_name_from(x, from) }.join(", ")
+      # Tuples as written: `{Int64, String}`.
+      if @core_drop == @types[t.index].drop && @types[t.index].name == "Tuple#{args.size}"
+        return "{#{parts}}"
+      end
+      return "#{name_from(t, from)}(#{parts})"
+    in Union(u)
+      m = @unions[u.index]
+      if m.size == 2 && m[1] == prim(Prim::Nil)
+        return "#{ty_name_from(m[0], from)}?"
+      end
+      return m.map { |x| ty_name_from(x, from) }.join(" | ")
+    in Proc(p) then return proc_name(@procs[p.index].params, @procs[p.index].muts, @procs[p.index].ret, from)
+    in Error then return "{error}"
+    in Never then return "NoReturn"
+    in Int(v) then return v.to_s
+    end
+  end
+
+  private def name_from(id : TypeId, from : Int64?) : String
+    if d = from
+      return qualified_name(id, d)
+    end
+    @types[id.index].name.clone
+  end
+
+  # The key of a `test` block (`func_keys`): Rust's free `test_key`.
+  def self.test_key(drop : String, name : String) : String = "#{drop}|test #{Syntax::RustDebug.str(name)}"
+
+  # The help for changing `name` (of type `ty_name`), a variable a proc
+  # captured, inside it: keep it in a `Shared`, with a two-line example.
+  # Rust's free `shared_capture_help`.
+  def self.shared_capture_help(name : String, ty_name : String, kept : KeptBy) : String
+    noun = kept.noun
+    before = kept.before
+    inside = "# inside the #{noun}"
+    shared = "shared_#{name}"
+    wrap = "Shared.new(#{name})"
+    change = "#{shared}.borrow_mut.change!"
+    how = "`Shared(#{ty_name})`, changed through `borrow_mut`"
+    if ty_name == "Int64" || ty_name == "Int32"
+      wrap = "Shared.new(Atomic(#{ty_name}).new(#{name}))"
+      change = "#{shared}.borrow.add(1)"
+      how = "`Shared(Atomic(#{ty_name}))`, changed through `borrow`"
+    elsif ty_name == "Bool"
+      wrap = "Shared.new(Atomic(Bool).new(#{name}))"
+      change = "#{shared}.borrow.set(true)"
+      how = "`Shared(Atomic(Bool))`, changed through `borrow`"
+    elsif ty_name.starts_with?("Array(")
+      change = "#{shared}.borrow_mut << item"
+    end
+    first = "#{shared} = #{wrap}"
+    # Rust measures the width in bytes and pads in characters.
+    width = (first.bytesize > change.bytesize ? first.bytesize : change.bytesize) + 2
+    "keep it in a #{how}; the #{noun} captures the handle, and `#{shared}.share` gives another one to read it outside:\n#{Program.pad(first, width)}#{before}\n#{Program.pad(change, width)}#{inside}"
+  end
+
+  # `format!("{text:<width$}")`: `text` padded with spaces to `width`
+  # characters.
+  private def self.pad(text : String, width : Int64) : String
+    n = text.size
+    n >= width ? text.clone : text + " " * (width - n)
+  end
+end
+
+struct Expr
+  # The expressions directly inside this one, in evaluation order where
+  # it has one (Rust's `children`, which returns them).
+  def each_child(& : Expr -> Nil)
+    case @kind
+    in Interp(v) then v.each { |x| yield x }
+    in ArrayLit(v) then v.each { |x| yield x }
+    in Yield(v, _) then v.each { |x| yield x }
+    in Block(v) then v.each { |x| yield x }
+    in Assign(_, e) then yield e.value
+    in Convert(e) then yield e.value
+    in Dyn(e) then yield e.value
+    in Super(e) then yield e.value
+    in ArrayPointer(e) then yield e.value
+    in Wait(e) then yield e.value
+    in Join(e) then yield e.value
+    in Not(e) then yield e.value
+    in Assert(e) then yield e.value
+    in Panic(e) then yield e.value
+    in Field(recv, _) then yield recv.value
+    in SetField(recv, _, value)
+      yield recv.value
+      yield value.value
+    in Call(_, recv, args, _, block)
+      if r = recv
+        yield r.value
+      end
+      args.each do |a|
+        if x = a
+          yield x
+        end
+      end
+      if b = block
+        yield b.value.body
+      end
+    in Puts(e)
+      if x = e
+        yield x.value
+      end
+    in Return(e)
+      if x = e
+        yield x.value
+      end
+    in AssertEq(cond, actual, expected, _)
+      yield cond.value
+      yield actual.value
+      yield expected.value
+    in Proc(_, _, _, _, body, _, _) then yield body.value
+    in Detach(_, _, body) then yield body.value
+    in Arena(arena, body)
+      if a = arena
+        yield a.value
+      end
+      yield body.value
+    in Scope(timeout, _, _, body, _, _, _)
+      if t = timeout
+        yield t.value
+      end
+      yield body.value
+    in Spawn(_, _, _, args, _, _, _, body, _)
+      args.each { |x| yield x }
+      yield body.value
+    in ParMap(array, _, _, _, body)
+      yield array.value
+      yield body.value
+    in ProcCall(recv, args, _)
+      yield recv.value
+      args.each { |x| yield x }
+    in IsMember(value, _) then yield value.value
+    in If(cond, then_expr, els)
+      yield cond.value
+      yield then_expr.value
+      if e = els
+        yield e.value
+      end
+    in While(cond, body)
+      yield cond.value
+      yield body.value
+    in And(a, b)
+      yield a.value
+      yield b.value
+    in Or(a, b)
+      yield a.value
+      yield b.value
+    in Break(value, _)
+      if v = value
+        yield v.value
+      end
+    in Next(value, _)
+      if v = value
+        yield v.value
+      end
+    else
+      nil
+    end
+  end
+
+  # Rust's `for_each_child_mut`: each expression directly inside this
+  # one is replaced by what the block makes of it (the block gets it
+  # lent; to keep it unchanged, return its `clone`). Rain can't change a
+  # part a pattern binds, so the kind is rebuilt.
+  def map_children!(& : Expr -> Expr)
+    k = @kind.clone
+    @kind = case k
+            in Interp(v) then ExprKind::Interp(v.map { |x| yield(x) })
+            in ArrayLit(v) then ExprKind::ArrayLit(v.map { |x| yield(x) })
+            in Yield(v, muts) then ExprKind::Yield(v.map { |x| yield(x) }, muts.clone)
+            in Block(v) then ExprKind::Block(v.map { |x| yield(x) })
+            in Assign(l, e) then ExprKind::Assign(l, Box.new(yield(e.value)))
+            in Convert(e) then ExprKind::Convert(Box.new(yield(e.value)))
+            in Dyn(e) then ExprKind::Dyn(Box.new(yield(e.value)))
+            in Super(e) then ExprKind::Super(Box.new(yield(e.value)))
+            in ArrayPointer(e) then ExprKind::ArrayPointer(Box.new(yield(e.value)))
+            in Wait(e) then ExprKind::Wait(Box.new(yield(e.value)))
+            in Join(e) then ExprKind::Join(Box.new(yield(e.value)))
+            in Not(e) then ExprKind::Not(Box.new(yield(e.value)))
+            in Assert(e) then ExprKind::Assert(Box.new(yield(e.value)))
+            in Panic(e) then ExprKind::Panic(Box.new(yield(e.value)))
+            in Field(recv, i) then ExprKind::Field(Box.new(yield(recv.value)), i)
+            in SetField(recv, i, value)
+              r = Box.new(yield(recv.value))
+              ExprKind::SetField(r, i, Box.new(yield(value.value)))
+            in Call(func, recv, args, targs, block)
+              r = Expr.map_opt(recv) { |x| yield(x) }
+              new_args = [] of Expr?
+              args.each do |a|
+                if x = a
+                  new_args << yield(x)
+                else
+                  new_args << nil
+                end
+              end
+              nb : Box(BlockArg)? = nil
+              if b = block
+                nb = Box.new(BlockArg.new(params: b.value.params.clone, uses: b.value.uses.clone, body: yield(b.value.body), span: b.value.span))
+              end
+              ExprKind::Call(func, r, new_args, targs.clone, nb)
+            in Puts(e) then ExprKind::Puts(Expr.map_opt(e) { |x| yield(x) })
+            in Return(e) then ExprKind::Return(Expr.map_opt(e) { |x| yield(x) })
+            in AssertEq(cond, actual, expected, quote)
+              c = Box.new(yield(cond.value))
+              a = Box.new(yield(actual.value))
+              ExprKind::AssertEq(c, a, Box.new(yield(expected.value)), quote)
+            in Proc(params, uses, captures, locals, body, kept_by, copy_fix)
+              ExprKind::Proc(params.clone, uses.clone, captures.clone, locals, Box.new(yield(body.value)), kept_by.clone, copy_fix.clone)
+            in Detach(captures, locals, body) then ExprKind::Detach(captures.clone, locals, Box.new(yield(body.value)))
+            in Arena(arena, body)
+              a = Expr.map_opt(arena) { |x| yield(x) }
+              ExprKind::Arena(a, Box.new(yield(body.value)))
+            in Scope(timeout, parallel, scope, body, status, failed, errs)
+              t = Expr.map_opt(timeout) { |x| yield(x) }
+              ExprKind::Scope(t, parallel, scope, Box.new(yield(body.value)), status, failed.clone, errs.clone)
+            in Spawn(scope, parallel, site, args, params, captures, locals, body, errs)
+              a = args.map { |x| yield(x) }
+              ExprKind::Spawn(scope, parallel, site, a, params.clone, captures.clone, locals, Box.new(yield(body.value)), errs.clone)
+            in ParMap(array, param, captures, locals, body)
+              a = Box.new(yield(array.value))
+              ExprKind::ParMap(a, param, captures.clone, locals, Box.new(yield(body.value)))
+            in ProcCall(recv, args, catching)
+              r = Box.new(yield(recv.value))
+              ExprKind::ProcCall(r, args.map { |x| yield(x) }, catching)
+            in IsMember(value, members) then ExprKind::IsMember(Box.new(yield(value.value)), members.clone)
+            in If(cond, then_expr, els)
+              c = Box.new(yield(cond.value))
+              t = Box.new(yield(then_expr.value))
+              ExprKind::If(c, t, Expr.map_opt(els) { |x| yield(x) })
+            in While(cond, body)
+              c = Box.new(yield(cond.value))
+              ExprKind::While(c, Box.new(yield(body.value)))
+            in And(a, b)
+              l = Box.new(yield(a.value))
+              ExprKind::And(l, Box.new(yield(b.value)))
+            in Or(a, b)
+              l = Box.new(yield(a.value))
+              ExprKind::Or(l, Box.new(yield(b.value)))
+            in Break(value, block) then ExprKind::Break(Expr.map_opt(value) { |x| yield(x) }, block)
+            in Next(value, block) then ExprKind::Next(Expr.map_opt(value) { |x| yield(x) }, block)
+            else
+              @kind.clone
+            end
+  end
+
+  # A boxed optional child, mapped by the block.
+  private def self.map_opt(e : Box(Expr)?, & : Expr -> Expr) : Box(Expr)?
+    if x = e
+      return Box.new(yield(x.value))
+    end
+    nil
+  end
+
+  # Every function this expression calls directly, in order.
+  def calls(mut out : Array(FuncId)) : Nil
+    case @kind
+    in Call(func, _, _, _, _) then out << func
+    else
+      nil
+    end
+    each_child { |c| c.calls(mut out) }
+  end
+end

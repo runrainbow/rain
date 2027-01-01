@@ -1,0 +1,147 @@
+require "./directive"
+require "./found"
+require "./reader"
+
+# Reading a time as a pattern says.
+
+# Fills `found` with what `text` says, read with `pattern`.
+private def read_pattern!(mut found : TimeFound, text : String, pattern : String) : Time::ParseError?
+  reader = TimeReader.new
+  read_directives!(mut reader, mut found, text, pattern)
+  reader.failed? ? reader.error(text) : nil
+end
+
+private def read_directives!(mut reader : TimeReader, mut found : TimeFound, text : String, pattern : String) : Nil
+  i = 0
+  while !reader.failed? && (b = pattern.byte_at_or_nil(i))
+    i += 1
+    if space?(b.to_i64)
+      reader.spaces!(text)
+      next
+    end
+    if b == 37_u8
+      directive = TimeDirective.at(pattern, i)
+      if read_directive!(mut reader, mut found, text, directive)
+        i += directive.size
+        next
+      end
+    end
+    reader.literal!(text, b, pattern, i - 1)
+  end
+end
+
+# Reads what one directive stands for; false, with nothing read, if it
+# isn't one.
+private def read_directive!(mut reader : TimeReader, mut found : TimeFound, text : String, directive : TimeDirective) : Bool
+  case directive.letter
+  when 'Y' then found.year = reader.number!(text, 1, 4, "a year")
+  when 'C' then found.century = reader.number!(text, 1, 2, "a century")
+  when 'y' then found.short_year = reader.number!(text, 1, 2, "a two-digit year")
+  when 'm' then found.month = padded!(mut reader, text, blank: directive.flag == '_', what: "a month's number")
+  when 'B', 'b', 'h' then found.month = reader.name!(text, Time::MONTH_NAMES, long: true, what: "a month's name") + 1
+  when 'd', 'e' then found.day = padded!(mut reader, text, blank: directive.letter == 'e', what: "a day of the month")
+  when 'j' then found.day_of_year = reader.number!(text, 1, 3, "a day of the year")
+  # The names start with Sunday.
+  when 'A', 'a' then found.weekday = (reader.name!(text, Time::DAY_NAMES, long: true, what: "a day's name") + 6) % 7
+  when 'u' then found.weekday = reader.number!(text, 1, 1, "a day of the week") - 1
+  when 'w'
+    day = reader.number!(text, 1, 1, "a day of the week")
+    # Only 0 to 6 are days, 0 is Sunday.
+    found.weekday = day == 0 ? 6 : day > 6 ? 7 : day - 1
+  when 'G' then found.week_year = reader.number!(text, 1, 4, "a week's year")
+  when 'g' then found.week_year = near_year(reader.number!(text, 1, 2, "a week's two-digit year"))
+  when 'V' then found.week = reader.number!(text, 1, 2, "a week's number")
+  when 'H', 'k', 'I', 'l'
+    found.hour = padded!(mut reader, text, blank: directive.letter == 'k' || directive.letter == 'l', what: "an hour")
+    found.twelve_hour = directive.letter == 'I' || directive.letter == 'l'
+  when 'M' then found.minute = reader.number!(text, 1, 2, "a minute")
+  when 'S' then found.second = reader.number!(text, 1, 2, "a second")
+  when 'L' then found.nanosecond = reader.fraction!(text, 3)
+  when 'N' then found.nanosecond = reader.fraction!(text, fraction_width(directive.flag))
+  when 'z' then found.zone = reader.word!(text, "UTC") ? TimeFoundZone::Utc : offset_or_z!(mut reader, text)
+  when 'Z' then found.zone = zone!(mut reader, text)
+  when 'p', 'P' then found.afternoon = afternoon!(mut reader, text)
+  when 's'
+    before = reader.accept!(text, '-')
+    seconds = reader.number!(text, 1, Int64::MAX, "the seconds since 1970")
+    found.unix = before ? -seconds : seconds
+  when 'n', 't' then reader.spaces!(text)
+  when '%' then reader.expect!(text, '%')
+  else
+    longer = directive.shorthand || return false
+    read_directives!(mut reader, mut found, text, longer)
+  end
+  true
+end
+
+# A number of up to two digits, or a space and one. A directive that isn't
+# `blank`-padded never writes a space, so one there is extra and takes no
+# digit's place.
+private def padded!(mut reader : TimeReader, text : String, blank : Bool, what : String) : Int64
+  spaced = reader.accept!(text, ' ')
+  reader.number!(text, 1, blank && spaced ? 1 : 2, what)
+end
+
+private def fraction_width(flag : Char) : Int64
+  case flag
+  when '3' then 3
+  when '6' then 6
+  when '9' then 9
+  else
+    Int64::MAX
+  end
+end
+
+private def afternoon!(mut reader : TimeReader, text : String) : Bool
+  afternoon = reader.accept!(text, 'p') || reader.accept!(text, 'P')
+  known = afternoon || reader.accept!(text, 'a') || reader.accept!(text, 'A')
+  if !known || !(reader.accept!(text, 'm') || reader.accept!(text, 'M'))
+    reader.fail!("AM or PM")
+  end
+  afternoon
+end
+
+private def offset_or_z!(mut reader : TimeReader, text : String) : TimeFoundZone
+  return TimeFoundZone::Utc if reader.accept!(text, 'Z') || reader.accept!(text, 'z')
+  TimeFoundZone::Offset(reader.offset!(text))
+end
+
+# A zone's name or offset. A name is looked up only once the whole text has
+# been read, so a pattern that asks for thousands reads one file.
+private def zone!(mut reader : TimeReader, text : String) : TimeFoundZone
+  size = reader.zone_name_size(text)
+  return TimeFoundZone::Offset(reader.offset!(text)) if size == 0
+  from = reader.at
+  reader.skip!(size)
+  known_zone(text, from, size) || TimeFoundZone::Named(from, size)
+end
+
+# The location of the zone named in `size` bytes of `text` at `from`, from the
+# system's zone files. `Local`, and `localtime` where a system has such a
+# file, would be this machine's own zone: a text from outside could find out
+# where the machine is, so they count as unknown.
+private def named_location(text : String, from : Int64, size : Int64) : Time::Location | Time::ParseError
+  name = text.byte_slice(from, size)
+  folded = name.downcase
+  if folded != "local" && !folded.ends_with?("localtime")
+    location = Time::Location.load(name)
+    return location if location.is_a?(Time::Location)
+  end
+  Time::ParseError.new(message: "Unknown time zone #{shown(name)} at character #{character(text, from)}")
+end
+
+# UTC and the North American zones RFC 5322 section 4.3 lists; nil for
+# another name.
+private def known_zone(text : String, from : Int64, size : Int64) : TimeFoundZone?
+  return nil if size > 3
+  case text.byte_slice(from, size).upcase
+  when "Z", "UT", "UTC", "GMT" then TimeFoundZone::Utc
+  when "EDT" then TimeFoundZone::Offset(-4 * 3600)
+  when "EST", "CDT" then TimeFoundZone::Offset(-5 * 3600)
+  when "CST", "MDT" then TimeFoundZone::Offset(-6 * 3600)
+  when "MST", "PDT" then TimeFoundZone::Offset(-7 * 3600)
+  when "PST" then TimeFoundZone::Offset(-8 * 3600)
+  else
+    nil
+  end
+end

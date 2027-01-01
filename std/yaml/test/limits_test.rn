@@ -1,0 +1,258 @@
+require "yaml"
+require "./helper"
+
+# Texts built to take long. The block is given a size and then ten times
+# that: work that's linear takes about ten times as long, and quadratic
+# work a hundred times, which for these sizes is minutes.
+def linear(what : String, size : Int64, & : Int64 -> Nil)
+  small = milliseconds { yield(size) }
+  # A build without optimizations on a busy machine, so with room: 40 times,
+  # and what's done in no time isn't compared. One slow moment isn't the
+  # work's fault, so it's measured up to three times.
+  large = 0.0
+  3.times do
+    large = milliseconds { yield(size * 10) }
+    return if large <= 300.0 || large <= 5000.0 && large <= small * 40.0
+  end
+  panic("#{what}: #{small} ms, then #{large} ms for ten times as much")
+end
+
+DEEP = "Nesting of 513 is too deep"
+
+test "512 collections deep and no more" do
+  assert_eq(parsed("[" * 512 + "]" * 512).size, 1)
+  assert_eq(outcome("[" * 513 + "]" * 513), "#{DEEP} at line 1, column 513")
+  assert_eq(outcome("[" * 1000000), "#{DEEP} at line 1, column 513")
+  assert_eq(outcome("{a: " * 1000000), "#{DEEP} at line 1, column 2049")
+  assert_eq(outcome("{? " * 1000000), "a collection can't be a key at line 1, column 4")
+  assert_eq(parsed("- " * 512 + "a").size, 1)
+  assert_eq(outcome("- " * 513 + "a"), "#{DEEP} at line 1, column 1025")
+  assert_eq(outcome("- " * 1000000), "#{DEEP} at line 1, column 1025")
+  assert_eq(outcome("? " * 1000000), "a collection can't be a key at line 1, column 3")
+  assert_eq(before_place(outcome("- ? a\n  : " + "- " * 600)), DEEP)
+  assert_eq(before_place(outcome("[a: " * 300)), DEEP)
+end
+
+test "deep mappings in block style" do
+  deep = ""
+  513.times { |i| deep << " " * i + "a:\n" }
+  assert_eq(outcome(deep), "#{DEEP} at line 513, column 513")
+  assert(parsed(deep.byte_slice(0, deep.byte_rindex(" a:") || 0)).size == 1)
+  mixed = "- " * 300 + "[" * 212
+  assert_eq(outcome(mixed + "]" * 212).bytesize, 1024)
+  assert_eq(before_place(outcome(mixed + "[" + "]" * 213)), DEEP)
+end
+
+test "aliases can't nest deeper" do
+  text = "- &a0 " + "[" * 400 + "]" * 400 + "\n"
+  assert_eq(outcome(text + "- [*a0]\n").bytesize, 1606)
+  assert_eq(before_place(outcome(text + "- " + "[" * 112 + "*a0" + "]" * 112)), DEEP)
+  assert_eq(outcome(text + "- " + "[" * 111 + "*a0" + "]" * 111).bytesize, 1826)
+end
+
+test "a billion laughs" do
+  text = "a: &a [x,x,x,x,x,x,x,x,x,x]\n"
+  names = "abcdefghij"
+  1.upto(9) do |i|
+    text << "#{names[i]}: &#{names[i]} [" + "*#{names[i - 1]}," * 10 + "]\n"
+  end
+  took = milliseconds { assert_eq(before_place(outcome(text)), "anchors and aliases copy more than #{50000 + 10 * text.bytesize} nodes") }
+  assert(took < 5000.0)
+end
+
+def copies_too_much?(text : String) : Bool
+  most = Math.min(50000 + 10 * text.bytesize, 1000000)
+  before_place(outcome(text)) == "anchors and aliases copy more than #{most} nodes"
+end
+
+test "how much may be copied goes with the text's size" do
+  # 6 KB that would else be a tree of 0.7 GB.
+  text = "- &a #{"[" * 440}1#{"]" * 440}\n#{"- *a\n" * 1000}"
+  assert_eq(before_place(outcome(text)), "anchors and aliases copy more than #{50000 + 10 * text.bytesize} nodes")
+  # Defaults that 500 services merge.
+  services = "base: &base {#{(0...40).map { |i| "k#{i}: #{i}" }.join(", ")}}\n"
+  500.times { |i| services << "s#{i}:\n  <<: *base\n  name: service-#{i}\n" }
+  assert_eq(parsed(services).size, 501)
+end
+
+test "a message about a large value shows its beginning only" do
+  row = "[" + "\"\u007f\"," * 1000 + "]"
+  value = parsed("[" + "#{row}," * 500 + "]")
+  took = milliseconds do
+    100.times { |_| assert(told_of(value).size < 700) }
+  end
+  assert(took < 1000.0)
+  assert_eq(told_of(parsed("[1, [2, {a: 3}], x]")), "Expected String for a, not [1, [2, {a: 3}], x]")
+  assert_eq(told_of(parsed("[#{"abc, " * 50}]")), "Expected String for a, not [#{"abc, " * 19}abc,...")
+end
+
+def told_of(v : Yaml::Any) : String
+  text = Yaml.read_string(v, "a")
+  text.is_a?(Yaml::ParseError) ? text.message.clone : text.clone
+end
+
+test "what counts as a copy" do
+  # A long string, many times: 64 bytes count as one node.
+  long = "- &a #{"x" * 64000}\n"
+  assert(parsed(long + "- *a\n" * 600).size == 601)
+  assert(copies_too_much?(long + "- *a\n" * 1000))
+  # Long keys.
+  assert(copies_too_much?("- &a {#{"x" * 64000}: 1}\n" + "- *a\n" * 1000))
+  # A long number, as a key.
+  number = "- &a 0.#{"0" * 64000}\n"
+  assert(copies_too_much?(number + "- *a : 1\n" * 1000))
+  # Anchors in each other, each a copy of all in it.
+  nested = "&a [" * 500 + "1," * 3000 + "]" * 500
+  assert(copies_too_much?(nested))
+  # Merges, also of keys that are there already.
+  merged = "- &a {#{(0...1000).map { |i| "k#{i}: 1" }.join(", ")}}\n"
+  assert(copies_too_much?(merged + "- {<<: *a}\n" * 1000))
+  assert(copies_too_much?(merged + "- {#{"<<: *a, " * 1000}}\n"))
+  assert(copies_too_much?(merged + "- {<<: [#{"*a, " * 1000}]}\n"))
+  # All documents together.
+  many = "--- [&a [#{"1," * 100000}], *a, *a, *a]\n"
+  assert_eq(parsed(many).size, 4)
+  assert(copies_too_much?(many * 3))
+  # But small ones, a hundred thousand times.
+  assert_eq(parsed("- &a 1\n" + "- *a\n" * 100000).size, 100001)
+end
+
+test "the limit comes before the copying" do
+  text = "- &a [#{"1," * 900000}]\n- [#{"*a," * 100000}]"
+  took = milliseconds { assert(copies_too_much?(text)) }
+  assert(took < 10000.0)
+end
+
+test "white space, empty lines and comments" do
+  linear("spaces", 200000) { |n| assert_eq(outcome("a:#{" " * n}1#{" " * n}"), "{\"a\" => 1}") }
+  linear("tabs", 200000) { |n| assert_eq(outcome("a:#{"\t" * n}1#{" \t" * n}"), "{\"a\" => 1}") }
+  linear("spaces in a scalar", 200000) { |n| assert_eq(parsed("a: b#{" " * n}c").size, 1) }
+  linear("spaced words", 100000) { |n| assert_eq(parsed("a: #{"b    " * n}").size, 1) }
+  linear("empty lines", 100000) { |n| assert_eq(outcome("- a\n#{"\n" * n}- b#{"\n" * n}"), "[\"a\", \"b\"]") }
+  linear("empty lines deep down", 50000) { |n| assert_eq(parsed("- " * 500 + "a#{"\n   " * n}").size, 1) }
+  linear("empty lines in a scalar", 100000) { |n| assert_eq(parsed("a#{"\n" * n}b").as_s.bytesize, n + 1) }
+  linear("empty lines in quotes", 100000) { |n| assert_eq(parsed("'a#{"\n" * n}b'").as_s.bytesize, n + 1) }
+  linear("empty lines in a block scalar", 100000) { |n| assert_eq(parsed("|\n#{"  \n" * n}  a").as_s.bytesize, n + 1) }
+  linear("comments", 20000) { |n| assert_eq(parsed("a: # c\n" + "# c\n" * n + " - 1 # c\n # c\n" * n).size, 1) }
+  linear("comments in a flow collection", 20000) { |n| assert_eq(parsed("[" + "1, # c\n" * n + "]").size, n) }
+  linear("empty nodes", 20000) { |n| assert_eq(parsed("-\n" * n).size, n) }
+end
+
+test "a long line" do
+  linear("no colon", 100000) { |n| assert_eq(parsed("a: #{"x" * n}").size, 1) }
+  linear("no colon after a key", 100000) { |n| assert_eq(before_place(outcome("a: 1\n#{"x" * n}")), "could not find expected ':'") }
+  linear("in many sequences", 100000) { |n| assert_eq(parsed("- " * 500 + "x" * n).size, 1) }
+  linear("colons", 100000) { |n| assert_eq(parsed("a:" * n).size, 1) }
+  linear("number signs", 100000) { |n| assert_eq(parsed("a#" * n).as_s.bytesize, n * 2) }
+  linear("a key", 100000) { |n| assert_eq(parsed("#{"x" * n}: 1").size, 1) }
+  linear("anchors", 100000) { |n| assert_eq(parsed("&#{"x" * n} 1").as_i, 1) }
+  linear("a flow sequence", 20000) { |n| assert_eq(parsed("[" + "a, " * n + "]").size, n) }
+  linear("a flow mapping", 10000) { |n| assert_eq(parsed("{" + (0...n).map { |i| "k#{i}: #{i}" }.join(", ") + "}").size, n) }
+  linear("pairs", 10000) { |n| assert_eq(parsed("[" + "a: 1, " * n + "]").size, n) }
+  linear("empty collections", 20000) { |n| assert_eq(parsed("[" + "[], {}, " * n + "]").size, n * 2) }
+end
+
+test "scalars of many lines" do
+  linear("literal", 100000) { |n| assert_eq(parsed("|\n" + " a\n" * n).as_s.bytesize, n * 2) }
+  linear("folded", 100000) { |n| assert_eq(parsed(">\n" + " a\n" * n).as_s.bytesize, n * 2) }
+  linear("folded, some deeper", 50000) { |n| assert_eq(parsed(">\n" + " a\n  b\n" * n).as_s.bytesize, n * 5) }
+  linear("plain", 50000) { |n| assert_eq(parsed("a: b\n" + "  c  \n" * n).size, 1) }
+  linear("single quotes", 50000) { |n| assert_eq(parsed("'" + "a  \n" * n + "'").as_s.bytesize, n * 2) }
+  linear("double quotes", 50000) { |n| assert_eq(parsed("\"" + "a \\\n  b  \n" * n + "\"").as_s.bytesize, n * 4) }
+end
+
+test "a million escapes" do
+  linear("short", 100000) { |n| assert_eq(parsed("\"" + "\\n" * n + "\"").as_s.bytesize, n) }
+  linear("pairs", 50000) { |n| assert_eq(parsed("\"" + "\\ud83d\\ude00" * n + "\"").as_s.bytesize, n * 4) }
+  linear("quotes", 100000) { |n| assert_eq(parsed("'" + "''" * n + "'").as_s.bytesize, n) }
+  linear("unfinished", 100000) { |n| assert_eq(before_place(outcome("\"" + "\\n" * n)), "found unexpected end of stream while scanning a quoted scalar") }
+  linear("written", 100000) { |n| assert_eq(Yaml.dump(Yaml::Any::String("\u{1}" * n)).bytesize, n * 4 + 7) }
+  linear("odd characters", 100000) { |n| assert_eq(parsed("\"\u{7f}\"\n#{" " * n}").as_s.bytesize, 1) }
+  linear("odd characters in quotes", 20000) { |n| assert_eq(parsed("- \"\u{7f}\"\n" * n).size, n) }
+end
+
+test "numbers of a million digits" do
+  million = 1000000
+  linear("digits", 100000) { |n| assert_eq(Yaml.resolve("9" * n).as_s.bytesize, n) }
+  linear("decimals", 100000) { |n| assert_eq(Yaml.resolve("0." + "3" * n).as_f, 1.0 / 3.0) }
+  linear("octal", 100000) { |n| assert_eq(Yaml.resolve("0" + "7" * n).as_s.bytesize, n + 1) }
+  linear("zeros", 100000) { |n| assert_eq(Yaml.resolve("0" * n).as_i, 0) }
+  linear("base 16", 100000) { |n| assert_eq(Yaml.resolve("0x" + "f" * n).as_s.bytesize, n + 2) }
+  linear("underscores", 100000) { |n| assert_eq(Yaml.resolve("1" + "_0" * n).as_s.bytesize, n * 2 + 1) }
+  linear("exponent", 100000) { |n| assert_eq(Yaml.resolve("1e" + "9" * n).as_s.bytesize, n + 2) }
+  assert_eq(Yaml.resolve("1e-" + "9" * million).as_f, 0.0)
+  assert_eq(Yaml.resolve("0." + "0" * million + "1e1000001").as_f, 1.0)
+  assert_eq(Yaml.resolve("1" + "0" * million + "e-1000000").as_f, 1.0)
+  assert(Yaml.resolve("1:" * million).is_a?(Yaml::Any::String))
+  assert(Yaml.resolve("2024-01-02#{" " * million}1:02:03").is_a?(Yaml::Any::Time))
+  assert(Yaml.resolve("2024-01-02 01:02:03.#{"1" * million}").is_a?(Yaml::Any::Time))
+  linear("written", 100000) { |n| assert_eq(Yaml.scalar_text(Yaml::Any::String("9" * n)).bytesize, n + 2) }
+end
+
+test "many anchors, documents and directives" do
+  linear("anchors", 10000) do |n|
+    assert_eq(parsed((0...n).map { |i| "- &a#{i} x\n" }.join).size, n)
+  end
+  linear("one anchor again and again", 10000) { |n| assert_eq(parsed("- &a x\n" * n).size, n) }
+  linear("documents", 10000) do |n|
+    v = Yaml.parse_all("--- 1\n...\n" * n)
+    assert_eq(v.is_a?(Yaml::ParseError) ? 0 : v.size, n)
+  end
+  linear("directives", 10000) { |n| assert_eq(outcome("%X y\n" * n + "--- 1"), "1") }
+  linear("handles", 5000) { |n| assert_eq(outcome((0...n).map { |i| "%TAG !a#{i}! b\n" }.join + "--- !a1!x 1"), "1") }
+  linear("merges", 2000) { |n| assert_eq(parsed("{" + "<<: {a: 1}, " * n + "b: 1}").size, 2) }
+  linear("merged keys", 10000) { |n| assert_eq(parsed("{<<: {" + (0...n).map { |i| "k#{i}: 1" }.join(", ") + "}, " + (0...n).map { |i| "k#{i}: 2" }.join(", ") + "}").size, n) }
+end
+
+test "a long prefix behind many tags" do
+  linear("prefix", 10000) do |n|
+    assert_eq(parsed("%TAG !a! #{"x" * n * 10}\n---\n" + "- !a!b c\n" * n).size, n)
+  end
+end
+
+test "merges in merges" do
+  keys = (0...20000).map { |i| "k#{i}: 1" }.join(", ")
+  took = milliseconds { assert(copies_too_much?("{<<: " * 500 + "{#{keys}}" + "}" * 500)) }
+  assert(took < 5000.0)
+  long = "x" * 1000000
+  took = milliseconds { assert(copies_too_much?("{<<: " * 500 + "{#{long}: 1}" + "}" * 500)) }
+  assert(took < 5000.0)
+  # A few are fine.
+  assert_eq(parsed("{<<: " * 20 + "{#{keys}}" + "}" * 20).size, 20000)
+end
+
+test "keys, repeated or not" do
+  linear("different", 10000) { |n| assert_eq(parsed((0...n).map { |i| "k#{i}: 1\n" }.join).size, n) }
+  linear("the same", 20000) { |n| assert_eq(parsed("k: 1\n" * n).size, 1) }
+end
+
+test "an error after a million lines" do
+  linear("place", 100000) { |n| assert_eq(outcome("\n" * n + "é: 'a' x"), "found unexpected text after a value at line #{n + 1}, column 8") }
+  linear("a long line", 100000) { |n| assert_eq(outcome("é" * n + ": 'a' x"), "found unexpected text after a value at line 1, column #{n + 7}") }
+end
+
+test "equality and writing of big values" do
+  linear("==", 10000) do |n|
+    a = parsed((0...n).map { |i| "k#{i}: 1\n" }.join)
+    b = parsed((0...n).map { |i| "k#{n - 1 - i}: 1\n" }.join)
+    assert(a == b)
+  end
+  linear("deep and wide", 5000) do |n|
+    text = Yaml.dump(parsed("[" * 510 + "1," * n + "]" * 510))
+    assert(text.bytesize < n * 4 + 12000)
+  end
+end
+
+test "a fiber's stack holds 512 levels" do
+  result = scope do |s|
+    f = s.spawn do
+      v = parsed("- " * 256 + "[" * 256 + "1" + "]" * 256)
+      m = parsed("{a: " * 512 + "1" + "}" * 512)
+      assert(v == v.clone && m == m.clone)
+      assert(parsed(v.to_yaml) == v && parsed(m.to_yaml) == m)
+      v.inspect.bytesize
+    end
+    f.wait
+  end
+  assert(result == 1024 + 12)
+end

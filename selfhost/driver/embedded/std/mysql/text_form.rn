@@ -1,0 +1,196 @@
+require "./bytes"
+require "./columns"
+
+# What the server writes for a value in a text result, made from the
+# binary form a prepared statement's result has, so `Row#string` gives the
+# same either way.
+
+# The digits and exponent of a number written like 1.25e+16 or 0.00125:
+# its value is 0.DIGITS times ten to the `point`.
+private struct Decimal
+  getter negative : Bool
+  getter digits : Array(UInt8)
+  getter point : Int64
+
+  def self.of(x : Float64) : Decimal
+    digits = [] of UInt8
+    point : Int64? = nil
+    seen = 0
+    exponent = 0
+    text = x.abs.to_s
+    if e = text.byte_index("e")
+      exponent = text.byte_slice(e + 1).lchop("+").to_i64 || 0
+      text = text.byte_slice(0, e)
+    end
+    text.each_byte do |b|
+      if b == 46_u8
+        point = seen
+      else
+        digits << b - 48_u8
+        seen += 1
+      end
+    end
+    place = (point || seen) + exponent
+    zeros = 0
+    while zeros < digits.size && digits[zeros] == 0_u8
+      zeros += 1
+    end
+    digits = slice_run(digits, zeros, digits.size - zeros)
+    while !digits.empty? && digits[digits.size - 1] == 0_u8
+      digits.pop!
+    end
+    Decimal.new(x.sign_bit < 0, digits, place - zeros)
+  end
+
+  # The nearest number with at most `count` digits; one exactly between
+  # two goes to the one whose last digit is even.
+  def rounded(count : Int64) : Decimal
+    return Decimal.new(@negative, @digits.clone, @point) if @digits.size <= count
+    kept = slice_run(@digits, 0, count)
+    point = @point
+    next_digit = @digits[count]
+    up = next_digit > 5_u8 || (next_digit == 5_u8 && (@digits.size > count + 1 || kept[count - 1].odd?))
+    if up
+      while !kept.empty? && kept[kept.size - 1] == 9_u8
+        kept.pop!
+      end
+      if kept.empty?
+        kept << 1_u8
+        point += 1
+      else
+        kept[kept.size - 1] = kept[kept.size - 1] + 1_u8
+      end
+    end
+    while !kept.empty? && kept[kept.size - 1] == 0_u8
+      kept.pop!
+    end
+    Decimal.new(@negative, kept, point)
+  end
+
+  # As the server writes a FLOAT or DOUBLE that has no fixed number of
+  # decimals: plainly for sizes from 1e-15 up to 1e15 (and just above it
+  # while there's a fraction to show), else with an exponent.
+  def to_s : String
+    out = @negative ? "-" : ""
+    return out + "0" if @digits.empty?
+    exponent = @point - 1
+    if exponent < -15 || (exponent > 14 && @digits.size <= @point)
+      out << @digits[0].to_s
+      out << "." if @digits.size > 1
+      i = 1
+      while i < @digits.size
+        out << @digits[i].to_s
+        i += 1
+      end
+      out << "e#{exponent}"
+      return out
+    end
+    if @point <= 0
+      out << "0." + "0" * -@point
+    end
+    i = 0
+    while i < @digits.size || i < @point
+      out << "." if i == @point && i > 0
+      out << (i < @digits.size ? @digits[i].to_s : "0")
+      i += 1
+    end
+    out
+  end
+end
+
+# A DOUBLE's text, or a FLOAT's, whose text has 6 digits at most. A type
+# with fixed decimals, as FLOAT(7,3) has, shows all of them.
+private def float_text(x : Float64, single : Bool, decimals : Int64) : String
+  # MySQL stores neither infinity nor NaN, but a server may send them.
+  return x.to_s if !x.finite?
+  return x.format(decimals, "", ".") if decimals < 31
+  d = Decimal.of(x)
+  single ? d.rounded(6).to_s : d.to_s
+end
+
+# A whole number's text, filled up with zeros to `width` digits.
+private def whole_text(magnitude : UInt64, negative : Bool, width : Int64) : String
+  text = magnitude.to_s
+  return "-" + text if negative
+  text.bytesize < width ? text.rjust(width, '0') : text
+end
+
+# A date's or time's text as it's written: results have many of them, and
+# joining strings takes several times as long. The longest, with every
+# field as large as its bytes allow, is 36 bytes.
+private struct Stamp
+  @bytes : Array(UInt8)
+  @size : Int64 = 0
+
+  def self.begin : Stamp
+    room = [] of UInt8
+    room.resize!(40, 0_u8)
+    Stamp.new(bytes: room)
+  end
+
+  def mark!(b : UInt8)
+    @bytes[@size] = b
+    @size += 1
+  end
+
+  # `n` in decimal, with zeros before it up to `width` digits.
+  def number!(n : Int64, width : Int64)
+    digits = 1
+    reach = 10
+    while digits < 19 && (digits < width || n >= reach)
+      digits += 1
+      reach *= 10 if digits < 19
+    end
+    i = digits
+    left = n
+    while i > 0
+      i -= 1
+      @bytes[@size + i] = (left % 10).to_u8 + 48_u8
+      left = left // 10
+    end
+    @size += digits
+  end
+
+  # A fraction of a second, with as many digits as the column shows.
+  def fraction!(micros : Int64, decimals : Int64)
+    return if decimals == 0 || (decimals > 6 && micros == 0)
+    mark!(46_u8)
+    number!(micros, 6)
+    @size -= 6 - decimals if decimals < 6
+  end
+
+  def to_s : String = String.from_bytes(@bytes, 0, @size)
+end
+
+# A DATE, DATETIME or TIMESTAMP: `size` bytes, any left out being zero.
+private def date_text(data : Array(UInt8), from : Int64, size : Int64, form : Form) : String
+  out = Stamp.begin
+  out.number!(size >= 4 ? little(data, from, 2).to_i64 : 0, 4)
+  out.mark!(45_u8)
+  out.number!(size >= 4 ? data[from + 2].to_i64 : 0, 2)
+  out.mark!(45_u8)
+  out.number!(size >= 4 ? data[from + 3].to_i64 : 0, 2)
+  return out.to_s if form.type_code == TYPE_DATE
+  out.mark!(32_u8)
+  out.number!(size >= 7 ? data[from + 4].to_i64 : 0, 2)
+  out.mark!(58_u8)
+  out.number!(size >= 7 ? data[from + 5].to_i64 : 0, 2)
+  out.mark!(58_u8)
+  out.number!(size >= 7 ? data[from + 6].to_i64 : 0, 2)
+  out.fraction!(size == 11 ? little(data, from + 7, 4).to_i64 : 0, form.decimals)
+  out.to_s
+end
+
+# A TIME, which can be negative and longer than a day.
+private def time_text(data : Array(UInt8), from : Int64, size : Int64, form : Form) : String
+  out = Stamp.begin
+  some = size >= 8
+  out.mark!(45_u8) if some && data[from] != 0_u8
+  out.number!(some ? little(data, from + 1, 4).to_i64 * 24 + data[from + 5].to_i64 : 0, 2)
+  out.mark!(58_u8)
+  out.number!(some ? data[from + 6].to_i64 : 0, 2)
+  out.mark!(58_u8)
+  out.number!(some ? data[from + 7].to_i64 : 0, 2)
+  out.fraction!(size == 12 ? little(data, from + 8, 4).to_i64 : 0, form.decimals)
+  out.to_s
+end

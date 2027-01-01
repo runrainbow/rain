@@ -1,0 +1,655 @@
+# CSV, URIs, forms, cookies, the HTTP client, JSON, YAML, compression, logging
+# and smaller parts of the library, one task a run: `bench TASK ROUNDS PORT`.
+# Prints the task's seconds (making its input isn't counted) and a checksum of what it read, which `run.py` compares with
+# bench.go's: they do the same work.
+require "csv"
+require "uri"
+require "http"
+require "json"
+require "log"
+require "option_parser"
+require "uuid"
+require "string_scanner"
+require "bit_array"
+require "levenshtein"
+require "yaml"
+require "compress"
+require "./numbers"
+require "./secrets"
+require "./system"
+
+@[Derive(Json)]
+struct Person
+  getter id : Int64
+  getter name : String
+  getter email : String
+  getter score : Float64
+  getter active : Bool
+  getter tags : Array(String)
+  getter note : String
+end
+
+@[Derive(Json)]
+struct People
+  getter people : Array(Person)
+end
+
+@[Derive(Yaml)]
+struct Limits
+  getter cpu : Int64
+  getter memory : Int64
+end
+
+@[Derive(Yaml)]
+struct Service
+  getter id : Int64
+  getter name : String
+  getter email : String
+  getter score : Float64
+  getter active : Bool
+  getter tags : Array(String)
+  getter limits : Limits
+  getter note : String
+  getter run : String
+end
+
+@[Derive(Yaml)]
+struct Services
+  getter services : Array(Service)
+end
+
+URLS = [
+  "https://example.com/",
+  "http://user:secret@api.example.com:8080/v1/people/42?fields=name,email&page=3#top",
+  "https://www.example.org/a/long/path/to/some/page.html?utm_source=news&utm_medium=email",
+  "http://127.0.0.1:3332/loops/12",
+  "/search?q=rain+language&sort=newest",
+  "https://cdn.example.net/assets/app-3f2a9c.js",
+  "http://[2001:db8::1]:8443/status",
+  "https://shop.example.com/items/9001?color=blue&size=10&ref=home#reviews",
+]
+REFS = ["../images/logo.png", "/about", "page2.html?x=1", "./a/./b/../c", "https://other.example.com/x", "?page=2"]
+TEXT = "Rain & Reflect: 100% of the café's orders / day = fast?"
+FORM = "name=Ada+Lovelace&email=ada%40example.com&city=London&page=3&sort=newest&tags=a&tags=b&note=caf%C3%A9+at+noon%2C+maybe"
+COOKIES = "sid=3f9a8c7b6d5e4f3a2b1c0d9e8f7a6b5c; theme=dark; lang=en-GB; _ga=GA1.2.1234567890.1700000000; csrftoken=Zm9vYmFyYmF6cXV4; seen=1; tz=Europe/London; cart=9001.42.7"
+SET_COOKIE = "sid=3f9a8c7b6d5e4f3a2b1c0d9e8f7a6b5c; Path=/app; Domain=example.com; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=86400; HttpOnly; Secure; SameSite=Lax"
+
+def plain_csv : String
+  out = ""
+  i = 1
+  while i <= 100_000
+    out << "#{i},person number #{i},person#{i}@example.com,#{i // 4},2026-01-01,note note note\n"
+    i += 1
+  end
+  out
+end
+
+def quoted_csv : String
+  out = ""
+  i = 1
+  while i <= 100_000
+    out << "#{i},\"person \"\"number\"\" #{i}\",\"London, UK\",\"two\nlines\",\"plain\",end\n"
+    i += 1
+  end
+  out
+end
+
+def read_csv(text : String) : Int64
+  sum = 0
+  r = Csv.each_row(text) do |row|
+    row.each { |cell| sum += cell.bytesize }
+    sum += 1
+  end
+  r.nil? ? sum : -1
+end
+
+def read_uri(text : String) : Int64
+  u = Uri.parse(text)
+  return -1 unless u.is_a?(Uri)
+  sum = u.path.bytesize
+  if h = u.host
+    sum += h.bytesize
+  end
+  if q = u.query
+    sum += q.bytesize
+  end
+  sum
+end
+
+def people_json : String
+  out = "{\"people\":["
+  i = 1
+  while i <= 2000
+    out << "," if i > 1
+    out << "{\"id\":#{i},\"name\":\"person number #{i}\",\"email\":\"person#{i}@example.com\",\"score\":#{i}.5,\"active\":#{i % 2 == 0},\"tags\":[\"reader\",\"writer\"],\"note\":\"one line\\nand a \\\"quoted\\\" café\"}"
+    i += 1
+  end
+  out << "]}"
+  out
+end
+
+def services_yaml : String
+  out = "# made by bench.rn\nservices:\n"
+  i = 1
+  while i <= 1000
+    out << "  - id: #{i}\n    name: service number #{i}\n    email: person#{i}@example.com\n    score: #{i}.5\n    active: #{i % 2 == 0}\n"
+    out << "    tags:\n      - reader\n      - writer\n    limits: {cpu: 2, memory: 512} # per copy\n"
+    out << "    note: \"one line\\nand a \\\"quoted\\\" café\"\n    run: |\n      first line\n      second line #{i}\n"
+    i += 1
+  end
+  out
+end
+
+# About a megabyte that compresses to a fifth or so.
+def log_text : String
+  out = ""
+  i = 1
+  while i <= 12_000
+    out << "2026-12-27T10:00:00Z INFO app.web: request served -- path: /loops/#{i * 7919 % 10007} -- ms: #{i * 31 % 977}\n"
+    i += 1
+  end
+  out
+end
+
+# Tokens as a small lexer reads them.
+def tokens(text : String) : Int64
+  s = StringScanner.new(text.clone)
+  count = 0
+  while !s.eos?
+    next if s.skip!(/\s+/)
+    count += 1
+    next if s.skip!(/[a-z_]\w*/)
+    next if s.skip!(/\d+/)
+    _ = s.skip_chars!(1)
+  end
+  count
+end
+
+WORDS = ["kitten", "sitting", "saturday", "sunday", "rosettacode", "raisethysword", "configuration", "confirmation"]
+
+def small_parts(task : String, n : Int64) : {Duration, Int64}
+  sum = 0
+  i = 0
+  case task
+  when "json_parse"
+    text = people_json
+    took = Time.measure do
+      while i < n
+        v = Json.parse(text)
+        sum += v.size if v.is_a?(Json::Any)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "json_write"
+    v = Json.parse(people_json)
+    return {0.seconds, -1} unless v.is_a?(Json::Any)
+    took = Time.measure do
+      while i < n
+        sum += v.to_json.bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "json_struct_read"
+    text = people_json
+    took = Time.measure do
+      while i < n
+        v = People.from_json(text)
+        sum += v.people.size + v.people[7].note.bytesize if v.is_a?(People)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "json_struct_write"
+    v = People.from_json(people_json)
+    return {0.seconds, -1} unless v.is_a?(People)
+    took = Time.measure do
+      while i < n
+        sum += v.to_json.bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "json_quote"
+    text = "a \"quoted\" line\n\tand a \\ path, then plain text to the end of it\n" * 20
+    took = Time.measure do
+      while i < n
+        sum += Json.quote(text).bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "log_line", "log_off"
+    file = File.open("/dev/null", "w")
+    return {0.seconds, -1} unless file.is_a?(File)
+    log = Log.new("app.web", Log::Backend.file(file), Log::Severity::Info)
+    took = Time.measure do
+      if task == "log_line"
+        while i < n
+          data = Log::Metadata.new
+          data.set!("path", "/loops/12")
+          data.set!("status", 200)
+          data.set!("ms", 12.5)
+          log.info("request served", data)
+          sum += 1
+          i += 1
+        end
+      else
+        while i < n
+          log.debug { "request #{i} served" }
+          sum += 1
+          i += 1
+        end
+      end
+    end
+    return {took, sum}
+  when "options"
+    args = ["-v", "--name=ada", "--count", "3", "-o", "out.txt", "first.txt", "second.txt"]
+    took = Time.measure do
+      while i < n
+        p = OptionParser.new
+        p.on!("-v", "say more")
+        p.on!("--name=NAME", "who")
+        p.on!("--count N", "how many")
+        p.on!("-o FILE", "where")
+        r = p.parse!(args)
+        if r.is_a?(OptionParser::Result)
+          sum += r.args.size
+          sum += r.matches.size
+          if v = r.value("--name")
+            sum += v.bytesize
+          end
+        end
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "yaml_parse"
+    text = services_yaml
+    took = Time.measure do
+      while i < n
+        v = Yaml.parse(text)
+        sum += v["services"].size if v.is_a?(Yaml::Any)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "yaml_write"
+    v = Yaml.parse(services_yaml)
+    return {0.seconds, -1} unless v.is_a?(Yaml::Any)
+    took = Time.measure do
+      while i < n
+        sum += 1 if v.to_yaml.bytesize > 200_000
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "yaml_struct_read"
+    text = services_yaml
+    took = Time.measure do
+      while i < n
+        v = Services.from_yaml(text)
+        sum += v.services.size + v.services[7].note.bytesize + v.services[9].run.bytesize if v.is_a?(Services)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "yaml_struct_write"
+    v = Services.from_yaml(services_yaml)
+    return {0.seconds, -1} unless v.is_a?(Services)
+    took = Time.measure do
+      while i < n
+        sum += 1 if v.to_yaml.bytesize > 200_000
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "gzip_pack"
+    data = log_text.bytes
+    took = Time.measure do
+      while i < n
+        sum += 1 if Compress::Gzip.compress(data).size < data.size // 3
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "gzip_unpack"
+    packed = Compress::Gzip.compress(log_text.bytes)
+    took = Time.measure do
+      while i < n
+        v = Compress::Gzip.decompress(packed)
+        sum += v.size if v.is_a?(Array(UInt8))
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "gzip_small"
+    data = log_text.bytes[0, 1000]
+    took = Time.measure do
+      while i < n
+        v = Compress::Gzip.decompress(Compress::Gzip.compress(data))
+        sum += v.size if v.is_a?(Array(UInt8))
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "gzip_stream"
+    packed = Compress::Gzip.compress(log_text.bytes)
+    took = Time.measure do
+      while i < n
+        r = Compress::Gzip::Reader.from(Io::Memory.from_bytes(packed.clone))
+        while r.is_a?(Compress::Gzip::Reader)
+          part = r.read_bytes(4096)
+          break if part.is_a?(IoError) || part.empty?
+          sum += part.size
+        end
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "zip_write", "zip_read"
+    data = log_text.bytes[0, 2000]
+    entries = (0...300).map { |k| {"folder/file #{k}.txt", data.clone} }
+    if task == "zip_write"
+      took = Time.measure do
+        while i < n
+          sum += 1 if Compress::Zip.build(entries).size > 30_000
+          i += 1
+        end
+      end
+      return {took, sum}
+    end
+    packed = Compress::Zip.build(entries)
+    took = Time.measure do
+      while i < n
+        z = Compress::Zip::File.from_bytes(packed.clone)
+        if z.is_a?(Compress::Zip::File)
+          k = 0
+          while k < 300
+            v = z.read("folder/file #{k}.txt")
+            sum += v.size if v.is_a?(Array(UInt8))
+            k += 1
+          end
+        end
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "uuid_text"
+    took = Time.measure do
+      while i < n
+        u = Uuid.parse("c20335c3-7f46-4126-aae9-f665434ad12b")
+        sum += u.to_s.bytesize if u.is_a?(Uuid)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "uuid_v4"
+    took = Time.measure do
+      while i < n
+        sum += Uuid.v4.to_s.bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "scanner"
+    text = "total = price_1 * (count + 42) - discount / 7\n" * 200
+    took = Time.measure do
+      while i < n
+        sum += tokens(text)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "bits_sieve"
+    took = Time.measure do
+      while i < n
+        bits = BitArray.filled(1_000_000, true)
+        k = 2
+        while k * k < 1_000_000
+          if bits[k]
+            j = k * k
+            while j < 1_000_000
+              bits[j] = false
+              j += k
+            end
+          end
+          k += 1
+        end
+        sum += bits.count(bit: true)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "bits_words"
+    a = BitArray.build(1_000_000) { |x| x % 3 == 0 }
+    b = BitArray.build(1_000_000) { |x| x % 5 == 0 }
+    took = Time.measure do
+      while i < n
+        c = a.clone
+        c.union!(b)
+        c.invert!
+        c.reverse!
+        c.rotate!(12_345)
+        sum += c.count(bit: true)
+        at = c.index(true)
+        while !at.nil?
+          sum += 1
+          at = c.index(true, at + 1)
+        end
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "deque_queue"
+    d = Deque(Int64).new
+    1000.times { |x| d.push!(x) }
+    took = Time.measure do
+      while i < n
+        d.push!(i)
+        x = d.shift!
+        sum += x unless x.nil?
+        sum += d[i % 1000]
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "deque_words"
+    d = Deque(String).new
+    1000.times { |x| d.push!("word #{x}") }
+    took = Time.measure do
+      while i < n
+        x = d.pop!
+        d.unshift!(x) unless x.nil?
+        d.rotate!(3)
+        sum += d[i % 1000].bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "levenshtein"
+    took = Time.measure do
+      while i < n
+        sum += Levenshtein.distance(WORDS[i % 8], WORDS[(i // 8) % 8])
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "levenshtein_long"
+    a = "the quick brown fox jumps over the lazy dog " * 20
+    b = "the quack brown fax jumped over a lazy dig " * 20
+    took = Time.measure do
+      while i < n
+        sum += Levenshtein.distance(a, b)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "isqrt"
+    took = Time.measure do
+      while i < n
+        sum += Math.isqrt(i * 1_000_003)
+        i += 1
+      end
+    end
+    return {took, sum}
+  else
+    return {0.seconds, -1}
+  end
+end
+
+def work(task : String, n : Int64, port : Int64) : {Duration, Int64}
+  sum = 0
+  i = 0
+  case task
+  when "csv", "csv_quoted"
+    text = task == "csv" ? plain_csv : quoted_csv
+    took = Time.measure do
+      while i < n
+        sum += read_csv(text)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "csv_build"
+    rows = Csv.parse(quoted_csv)
+    return {0.seconds, -1} unless rows.is_a?(Array(Array(String)))
+    took = Time.measure do
+      while i < n
+        sum += Csv.build(rows).bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "uri_parse"
+    took = Time.measure do
+      while i < n
+        sum += read_uri(URLS[i % URLS.size])
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "uri_text"
+    all = [] of Uri
+    URLS.each do |t|
+      u = Uri.parse(t)
+      all << u if u.is_a?(Uri)
+    end
+    took = Time.measure do
+      while i < n
+        sum += all[i % all.size].to_s.bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "uri_resolve"
+    base = Uri.parse("https://example.com/docs/guide/page1.html?x=0")
+    return {0.seconds, -1} unless base.is_a?(Uri)
+    took = Time.measure do
+      while i < n
+        u = base.resolve_str(REFS[i % REFS.size])
+        sum += u.to_s.bytesize if u.is_a?(Uri)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "escape"
+    took = Time.measure do
+      while i < n
+        sum += Uri.encode_www_form(TEXT).bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "unescape"
+    text = Uri.encode_www_form(TEXT)
+    took = Time.measure do
+      while i < n
+        sum += Uri.decode_www_form(text).bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "form_read"
+    took = Time.measure do
+      while i < n
+        p = Uri::Params.parse(FORM)
+        sum += p["email"].bytesize + p["note"].bytesize if p.is_a?(Uri::Params)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "form_write"
+    took = Time.measure do
+      while i < n
+        p = Uri::Params.new
+        p.add!("city", "London")
+        p.add!("email", "ada@example.com")
+        p.add!("name", "Ada Lovelace")
+        p.add!("note", "café at noon, maybe")
+        sum += p.to_s.bytesize
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "cookies_read"
+    headers = {"cookie" => COOKIES}
+    took = Time.measure do
+      while i < n
+        c = Http::Cookies.from_client_headers(headers)
+        sum += c["sid"].value.bytesize + c["cart"].value.bytesize + c.size
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "cookie_write"
+    at = Time.unix(1_792_567_680)
+    took = Time.measure do
+      while i < n
+        c = Http::Cookie.create("sid", "3f9a8c7b6d5e4f3a", path: "/app", expires: at.clone, http_only: true, secure: true, samesite: Http::Cookie::SameSite::Lax)
+        sum += c.to_set_cookie_header.bytesize if c.is_a?(Http::Cookie)
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "set_cookie_read"
+    took = Time.measure do
+      while i < n
+        if c = Http::Cookie.parse_set_cookie(SET_COOKIE)
+          sum += c.value.bytesize
+          if at = c.expires
+            sum += at.to_unix % 1000
+          end
+        end
+        i += 1
+      end
+    end
+    return {took, sum}
+  when "get_small", "get_big", "get_chunked"
+    path = task == "get_small" ? "/small" : (task == "get_big" ? "/big" : "/chunked")
+    client = Http::Client.new("127.0.0.1", port)
+    took = Time.measure do
+      while i < n
+        r = client.get!(path)
+        sum += r.is_a?(Http::Response) ? r.bytes.size + r.status : -1_000_000_000
+        i += 1
+      end
+    end
+    return {took, sum}
+  else
+    return small_parts(task, n)
+  end
+end
+
+def main : Nil
+  args = Os.args
+  n = args[1].to_i64 || 1
+  numbers = args[0].starts_with?("big_") || args[0].starts_with?("decimal_") || args[0].starts_with?("rational_")
+  secrets = ["bcrypt", "pbkdf2", "same_secret", "tls_handshake", "tls_bulk", "tls_echo", "oauth_url", "oauth_token"].includes?(args[0])
+  system = ["file_small", "file_lines", "file_gets", "file_copy", "dir_glob", "path_text", "glob_match", "io_lines", "time_parts", "time_zone", "time_wall", "time_shift", "zone_load", "process_run", "env_read"].includes?(args[0])
+  took, sum = numbers ? number_task(args[0], n) : system ? system_task(args[0], n) : secrets ? secret_task(args[0], n) : work(args[0], n, args[2].to_i64 || 0)
+  puts "#{took.total_seconds} #{sum}"
+end
+
+main

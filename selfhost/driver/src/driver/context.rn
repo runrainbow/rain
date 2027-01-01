@@ -1,0 +1,1202 @@
+# crates/driver/src/context.rs: `rain context FILE`, the surface one file
+# relies on, for coding agents (docs/context.md). For each of the file's
+# direct requires, in the order written: where it comes from, the
+# capabilities involved, and every declaration the file can use from it
+# as Rain source without bodies, with the first paragraph of its doc
+# comment. Works while the file doesn't compile: only signatures are
+# checked, and errors are counted per section.
+#
+# How the port differs: Rust's `Files` borrows the drops' trees for their
+# doc comments; `CtxFiles` keeps each file's comments (only what
+# `DocComments` reads) and builds a file's `DocComments` the first time a
+# declaration of it is listed. Rust catches a checker panic
+# (`catch_unwind`) and checks again with the files that don't parse
+# reduced to their requires; a Rain program can't catch a panic, so the
+# port checks once (a checker panic ends `rain context` with status 101,
+# and the "trying again" note is never printed). Rust's sets of type ids
+# are `Hir::SortedSet(Int64)`s of their indices; JSON is a `JsonValue`.
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./drop"
+require "./doc"
+require "./doc_comments"
+require "./analyze"
+require "./check_cmd"
+require "./caps"
+require "./lock"
+require "./manifest"
+require "./paths"
+require "./iface"
+require "./query"
+
+# What `rain context` was asked for (Rust's `Options`).
+struct ContextOptions
+  # `--budget TOKENS`; nil prints everything.
+  property budget : Int64? = nil
+  # `--format=json`.
+  property json : Bool = false
+  # `--prelude`: also list the core library every file sees.
+  property prelude : Bool = false
+end
+
+# One declaration, or one member of a type (Rust's `Decl`).
+@[Derive(Clone)]
+struct CtxDecl
+  property kind : String
+  property name : String
+  property signature : String
+  # The parameter a block given to it becomes the proc for, if it keeps
+  # one (SPEC §8).
+  property keeps_block : String? = nil
+  # Its contract clauses (SPEC §3, "Contracts"), those it inherits too.
+  property contracts : Array(String) = [] of String
+  # The first paragraph of its doc comment, without `#`.
+  property doc : Array(String) = [] of String
+  property file : String
+  property line : Int64
+  property members : Array(CtxDecl) = [] of CtxDecl
+  # The file's place in its drop and the byte offset: source order.
+  property order : {Int64, Int64}
+end
+
+# A section's first error (Rust's `FirstError`).
+@[Derive(Clone)]
+struct CtxError
+  property code : String
+  property file : String
+  property line : Int64
+  property col : Int64
+  property message : String
+end
+
+# How many errors a part has, and the first (Rust's `(usize,
+# Option<FirstError>)`).
+struct CtxErrors
+  property count : Int64 = 0
+  property first : CtxError? = nil
+end
+
+# One require of the file (Rust's `Section`).
+struct CtxSection
+  property req : String
+  property kind : String
+  property name : String
+  # Where it comes from, for people.
+  property source_text : String
+  property source : JsonValue = JsonValue::Null
+  # For people; nil prints no line.
+  property caps_text : String? = nil
+  property caps : JsonValue = JsonValue::Null
+  property error_count : Int64 = 0
+  property first_error : CtxError? = nil
+  # Types from requires the file doesn't make directly that appear in
+  # this section's signatures: (type, where it's from).
+  property indirect : Array({String, String}) = [] of {String, String}
+  property decls : Array(CtxDecl) = [] of CtxDecl
+  property docs_cut : Bool = false
+  property collapsed : Bool = false
+
+  # The lines after the header, with or without docs.
+  def body(docs : Bool) : String
+    out = ""
+    if c = @caps_text
+      out << "# capabilities: #{c}\n"
+    end
+    if e = @first_error
+      out << "# errors: #{@error_count} (first: #{e.code} at #{e.file}:#{e.line}:#{e.col}: #{e.message})\n"
+    end
+    if !@indirect.empty?
+      list = [] of String
+      @indirect.each { |x| list << "#{x[0]} (#{x[1]})" }
+      out << "# types from requires this file doesn't make: #{list.join(", ")}\n"
+    end
+    @decls.each { |d| Context.render(d, "", docs, mut out) }
+    out
+  end
+
+  # The estimated tokens of the whole body.
+  def full_tokens : Int64 = Context.tokens(body(docs: true).bytesize)
+
+  # The header line.
+  def header : String
+    n = @decls.size
+    plural = n == 1 ? "" : "s"
+    h = "# == require #{Context.quote(@req)}: #{@source_text}; #{n} declaration#{plural}, ~#{full_tokens} tokens"
+    h << "; #{@error_count} errors" if @error_count > 0 && @collapsed
+    if @collapsed
+      h << "; collapsed"
+    elsif @docs_cut
+      h << "; docs cut"
+    end
+    h << " ==\n"
+    h
+  end
+
+  # The section as printed now.
+  def text : String
+    s = header
+    s << body(docs: !@docs_cut) if !@collapsed
+    s
+  end
+end
+
+# What the AST says that the checked program doesn't keep (Rust's
+# `AstFacts`).
+struct CtxFacts
+  # `FILE:START` of each `private` type's name.
+  property private_types : Set(String) = Set(String).new
+  # Aliases: full name, the aliased type as written, private, name span.
+  property aliases : Array({String, String, Bool, Diagnostics::Span}) = [] of {String, String, Bool, Diagnostics::Span}
+end
+
+# Where a file is: its drop (in the project's drops then the core
+# library), its place in it, and its path relative to the drop's folder.
+@[Derive(Clone)]
+struct CtxFile
+  property drop : Int64
+  property place : Int64
+  property rel : String
+end
+
+# The files of every drop, by id (Rust's `Files`).
+struct CtxFiles
+  property by_id : Hash(Int64, CtxFile) = {} of Int64 => CtxFile
+  # Each file's comments, for its doc comments.
+  property comments : Hash(Int64, Array(Syntax::Comment)) = {} of Int64 => Array(Syntax::Comment)
+  # Each file's doc comments, made when first asked.
+  property docs : Hash(Int64, DocComments) = {} of Int64 => DocComments
+
+  # File `id`'s path for messages.
+  def rel(map : Diagnostics::SourceMap, id : Int64) : String
+    if f = @by_id[id]?
+      return f.rel.clone
+    end
+    map.name(id)
+  end
+
+  # Where `span` is in source order.
+  def order(span : Diagnostics::Span) : {Int64, Int64}
+    if f = @by_id[span.file]?
+      return {f.place, span.start}
+    end
+    {0_i64, span.start}
+  end
+
+  # `span`'s line.
+  def line(map : Diagnostics::SourceMap, span : Diagnostics::Span) : Int64 = map.line_col(span.file, span.start).line
+
+  # The first paragraph of the doc comment above `span`'s line.
+  def doc!(map : Diagnostics::SourceMap, span : Diagnostics::Span) : Array(String)
+    return [] of String if !@by_id.has_key?(span.file)
+    if !@docs.has_key?(span.file)
+      cs = [] of Syntax::Comment
+      if c = @comments[span.file]?
+        cs = c.clone
+      end
+      tree = Syntax::AstFile.new(items: [] of Syntax::Expr, comments: cs)
+      @docs[span.file] = DocComments.make(map.file(span.file).text, tree)
+    end
+    lines = @docs[span.file].above(@docs[span.file].line_of(span.start))
+    Context.first_paragraph(lines)
+  end
+
+  # `doc!` for a function whose name is at `span`; none for one a derive
+  # wrote, whose span is the annotation's.
+  def doc_named!(map : Diagnostics::SourceMap, span : Diagnostics::Span, name : String) : Array(String)
+    return doc!(map, span) if map.snippet(span) == name
+    [] of String
+  end
+end
+
+# context.rs's functions.
+module Context
+  # Types are named as the file's own drop (drop 0) writes them.
+  ME = 0_i64
+
+  # Tokens as estimated here: bytes / 4, rounded up.
+  #
+  # ```rain
+  # Context.tokens(9) # => 3
+  # ```
+  def self.tokens(bytes : Int64) : Int64 = (bytes + 3) // 4
+
+  # A require's text in quotes.
+  #
+  # ```rain
+  # Context.quote("json") # => "\"json\""
+  # ```
+  def self.quote(s : String) : String = "\"#{s}\""
+
+  # A constant's name as drop 0 writes it (`Lib::LIMIT`).
+  def self.const_name(p : Hir::Program, c : Hir::ConstDef) : String
+    if c.drop < p.namespaces.size && c.drop != 0
+      core = false
+      if cd = p.core_drop
+        core = cd == c.drop
+      end
+      ns = p.namespaces[c.drop]
+      return "#{ns}::#{c.name}" if !core && !c.name.starts_with?("#{ns}::")
+    end
+    c.name.clone
+  end
+
+  # Writes a declaration with its members.
+  def self.render(d : CtxDecl, indent : String, docs : Bool, mut out : String) : Nil
+    if docs
+      d.doc.each do |l|
+        if l.empty?
+          out << "#{indent}#\n"
+        else
+          out << "#{indent}# #{l}\n"
+        end
+      end
+    end
+    if param = d.keeps_block
+      out << "#{indent}#{d.signature}  # keeps a block: #{param}\n"
+    else
+      out << "#{indent}#{d.signature}\n"
+    end
+    d.contracts.each { |c| out << "#{indent}  #{c}\n" }
+    if Context.container?(d.kind)
+      inner = "#{indent}  "
+      d.members.each { |m| Context.render(m, inner, docs, mut out) }
+      out << "#{indent}end\n"
+    end
+  end
+
+  # Whether a declaration of this kind has members.
+  def self.container?(kind : String) : Bool = kind == "struct" || kind == "class" || kind == "enum" || kind == "interface" || kind == "module"
+
+  # A declaration as JSON.
+  def self.decl_json(d : CtxDecl, docs : Bool) : JsonValue
+    doc = JsonValue::Null
+    doc = JsonValue::Str(d.doc.join("\n")) if docs && !d.doc.empty?
+    entries = [
+      {"kind", JsonValue::Str(d.kind)},
+      {"name", JsonValue::Str(d.name)},
+      {"signature", JsonValue::Str(d.signature)},
+      {"doc", doc},
+      {"file", JsonValue::Str(d.file)},
+      {"line", JsonValue::Int(d.line)},
+    ]
+    if param = d.keeps_block
+      entries << {"keeps_block", JsonValue::Str(param)}
+    end
+    entries << {"contracts", JsonValue.strs(d.contracts)} if !d.contracts.empty?
+    if Context.container?(d.kind)
+      ms = [] of JsonValue
+      d.members.each { |m| ms << Context.decl_json(m, docs) }
+      entries << {"members", JsonValue::Arr(ms)}
+    end
+    JsonValue::Obj(entries)
+  end
+
+  # The private types and aliases of one file's tree.
+  def self.ast_facts(map : Diagnostics::SourceMap, items : Array(Syntax::Expr), prefix : String, mut out : CtxFacts) : Nil
+    items.each do |item|
+      case item.kind
+      in Syntax::ExprKind::TypeItem(t)
+        Context.type_facts(map, t.value, prefix, mut out)
+      in Syntax::ExprKind::EnumItem(e)
+        Context.enum_facts(map, e.value, prefix, mut out)
+      in Syntax::ExprKind::Alias(name, ty, is_private)
+        written = map.snippet(ty.span)
+        out.aliases << {"#{prefix}#{name.text}", written, is_private, name.span}
+      else
+      end
+    end
+  end
+
+  private def self.type_facts(map : Diagnostics::SourceMap, t : Syntax::TypeDecl, prefix : String, mut out : CtxFacts) : Nil
+    out.private_types << ("#{t.name.span.file}:#{t.name.span.start}") if t.is_private
+    Context.ast_facts(map, t.body, "#{prefix}#{t.name.text}::", mut out)
+  end
+
+  private def self.enum_facts(map : Diagnostics::SourceMap, e : Syntax::EnumDecl, prefix : String, mut out : CtxFacts) : Nil
+    out.private_types << ("#{e.name.span.file}:#{e.name.span.start}") if e.is_private
+    Context.ast_facts(map, e.body, "#{prefix}#{e.name.text}::", mut out)
+  end
+
+  # `path` relative to `root` (both as loaded), with `/`.
+  #
+  # ```rain
+  # Context.relative("lib/src/a.rn", "lib") # => "src/a.rn"
+  # Context.relative("src/a.rn", ".") # => "src/a.rn"
+  # ```
+  def self.relative(path : String, root : String?) : String
+    p = Paths.normalize(path)
+    if r0 = root
+      r = Paths.normalize(r0)
+      return p if r == "."
+      if Paths.starts_with?(p, r)
+        pc = Paths.components(p)
+        rc = Paths.components(r)
+        rest = [] of String
+        k = rc.size
+        while k < pc.size
+          rest << pc[k]
+          k += 1
+        end
+        return rest.join("/")
+      end
+    end
+    p
+  end
+
+  # The first paragraph of a doc comment's lines (each starting with
+  # `#`): up to the first empty comment line or code fence.
+  #
+  # ```rain
+  # Context.first_paragraph(["#", "# Hello.", "# More.", "#", "# Later."]) # => ["Hello.", "More."]
+  # ```
+  def self.first_paragraph(lines : Array(String)) : Array(String)
+    out = [] of String
+    lines.each do |l|
+      t = l
+      t = t.byte_slice(1, t.bytesize - 1) if t.starts_with?("#")
+      t = t.byte_slice(1, t.bytesize - 1) if t.starts_with?(" ")
+      t = t.rstrip
+      if t.strip.empty?
+        next if out.empty?
+        break
+      end
+      break if t.lstrip.starts_with?("```")
+      out << t
+    end
+    out
+  end
+
+  # Every named type in `ty`, by index.
+  def self.types_in(p : Hir::Program, ty : Hir::Ty, mut out : Hir::SortedSet(Int64)) : Nil
+    seen = Hir::SortedSet(Int64).new
+    Context.types_in_seen(p, ty, mut out, mut seen)
+  end
+
+  # `types_in`, following each generic parameter's constraints once.
+  def self.types_in_seen(p : Hir::Program, ty : Hir::Ty, mut out : Hir::SortedSet(Int64), mut seen : Hir::SortedSet(Int64)) : Nil
+    case ty
+    in Hir::Ty::Named(t)
+      if v = p.types[t.index].variant_of
+        _ = out.add!(v[0].index)
+      else
+        _ = out.add!(t.index)
+      end
+    in Hir::Ty::App(a)
+      _ = out.add!(p.apps[a.index][0].index)
+      p.apps[a.index][1].each { |x| Context.types_in_seen(p, x, mut out, mut seen) }
+    in Hir::Ty::Union(u)
+      p.unions[u.index].each { |x| Context.types_in_seen(p, x, mut out, mut seen) }
+    in Hir::Ty::Proc(x)
+      p.procs[x.index].params.each { |t| Context.types_in_seen(p, t, mut out, mut seen) }
+      Context.types_in_seen(p, p.procs[x.index].ret, mut out, mut seen)
+    in Hir::Ty::Param(x)
+      if seen.add!(x.index)
+        p.params[x.index].constraints.each { |c| Context.types_in_seen(p, c, mut out, mut seen) }
+      end
+    else
+    end
+  end
+
+  # The types a function's signature names.
+  def self.func_types(p : Hir::Program, f : Hir::FuncDef, mut out : Hir::SortedSet(Int64)) : Nil
+    f.params.each { |a| Context.types_in(p, a.ty, mut out) }
+    Context.types_in(p, f.ret, mut out)
+    if b = f.block
+      b.params.each { |t| Context.types_in(p, t, mut out) }
+      Context.types_in(p, b.ret, mut out)
+    end
+    f.type_params.each do |t|
+      p.params[t.index].constraints.each { |c| Context.types_in(p, c, mut out) }
+    end
+  end
+
+  # Whether a module is an interface: it has an abstract method.
+  def self.interface?(p : Hir::Program, td : Hir::TypeDef) : Bool
+    is_module = false
+    case td.kind
+    in Hir::TypeKind::Module then is_module = true
+    else
+    end
+    return false if !is_module
+    td.methods.values.each { |l| l.each { |f| return true if Doc.abstract?(p.funcs[f.index].body) } }
+    td.class_methods.values.each { |l| l.each { |f| return true if Doc.abstract?(p.funcs[f.index].body) } }
+    false
+  end
+
+  # A declaration at `span`.
+  private def self.decl(map : Diagnostics::SourceMap, files : CtxFiles, kind : String, name : String, signature : String, span : Diagnostics::Span) : CtxDecl
+    CtxDecl.new(kind: kind.clone, name: name.clone, signature: signature.clone, file: files.rel(map, span.file), line: files.line(map, span), order: files.order(span))
+  end
+
+  # The declarations of drop `d` (only those in `file`, if given) a file
+  # can use: public ones, and with `private_too`, drop-private ones.
+  def self.declarations(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, facts : CtxFacts, d : Int64, file : Int64?, mut used : Hir::SortedSet(Int64), private_too : Bool) : Array(CtxDecl)
+    out = [] of CtxDecl
+    Doc.constant_ids(p, d, file, private_too: private_too).each do |c|
+      out << Context.const_decl(p, map, mut files, p.consts[c.index], mut used)
+    end
+    facts.aliases.each do |a|
+      skip = false
+      if f = file
+        skip = a[3].file != f
+      end
+      if cf = files.by_id[a[3].file]?
+        skip = true if cf.drop != d
+      else
+        skip = true
+      end
+      skip = true if a[2] && !private_too
+      if !skip
+        kw = a[2] ? "private alias" : "alias"
+        x = Context.decl(map, files, "alias", a[0], "#{kw} #{a[0]} = #{a[1]}", a[3])
+        x.doc = files.doc!(map, a[3])
+        out << x
+      end
+    end
+    Doc.types_in(p, d, file, private_too: private_too).each do |t|
+      if x = Context.type_decl(p, map, mut files, facts, t, p.types[t.index], private_too, mut used)
+        out << x
+      end
+    end
+    Doc.free_function_ids(p, d, file, private_too: private_too).each do |id|
+      out << Context.function_decl(p, map, mut files, id, p.funcs[id.index], mut used)
+    end
+    Context.sort_by_order(out)
+  end
+
+  private def self.const_decl(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, c : Hir::ConstDef, mut used : Hir::SortedSet(Int64)) : CtxDecl
+    Context.types_in(p, c.ty, mut used)
+    vis = c.is_private ? "private " : ""
+    name = Context.const_name(p, c)
+    x = Context.decl(map, files, "constant", name, "#{vis}#{name} : #{p.ty_name_from(c.ty, Context::ME)}", c.span)
+    x.doc = files.doc!(map, c.span)
+    x
+  end
+
+  private def self.function_decl(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, id : Hir::FuncId, f : Hir::FuncDef, mut used : Hir::SortedSet(Int64)) : CtxDecl
+    Context.func_types(p, f, mut used)
+    sig = Doc.signature(p, id, Context::ME)
+    other = f.drop != 0
+    if cd = p.core_drop
+      other = other && f.drop != cd
+    end
+    if other
+      # Called as `Lib.make(...)` from another drop.
+      sig = sig.sub("def ", "def #{p.namespaces[f.drop]}.")
+    end
+    sig = "private #{sig}" if f.is_private
+    x = Context.decl(map, files, "function", f.name, sig, f.span)
+    x.keeps_block = Doc.keeps_block(p, id)
+    x.contracts = Doc.clauses(p, id)
+    x.doc = files.doc_named!(map, f.span, f.name)
+    x
+  end
+
+  # A type's declaration with its members, or nil when it's private and
+  # private ones aren't listed.
+  private def self.type_decl(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, facts : CtxFacts, t : Hir::TypeId, td : Hir::TypeDef, private_too : Bool, mut used : Hir::SortedSet(Int64)) : CtxDecl?
+    is_private = td.is_private || facts.private_types.includes?("#{td.span.file}:#{td.span.start}")
+    return nil if is_private && !private_too
+    header = Doc.type_header(p, t, Context::ME)
+    kind = "struct"
+    case td.kind
+    in Hir::TypeKind::Enum then kind = "enum"
+    in Hir::TypeKind::Module then kind = Context.interface?(p, td) ? "interface" : "module"
+    else
+      if td.is_class
+        rest = header.starts_with?("struct ") ? header.byte_slice(7, header.bytesize - 7) : header
+        kw = td.is_abstract ? "abstract class" : "class"
+        header = "#{kw} #{rest}"
+        if parent = td.parent
+          header << " < #{Doc.type_name(p, parent, Context::ME)}"
+          _ = used.add!(parent.index)
+        end
+        kind = "class"
+      end
+    end
+    header = "private #{header}" if is_private
+    td.params.each do |x|
+      p.params[x.index].constraints.each { |c| Context.types_in(p, c, mut used) }
+    end
+    members = [] of CtxDecl
+    td.includes.each do |i|
+      Context.types_in(p, i, mut used)
+      name = p.ty_name_from(i, Context::ME)
+      members << Context.decl(map, files, "include", name, "include #{name}", td.span)
+    end
+    td.variants.each do |v|
+      members << Context.variant_decl(p, map, mut files, v, p.types[v.index], mut used)
+    end
+    td.fields.each do |f|
+      if a = f.accessor
+        if !f.accessor_drop || private_too
+          Context.types_in(p, f.ty, mut used)
+          kw = Doc.accessor(a)
+          vis = f.accessor_drop ? "private(drop) " : ""
+          m = Context.decl(map, files, kw, f.name, "#{vis}#{kw} #{f.name} : #{p.ty_name_from(f.ty, Context::ME)}", f.span)
+          m.doc = files.doc!(map, f.span)
+          members << m
+        end
+      end
+    end
+    if c = Doc.constructor_in(p, t, Context::ME, drop_private: private_too)
+      td.fields.each { |f| Context.types_in(p, f.ty, mut used) }
+      m = Context.decl(map, files, "new", "new", c, td.span)
+      if fid = Doc.constructor_id(p, t)
+        m.keeps_block = Doc.keeps_block(p, fid)
+      end
+      members << m
+    end
+    Doc.method_ids_in(p, t, drop_private: private_too).each do |mid|
+      members << Context.method_decl(p, map, mut files, mid, p.funcs[mid.index], mut used)
+    end
+    x = Context.decl(map, files, kind, Doc.type_name(p, t, Context::ME), header, td.span)
+    x.doc = files.doc!(map, td.span)
+    x.members = members
+    x.contracts = Doc.invariants(p, t)
+    x
+  end
+
+  private def self.variant_decl(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, v : Hir::TypeId, vd : Hir::TypeDef, mut used : Hir::SortedSet(Int64)) : CtxDecl
+    vd.fields.each { |f| Context.types_in(p, f.ty, mut used) }
+    m = Context.decl(map, files, "variant", Doc.last_segment(vd.name), Doc.variant(p, v, Context::ME), vd.span)
+    m.doc = files.doc!(map, vd.span)
+    m
+  end
+
+  private def self.method_decl(p : Hir::Program, map : Diagnostics::SourceMap, mut files : CtxFiles, mid : Hir::FuncId, f : Hir::FuncDef, mut used : Hir::SortedSet(Int64)) : CtxDecl
+    Context.func_types(p, f, mut used)
+    kind = "method"
+    if Doc.abstract?(f.body)
+      kind = "abstract_method"
+    else
+      case f.owner
+      in Hir::Owner::Class(_) then kind = "class_method"
+      else
+      end
+    end
+    sig = Doc.signature(p, mid, Context::ME)
+    sig = "private(drop) #{sig}" if f.private_drop
+    m = Context.decl(map, files, kind, f.name, sig, f.span)
+    m.doc = files.doc_named!(map, f.span, f.name)
+    m.keeps_block = Doc.keeps_block(p, mid)
+    m.contracts = Doc.clauses(p, mid)
+    m
+  end
+
+  # Rust's stable `sort_by_key(|d| d.order)`.
+  def self.sort_by_order(list : Array(CtxDecl)) : Array(CtxDecl)
+    idx = [] of Int64
+    k = 0
+    while k < list.size
+      j = idx.size
+      while j > 0 && Context.after?(list[idx[j - 1]].order, list[k].order)
+        j -= 1
+      end
+      idx.insert!(j, k)
+      k += 1
+    end
+    out = [] of CtxDecl
+    idx.each { |i| out << list[i].clone }
+    out
+  end
+
+  private def self.after?(a : {Int64, Int64}, b : {Int64, Int64}) : Bool
+    a[0] > b[0] || (a[0] == b[0] && a[1] > b[1])
+  end
+
+  # The errors among `diags` in `in_files`: how many, and the first.
+  def self.errors(diags : Array(Diagnostics::Diagnostic), map : Diagnostics::SourceMap, files : CtxFiles, in_files : Array(Int64)) : CtxErrors
+    n = 0_i64
+    best = -1_i64
+    best_key = {0_i64, 0_i64, 0_i64}
+    k = 0
+    while k < diags.size
+      if Context.counts?(diags[k], in_files)
+        n += 1
+        key = Context.error_key(diags[k], files)
+        if best < 0 || Context.key_less?(key, best_key)
+          best = k
+          best_key = key
+        end
+      end
+      k += 1
+    end
+    out = CtxErrors.new(count: n)
+    out.first = Context.first_error(diags[best], map, files) if best >= 0
+    out
+  end
+
+  private def self.counts?(d : Diagnostics::Diagnostic, in_files : Array(Int64)) : Bool
+    return false if d.severity != Diagnostics::Severity::Error
+    if s = d.span
+      return in_files.includes?(s.file)
+    end
+    false
+  end
+
+  private def self.error_key(d : Diagnostics::Diagnostic, files : CtxFiles) : {Int64, Int64, Int64}
+    if s = d.span
+      o = files.order(s)
+      return {o[0], o[1], s.finish}
+    end
+    {0_i64, 0_i64, 0_i64}
+  end
+
+  private def self.key_less?(a : {Int64, Int64, Int64}, b : {Int64, Int64, Int64}) : Bool
+    return a[0] < b[0] if a[0] != b[0]
+    return a[1] < b[1] if a[1] != b[1]
+    a[2] < b[2]
+  end
+
+  # A diagnostic as a section's first error.
+  def self.first_error(d : Diagnostics::Diagnostic, map : Diagnostics::SourceMap, files : CtxFiles) : CtxError
+    file = ""
+    line = 0_i64
+    col = 0_i64
+    if s = d.span
+      lc = map.line_col(s.file, s.start)
+      file = files.rel(map, s.file)
+      line = lc.line
+      col = lc.col
+    end
+    CtxError.new(code: d.code, file: file, line: line, col: col, message: d.message)
+  end
+
+  # The entry file for `rain context` without a file, or with a folder.
+  def self.entry_of(dir : String) : String | QueryError
+    manifest = Drops.find_manifest(dir)
+    if manifest.nil?
+      return QueryError.new("no rain.yml here or above; pass a .rn file")
+    end
+    root = "."
+    if pr = Paths.parent(manifest)
+      root = pr if !pr.empty?
+    end
+    text = File.read(manifest)
+    if text.is_a?(IoError)
+      return QueryError.new("can't read `#{manifest}`: #{Paths.io_reason(text)}")
+    end
+    map = Diagnostics::SourceMap.new
+    id = map.add!("rain.yml", text)
+    parsed = Manifest.parse(map, id)
+    if parsed.is_a?(Manifest)
+      name = parsed.name
+      [Paths.join(root, "src/main.rn"), Paths.join(root, "src/#{name}.rn")].each do |candidate|
+        return Paths.normalize(candidate) if Paths.file?(candidate)
+      end
+      return QueryError.new("drop `#{name}` has no entry file; pass a .rn file")
+    end
+    QueryError.new("rain.yml has errors; `rain check` shows them")
+  end
+
+  # Checks signatures only (Rust's `check` with `SignaturesOnly`): the
+  # program, with the core library in `core`; the checker's diagnostics
+  # join the project's.
+  def self.check!(mut project : Project, mut core : LoadedDrop) : Hir::Program
+    start = Os.clock_mono
+    core = Analyze.take_core!(mut project)
+    start = CheckCmd.timing("core", start)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    ck = Hir::Check.begin(input)
+    bc = Hir::BodyCache.skipping
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    replace(mut checked.program, Hir::Program.new)
+  end
+
+  # The context of `path` (a .rn file, a drop folder, or the current
+  # drop): the text to print and whether anything could be collected, or
+  # why the file can't be read.
+  def self.context(path : String?, o : ContextOptions) : {String, Bool} | QueryError
+    file = ""
+    if pp = path
+      if Paths.extension(pp) == "rn"
+        file = pp.clone
+      else
+        en = Context.entry_of(pp)
+        return en if en.is_a?(QueryError)
+        file = en
+      end
+    else
+      ed = Context.entry_of(".")
+      return ed if ed.is_a?(QueryError)
+      file = ed
+    end
+    readable = File.read(file)
+    if readable.is_a?(IoError)
+      return QueryError.new("can't read `#{file}`: #{Paths.io_reason(readable)}")
+    end
+    start = Os.clock_mono
+    cl = Drops.load_context(file)
+    start = CheckCmd.timing("load", start)
+    project = replace(mut cl.project, Project.new)
+    entry = -1_i64
+    if eid = cl.entry
+      entry = eid
+    else
+      # The file was readable, so its drop's rain.yml stopped the load.
+      return QueryError.new(Diagnostics::Render.human(project.map, project.diagnostics))
+    end
+    core = LoadedDrop.new(name: "core", namespace: "Core")
+    program = Context.check!(mut project, mut core)
+    start = CheckCmd.timing("signatures", start)
+    single_root = "."
+    if pr = Paths.parent(file)
+      single_root = pr if !pr.empty?
+    end
+    files = Context.files_of(project, core, cl.roots, single_root)
+    sections = Context.build_sections(program, project, mut files, cl.requires, cl.roots, o.prelude)
+    collected = false
+    sections.each { |s| collected = true if s.kind != "unresolved" }
+    collected = true if cl.requires.empty?
+    file_rel = files.rel(project.map, entry)
+    fe = Context.errors(project.diagnostics, project.map, files, [entry])
+    pre = "# rain context: #{file_rel} in drop #{project.drops[0].name}\n"
+    if m = project.drops[0].manifest
+      caps = [] of String
+      m.capabilities.each { |c| caps << c.name }
+      pre << "# #{project.drops[0].name}'s rain.yml lists capabilities: #{caps.empty? ? "none" : caps.join(", ")}\n"
+    end
+    if e = fe.first
+      pre << "# this file has #{fe.count} error#{fe.count == 1 ? "" : "s"} (first: #{e.code} at #{e.file}:#{e.line}:#{e.col}); its requires were read anyway\n"
+    end
+    pre << "# it requires nothing\n" if cl.requires.empty?
+    pre << "# the core prelude (String, Array, Hash, Int64, ...) isn't listed; --prelude adds it\n" if !o.prelude
+    # The budget: docs from the last section back, then whole sections.
+    over = false
+    if b = o.budget
+      i = sections.size - 1
+      while i >= 0
+        break if Context.total(pre, sections) <= b
+        if !sections[i].decls.empty? && Context.any_doc?(sections[i].decls)
+          sections[i].docs_cut = true
+        end
+        i -= 1
+      end
+      i = sections.size - 1
+      while i >= 0
+        break if Context.total(pre, sections) <= b
+        sections[i].collapsed = true if sections[i].kind != "unresolved"
+        i -= 1
+      end
+      over = Context.total(pre, sections) > b
+    end
+    used = Context.total(pre, sections)
+    docs_cut = [] of String
+    collapsed = [] of String
+    sections.each do |s|
+      docs_cut << s.req if s.docs_cut
+      collapsed << s.req if s.collapsed
+    end
+    if o.json
+      caps_json = JsonValue::Null
+      if m = project.drops[0].manifest
+        names = [] of String
+        m.capabilities.each { |c| names << c.name }
+        caps_json = JsonValue.strs(names)
+      end
+      first_json = JsonValue::Null
+      if e = fe.first
+        first_json = Context.error_json(e)
+      end
+      budget_json = JsonValue::Null
+      if b = o.budget
+        budget_json = JsonValue::Int(b)
+      end
+      sj = [] of JsonValue
+      sections.each { |s| sj << Context.section_json(s) }
+      v = JsonValue::Obj([
+        {"version", JsonValue::Int(1)},
+        {"file", JsonValue::Str(file_rel)},
+        {"drop", JsonValue::Str(project.drops[0].name)},
+        {"capabilities", caps_json},
+        {"file_errors", JsonValue::Obj([{"count", JsonValue::Int(fe.count)}, {"first", first_json}])},
+        {"prelude", JsonValue::Boolean(o.prelude)},
+        {"tokens", JsonValue::Obj([{"estimate", JsonValue::Str("bytes / 4 of the human output")}, {"total", JsonValue::Int(used)}, {"budget", budget_json}, {"over_budget", JsonValue::Boolean(over)}])},
+        {"cut", JsonValue::Obj([{"docs", JsonValue.strs(docs_cut)}, {"collapsed", JsonValue.strs(collapsed)}])},
+        {"sections", JsonValue::Arr(sj)},
+      ])
+      return {"#{v.to_s}\n", collected}
+    end
+    out = pre
+    sections.each do |s|
+      out << "\n"
+      out << s.text
+    end
+    out << "\n"
+    if over
+      bud = 0_i64
+      if b = o.budget
+        bud = b
+      end
+      out << "# note: naming every require takes ~#{used} tokens, over the budget of #{bud}\n"
+    end
+    cut = "nothing"
+    if !docs_cut.empty? || !collapsed.empty?
+      parts = [] of String
+      if !docs_cut.empty?
+        q = [] of String
+        docs_cut.each { |r| q << Context.quote(r) }
+        parts << "docs of #{q.join(", ")}"
+      end
+      if !collapsed.empty?
+        q = [] of String
+        collapsed.each { |r| q << Context.quote(r) }
+        parts << "collapsed #{q.join(", ")}"
+      end
+      cut = parts.join("; ")
+    end
+    budget_text = "none"
+    if b = o.budget
+      budget_text = b.to_s
+    end
+    out << "# ~#{used} tokens (bytes / 4); budget #{budget_text}; cut: #{cut}\n"
+    {out, collected}
+  end
+
+  # The estimated tokens of the output as it stands.
+  private def self.total(pre : String, sections : Array(CtxSection)) : Int64
+    n = pre.bytesize
+    sections.each { |s| n += s.text.bytesize + 1 }
+    Context.tokens(n)
+  end
+
+  # Whether any declaration (or member) has a doc comment.
+  def self.any_doc?(decls : Array(CtxDecl)) : Bool
+    decls.each do |d|
+      return true if !d.doc.empty? || Context.any_doc?(d.members)
+    end
+    false
+  end
+
+  # A first error as JSON.
+  def self.error_json(e : CtxError) : JsonValue
+    JsonValue::Obj([{"code", JsonValue::Str(e.code)}, {"file", JsonValue::Str(e.file)}, {"line", JsonValue::Int(e.line)}, {"col", JsonValue::Int(e.col)}, {"message", JsonValue::Str(e.message)}])
+  end
+
+  # A section as JSON.
+  def self.section_json(s : CtxSection) : JsonValue
+    first = JsonValue::Null
+    if e = s.first_error
+      first = Context.error_json(e)
+    end
+    ind = [] of JsonValue
+    s.indirect.each { |x| ind << JsonValue::Obj([{"type", JsonValue::Str(x[0])}, {"from", JsonValue::Str(x[1])}]) }
+    decls = [] of JsonValue
+    if !s.collapsed
+      s.decls.each { |d| decls << Context.decl_json(d, !s.docs_cut) }
+    end
+    JsonValue::Obj([
+      {"require", JsonValue::Str(s.req)},
+      {"kind", JsonValue::Str(s.kind)},
+      {"name", JsonValue::Str(s.name)},
+      {"source", s.source.clone},
+      {"capabilities", s.caps.clone},
+      {"errors", JsonValue::Obj([{"count", JsonValue::Int(s.error_count)}, {"first", first}])},
+      {"indirect_types", JsonValue::Arr(ind)},
+      {"declaration_count", JsonValue::Int(s.decls.size)},
+      {"tokens", JsonValue::Int(s.full_tokens)},
+      {"docs_cut", JsonValue::Boolean(s.docs_cut)},
+      {"collapsed", JsonValue::Boolean(s.collapsed)},
+      {"declarations", JsonValue::Arr(decls)},
+    ])
+  end
+
+  # Where each file of the project's drops and the core library is.
+  def self.files_of(project : Project, core : LoadedDrop, roots : Array(DropRoot), single_root : String) : CtxFiles
+    files = CtxFiles.new
+    di = 0
+    while di < project.drops.size
+      Context.add_files(mut files, project.drops[di], di, roots, single_root)
+      di += 1
+    end
+    Context.add_files(mut files, core, project.drops.size, roots, single_root)
+    files
+  end
+
+  private def self.add_files(mut files : CtxFiles, d : LoadedDrop, di : Int64, roots : Array(DropRoot), single_root : String) : Nil
+    root : String? = nil
+    if !d.std
+      r = single_root.clone
+      roots.each { |x| r = x.root if x.name == d.name && r == single_root }
+      root = Context.root_of(d.name, roots, single_root)
+    end
+    fi = 0
+    while fi < d.files.size
+      files.by_id[d.files[fi].id] = CtxFile.new(drop: di, place: fi, rel: Context.relative(d.files[fi].path, root))
+      files.comments[d.files[fi].id] = d.files[fi].ast.comments.clone
+      fi += 1
+    end
+  end
+
+  # The folder of drop `name`: the first root of that name, else
+  # `single_root`.
+  private def self.root_of(name : String, roots : Array(DropRoot), single_root : String) : String
+    roots.each { |x| return x.root.clone if x.name == name }
+    single_root.clone
+  end
+
+  # A require that couldn't be collected.
+  def self.unresolved(r : ContextRequire, project : Project, files : CtxFiles, why : String) : CtxSection
+    s = CtxSection.new(req: r.text, kind: "unresolved", name: r.text, source_text: why.clone)
+    project.diagnostics.each do |d|
+      if s.first_error.nil? && d.severity == Diagnostics::Severity::Error
+        if sp = d.span
+          if sp == r.span
+            s.error_count = 1
+            s.first_error = Context.first_error(d, project.map, files)
+          end
+        end
+      end
+    end
+    s
+  end
+
+  # The index of drop `name` in the program, or nil.
+  private def self.drop_index(p : Hir::Program, name : String) : Int64?
+    k = 0
+    while k < p.drops.size
+      return k if p.drops[k] == name
+      k += 1
+    end
+    nil
+  end
+
+  # The id of the main drop's file at `path`, or nil.
+  private def self.file_id(project : Project, path : String) : Int64?
+    project.drops[0].files.each { |f| return f.id if f.path == path }
+    nil
+  end
+
+  # One section per require, and the prelude's with `prelude`.
+  def self.build_sections(p : Hir::Program, project : Project, mut files : CtxFiles, requires : Array(ContextRequire), roots : Array(DropRoot), prelude : Bool) : Array(CtxSection)
+    direct_drops = Hir::SortedSet(Int64).new
+    direct_files = Hir::SortedSet(Int64).new
+    requires.each do |r|
+      if t = r.target
+        case t
+        in RequireTarget::DropTarget(n)
+          if i = Context.drop_index(p, n)
+            _ = direct_drops.add!(i)
+          end
+        in RequireTarget::StdTarget(n)
+          if i = Context.drop_index(p, n)
+            _ = direct_drops.add!(i)
+          end
+        in RequireTarget::FileTarget(path)
+          if i = Context.file_id(project, path)
+            _ = direct_files.add!(i)
+          end
+        end
+      end
+    end
+    lock : LockFile? = nil
+    roots.each do |x|
+      if lock.nil? && x.name == project.drops[0].name
+        l = LockFile.read(x.root)
+        lock = l if l.is_a?(LockFile)
+      end
+    end
+    facts = CtxFacts.new
+    di = 0
+    while di < project.drops.size
+      prefix = di == 0 ? "" : "#{project.drops[di].namespace}::"
+      project.drops[di].files.each { |f| Context.ast_facts(project.map, f.ast.items, prefix, mut facts) }
+      di += 1
+    end
+    sections = [] of CtxSection
+    requires.each do |r|
+      sections << Context.section(p, project, mut files, facts, r, direct_drops, direct_files, lock)
+    end
+    if prelude
+      if c = p.core_drop
+        used = Hir::SortedSet(Int64).new
+        decls = Context.declarations(p, project.map, mut files, facts, c, nil, mut used, private_too: false)
+        s = CtxSection.new(req: "core", kind: "prelude", name: "core", source_text: "the core prelude, which every file sees without a require", source: JsonValue::Obj([{"core", JsonValue::Boolean(true)}]))
+        s.decls = decls
+        sections << s
+      end
+    end
+    sections
+  end
+
+  # The section of one require.
+  private def self.section(p : Hir::Program, project : Project, mut files : CtxFiles, facts : CtxFacts, r : ContextRequire, direct_drops : Hir::SortedSet(Int64), direct_files : Hir::SortedSet(Int64), lock : LockFile?) : CtxSection
+    target = r.target
+    return Context.unresolved(r, project, files, "not loaded") if target.nil?
+    used = Hir::SortedSet(Int64).new
+    name = ""
+    is_std = false
+    case target
+    in RequireTarget::FileTarget(path)
+      fid = Context.file_id(project, path)
+      return Context.unresolved(r, project, files, "not loaded") if fid.nil?
+      decls = Context.declarations(p, project.map, mut files, facts, 0, fid, mut used, private_too: true)
+      errs = Context.errors(project.diagnostics, project.map, files, [fid])
+      rel = files.rel(project.map, fid)
+      s = CtxSection.new(req: r.text, kind: "file", name: rel, source_text: "#{rel} in this drop", source: JsonValue::Obj([{"file", JsonValue::Str(rel)}]))
+      s.error_count = errs.count
+      s.first_error = errs.first.clone
+      s.indirect = Context.indirect(p, project, files, used, direct_drops, direct_files, fid, -1)
+      s.decls = decls
+      return s
+    in RequireTarget::DropTarget(n)
+      name = n
+    in RequireTarget::StdTarget(n)
+      name = n
+      is_std = true
+    end
+    d = Context.drop_index(p, name)
+    return Context.unresolved(r, project, files, "not loaded") if d.nil? || d >= project.drops.size
+    decls = Context.declarations(p, project.map, mut files, facts, d, nil, mut used, private_too: false)
+    in_files = [] of Int64
+    project.drops[d].files.each { |f| in_files << f.id }
+    errs = Context.errors(project.diagnostics, project.map, files, in_files)
+    s = CtxSection.new(req: r.text, kind: is_std ? "std" : "drop", name: is_std ? "std/#{name}" : name, source_text: "")
+    if is_std
+      note = "none to grant (a standard drop: what it uses counts as this drop's use; `rain audit` lists uses)"
+      if c = Caps.std_c_drop(name)
+        c_name = c < 0 ? "nothing" : Capability.all[c].name
+        note = "none to grant (a standard drop: what it uses counts as this drop's use; its C calls count as #{c_name}; `rain audit` lists uses)"
+      end
+      s.source_text = "std/#{name}, a standard drop"
+      s.source = JsonValue::Obj([{"std", JsonValue::Str(name)}])
+      s.caps_text = note
+      s.caps = JsonValue::Obj([{"listed", JsonValue::Arr([] of JsonValue)}, {"granted", JsonValue::Null}, {"standard", JsonValue::Boolean(true)}])
+    else
+      Context.drop_source(project, project.drops[d], name, lock, mut s)
+    end
+    s.error_count = errs.count
+    s.first_error = errs.first.clone
+    s.indirect = Context.indirect(p, project, files, used, direct_drops, direct_files, -1, d)
+    s.decls = decls
+    s
+  end
+
+  # Where a dependency comes from and its capabilities, into `s`.
+  private def self.drop_source(project : Project, pd : LoadedDrop, name : String, lock : LockFile?, mut s : CtxSection) : Nil
+    main_name = project.drops[0].name
+    dep : Dependency? = nil
+    if m = project.drops[0].manifest
+      m.dependencies.each { |x| dep = x.clone if dep.nil? && x.name == name }
+    end
+    s.source_text = "drop #{name}"
+    s.source = JsonValue::Obj([{"drop", JsonValue::Str(name.clone)}])
+    granted : Array(String)? = nil
+    if dp = dep
+      case dp.source
+      in DepSource::PathDep(path)
+        s.source_text = "drop #{name}, path #{path}"
+        s.source = JsonValue::Obj([{"drop", JsonValue::Str(name.clone)}, {"path", JsonValue::Str(path)}])
+      in DepSource::GitDep(url, pin)
+        pt = LockFile.pin_text(pin)
+        commit : String? = nil
+        if l = lock
+          if e = l.entries[name]?
+            commit = e.commit.clone
+          end
+        end
+        t = "drop #{name}, git #{url}"
+        if pn = pt
+          t << " #{pn}"
+        end
+        if c = commit
+          t << ", commit #{c.bytesize > 12 ? c.byte_slice(0, 12) : c}"
+        end
+        s.source_text = t
+        s.source = JsonValue::Obj([{"drop", JsonValue::Str(name.clone)}, {"git", JsonValue::Str(url)}, {"pin", JsonValue.opt(pt)}, {"commit", JsonValue.opt(commit)}])
+      end
+      gs = [] of String
+      dp.capabilities.each { |c| gs << c.name }
+      granted = gs
+    end
+    listed = [] of String
+    if m = pd.manifest
+      m.capabilities.each { |c| listed << c.name }
+    end
+    ct = "#{name}'s rain.yml lists #{Context.list(listed)}"
+    granted_json = JsonValue::Null
+    if g = granted
+      ct << "; #{main_name} grants it #{Context.list(g)}"
+      granted_json = JsonValue.strs(g)
+    end
+    s.caps_text = ct
+    s.caps = JsonValue::Obj([{"listed", JsonValue.strs(listed)}, {"granted", granted_json}, {"standard", JsonValue::Boolean(false)}])
+  end
+
+  # Names joined, or `none`.
+  def self.list(v : Array(String)) : String
+    return "none" if v.empty?
+    v.join(", ")
+  end
+
+  # Types from requires the file doesn't make directly, used in a
+  # section's signatures: its own are those of file `own_file` or drop
+  # `own_drop` (-1 for neither).
+  private def self.indirect(p : Hir::Program, project : Project, files : CtxFiles, used : Hir::SortedSet(Int64), direct_drops : Hir::SortedSet(Int64), direct_files : Hir::SortedSet(Int64), own_file : Int64, own_drop : Int64) : Array({String, String})
+    out = [] of {String, String}
+    used.items.each do |t|
+      if Context.indirect?(p, p.types[t], direct_drops, direct_files, own_file, own_drop)
+        out << {Doc.type_name(p, Hir::TypeId.new(t), Context::ME), Context.from(p, project, files, p.types[t])}
+      end
+    end
+    out.sort! { |a, b| Context.pair_cmp(a, b) }
+    dedup = [] of {String, String}
+    out.each do |x|
+      if dedup.empty? || dedup[dedup.size - 1][0] != x[0] || dedup[dedup.size - 1][1] != x[1]
+        dedup << x.clone
+      end
+    end
+    dedup
+  end
+
+  private def self.pair_cmp(a : {String, String}, b : {String, String}) : Int32
+    c = a[0] <=> b[0]
+    return c if c != 0
+    a[1] <=> b[1]
+  end
+
+  private def self.indirect?(p : Hir::Program, td : Hir::TypeDef, direct_drops : Hir::SortedSet(Int64), direct_files : Hir::SortedSet(Int64), own_file : Int64, own_drop : Int64) : Bool
+    if cd = p.core_drop
+      return false if td.drop == cd
+    end
+    return false if td.span.file == own_file || td.drop == own_drop
+    case td.kind
+    in Hir::TypeKind::Primitive(_) then return false
+    else
+    end
+    return !direct_files.includes?(td.span.file) if td.drop == 0
+    !direct_drops.includes?(td.drop)
+  end
+
+  # Where a type is from, for people.
+  private def self.from(p : Hir::Program, project : Project, files : CtxFiles, td : Hir::TypeDef) : String
+    return files.rel(project.map, td.span.file) if td.drop == 0
+    if td.drop < project.drops.size && project.drops[td.drop].std
+      return "std/#{p.drops[td.drop]}"
+    end
+    "drop #{p.drops[td.drop]}"
+  end
+
+  # `rain context` (main.rs's `context_cmd`): 0 when it printed context,
+  # even if the file has errors; 1 when the file can't be read or
+  # nothing could be collected.
+  def self.command(path : String?, o : ContextOptions) : Int64
+    r = Context.context(path, o)
+    if r.is_a?(QueryError)
+      if r.message.ends_with?("\n")
+        STDERR.print(r.message)
+      else
+        STDERR.puts("error: #{r.message}")
+      end
+      return 1
+    end
+    print r[0]
+    r[1] ? 0 : 1
+  end
+end

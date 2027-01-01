@@ -1,0 +1,88 @@
+# crates/driver/src/clone_lint.rs: the clone lint (L0010): which functions
+# it looks in. The analysis is `Mir::Clones`.
+#
+# How the port differs: `clone_text`, which finds the text the fix deletes,
+# is in mir's clones.rn, and `ran` is a list where Rust has a closure. The
+# check cache is one file per project, so whether the lint covers a drop is
+# part of its fingerprint (`ProjectPrint.project_print`), not a column.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./drop"
+
+# clone_lint.rs's functions.
+module CloneLint
+  # Whether the lint covers the project's drop `d`: the one being checked
+  # or its tests, unless its `rain.yml` says `unneeded_clones: false`. A
+  # dependency isn't covered.
+  def self.covers(project : Project, d : Int64) : Bool
+    return false if d >= project.drops.size || project.drops[d].std
+    return false if d != 0 && !project.drops[d].tests
+    if m = project.drops[d].manifest
+      return m.unneeded_clones
+    end
+    true
+  end
+
+  # L0010 for the functions the ownership check just checked (`ran`) and
+  # found clean (nothing in `checked`, nothing from lowering), in the drop
+  # being checked and its tests: each warning with the index of a MIR
+  # function lowered from the function it's in, as `checked` has them, so
+  # `rain check`'s cache keeps no record of it and checks it again next
+  # time.
+  def self.unneeded(project : Project, map : Diagnostics::SourceMap, mut program : Hir::Program, mir : Mir::Program, checked : Array({Int64, Diagnostics::Diagnostic}), ran : Array(Bool)) : Array({Int64, Diagnostics::Diagnostic})
+    out = [] of {Int64, Diagnostics::Diagnostic}
+    linted = [] of Bool
+    trusted = [] of Bool
+    d = 0
+    while d < mir.drops.size
+      linted << (CloneLint.covers(project, d) && mir.drops[d].name == project.drops[d].name && !mir.drops[d].core)
+      trusted << (mir.drops[d].core || (d < project.drops.size && project.drops[d].std))
+      d += 1
+    end
+    # Functions with an error, by HIR index.
+    bad = Set(Int64).new
+    mir.diag_fns.each do |f|
+      if o = mir.origins[f.index]
+        bad << o.index
+      end
+    end
+    checked.each do |x|
+      if o = mir.origins[x[0]]
+        bad << o.index
+      end
+    end
+    # Each function to look in, with the first MIR function lowered from it.
+    first = {} of Int64 => Int64
+    funcs = [] of Hir::FuncId
+    i = 0
+    while i < mir.funcs.size && i < mir.origins.size
+      if o = mir.origins[i]
+        k = o.index
+        if CloneLint.wanted?(program, mir, i, k, linted) && ran[i] && !bad.includes?(k) && !first.has_key?(k)
+          first[k] = i
+          funcs << Hir::FuncId.new(k)
+        end
+      end
+      i += 1
+    end
+    return out if funcs.empty?
+    funcs.sort! { |a, b| a.index <=> b.index }
+    Mir::Clones.find(mut program, map, funcs, trusted).each do |u|
+      if at = first[u.func.index]?
+        out << {at, u.diagnostic}
+      end
+    end
+    out
+  end
+
+  # Whether MIR function `i`, lowered from function `k`, is one the lint
+  # looks at: written out in a drop it covers.
+  private def self.wanted?(program : Hir::Program, mir : Mir::Program, i : Int64, k : Int64, linted : Array(Bool)) : Bool
+    return false if mir.funcs[i].instance || mir.funcs[i].skipped
+    d = program.funcs[k].drop
+    return false if d >= linted.size || !linted[d] || k >= program.def_spans.size
+    !program.def_spans[k].nil?
+  end
+end

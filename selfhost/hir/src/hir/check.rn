@@ -1,0 +1,132 @@
+# `check` and `check_timed` (crates/hir/src/lib.rs): collect declarations,
+# resolve signatures, record where functions are defined, check bodies
+# (collect.rs, body.rs), finish, and sort the diagnostics by file and
+# position as Rust's stable `sort_by_key` does.
+#
+# Bodies are checked by body.rn and its parts (body_cx.rn ... patterns.rn;
+# body.rn's header maps them to body.rs).
+
+require "diagnostics"
+require "syntax"
+require "./input"
+require "./program"
+require "./collect"
+require "./body_cache"
+require "./body"
+require "./body_cx"
+require "./sizes"
+require "./derive_enum"
+require "./derive_json"
+require "./property"
+
+# What `check` gives: the program and its diagnostics, sorted by file and
+# position (Rust's `(Program, Vec<Diagnostic>)`).
+#
+# ```rain
+# map = Diagnostics::SourceMap.new
+# id = map.add!("core.rn", "struct Point\nend\n")
+# file = InputFile.new(id: id, ast: Syntax::Parser.parse(id, "struct Point\nend\n").file.clone)
+# core = InputDrop.new(name: "core", namespace: "Core", core: true, files: [file])
+# c = Check.check(Input.new(map: map, drops: [core]), skip_bodies: true)
+# c.diagnostics.size # => 0
+# c.program.types[0].name # => "Point"
+# ```
+struct Checked
+  # The checked program.
+  property program : Program
+  # Its diagnostics.
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+end
+
+# The checker's entry point.
+module Check
+  # Checks everything and returns the program and its diagnostics,
+  # sorted by file and position. `skip_bodies` leaves every body out, as
+  # `rain dump hir --no-bodies` does in Rust with its `SkipBodies` body
+  # cache (crates/driver/src/dump.rs): each stays `FuncBody::Missing` and
+  # is listed in `Program#skipped`.
+  def self.check(input : Input, skip_bodies : Bool) : Checked
+    ck = Checker.make(input)
+    ck.collect!
+    ck.resolve_signatures!
+    ck.record_def_spans!
+    ck.check_bodies!(skip_bodies)
+    done = ck.finish!
+    diags = done[1].clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    Checked.new(program: done[0].clone, diagnostics: diags)
+  end
+
+  # A check up to its bodies: declarations collected, signatures
+  # resolved and definitions recorded (Rust's `check_timed` before
+  # `cache.start`). The driver works out what its cache says from
+  # `ck.prog` and `ck.input.map`, then calls `bodies` or `partial`.
+  def self.begin(input : Input) : Checker
+    ck = Checker.make(input)
+    ck.collect!
+    ck.resolve_signatures!
+    ck.record_def_spans!
+    ck
+  end
+
+  # Checks the bodies `cache` doesn't leave out and finishes (Rust's
+  # `check_timed` after `start`).
+  def self.bodies(mut ck : Checker, own cache : BodyCache) : Checked
+    ck.check_bodies_with!(cache)
+    done = ck.finish!
+    diags = done[1].clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    Checked.new(program: done[0].clone, diagnostics: diags)
+  end
+
+  # `bodies`, keeping what checking more of them needs (Rust's
+  # `check_partial`).
+  def self.partial(mut ck : Checker, own cache : BodyCache) : Partial
+    ck.check_bodies_with!(cache)
+    s = ck.suspend!
+    diags = s.diags.clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    Partial.new(state: s.state.clone, diagnostics: diags)
+  end
+
+  # Orders diagnostics by file and position, those without a span first
+  # (Rust's `sort_by_key(|d| d.span.map(|s| (s.file, s.start, s.end)))`).
+  def self.span_order(a : Diagnostics::Diagnostic, b : Diagnostics::Diagnostic) : Int32
+    if sa = a.span
+      if sb = b.span
+        return sa.file < sb.file ? -1 : 1 if sa.file != sb.file
+        return sa.start < sb.start ? -1 : 1 if sa.start != sb.start
+        return sa.finish < sb.finish ? -1 : 1 if sa.finish != sb.finish
+        return 0
+      end
+      return 1
+    end
+    b.span.nil? ? 0 : -1
+  end
+end
+
+# A check that left bodies out (`Check.partial`), kept so that more of
+# them can be checked once lowering shows they're needed (Rust's
+# `Partial`).
+struct Partial
+  # The checker's state; `state.prog` is the program checked so far.
+  property state : CheckState
+  # The diagnostics of the check so far, sorted.
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+
+  # Checks the bodies of `funcs` that were left out (and the generic and
+  # yielding code they call that was too); their diagnostics, sorted.
+  # `input` is the same as the check's, and `stripped` the bodies of its
+  # drops loaded from interface files (`BodyCache#stripped`).
+  def check_more!(input : Input, funcs : Array(FuncId), stripped : Array(Hash(String, Array(UInt8))?)) : Array(Diagnostics::Diagnostic)
+    st = replace(mut @state, CheckState.new)
+    ck = Checker.resume(input, st)
+    ck.cache.stripped = stripped.clone
+    ck.check_left_out!(funcs)
+    s = ck.suspend!
+    @state = s.state.clone
+    diags = s.diags.clone
+    diags.sort! { |a, b| Check.span_order(a, b) }
+    diags
+  end
+end

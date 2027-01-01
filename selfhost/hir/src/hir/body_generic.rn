@@ -1,0 +1,1089 @@
+# crates/hir/src/body.rs, part 6 of 9: generic calls, places, enum
+# variants and symbols, regex, tuple, range, array and static array
+# literals, and procs (Rust lines 5513-6563: `generic_binding` through
+# `copy_fix`). See body_cx.rn for how the port's body checker is shaped.
+# Rust's `methods_of` here only calls the checker's (body.rn).
+#
+# `coerce_returns` rebuilds the expressions on the way to a `return` it
+# changes (Rust changes them in place, `for_each_child_mut`): a part
+# without such a `return` is kept as it is (`gb_needs_coerce`).
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+
+struct Checker
+  # A generic function's parameters bound from the receiver's type and the
+  # written type arguments, and the parameters the call must infer.
+  def generic_binding!(fid : FuncId, recv_ty : Ty?, own class_args : Array(Ty)?) : {SortedMap(ParamId, Ty), Array(ParamId)}
+    map = SortedMap(ParamId, Ty).new
+    inferable = [] of ParamId
+    owner_t : TypeId? = nil
+    case @prog.funcs[fid.index].owner
+    in Instance(t) then owner_t = t
+    in Class(t) then owner_t = t
+    else
+      nil
+    end
+    if t = owner_t
+      td_params = @prog.types[t.index].params.clone
+      if s = @prog.types[t.index].self_param
+        # An interface's method on a value of a type that includes it:
+        # `Self` is that type, the interface's parameters come from the
+        # include.
+        if rt = recv_ty
+          map[s] = rt
+          ifaces = interfaces_of!(rt)
+          found : Array(Ty)? = nil
+          ifaces.each do |i|
+            if found.nil?
+              if h = @prog.head(i)
+                found = h[1].clone if h[0] == t
+              end
+            end
+          end
+          if args = found
+            gb_extend(mut map, td_params, args)
+          end
+        else
+          td_params.each { |p| inferable << p }
+        end
+      else
+        recv_args : Array(Ty)? = nil
+        if r = recv_ty
+          if h = @prog.head(r)
+            recv_args = h[1].clone
+          end
+        end
+        done = false
+        if ra = recv_args
+          if !ra.empty?
+            gb_extend(mut map, td_params, ra)
+            done = true
+          end
+        end
+        if !done
+          if ca = class_args
+            gb_extend(mut map, td_params, ca)
+          else
+            td_params.each { |p| inferable << p }
+          end
+        end
+      end
+    end
+    @prog.funcs[fid.index].type_params.each { |p| inferable << p }
+    {map, inferable}
+  end
+
+  # Rust's `map.extend(params.zip(args))`: each parameter to the argument
+  # at its position, replacing what was there.
+  private def gb_extend(mut map : SortedMap(ParamId, Ty), params : Array(ParamId), args : Array(Ty)) : Nil
+    i = 0
+    while i < params.size && i < args.size
+      map[params[i]] = args[i]
+      i += 1
+    end
+  end
+
+  # Matches a parameter type against an argument's type, recording what
+  # each inferable generic parameter must be (Rust's `unify`).
+  def unify!(pat : Ty, act : Ty, mut map : SortedMap(ParamId, Ty), inferable : Array(ParamId)) : Nil
+    case pat
+    in Param(p)
+      if inferable.includes?(p)
+        if !map.has_key?(p) && act != Ty::Error && act != Ty::Never
+          map[p] = act
+        end
+      end
+    in App
+      h1 = @prog.head(pat)
+      h2 = @prog.head(act)
+      if x1 = h1
+        if x2 = h2
+          if x1[0] == x2[0]
+            a1 = x1[1]
+            a2 = x2[1]
+            i = 0
+            while i < a1.size && i < a2.size
+              unify!(a1[i], a2[i], mut map, inferable)
+              i += 1
+            end
+          end
+        end
+      end
+    in Proc(p)
+      # `T -> U` against `Int64 -> String`: parameters, then the return
+      # type.
+      is_proc = false
+      case act
+      in Proc then is_proc = true
+      else
+        nil
+      end
+      if parts = @prog.proc_parts(act)
+        if is_proc
+          aps = parts.params
+          ar = parts.ret
+          pps = @prog.procs[p.index].params.clone
+          pr = @prog.procs[p.index].ret
+          if pps.size == aps.size
+            i = 0
+            while i < pps.size
+              unify!(pps[i], aps[i], mut map, inferable)
+              i += 1
+            end
+            unify!(pr, ar, mut map, inferable)
+          end
+        end
+      end
+    in Union
+      # `T?` against `Int64?` or `Int64`: match the members that aren't
+      # parameters, then the rest.
+      pm = @prog.union_members(pat)
+      am = @prog.union_members(act)
+      fixed = [] of Ty
+      pm.each { |m| fixed << m if !@prog.has_params(m) }
+      rest_a = [] of Ty
+      am.each { |m| rest_a << m if !fixed.includes?(m) }
+      rest_p = [] of Ty
+      pm.each { |m| rest_p << m if @prog.has_params(m) }
+      if rest_p.size == 1 && !rest_a.empty?
+        a = @prog.union_of!(rest_a)
+        unify!(rest_p[0], a, mut map, inferable)
+      end
+    else
+      nil
+    end
+  end
+
+  # Whether `ty` mentions parameter `p`.
+  def mentions(ty : Ty, p : ParamId) : Bool
+    case ty
+    in Param(q) then return q == p
+    in App(a)
+      @prog.apps[a.index][1].each { |x| return true if mentions(x, p) }
+      return false
+    in Union(u)
+      @prog.unions[u.index].each { |x| return true if mentions(x, p) }
+      return false
+    in Proc(q)
+      @prog.procs[q.index].params.each { |x| return true if mentions(x, p) }
+      return mentions(@prog.procs[q.index].ret, p)
+    else
+      return false
+    end
+  end
+
+  # Generic parameters a call can't fix from its arguments, fixed by
+  # another parameter's constraint instead: in `def zip(own other : I)
+  # forall I : Iterator(U), U`, an `ArrayIterator(String)` for `I`
+  # includes `Iterator(String)`, so `U` is a `String`.
+  def infer_from_constraints!(mut map : SortedMap(ParamId, Ty), inferable : Array(ParamId)) : Nil
+    again = true
+    while again
+      before = map.size
+      inferable.each do |p|
+        actual = map[p]?
+        next if actual.nil?
+        h = @prog.head(actual)
+        next if h.nil?
+        t = h[0]
+        args = h[1]
+        cs = @prog.params[p.index].constraints.clone
+        cs.each do |c|
+          open = inferable.any? { |q| !map.has_key?(q) && mentions(c, q) }
+          next if !open
+          ch = @prog.head(c)
+          next if ch.nil?
+          env = param_map(@prog.types[t.index].params, args)
+          incs = @prog.types[t.index].includes.clone
+          incs.each do |inc|
+            same = false
+            if ih = @prog.head(inc)
+              same = ih[0] == ch[0]
+            end
+            if same
+              inc2 = @prog.subst!(inc, env)
+              unify!(c, inc2, mut map, inferable)
+            end
+          end
+        end
+      end
+      again = map.size != before
+    end
+  end
+
+  # Whether `ty` is a proc type (or a nilable one) whose parameter types
+  # the call already knows and whose return type mentions a generic
+  # parameter it still infers: a block or `->` given for it has its
+  # return type inferred, and fixes that parameter.
+  def open_proc_ret(ty : Ty, inferable : Array(ParamId)) : Bool
+    parts = @prog.proc_parts(ty)
+    return false if parts.nil?
+    parts.params.each { |x| return false if mentions_any(x, inferable) }
+    mentions_any(parts.ret, inferable)
+  end
+
+  # The place `v` names, lent `mut` (an argument, a value `yield` passes),
+  # which must be a place if `check`.
+  def lent_mut!(own v : Expr, check : Bool) : Expr
+    if check && !is_place(v) && v.ty != Ty::Error
+      d = Checker.dg("E0309", "a `mut` argument must be a variable or field", v.span)
+      d.help = "assign the value to a local first, then pass `mut` that local"
+      err!(d)
+    end
+    # Lent for writing: what flow typing knew about it is gone.
+    invalidate!(v)
+    # The place itself, at its declared type, not a narrowed view of it:
+    # converting the view to the parameter's type made a temporary, so the
+    # callee's change was lost (`if x` on an `Int64?`, then `clear(mut
+    # x)`).
+    u = unview(v.clone)
+    while u.ty != v.ty
+      v = u
+      u = unview(v.clone)
+    end
+    v
+  end
+
+  # A value given to a block or a proc whose parameter there has type `ty`
+  # and is `mut` or not, as `taken` says; `what` takes it.
+  def block_value!(e : Syntax::Expr, given : Bool, ty : Ty?, taken : Bool, what : String) : Expr
+    v = expr!(e, Want.of(ty))
+    if taken && !given
+      d = Checker.dg("E0309", "#{what} takes this value `mut`, so it must be given with `mut`", e.span)
+      d.label = "lent for writing"
+      d.note!("SPEC §2: changing an argument is visible at the call site")
+      d.fix!("add `mut`", Diagnostics::Span.at(e.span.file, e.span.start), "mut ", Diagnostics::Applicability::Auto)
+      err!(d)
+    elsif given && !taken
+      kw = Checker.mut_before(e.span)
+      d = Checker.dg("E0309", "#{what} only reads this value, so it can't be given with `mut`", kw)
+      d.fix!("remove `mut`", kw, "", Diagnostics::Applicability::Auto)
+      err!(d)
+    end
+    v = lent_mut!(v, check: true) if given
+    t = ty
+    return v if t.nil?
+    # Changed in place, so it can't be converted: the change would go to a
+    # temporary.
+    if given && v.ty != t && v.ty != Ty::Error && t != Ty::Error && @prog.is_union(t)
+      d = Checker.dg("E0403", "expected #{@prog.ty_name(t)} for the `mut` value for #{what}, found #{@prog.ty_name(v.ty)}", v.span)
+      d.help = "a `mut` value is changed in place, so its type must be the parameter's: declare the variable with that type"
+      err!(d)
+      return Bodies.error(e.span)
+    end
+    coerce!(v, t, "the value for #{what}")
+  end
+
+  # Where the `mut ` before `span` is.
+  def self.mut_before(span : Diagnostics::Span) : Diagnostics::Span
+    start = span.start - 4
+    start = 0 if start < 0
+    Diagnostics::Span.new(file: span.file, start: start, finish: span.start)
+  end
+
+  # E0418 for `|mut x|` in a block whose parameter is never `mut`.
+  def no_mut!(p : Syntax::BlockName, why : String) : Nil
+    return if !p.mutable
+    kw = Checker.mut_before(p.name.span)
+    d = Checker.dg("E0418", "`#{p.name.text}` can't be `mut` here: #{why}", kw)
+    d.fix!("remove `mut`", kw, "", Diagnostics::Applicability::Auto)
+    err!(d)
+  end
+
+  # How parameter `p` of a block may use what it's lent, `mut` or not as
+  # `taken` says, in the block of `what`.
+  def block_use!(p : Syntax::BlockName, taken : Bool, what : String) : BlockUse
+    if taken
+      return p.mutable ? BlockUse::Mut : BlockUse::Offered
+    end
+    no_mut!(p, "#{what} lends it for reading")
+    BlockUse::Read
+  end
+
+  # Whether `ty` mentions any of `ps`.
+  def mentions_any(ty : Ty, ps : Array(ParamId)) : Bool
+    ps.any? { |p| mentions(ty, p) }
+  end
+
+  # Whether an expression names a place: a variable, `self`, a field, or
+  # a field reached through its generated accessor.
+  def is_place(e : Expr) : Bool
+    case e.kind
+    in Local, SelfRef then return true
+    in Field(recv, _) then return is_place(recv.value)
+    in Call(func, recv, _, _, _)
+      if r = recv
+        fname = @prog.funcs[func.index].name
+        intrinsic = false
+        getter = false
+        case @prog.funcs[func.index].body
+        in Intrinsic then intrinsic = true
+        in Getter then getter = true
+        else
+          nil
+        end
+        owner_t : TypeId? = nil
+        case @prog.funcs[func.index].owner
+        in Instance(t) then owner_t = t
+        else
+          nil
+        end
+        index = false
+        shared = false
+        if t = owner_t
+          k = @prog.types[t.index].kind
+          index = fname == "[]" && intrinsic && (k == TypeKind::Primitive(Prim::Array) || k == TypeKind::Primitive(Prim::StaticArray))
+          # The value inside a `Shared`, lent through the handle.
+          shared = (fname == "borrow" || fname == "borrow_mut") && k == TypeKind::Primitive(Prim::Shared)
+        end
+        return shared || ((getter || index) && is_place(r.value))
+      end
+      return false
+    else
+      return false
+    end
+  end
+
+  # How to make a value of type `t`, for messages.
+  def constructor_hint(t : TypeId) : String
+    ctors = [] of String
+    tn = @prog.types[t.index].name
+    @prog.types[t.index].class_methods.each do |n, fs|
+      if n != "new" && fs.any? { |f| @prog.funcs[f.index].ret == Ty::Named(t) }
+        ctors << "`#{tn}.#{n}`"
+      end
+    end
+    return "use one of the type's constructor methods" if ctors.empty?
+    "use #{ctors.join(" or ")}"
+  end
+
+  # ----- operators -----
+
+  # ----- enums -----
+
+  # The variant of enum `t` called `name`, if `t` is an enum.
+  def variant_named(t : TypeId, name : String) : TypeId?
+    return nil if @prog.types[t.index].kind != TypeKind::Enum
+    @prog.types[t.index].variants.each do |v|
+      return v if Bodies.last_segment(@prog.types[v.index].name) == name
+    end
+    nil
+  end
+
+  # A value of variant `v`: its payload struct, built by its generated
+  # `new` from the arguments, as a value of the enum.
+  def variant_value!(v : TypeId, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    e = TypeId.new(0)
+    if vo = @prog.types[v.index].variant_of
+      e = vo[0]
+    else
+      panic("a variant")
+    end
+    new_name = Syntax::Name.new(text: "new", span: span)
+    candidates = [] of FuncId
+    if mi = @prog.types[v.index].class_methods.index_of("new")
+      candidates = @prog.types[v.index].class_methods.values[mi].clone
+    end
+    payload = resolve_call!(candidates, nil, new_name, args, span, v, nil)
+    return payload if payload.ty == Ty::Error
+    Bodies.ex(ExprKind::Convert(Box.new(payload)), Ty::Named(e), span)
+  end
+
+  # `:debug` where an enum is expected: its payload-free variant `Debug`.
+  def symbol!(name : String, want : Want, span : Diagnostics::Span) : Expr
+    target : TypeId? = nil
+    if t = want.expected
+      ms = @prog.union_members(t)
+      ms << t
+      ms.each do |m|
+        target = @prog.enum_of(m) if target.nil?
+      end
+    end
+    en_id = target
+    if en_id.nil?
+      err_help!("E0417", "`:#{name}` can only stand for an enum member where an enum is expected", span, "Rain has no symbols otherwise; use a string or an enum (SPEC §15)")
+      return Bodies.error(span)
+    end
+    e = en_id
+    camel = ""
+    name.split("_").each do |w|
+      if w.bytesize > 0 && w.byte_at(0) < 0x80
+        camel << w.byte_slice(0, 1).upcase
+        camel << w.byte_slice(1, w.bytesize - 1)
+      else
+        camel << w
+      end
+    end
+    found = variant_named(e, camel)
+    if v = found
+      if @prog.types[v.index].fields.empty?
+        return variant_value!(v, [] of CallArg, span)
+      end
+    end
+    en = @prog.types[e.index].name
+    err_at!("E0405", "#{en} has no member `#{camel}` without a payload", span)
+    Bodies.error(span)
+  end
+
+  # `color == Color::Red`: whether an enum value is that payload-free
+  # variant.
+  def enum_compare!(own recv : Expr, name : Syntax::Name, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    ety = recv.ty
+    arg = args[0].clone
+    a = Bodies.error(span)
+    case arg.value
+    in Typed(v) then a = v.clone
+    in Ast(x) then a = expr!(x, Want::Typed(ety))
+    in Mut(x) then a = expr!(x, Want::Typed(ety))
+    in Block(bk)
+      block_not_taken!(bk, name.text)
+      return Bodies.error(span)
+    end
+    variant : TypeId? = nil
+    case a.kind
+    in Convert(inner)
+      case inner.value.kind
+      in Call(func, _, cargs, _, _)
+        if cargs.all? { |x| x.nil? }
+          case @prog.funcs[func.index].body
+          in Constructor(v) then variant = v
+          else
+            nil
+          end
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+    # Two values of an enum whose members carry no data: equal when they
+    # hold the same member.
+    plain = false
+    if en = @prog.enum_of(ety)
+      plain = @prog.types[en.index].variants.all? { |v| @prog.types[v.index].fields.empty? }
+    end
+    if variant.nil? && plain && a.ty == ety
+      n = @prog.union_members(ety).size
+      ra = recv.span
+      rb = a.span
+      ta = temp!(ety, ra)
+      tb = temp!(ety, rb)
+      set_a = Bodies.ex(ExprKind::Assign(ta, Box.new(recv)), ety, ra)
+      set_b = Bodies.ex(ExprKind::Assign(tb, Box.new(a)), ety, rb)
+      test : Expr? = nil
+      i = 0
+      while i < n
+        is_a = Bodies.ex(ExprKind::IsMember(Box.new(Bodies.ex(ExprKind::Local(ta), ety, ra)), [i]), b, ra)
+        is_b = Bodies.ex(ExprKind::IsMember(Box.new(Bodies.ex(ExprKind::Local(tb), ety, rb)), [i]), b, rb)
+        both = Bodies.ex(ExprKind::And(Box.new(is_a), Box.new(is_b)), b, span)
+        if t = test
+          test = Bodies.ex(ExprKind::Or(Box.new(t.clone), Box.new(both)), b, span)
+        else
+          test = both
+        end
+        i += 1
+      end
+      whole = Bodies.ex(ExprKind::Bool(true), b, span)
+      if t = test
+        whole = t.clone
+      end
+      if name.text == "!="
+        whole = Bodies.ex(ExprKind::Not(Box.new(whole)), b, span)
+      end
+      return Bodies.ex(ExprKind::Block([set_a, set_b, whole]), b, span)
+    end
+    payload_free : TypeId? = nil
+    if v = variant
+      payload_free = v if @prog.types[v.index].fields.empty?
+    end
+    pv = payload_free
+    if pv.nil?
+      en2 = @prog.ty_name(ety)
+      err_help!("E0503", "compare a #{en2} with one of its members, like `x == #{en2}::Member`", span, "for members with a payload, use `case ... in`")
+      return Bodies.error(span)
+    end
+    idx = 0
+    if vo = @prog.types[pv.index].variant_of
+      idx = vo[1]
+    end
+    test2 = Bodies.ex(ExprKind::IsMember(Box.new(recv), [idx]), b, span)
+    if name.text == "!="
+      test2 = Bodies.ex(ExprKind::Not(Box.new(test2)), b, span)
+    end
+    test2
+  end
+
+  # ----- arrays -----
+
+  # `/source/flags`: the drop's hidden constant for it, compiled the first
+  # time it's read; lent, or copied with `Regex#clone` where it's kept
+  # (SPEC §15). The constant's own value, and a literal without one (from
+  # a template), compile where they're evaluated.
+  def regex_lit!(source : String, flags : String, span : Diagnostics::Span) : Expr
+    key = Collect.regex_key(@cx.sc.drop, source, flags)
+    if c = @regex_consts[key]?
+      if @const_state[c.index] != RetState::InProgress
+        ty = ensure_const!(c)
+        return Bodies.error(span) if ty == Ty::Error
+        keep_by_clone!(c)
+        return Bodies.ex(ExprKind::Const(c), ty, span)
+      end
+    end
+    regex_compile!(source, flags, span)
+  end
+
+  # `::Regex.compile(source, ignore_case: ..., ...)`.
+  def regex_compile!(source : String, flags : String, span : Diagnostics::Span) : Expr
+    rx = core_type_named("Regex")
+    return Bodies.error(span) if rx.nil?
+    regex = rx
+    string = @prog.prim(Prim::String)
+    src = Bodies.ex(ExprKind::Str(source.clone), string, span)
+    b = @prog.prim(Prim::Bool)
+    args = [CallArg.new(value: ArgIn::Typed(src), span: span)]
+    args << CallArg.new(name: Syntax::Name.new(text: "ignore_case", span: span), value: ArgIn::Typed(Bodies.ex(ExprKind::Bool(flags.includes?("i")), b, span)), span: span)
+    args << CallArg.new(name: Syntax::Name.new(text: "multiline", span: span), value: ArgIn::Typed(Bodies.ex(ExprKind::Bool(flags.includes?("m")), b, span)), span: span)
+    args << CallArg.new(name: Syntax::Name.new(text: "extended", span: span), value: ArgIn::Typed(Bodies.ex(ExprKind::Bool(flags.includes?("x")), b, span)), span: span)
+    compile = Syntax::Name.new(text: "compile", span: span)
+    class_call!(regex, compile, args, span)
+  end
+
+  # `{a, b}`: a `Tuple2` (std/core/tuple.rn). Each value takes the type
+  # expected of it when a tuple type is expected.
+  def tuple_lit!(elems : Array(Syntax::Expr), want : Want, span : Diagnostics::Span) : Expr
+    n = elems.size
+    expected = [] of Ty?
+    known = false
+    if t = want.expected
+      if tuple_arity(t) == n
+        known = true
+        if h = @prog.head(t)
+          h[1].each { |x| expected << x }
+        end
+      end
+    end
+    if !known
+      n.times { expected << nil }
+    end
+    vals = [] of Expr
+    i = 0
+    while i < elems.size && i < expected.size
+      vals << expr!(elems[i], Want.of(expected[i]))
+      i += 1
+    end
+    # The literal widens element by element when every value fits its
+    # element as a value fits an optional or a union (SPEC §15, Q22a).
+    class_args : Array(Ty)? = nil
+    targets = [] of Ty
+    expected.each do |x|
+      if t = x
+        targets << t
+      end
+    end
+    if targets.size == n && vals.size == n
+      differs = false
+      fits = true
+      j = 0
+      while j < n
+        differs = true if vals[j].ty != targets[j]
+        fits = false unless widens_to(vals[j].ty, targets[j])
+        j += 1
+      end
+      if differs && fits
+        widened = [] of Expr
+        j = 0
+        while j < n
+          widened << coerce!(vals[j].clone, targets[j], "this tuple value")
+          j += 1
+        end
+        vals = widened
+        class_args = targets
+      end
+    end
+    tid = core_type_named("Tuple#{n}")
+    if tid.nil?
+      err_help!("E0402", "a tuple holds 2 to 8 values, not #{n}", span, "use a struct")
+      return Bodies.error(span)
+    end
+    id = tid
+    args = [] of CallArg
+    vals.each { |v| args << CallArg.new(span: v.span, value: ArgIn::Typed(v.clone)) }
+    new_name = Syntax::Name.new(text: "new", span: span)
+    class_call_with!(id, class_args, new_name, args, span)
+  end
+
+  # Whether a tuple literal's value of type `got` widens to the element
+  # type `want`: the same type, or a member of a union (not an abstract
+  # class) that holds it, as `coerce` converts a single value.
+  def widens_to(got : Ty, want : Ty) : Bool
+    got == want || (@prog.is_union(want) && !@prog.is_abstract_class(want) && @prog.is_subtype(got, want))
+  end
+
+  # `a..b`, `a...b`: `::Range.new(a, b, exclusive: ...)`. An integer
+  # literal end takes the other end's type. An open start is 0 and an
+  # open end -1, which only mean something as indices (`s[2..]` is
+  # `s[2..-1]`).
+  def range_lit!(from : Box(Syntax::Expr)?, to : Box(Syntax::Expr)?, exclusive : Bool, want : Want, span : Diagnostics::Span) : Expr
+    from_e = Syntax::Expr.new(kind: Syntax::ExprKind::IntLit("0"), span: span)
+    if f = from
+      from_e = f.value.clone
+    end
+    to_e = Syntax::Expr.new(kind: Syntax::ExprKind::Unary(Syntax::UnOp::Neg, Box.new(Syntax::Expr.new(kind: Syntax::ExprKind::IntLit("1"), span: span))), span: span)
+    if t = to
+      to_e = t.value.clone
+    end
+    a = Bodies.error(span)
+    b = Bodies.error(span)
+    if Bodies.gb_int_literal(from_e) && !Bodies.gb_int_literal(to_e)
+      b = expr!(to_e, Want::Value)
+      a = expr!(from_e, Want::Typed(b.ty))
+    else
+      a = expr!(from_e, Want::Value)
+      b = expr!(to_e, Want::Typed(a.ty))
+    end
+    rg = core_type_named("Range")
+    return Bodies.error(span) if rg.nil?
+    range = rg
+    excl = Syntax::Expr.new(kind: Syntax::ExprKind::BoolLit(exclusive), span: span)
+    args = [CallArg.new(value: ArgIn::Typed(a), span: span), CallArg.new(value: ArgIn::Typed(b), span: span), CallArg.new(name: Syntax::Name.new(text: "exclusive", span: span), value: ArgIn::Ast(excl), span: span)]
+    class_call!(range, Syntax::Name.new(text: "new", span: span), args, span)
+  end
+
+  # `[a, b]`, `[] of T`, or `[]` where the expected type says what it
+  # holds (SPEC §3: empty collections are inferred from the signature).
+  def array_lit!(elems : Array(Syntax::Expr), of_type : Syntax::Type?, want : Want, span : Diagnostics::Span) : Expr
+    elem : Ty? = nil
+    if ot = of_type
+      elem = resolve_ty!(ot, @cx.sc)
+    elsif t = want.expected
+      elem = @prog.array_elem(t)
+    end
+    values = [] of Expr
+    elems.each do |e|
+      v = expr!(e, Want.of(elem))
+      if t = elem
+        values << coerce!(v, t, "this element (an array holds one type)")
+      else
+        elem = v.ty if v.ty != Ty::Error && v.ty != Ty::Never
+        values << v
+      end
+    end
+    found = elem
+    if found.nil?
+      if elems.empty?
+        err_help!("E0505", "can't tell what this empty array holds", span, "write `[] of Type`, or use it where its type is known")
+      end
+      return Bodies.error(span)
+    end
+    ty = @prog.array_of!(found)
+    Bodies.ex(ExprKind::ArrayLit(values), ty, span)
+  end
+
+  # Whether `recv` is the path `StaticArray`, the core type: the head of a
+  # literal `StaticArray[1, 2]`.
+  def is_static_array_path!(recv : Syntax::Expr) : Bool
+    case recv.kind
+    in PathExpr(p)
+      return false if p.names.size != 1 || p.names[0].text != "StaticArray"
+      if item = resolve_path_value!(p, @cx.sc)
+        case item
+        in Type(t) then return @prog.types[t.index].kind == TypeKind::Primitive(Prim::StaticArray)
+        else
+          return false
+        end
+      end
+      return false
+    else
+      return false
+    end
+  end
+
+  # `StaticArray[1, 2, 3]` (SPEC §4): its elements' type from the type
+  # expected here, else from the first element, as an array literal's.
+  def static_array_lit!(args : Array(Syntax::Arg), want : Want, span : Diagnostics::Span) : Expr
+    elem : Ty? = nil
+    if t = want.expected
+      if parts = @prog.static_array_parts(t)
+        elem = parts[0]
+      end
+    end
+    values = [] of Expr
+    args.each do |a|
+      case a
+      in Pos(e)
+        v = expr!(e, Want.of(elem))
+        if t = elem
+          values << coerce!(v, t, "this element (a static array holds one type)")
+        else
+          elem = v.ty if v.ty != Ty::Error && v.ty != Ty::Never
+          values << v
+        end
+      else
+        err_help!("E0402", "a `StaticArray` literal takes values only", span, "write `StaticArray[1, 2, 3]`")
+        return Bodies.error(span)
+      end
+    end
+    if values.empty?
+      err_help!("E0505", "a `StaticArray` literal needs at least one value", span, "for no values write `StaticArray(Int64, 0).new(0)`")
+      return Bodies.error(span)
+    end
+    found = elem
+    return Bodies.error(span) if found.nil?
+    sa = TypeId.new(0)
+    if x = @prog.prims[Prim::StaticArray]?
+      sa = x
+    end
+    ty = @prog.app!(sa, [found, Ty::Int(values.size)])
+    Bodies.ex(ExprKind::ArrayLit(values), ty, span)
+  end
+
+  # `->(x : Int64) { ... }`: a proc that owns what it captures (SPEC §8).
+  # Its body is checked here, with its own return type and no access to
+  # the enclosing method's `self`, loops or block. A parameter without a
+  # type takes it from the proc type expected here, if one is (an
+  # argument, a typed variable, a field default, a return value, an array
+  # literal's element type).
+  def proc_lit!(params : Array(Syntax::Param), ret : Syntax::Type?, body : Array(Syntax::Expr), want : Want, span : Diagnostics::Span) : Expr
+    kept = replace(mut @cx.kept_hint, nil)
+    infer_ret = @cx.infer_proc_ret
+    @cx.infer_proc_ret = false
+    expected : ProcTy? = nil
+    if t = want.expected
+      expected = @prog.proc_parts(t)
+    end
+    from_expected = false
+    arity_reported = false
+    ps = [] of {String, Diagnostics::Span, Ty, BlockUse}
+    i = 0
+    while i < params.size
+      ty = Ty::Error
+      if pt = params[i].type
+        ty = resolve_ty!(pt, @cx.sc)
+      elsif exp = expected
+        if exp.params.size == params.size
+          from_expected = true
+          ty = exp.params[i]
+        elsif arity_reported
+          ty = Ty::Error
+        else
+          arity_reported = true
+          pn = @prog.proc_name(exp.params, exp.muts, exp.ret, nil)
+          pname = params[i].name.text
+          n = params.size
+          m = exp.params.size
+          err_help!("E0406", "proc parameter `#{pname}` needs a type: this proc has #{n} parameter#{n == 1 ? "" : "s"}, but the `#{pn}` expected here takes #{m}", params[i].name.span, "give it #{m} parameter#{m == 1 ? "" : "s"}, or write `#{pname} : Type`")
+          ty = Ty::Error
+        end
+      else
+        pname = params[i].name.text
+        d = Checker.dg("E0406", "proc parameter `#{pname}` needs a type", params[i].name.span)
+        d.note!("a parameter's type may be left out only where a proc type is expected: an argument, a typed variable, a field's default, a return value, or an array literal with `of`")
+        d.help = "write `#{pname} : Type` (SPEC §8)"
+        err!(d)
+        ty = Ty::Error
+      end
+      if params[i].mode == Syntax::Mode::Own
+        err_help!("E0418", "a proc's parameters are lent, never `own`", params[i].span, "remove `own`, or write `mut` if the proc changes it; what the proc must keep, it captures (SPEC §8)")
+      end
+      # What's expected of a parameter, `mut` or not, holds whether or not
+      # its type is written.
+      mutable = params[i].mode == Syntax::Mode::Mut
+      taken = mutable
+      if exp = expected
+        taken = exp.muts[i] if exp.params.size == params.size
+      end
+      use = block_use!(Syntax::BlockName.new(name: params[i].name.clone, mutable: mutable), taken, "the type expected here")
+      if !params[i].default.nil? || params[i].splat
+        unsupported_expr!(params[i].span, "default and splat proc parameters", "a later milestone")
+      end
+      ps << {params[i].name.text, params[i].name.span, ty, use}
+      i += 1
+    end
+    # With its parameters' types taken from the expected proc type, its
+    # value is checked against that type's return type.
+    declared : Ty? = nil
+    if rt = ret
+      declared = resolve_ty!(rt, @cx.sc)
+    elsif from_expected && !infer_ret
+      if exp = expected
+        declared = exp.ret
+      end
+    end
+    proc_body!(ps, declared, discard_nil: from_expected, body: body, kept: kept, span: span, what: "the proc's return type")
+  end
+
+  # The block given to a call that doesn't `yield`, as the proc for its
+  # parameter in `kept`, of type `want`. Its parameters take their types
+  # from the proc type and its value is checked against the return type;
+  # it captures as a `->` proc does. With `open_ret`, the call infers the
+  # proc's return type from the block's value (`map(f : T -> U) forall
+  # U`).
+  def block_proc!(b : Syntax::Block, want : ProcTy, open_ret : Bool, own kept : KeptBy) : Expr
+    eps = want.params
+    if b.params.size > eps.size
+      param = ""
+      if c = kept.call
+        param = c[1]
+      end
+      keeper = ""
+      if k = kept.keeper
+        keeper = k
+      end
+      err_at!("E0404", "the block for `#{param}` of `#{keeper}` takes #{eps.size} parameter#{eps.size == 1 ? "" : "s"}, but this one has #{b.params.size}", b.span)
+    end
+    ps = [] of {String, Diagnostics::Span, Ty, BlockUse}
+    lender = "the call"
+    if k = kept.keeper
+      lender = "`#{k}`"
+    end
+    i = 0
+    while i < eps.size
+      if i < b.params.size
+        use = block_use!(b.params[i], want.muts[i], lender)
+        ps << {b.params[i].name.text, b.params[i].name.span, eps[i], use}
+      else
+        # A parameter the block doesn't name: a local nothing can refer
+        # to.
+        ps << {" arg#{i}", b.span, eps[i], want.muts[i] ? BlockUse::Offered : BlockUse::Read}
+      end
+      i += 1
+    end
+    j = eps.size
+    while j < b.params.size
+      ps << {b.params[j].name.text, b.params[j].name.span, Ty::Error, BlockUse::Read}
+      j += 1
+    end
+    eret : Ty? = nil
+    eret = want.ret if !open_ret
+    proc_body!(ps, eret, discard_nil: true, body: b.body, kept: kept, span: b.span, what: "the block's value")
+  end
+
+  # Checks a proc's body: its parameters (name, where, type), its
+  # declared return type if any. With `discard_nil`, a declared `Nil`
+  # return ignores the body's value, as a block's does.
+  def proc_body!(own params : Array({String, Diagnostics::Span, Ty, BlockUse}), declared : Ty?, discard_nil : Bool, body : Array(Syntax::Expr), own kept : KeptBy?, span : Diagnostics::Span, what : String) : Expr
+    base = @cx.locals.size
+    saved_names = @cx.names.size
+    ids = [] of LocalId
+    uses = [] of BlockUse
+    tys = [] of Ty
+    params.each do |p|
+      uses << p[3]
+      ids << declare_local!(p[0], p[2], p[1])
+      tys << p[2]
+    end
+    # The body runs later, elsewhere: nothing narrowed, no loops or block
+    # to leave, its own `return`.
+    narrow = replace(mut @cx.narrow, SortedMap(NarrowKey, Ty).new)
+    jumps = replace(mut @cx.jumps, [] of Jump)
+    returns = replace(mut @cx.returns, [] of Ty)
+    old_ret = @cx.ret
+    instance = @cx.instance
+    func = @cx.func
+    @cx.ret = declared
+    @cx.instance = false
+    @cx.func = nil
+    @cx.procs << ProcFrame.new(base: base, what: "a proc", owns: false, kept_by: kept, stmt: @cx.stmt)
+    nil_ty = @prog.prim(Prim::Nil)
+    declared_nil = false
+    if d = declared
+      declared_nil = d == nil_ty
+    end
+    want = discard_nil && declared_nil ? Want::Discard : Want.of(declared)
+    b = block!(body, want, span)
+    if want.discard? && b.ty != Ty::Never && b.ty != Ty::Error && b.ty != nil_ty
+      bspan = b.span
+      n = Bodies.ex(ExprKind::Nil, nil_ty, bspan)
+      b = Bodies.ex(ExprKind::Block([b, n]), nil_ty, bspan)
+    end
+    fr = @cx.procs.pop!
+    frame = ProcFrame.new(base: base, what: "a proc")
+    if f = fr
+      frame = f.clone
+    end
+    if t = declared
+      b2 = coerce!(b, t, what)
+      restore_proc!(narrow, jumps, returns, old_ret, instance, func)
+      return finish_proc!(ids, uses, tys, t, frame, base, saved_names, b2, span)
+    end
+    all = replace(mut @cx.returns, [] of Ty)
+    all << b.ty
+    rty = @prog.union_of!(all)
+    restore_proc!(narrow, jumps, returns, old_ret, instance, func)
+    rty = nil_ty if rty == Ty::Never
+    b3 = coerce!(b, rty, "the proc's value")
+    coerce_returns!(mut b3, rty)
+    finish_proc!(ids, uses, tys, rty, frame, base, saved_names, b3, span)
+  end
+
+  # Makes every `return` value in `e`, the body of a proc, fiber or
+  # `par_map` block whose type is inferred as the union of what it
+  # returns (`rty`), a value of that union, as its last value is. Nested
+  # procs and fibers have their own `return`s; a `yield` block's return
+  # from this one.
+  def coerce_returns!(mut e : Expr, rty : Ty) : Nil
+    case e.kind
+    in Proc, Detach, Spawn, ParMap then return
+    in Return(v)
+      if x = v
+        if x.value.ty != rty
+          inner = x.value.clone
+          fixed = coerce!(inner, rty, "the block's value")
+          e.kind = ExprKind::Return(Box.new(fixed))
+          return
+        end
+      end
+    else
+      nil
+    end
+    return if !gb_needs_coerce(e, rty, top: true)
+    e.map_children! do |c|
+      x = c.clone
+      coerce_returns!(mut x, rty)
+      x
+    end
+  end
+
+  # Whether `coerce_returns!` would change anything in `e` (`top`: `e`
+  # itself was looked at already).
+  private def gb_needs_coerce(e : Expr, rty : Ty, top : Bool) : Bool
+    if !top
+      case e.kind
+      in Proc, Detach, Spawn, ParMap then return false
+      in Return(v)
+        if x = v
+          return true if x.value.ty != rty
+        end
+      else
+        nil
+      end
+    end
+    found = false
+    e.each_child do |c|
+      found = true if !found && gb_needs_coerce(c, rty, top: false)
+    end
+    found
+  end
+
+  # Puts back what a proc's body set aside.
+  def restore_proc!(own narrow : SortedMap(NarrowKey, Ty), own jumps : Array(Jump), own returns : Array(Ty), ret : Ty?, instance : Bool, func : FuncId?) : Nil
+    @cx.narrow = narrow
+    @cx.jumps = jumps
+    @cx.returns = returns
+    @cx.ret = ret
+    @cx.instance = instance
+    @cx.func = func
+  end
+
+  # The proc expression for a checked body.
+  def finish_proc!(own params : Array(LocalId), own uses : Array(BlockUse), own tys : Array(Ty), ret : Ty, own frame : ProcFrame, base : Int64, saved_names : Int64, own body : Expr, span : Diagnostics::Span) : Expr
+    while @cx.names.size > saved_names
+      @cx.names.pop!
+    end
+    finish = @cx.locals.size
+    ty = @prog.proc_of!(tys, ret, uses.map { |u| u != BlockUse::Read })
+    # Capturing moves the variable in (SPEC §8): it's no longer narrowed.
+    frame.captures.each do |c|
+      k = NarrowKey.local(c)
+      kept = SortedMap(NarrowKey, Ty).new
+      @cx.narrow.each do |n, t|
+        kept[n.clone] = t if !n.within(k)
+      end
+      @cx.narrow = kept
+    end
+    fix : CopyFix? = nil
+    if st = frame.stmt
+      fix = copy_fix!(st, frame.captures, body)
+    end
+    Bodies.ex(ExprKind::Proc(params, uses, frame.captures.clone, {base, finish}, Box.new(body), frame.kept_by.clone, fix), ty, span)
+  end
+
+  # `rain fix`'s copies for a proc made in statement `stmt`: each capture
+  # whose type can be cloned and which the proc names only by its name,
+  # and no `NAME_copy` in sight. Only for a statement that starts its
+  # line, so the copy goes on a line of its own.
+  def copy_fix!(stmt : Diagnostics::Span, captures : Array(LocalId), body : Expr) : CopyFix?
+    # The text before the statement on its line (Rust takes the line's
+    # first `col - 1` characters).
+    line_start = stmt.start
+    while line_start > 0 && @input.map.snippet(Diagnostics::Span.new(file: stmt.file, start: line_start - 1, finish: line_start)) != "\n"
+      line_start -= 1
+    end
+    indent = @input.map.snippet(Diagnostics::Span.new(file: stmt.file, start: line_start, finish: stmt.start))
+    indent.each_char do |c|
+      return nil if c != ' ' && c != '\t'
+    end
+    ct = core_type_named("Clone")
+    return nil if ct.nil?
+    clone = Ty::Named(ct)
+    mentions = [] of {String, Array(Diagnostics::Span)}
+    captures.each do |c|
+      name = @cx.locals[c.index].name.clone
+      ty = @cx.locals[c.index].ty
+      next if !local_quiet("#{name}_copy").nil? || !satisfies!(ty, clone)
+      spans = [] of Diagnostics::Span
+      Bodies.gb_local_spans(body, c, mut spans)
+      # Sorted by start (stable), then equal neighbours dropped.
+      sorted = [] of Diagnostics::Span
+      spans.each do |s|
+        at = sorted.size
+        while at > 0 && sorted[at - 1].start > s.start
+          at -= 1
+        end
+        sorted.insert!(at, s)
+      end
+      uniq = [] of Diagnostics::Span
+      sorted.each { |s| uniq << s if uniq.empty? || uniq[uniq.size - 1] != s }
+      if !uniq.empty? && uniq.all? { |s| @input.map.snippet(s) == name }
+        mentions << {name, uniq}
+      end
+    end
+    return nil if mentions.empty?
+    CopyFix.new(at: Diagnostics::Span.at(stmt.file, stmt.start), indent: indent, mentions: mentions)
+  end
+end
+
+module Bodies
+  # The last `::` segment of a type's name (Rust's
+  # `name.rsplit("::").next()`).
+  private(drop) def self.last_segment(name : String) : String
+    if i = name.byte_rindex("::")
+      return name.byte_slice(i + 2, name.bytesize - i - 2)
+    end
+    name.clone
+  end
+
+  # An integer literal, or `-` and one (`range_lit`'s `literal`).
+  private(drop) def self.gb_int_literal(e : Syntax::Expr) : Bool
+    case e.kind
+    in IntLit then true
+    in Unary(op, x)
+      return false if op != Syntax::UnOp::Neg
+      case x.value.kind
+      in IntLit then true
+      else
+        false
+      end
+    else
+      false
+    end
+  end
+
+  # The span of every read of local `id` in `e` (`copy_fix`'s `walk`).
+  private(drop) def self.gb_local_spans(e : Expr, id : LocalId, mut out : Array(Diagnostics::Span)) : Nil
+    case e.kind
+    in Local(l)
+      out << e.span if l == id
+    else
+      nil
+    end
+    e.each_child { |c| Bodies.gb_local_spans(c, id, mut out) }
+  end
+end

@@ -1,0 +1,171 @@
+# Every way of reading gives what the model gives, whatever the text, the
+# characters and the pieces it comes in.
+
+require "csv"
+require "./drip"
+require "./model"
+
+private def by_each_row(text : String, separator : Char, quote_char : Char) : String
+  reading = Reading.new
+  problem = Csv.each_row(text, separator, quote_char) { |row| reading.rows << row.clone }
+  reading.problem = problem.message if !problem.nil?
+  reading.shown
+end
+
+private def by_each_row_io(bytes : Array(UInt8), most : Int64, separator : Char, quote_char : Char, max_row : Int64 = Csv::MAX_ROW) : String
+  reading = Reading.new
+  problem = Csv.each_row_io(Drip.of(bytes, most), separator, quote_char, max_row) { |row| reading.rows << row.clone }
+  case problem
+  in Csv::MalformedCsvError then reading.problem = problem.message
+  in IoError then panic("reading failed: #{problem.message}")
+  in Nil then nil
+  end
+  reading.shown
+end
+
+# Puts the tokens back together into rows, as `Parser`'s rows are.
+private def by_tokens(own lexer : Csv::Lexer) : String
+  reading = Reading.new
+  row = [] of String
+  while true
+    token = lexer.next_token!
+    case token
+    in Csv::Token
+      case token.kind
+      in Cell then row << token.value
+      in Newline then reading.rows << replace(mut row, [] of String)
+      in Eof
+        again = lexer.next_token!
+        assert(again.is_a?(Csv::Token) && again.kind == Csv::Token::Kind::Eof)
+        break
+      end
+    in Csv::MalformedCsvError
+      reading.problem = token.message
+      again = lexer.next_token!
+      assert(again.is_a?(Csv::MalformedCsvError) && again.message == token.message)
+      return reading.shown
+    in IoError then panic("reading failed: #{token.message}")
+    end
+  end
+  reading.rows << row if !row.empty?
+  reading.shown
+end
+
+private def by_reader(own csv : Csv) : String
+  reading = Reading.new
+  while true
+    moved = csv.next!
+    case moved
+    in Bool
+      break if !moved
+      reading.rows << csv.row
+    in Csv::MalformedCsvError
+      reading.problem = moved.message
+      assert(csv.next! == false)
+      break
+    in IoError then panic("reading failed: #{moved.message}")
+    end
+  end
+  reading.shown
+end
+
+private def agree(bytes : Array(UInt8), separator : Char, quote_char : Char)
+  text = String.from_bytes(bytes)
+  expected = model(text, separator, quote_char).shown
+  assert_eq(by_each_row(text, separator, quote_char), expected)
+  assert_eq(by_tokens(Csv::Lexer.from(text, separator, quote_char)), expected)
+  assert_eq(by_reader(Csv.from(text, separator: separator, quote_char: quote_char)), expected)
+  assert_eq(by_reader(Csv.from_io(Drip.of(bytes, 2), separator: separator, quote_char: quote_char)), expected)
+  assert_eq(by_tokens(Csv::Lexer.from_io(Drip.of(bytes, 1), separator, quote_char)), expected)
+  [1, 2, 3, 5, 8, 13, 1000].each do |most|
+    assert_eq(by_each_row_io(bytes, most, separator, quote_char), expected)
+  end
+  [1, 2, 3, 7, 20].each { |max_row| agree_on_limit(bytes, separator, quote_char, max_row) }
+end
+
+# The same with a limit, for the readers that have one.
+private def agree_on_limit(bytes : Array(UInt8), separator : Char, quote_char : Char, max_row : Int64)
+  expected = model(String.from_bytes(bytes), separator, quote_char, max_row).shown
+  [1, 2, 5, 1000].each do |most|
+    assert_eq(by_each_row_io(bytes, most, separator, quote_char, max_row), expected)
+    assert_eq(by_tokens(Csv::Lexer.from_io(Drip.of(bytes, most), separator, quote_char, max_row)), expected)
+  end
+  assert_eq(by_reader(Csv.from_io(Drip.of(bytes, 3), separator: separator, quote_char: quote_char, max_row: max_row)), expected)
+end
+
+# A text of few different characters, so that every case comes up often.
+private def dense(choices : Array(UInt8), pieces : Array(String)) : Array(UInt8)
+  out = ""
+  choices.each { |choice| out << pieces[choice.to_i64 % pieces.size] }
+  out.bytes
+end
+
+test "the cases in the specification" do
+  [
+    "",
+    "\n",
+    "\r",
+    "\r\n",
+    "a",
+    "a\n",
+    "a\n\n",
+    "a\n\nb",
+    "a,",
+    ",",
+    ",\n",
+    "\"\"",
+    "\"\"\n",
+    "\"\",",
+    "a,b\r\nc,d\r",
+    "\r\r\n\n",
+    "\"a\"b",
+    "a\"b",
+    "\"a\nb",
+    "\"a\r\nb",
+    "\"a\rb",
+    "\"a\n",
+    "\"",
+    "\"\"\"",
+    "\"\"\"\"",
+    " \"a\"",
+    "\"a\" ",
+    "\"a\",\"b\"\n\"c\"",
+    "\"a,b\n\"\"c\"\"\r\n\",d",
+    "h\u{e9}llo\"",
+    "\"h\u{e9}\"\u{e9}",
+    "\u{feff}a,b",
+    "a\0b,\0",
+    "x,\"\"\"\",y",
+    "12345678,",
+    "1234567,\"",
+    "1234567\n\n\n\n\n\n\n\n\n",
+  ].each { |text| agree(text.bytes, ',', '"') }
+end
+
+property "ASCII separators and quotes" do |choices : Array(UInt8)|
+  bytes = dense(choices, ["a", "b,", ",", "\"", "\"", "\n", "\r", "\"\"", "\u{e9}", "longer than a word"])
+  agree(bytes, ',', '"')
+  agree(bytes, '\t', '\'')
+  agree(bytes, 'a', 'b')
+end
+
+property "separators and quotes outside ASCII" do |choices : Array(UInt8)|
+  # Each pair starts with the same byte.
+  bytes = dense(choices, ["a", "\u{e9}", "\u{e8}", "\u{201c}", "\u{201d}", "\n", "\r", "\u{201c}\u{201c}", "\u{1f600}", "\u{1f601}", "\0"])
+  agree(bytes, '\u{e9}', '\u{201c}')
+  agree(bytes, '\u{1f600}', '\u{e9}')
+  agree(bytes, ';', '\u{1f600}')
+  agree(bytes, '\0', 'a')
+end
+
+fuzz "any bytes" do |data : Array(UInt8)|
+  agree(data, ',', '"')
+end
+
+fuzz "dense text" do |data : Array(UInt8)|
+  bytes = dense(data, ["a", ",", "\"", "\n", "\r", "\"\"", "\u{e9}", "\u{e8}", "seventeen letters", "\",", "\"\n"])
+  agree(bytes, ',', '"')
+  agree(bytes, '\u{e9}', '"')
+  agree(bytes, ',', '\u{e8}')
+  agree(bytes, '\u{e8}', '\u{e9}')
+end

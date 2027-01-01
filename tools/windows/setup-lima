@@ -1,0 +1,140 @@
+#!/bin/bash
+# Puts Wine for arm64 and x86_64 Windows programs in a Lima VM (Ubuntu
+# 26.04, `vz` with Rosetta on) for `run-in-lima`: about 2 GB there.
+# Everything is Ubuntu's own packages; nothing is installed on the Mac.
+#   tools/windows/setup-lima [VM]      (default: rain)
+set -euo pipefail
+exec limactl shell --workdir / "${1:-rain}" -- bash -s <<'VM'
+set -euo pipefail
+cd "$HOME"
+
+# What both `run` scripts do with their Wine (the array `wine`).
+#
+# One idle program keeps Wine's server and services up for half an hour:
+# they take seconds to start under Rosetta. And the program's stderr goes
+# through a file: when it's the program that starts the server, the server
+# keeps the program's stderr, and whoever reads a pipe there would wait
+# until the server ends. Rosetta sometimes writes a line of its own there,
+# from one of Wine's processes and not the program (which goes on; one that
+# does crash this way exits with 133): it's left out.
+cat > "$HOME/wine-run.sh" <<'RUN'
+if [ -d "$WINEPREFIX/drive_c/windows/system32" ]; then
+  (
+    flock -n 9 || exit 0
+    (sleep 1800 9>&- | setsid "${wine[@]}" cmd) </dev/null >/dev/null 2>&1 &
+  ) 9>"$WINEPREFIX.lock"
+fi
+err=$(mktemp)
+exec 3<&0
+"${wine[@]}" "$@" <&3 3<&- 2>"$err" &
+program=$!
+exec 3<&-
+tail -s 0.02 -n +1 -f --pid=$program "$err" |
+  sed -u '/^rosetta error: invalid gdt selector index 5$/{$d;N;s/^.*\n[ \x00]//}' >&2 &
+status=0
+wait $program || status=$?
+wait $!
+rm -f "$err"
+exit $status
+RUN
+
+# arm64: Ubuntu's Wine 10 marks ntdll.so as BTI-protected, but its two
+# assembly entry points have no landing pad, so on a CPU with BTI (Apple
+# M4) every program hangs in an illegal-instruction loop. ~/wine-arm64 is
+# the installed Wine by symlinks, with a copy of ntdll.so whose BTI flag is
+# clear.
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wine wine64 bubblewrap >/dev/null
+from=/usr/lib/aarch64-linux-gnu/wine
+to=$HOME/wine-arm64/lib/aarch64-linux-gnu/wine
+rm -rf "$HOME/wine-arm64"
+mkdir -p "$to/aarch64-unix" "$HOME/wine-arm64/share"
+ln -s /usr/share/wine "$HOME/wine-arm64/share/wine"
+cp "$from/wine" "$from/wineserver" "$to/"
+ln -s "$from/aarch64-windows" "$to/"
+ln -s "$from"/aarch64-unix/* "$to/aarch64-unix/"
+rm "$to/aarch64-unix/ntdll.so"
+python3 - "$from/aarch64-unix/ntdll.so" "$to/aarch64-unix/ntdll.so" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], "rb").read())
+phoff, n = struct.unpack_from("<Q", d, 32)[0], struct.unpack_from("<H", d, 56)[0]
+PT_GNU_PROPERTY = 0x6474E553
+at = next(struct.unpack_from("<Q", d, phoff + 56 * k + 8)[0] for k in range(n)
+          if struct.unpack_from("<I", d, phoff + 56 * k)[0] == PT_GNU_PROPERTY)
+feature = d.find(struct.pack("<II", 0xC0000000, 4), at, at + 64)
+assert feature > 0, "no AArch64 feature property"
+flags = struct.unpack_from("<I", d, feature + 8)[0]
+struct.pack_into("<I", d, feature + 8, flags & ~1)  # BTI
+open(sys.argv[2], "wb").write(d)
+PY
+cat > "$HOME/wine-arm64/run" <<'RUN'
+#!/bin/bash
+export WINEPREFIX=$HOME/.wine-arm64 LC_ALL=C.UTF-8
+wine=("$HOME/wine-arm64/lib/aarch64-linux-gnu/wine/wine")
+. "$HOME/wine-run.sh"
+RUN
+
+# x86_64: Ubuntu's amd64 Wine unpacked in ~/wine-x86_64, apart from the
+# VM's own packages, and run with that folder as /usr.
+if [ ! -x "$HOME/wine-x86_64/run" ]; then
+  apt=$HOME/wine-amd64-apt root=$HOME/wine-x86_64
+  rm -rf "$apt" "$root"
+  mkdir -p "$apt"/{state/lists/partial,cache/archives/partial,parts} "$root"
+  : > "$apt/status"
+  for suite in resolute resolute-updates; do
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu $suite main universe"
+  done > "$apt/sources.list"
+  opts=(-o Dir::State="$apt/state" -o Dir::State::status="$apt/status" -o Dir::Cache="$apt/cache"
+    -o Dir::Etc::sourcelist="$apt/sources.list" -o Dir::Etc::sourceparts=- -o Dir::Etc::parts="$apt/parts"
+    -o APT::Architecture=amd64 -o APT::Architectures=amd64 -o APT::Install-Recommends=false
+    -o APT::Sandbox::User="$USER")
+  apt-get "${opts[@]}" update >/dev/null
+  apt-get "${opts[@]}" install -y --download-only wine wine64 >/dev/null
+  # Without what console programs don't use: 32-bit Windows, documentation,
+  # fonts, graphics drivers, video codecs, debug information.
+  lib=usr/lib/x86_64-linux-gnu
+  for deb in "$apt"/cache/archives/*.deb; do
+    # (The folder is made for `run` to mount this system's locales on.)
+    mkdir -p "$root/usr/lib/locale"
+    dpkg-deb --fsys-tarfile "$deb" | tar x -C "$root" --exclude="./$lib/wine/i386-windows" \
+      --exclude='./usr/share/doc' --exclude='./usr/share/man' --exclude='./usr/share/icons' \
+      --exclude='./usr/share/locale' --exclude='./usr/share/fonts' --exclude="./$lib/dri" \
+      --exclude="./$lib/libLLVM*" --exclude="./$lib/libgallium*" --exclude="./$lib/libicu*" \
+      --exclude="./$lib/libavcodec*" --exclude="./$lib/libx26*" --exclude="./$lib/libcodec2*"
+  done
+  rm -rf "$apt"
+  strip=$(ls /usr/lib/llvm-*/bin/llvm-strip 2>/dev/null | tail -1 || true)
+  [ -z "$strip" ] || find "$root/$lib/wine/x86_64-windows" -type f -exec "$strip" --strip-debug {} +
+fi
+cat > "$HOME/wine-x86_64/run" <<'RUN'
+#!/bin/bash
+root=$HOME/wine-x86_64
+export WINEPREFIX=$HOME/.wine-x86_64
+wine=(bwrap --ro-bind "$root/usr" /usr --symlink usr/lib64 /lib64 --symlink usr/lib /lib
+  --symlink usr/bin /bin --ro-bind /usr/lib/locale /usr/lib/locale --ro-bind /etc /etc
+  --dev /dev --proc /proc --bind /tmp /tmp --bind "$HOME" "$HOME" --ro-bind-try /Users /Users
+  --setenv LC_ALL C.UTF-8 /usr/lib/x86_64-linux-gnu/wine/wine)
+. "$HOME/wine-run.sh"
+RUN
+chmod +x "$HOME/wine-arm64/run" "$HOME/wine-x86_64/run"
+
+# The first run sets up each Wine's own C: drive. Then, for x86_64, the DLL
+# Ubuntu's Wine looks for beside its own, and no hardware services (their
+# drivers fail slowly under Rosetta).
+if [ ! -d "$HOME/.wine-arm64/drive_c" ]; then
+  WINEDEBUG=-all timeout 120 "$HOME/wine-arm64/run" cmd /c exit || true
+fi
+if [ ! -d "$HOME/.wine-x86_64/drive_c" ]; then
+  WINEDEBUG=-all timeout 120 "$HOME/wine-x86_64/run" cmd /c exit || true
+  cp "$HOME/wine-x86_64/usr/x86_64-w64-mingw32ucrt/lib/zlib1.dll" "$HOME/.wine-x86_64/drive_c/windows/system32/"
+  python3 - "$HOME/.wine-x86_64/system.reg" <<'PY'
+import re, sys
+off = r"winebth|winebus|winehid|wineusb|PlugPlay|SCardSvr|Spooler|StiSvc|BITS|TermService|NDIS"
+text = open(sys.argv[1], encoding="latin-1").read()
+text = re.sub(r'(?mis)(^\[System\\\\\w+\\\\Services\\\\(?:%s)\][^\[]*?"Start"=dword:)\w+' % off, r"\g<1>00000004", text)
+open(sys.argv[1], "w", encoding="latin-1").write(text)
+PY
+fi
+for w in arm64 x86_64; do
+  echo "$w: $(WINEDEBUG=-all timeout 60 "$HOME/wine-$w/run" cmd /c ver | tr -d '\r\n')"
+done
+VM

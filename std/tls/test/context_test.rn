@@ -1,0 +1,321 @@
+# Loading certificates and keys, whom to trust, protocols and versions, and
+# picking a context by name.
+require "tls"
+require "./support"
+
+def message(r : Nil | Tls::TlsError | IoError) : String
+  case r
+  in Nil then "fine"
+  in Tls::TlsError then r.message.clone
+  in IoError then "IoError"
+  end
+end
+
+test "a key that isn't the certificate's is refused, whichever comes first" do
+  pem = text_in(FIXTURES + "a.test.pem")
+  key = text_in(FIXTURES + "a.test.key")
+  other = text_in(FIXTURES + "b.test.key")
+  first = context_of(Tls::Context.server)
+  ok(first.certificate_chain_pem!(pem))
+  assert_eq(message(first.private_key_pem!(other)), "Loading the private key failed: key values mismatch")
+  ok(first.private_key_pem!(key))
+  second = context_of(Tls::Context.server)
+  ok(second.private_key_pem!(other))
+  assert_eq(message(second.certificate_chain_pem!(pem)), "Loading the certificate chain failed: key values mismatch")
+  ok(second.private_key_pem!(key))
+  ok(second.certificate_chain_pem!(pem))
+  # What failed changed nothing.
+  assert_eq(message(second.private_key_pem!(other)), "Loading the private key failed: key values mismatch")
+  assert_eq(meet(first, trusting, "a.test").client, "connected")
+  assert_eq(meet(second, trusting, "a.test").client, "connected")
+  # Keys of another kind too: the CA's certificate is EC, this key RSA.
+  rsa = text_in(FIXTURES + "rsa.key")
+  assert message(first.private_key_pem!(rsa)).starts_with?("Loading the private key failed: ")
+  assert_eq(meet(first, trusting, "a.test").client, "connected")
+end
+
+test "a chain with something broken in it is an error, not a shorter chain" do
+  leaf = text_in(FIXTURES + "b.test.pem")
+  ctx = serving("b.test")
+  whole = text_in(FIXTURES + "localhost.pem")
+  blocks = whole.split("-----END CERTIFICATE-----\n")
+  body = blocks[0].split("\n")
+  middle = body[body.size // 2]
+  bad = [
+    leaf + "-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n",
+    leaf + whole.sub(middle, "!!!!"),
+    leaf + whole.sub(middle + "\n", ""),
+    leaf + whole.sub("-----END CERTIFICATE-----", ""),
+    leaf + whole.sub("-----BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE----"),
+    leaf + whole.sub("-----BEGIN CERTIFICATE-----", ""),
+    leaf + whole.byte_slice(0, whole.bytesize // 2),
+    "",
+    "\u0000",
+    "no certificate",
+    text_in(FIXTURES + "b.test.key"),
+  ]
+  bad.each do |pem|
+    said = message(ctx.certificate_chain_pem!(pem))
+    puts pem unless said.starts_with?("Loading the certificate chain failed: ")
+    assert said.starts_with?("Loading the certificate chain failed: ")
+    client = context_of(Tls::Context.client)
+    ok(client.clear_ca_certificates!)
+    assert message(client.ca_certificates_pem!(pem)).starts_with?("Loading trusted certificates failed: ")
+    # None of the good ones before the broken one is trusted.
+    assert_eq(meet(ctx, client, "b.test").client.includes?("unable to get local issuer"), true)
+  end
+  assert_eq(meet(ctx, trusting, "b.test").client, "connected")
+end
+
+test "the intermediate is sent, and what isn't in the file isn't looked for" do
+  # b.test's file has the intermediate after it; without it clients can't
+  # get from the certificate to the authority they trust.
+  whole = text_in(FIXTURES + "b.test.pem")
+  mark = "-----END CERTIFICATE-----\n"
+  alone = whole.split(mark)[0] + mark
+  ctx = context_of(Tls::Context.server)
+  ok(ctx.certificate_chain_pem!(alone))
+  ok(ctx.private_key!(FIXTURES + "b.test.key"))
+  assert meet(ctx, trusting, "b.test").client.includes?("unable to get local issuer")
+  # Trusting the intermediate is for checking clients, not for sending it.
+  ok(ctx.ca_certificates_pem!(whole))
+  assert meet(ctx, trusting, "b.test").client.includes?("unable to get local issuer")
+  assert_eq(meet(serving("b.test"), trusting, "b.test").client, "connected")
+end
+
+test "a file with more in it than certificates will do" do
+  both = text_in(FIXTURES + "a.test.key") + "a.test, renewed yearly\n" + text_in(FIXTURES + "a.test.pem")
+  ctx = context_of(Tls::Context.server)
+  ok(ctx.certificate_chain_pem!(both.gsub("\n", "\r\n")))
+  ok(ctx.private_key_pem!(both))
+  assert_eq(meet(ctx, trusting, "a.test").client, "connected")
+end
+
+test "a key with a password is refused, and nobody is asked for it" do
+  ctx = context_of(Tls::Context.server)
+  said = message(ctx.private_key!(FIXTURES + "rsa-encrypted.key"))
+  assert said.starts_with?("Loading the private key failed: ")
+  assert_eq(message(ctx.private_key_pem!("")), "Loading the private key failed: unsupported")
+  # A key's own text is never in an error.
+  key = text_in(FIXTURES + "a.test.key")
+  lines = key.split("\n")
+  torn = message(ctx.private_key_pem!(key.sub(lines[1], lines[1].reverse)))
+  assert torn.starts_with?("Loading the private key failed")
+  assert !torn.includes?(lines[1]) && torn.size < 150
+end
+
+test "trusting a folder" do
+  dir = scratch("folder")
+  ctx = context_of(Tls::Context.client)
+  ok(ctx.clear_ca_certificates!)
+  assert_eq(message(ctx.ca_certificates_path!(dir)), "Loading trusted certificates failed: no certificate files in '#{dir}'")
+  _ = File.write(dir + "/README", "These are the ones we trust.\n")
+  _ = File.write_bytes(dir + "/picture", [0xff_u8, 0xd8_u8, 0_u8, 1_u8])
+  _ = Dir.mkdir_p(dir + "/old")
+  assert_eq(message(ctx.ca_certificates_path!(dir)), "Loading trusted certificates failed: no certificate files in '#{dir}'")
+  _ = File.write(dir + "/z.pem", text_in(FIXTURES + "ca.pem"))
+  _ = File.write(dir + "/y.crt", text_in(FIXTURES + "other-ca.pem"))
+  ok(ctx.ca_certificates_path!(dir))
+  assert_eq(meet(serving("localhost"), ctx, "localhost").client, "connected")
+  assert_eq(meet(serving("untrusted"), ctx, "localhost").client, "connected")
+  # One broken file, and none is trusted.
+  _ = File.write(dir + "/zz.pem", "-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n")
+  fresh = context_of(Tls::Context.client)
+  ok(fresh.clear_ca_certificates!)
+  assert message(fresh.ca_certificates_path!(dir)).starts_with?("Loading trusted certificates failed: ")
+  assert meet(serving("localhost"), fresh, "localhost").client.includes?("unable to get local issuer")
+  assert_eq(message(fresh.ca_certificates_path!(dir + "/missing")), "IoError")
+  tidy(dir)
+end
+
+test "clearing forgets the system's certificates and those added" do
+  ctx = trusting
+  assert_eq(meet(serving("localhost"), ctx, "localhost").client, "connected")
+  ok(ctx.clear_ca_certificates!)
+  assert meet(serving("localhost"), ctx, "localhost").client.includes?("unable to get local issuer")
+  ok(ctx.ca_certificates!(FIXTURES + "other-ca.pem"))
+  assert meet(serving("localhost"), ctx, "localhost").client.includes?("unable to get local issuer")
+  ok(ctx.ca_certificates!(FIXTURES + "ca.pem"))
+  assert_eq(meet(serving("localhost"), ctx, "localhost").client, "connected")
+end
+
+# The protocol the two sides settle on.
+def settled(server : Tls::Context, client : Tls::Context, name : String = "localhost") : String
+  listener = listening
+  r = scope(timeout: 10.seconds) do |s|
+    said = s.spawn { answer_one(listener, server) }
+    asked = s.spawn do
+      tls = Tls::Socket.client(connected(listener), client, name, verify_name: false)
+      if tls.is_a?(Tls::Socket)
+        _ = tls.write!("hi\n")
+        _ = tls.read!(1000)
+        tls.alpn_protocol || "-"
+      else
+        "no connection"
+      end
+    end
+    mine = text_of(asked.wait)
+    "#{mine} #{text_of(said.wait).split(" ")[2]}"
+  end
+  text_of(r)
+end
+
+test "protocols: the server's order counts, and none in common is no failure" do
+  server = serving("localhost")
+  client = trusting
+  assert_eq(settled(server, client), "- alpn=-")
+  client.alpn_protocols = ["http/1.1", "h2"]
+  assert_eq(settled(server, client), "- alpn=-")
+  server.alpn_protocols = ["h2", "http/1.1"]
+  assert_eq(settled(server, client), "h2 alpn=h2")
+  server.alpn_protocols = ["spdy", "http/1.1"]
+  assert_eq(settled(server, client), "http/1.1 alpn=http/1.1")
+  server.alpn_protocols = ["h3"]
+  assert_eq(settled(server, client), "- alpn=-")
+  server.alpn_protocols = [] of String
+  assert_eq(settled(server, client), "- alpn=-")
+  server.alpn_protocols = ["h2"]
+  client.alpn_protocols = [] of String
+  assert_eq(settled(server, client), "- alpn=-")
+end
+
+test "protocols that can't be sent are left out" do
+  server = serving("localhost")
+  client = trusting
+  long = "x" * 255
+  server.alpn_protocols = ["", "y" * 256, long]
+  client.alpn_protocols = ["y" * 256, "", long]
+  assert_eq(settled(server, client), "#{long} alpn=#{long}")
+  # 65,535 bytes hold 255 names of 256 with their lengths; the one after
+  # doesn't fit, and a short one still does.
+  many = [] of String
+  300.times { |i| many << i.to_s.rjust(3, '0') + "z" * 252 }
+  many << "last"
+  server.alpn_protocols = many
+  client.alpn_protocols = ["last"]
+  assert_eq(settled(server, client), "last alpn=last")
+end
+
+test "a name's own context decides about certificates, the listening one about the rest" do
+  main = serving("localhost")
+  main.alpn_protocols = ["h2"]
+  other = serving("a.test")
+  other.alpn_protocols = ["never"]
+  picked = other.share
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? picked.share : nil })
+  client = trusting
+  client.alpn_protocols = ["never", "h2"]
+  assert_eq(settled(main, client, "a.test"), "h2 alpn=h2")
+  # The newer of the two oldest versions counts.
+  old = trusting
+  listener = listening
+  assert visit(listener, main, ["-tls1_2", "-servername", "a.test"]).new?
+  other.min_version = Tls::Version::Tls13
+  assert visit(listener, main, ["-tls1_2", "-servername", "a.test"]).server.includes?("unsupported protocol")
+  assert visit(listener, main, ["-tls1_2", "-servername", "localhost"]).new?
+  other.min_version = Tls::Version::Tls12
+  main.min_version = Tls::Version::Tls13
+  assert visit(listener, main, ["-tls1_2", "-servername", "a.test"]).server.includes?("unsupported protocol")
+  assert_eq(meet(main, old, "a.test").client, "connected")
+end
+
+test "a picked context without a certificate isn't covered up" do
+  main = serving("localhost")
+  empty = context_of(Tls::Context.server)
+  main.on_server_name!(->(name : String) : Tls::Context? { empty.share })
+  said = meet(main, trusting, "localhost")
+  assert_eq(said.server, "TLS handshake failed: the context for the name the client asks for has no certificate and key")
+  assert_eq(said.client, "TLS handshake failed: the connection closed")
+  bare = context_of(Tls::Context.server)
+  assert meet(bare, trusting, "localhost").server.starts_with?("TLS handshake failed: ")
+end
+
+test "a panic in the proc ends one connection" do
+  main = serving("localhost")
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? panic("no a.test") : nil })
+  assert_eq(meet(main, trusting, "a.test").server, "The server-name proc panicked")
+  assert_eq(meet(main, trusting, "localhost").client, "connected")
+end
+
+test "the proc gets one form of a name, and only real names" do
+  asked = Shared.new([] of String)
+  names = asked.share
+  main = serving("localhost")
+  main.on_server_name!(->(name : String) : Tls::Context? {
+    names.borrow_mut << name.clone
+    nil
+  })
+  ["b.test", "B.TEST", "b.test.", "B.Test."].each { |name| assert main.context_for(name).nil? }
+  ["", ".", "a b", "a\u0000", "a\n", "bücher"].each { |name| assert main.context_for(name).nil? }
+  assert_eq(asked.borrow.join(","), "b.test,b.test,b.test,b.test")
+  listener = listening
+  got = visit(listener, main, ["-servername", "B.TEST."])
+  assert got.server.starts_with?("name=b.test ")
+  assert_eq(asked.borrow.size, 5)
+  _ = visit(listener, main, ["-noservername"])
+  assert_eq(asked.borrow.size, 5)
+end
+
+test "a picked certificate of another kind is the only one shown" do
+  # OpenSSL keeps an RSA and an EC certificate side by side, and shows the
+  # one the client's signatures ask for.
+  dir = scratch("kinds")
+  _ = run_openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=rsa", "-out", dir + "/rsa.pem", "-keyout", dir + "/rsa.key"], "")
+  main = serving("rsa", dir + "/")
+  a = serving("a.test")
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? a.share : nil })
+  listener = listening
+  both = visit(listener, main, ["-servername", "a.test"])
+  assert both.new? && both.client.includes?("CN=a.test")
+  [["-tls1_3"], ["-tls1_2"]].each do |version|
+    first = visit(listener, main, version + ["-servername", "a.test", "-sigalgs", "RSA-PSS+SHA256:ECDSA+SHA256"])
+    assert first.new? && first.client.includes?("CN=a.test")
+    # Rather no connection than the other one's certificate.
+    only = visit(listener, main, version + ["-servername", "a.test", "-sigalgs", "RSA-PSS+SHA256"])
+    assert !only.new? && !only.client.includes?("CN=rsa")
+    assert only.server.starts_with?("TLS handshake failed: ")
+    other = visit(listener, main, version + ["-servername", "rsa", "-sigalgs", "RSA-PSS+SHA256"])
+    assert other.new? && other.client.includes?("CN=rsa")
+  end
+  tidy(dir)
+end
+
+test "old versions are refused" do
+  listener = listening
+  ["-tls1", "-tls1_1"].each do |version|
+    got = visit(listener, serving("localhost"), [version, "-cipher", "ALL:@SECLEVEL=0"])
+    assert got.server.starts_with?("TLS handshake failed: ")
+  end
+  # RSA key exchange, which has no forward secrecy (with an RSA key).
+  dir = scratch("rsa")
+  _ = run_openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=r", "-out", dir + "/r.pem", "-keyout", dir + "/r.key"], "")
+  rsa = serving("r", dir + "/")
+  assert visit(listener, rsa, ["-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256"]).new?
+  assert visit(listener, rsa, ["-tls1_2", "-cipher", "AES128-GCM-SHA256"]).server.includes?("no shared cipher")
+  tidy(dir)
+end
+
+test "handles, sharing and holding" do
+  a = serving("localhost")
+  b = a.share
+  assert_eq(a.handle, b.handle)
+  b.verify_mode = Tls::VerifyMode::Peer
+  assert_eq(a.verify_mode, Tls::VerifyMode::Peer)
+  seen = 0_u64
+  a.holding { |handle| seen = handle }
+  assert_eq(seen, a.handle)
+  assert a.server? && !trusting.server?
+end
+
+test "OpenSSL's error queue is left empty" do
+  ctx = serving("localhost")
+  _ = ctx.certificate_chain_pem!("nothing")
+  _ = ctx.private_key_pem!("nothing")
+  _ = ctx.ca_certificates_pem!("nothing")
+  _ = ctx.ca_certificates!(FIXTURES + "ca.pem")
+  _ = meet(ctx, trusting, "other.test")
+  _ = meet(ctx, trusting, "localhost")
+  unsafe do
+    assert_eq(Tls::LibCrypto.err_get_error, 0_u64)
+  end
+end

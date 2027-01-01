@@ -1,0 +1,194 @@
+require "./cookie"
+require "./grammar"
+require "./instant"
+
+# The cookies of a request or a response: one per name, in the order the
+# names came. Adding a name again replaces its cookie where it was.
+#
+# ```rain
+# cookies = Http::Cookies.from_client_headers({"cookie" => "theme=dark; lang=en"})
+# cookies["lang"].value # => "en"
+# cookies["theme"] = "light"
+# cookies.to_cookie_header # => "theme=light; lang=en"
+# ```
+@[Derive(Clone)]
+struct Cookies
+  @by_name : Hash(String, Cookie) = {} of String => Cookie
+
+  # The cookies of a request's `cookie` header (header names in lowercase;
+  # none when it's missing). Of a repeated name the first is kept: browsers
+  # send the most specific cookie first, and one that a sibling subdomain
+  # set for the whole domain mustn't replace it ("cookie tossing").
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "id=mine; id=tossed"})
+  # cookies["id"].value # => "mine"
+  # ```
+  def self.from_client_headers(headers : Hash(String, String)) : Cookies
+    cookies = Cookies.new
+    if header = headers["cookie"]?
+      now = Instant.of(Time.utc)
+      parts = Parts.new
+      while part = parts.next!(header)
+        value = Cookie.pair_value(header, part) || next
+        name = part.name.of(header)
+        cookies.@by_name[name] = Cookie.from_pair(header, part.name, value, now) unless cookies.has_key?(name)
+      end
+    end
+    cookies
+  end
+
+  # The cookies of a response's `set-cookie` lines. Lines that aren't
+  # cookies are left out, and of a repeated name the last is kept, as a
+  # browser does.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_server_headers(["id=1; Path=/", "id=2"])
+  # cookies["id"].value # => "2"
+  # ```
+  def self.from_server_headers(set_cookies : Array(String)) : Cookies
+    cookies = Cookies.new
+    set_cookies.each do |line|
+      cookie = Cookie.parse_set_cookie(line)
+      cookies << cookie unless cookie.nil?
+    end
+    cookies
+  end
+
+  # A copy of the cookie called `name`. Panics if there's none; `[]?`
+  # doesn't.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1"})
+  # cookies["a"].value # => "1"
+  # ```
+  def [](name : String) : Cookie = @by_name[name].clone
+
+  # A copy of the cookie called `name`, or nil.
+  #
+  # ```rain
+  # cookies = Http::Cookies.new
+  # cookies["a"]?.nil? # => true
+  # ```
+  def []?(name : String) : Cookie?
+    cookie = @by_name[name]? || return nil
+    cookie.clone
+  end
+
+  # Whether there's a cookie called `name`. Case counts.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1"})
+  # cookies.has_key?("a") # => true
+  # cookies.has_key?("A") # => false
+  # ```
+  def has_key?(name : String) : Bool = @by_name.has_key?(name)
+
+  # Sets the cookie called `name`, to a value or a whole cookie. An
+  # assignment has no error to look at, so it panics for a name or a value
+  # that a header can't carry, and for a cookie of another name: check what
+  # comes from outside with `Cookie.create` first, and add it with `<<`.
+  #
+  # ```rain
+  # cookies = Http::Cookies.new
+  # cookies["a"] = "1"
+  # cookies["a"].value # => "1"
+  # ```
+  def []=(name : String, value : String | Cookie)
+    case value
+    in String
+      made = Cookie.create(name, value)
+      case made
+      in Cookie then self << made.clone
+      in CookieError then panic(made.message)
+      end
+    in Cookie
+      panic("Cookie name must match the given key") if value.name != name
+      self << value.clone
+    end
+  end
+
+  # Adds a cookie, in place of one with its name.
+  #
+  # ```rain
+  # cookies = Http::Cookies.new
+  # c = Http::Cookie.create("a", "1", path: "/")
+  # cookies << c if c.is_a?(Http::Cookie)
+  # cookies.size # => 1
+  # ```
+  def <<(own cookie : Cookie)
+    name = cookie.name
+    @by_name[name] = cookie
+  end
+
+  # Takes the cookie called `name` out and returns it, or nil if there's
+  # none. A browser keeps its copy; to delete that, send one that `expire!`
+  # was called on.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1; b=2"})
+  # cookies.delete!("a")
+  # cookies.to_cookie_header # => "b=2"
+  # ```
+  def delete!(name : String) : Cookie? = @by_name.delete!(name)
+
+  # Takes all of them out.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1"})
+  # cookies.clear!
+  # cookies.empty? # => true
+  # ```
+  def clear!
+    @by_name.clear!
+  end
+
+  # Runs the block with each cookie, in order.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1; b=2"})
+  # names = [] of String
+  # cookies.each { |c| names << c.name }
+  # names # => ["a", "b"]
+  # ```
+  def each(& : Cookie -> Nil)
+    @by_name.each { |_, cookie| yield cookie }
+  end
+
+  # How many there are.
+  #
+  # ```rain
+  # Http::Cookies.from_client_headers({"cookie" => "a=1; b=2"}).size # => 2
+  # ```
+  def size : Int64 = @by_name.size
+
+  # Whether there are none.
+  #
+  # ```rain
+  # Http::Cookies.new.empty? # => true
+  # ```
+  def empty? : Bool = @by_name.empty?
+
+  # Copies of them all, in order.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1; b=2"})
+  # cookies.to_a.map { |c| c.value } # => ["1", "2"]
+  # ```
+  def to_a : Array(Cookie) = @by_name.values
+
+  # The `cookie` header a client sends them in; "" for none.
+  #
+  # ```rain
+  # cookies = Http::Cookies.from_client_headers({"cookie" => "a=1;b=2"})
+  # cookies.to_cookie_header # => "a=1; b=2"
+  # ```
+  def to_cookie_header : String
+    out = ""
+    each do |cookie|
+      out << "; " unless out.empty?
+      cookie.write_pair(mut out)
+    end
+    out
+  end
+end

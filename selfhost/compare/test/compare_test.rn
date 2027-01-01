@@ -1,0 +1,107 @@
+# selfhost/compare against stand-in compilers: shell scripts that print a
+# dump, one of them a line different from the other.
+
+private def scratch(name : String) : String = "#{Dir.tempdir}/rain-compare-#{Os.pid}-#{name}"
+
+# A stand-in compiler: a script that prints `text` for any layer and input,
+# and exits with `status`.
+private def fake(name : String, text : String, status : Int64) : String
+  path = scratch(name)
+  assert File.write(path, "#!/bin/sh\nprintf '#{text}'\nexit #{status}\n", perm: 0o755).nil?
+  path
+end
+
+test "the same output is no difference" do
+  a = fake("same-a", "file 0 a.rn\\nint 1\\n", 0)
+  b = fake("same-b", "file 0 a.rn\\nint 1\\n", 0)
+  input = Compare::Input.new(path: "a.rn", all_drops: false)
+  assert Compare.describe(Compare.dump(a, "hir", input), Compare.dump(b, "hir", input)).nil?
+  assert_eq(Compare.main(["--old=#{a}", "--new=#{b}", "--layers=ast,hir", "a.rn"]), 0)
+  File.delete?(a)
+  File.delete?(b)
+end
+
+test "a different line is reported with both versions" do
+  a = fake("line-a", "file 0 a.rn\\nint 1\\nint 2\\n", 0)
+  b = fake("line-b", "file 0 a.rn\\nint 1\\nint 3\\n", 0)
+  input = Compare::Input.new(path: "a.rn", all_drops: false)
+  d = Compare.describe(Compare.dump(a, "mir", input), Compare.dump(b, "mir", input))
+  assert_eq(d, "  output, line 3:\n    old: int 2\n    new: int 3\n")
+  assert_eq(Compare.main(["--old=#{a}", "--new=#{b}", "--jobs=2", "a.rn", "b.rn"]), 1)
+  File.delete?(a)
+  File.delete?(b)
+end
+
+test "a different exit status is a difference" do
+  a = fake("status-a", "x\\n", 0)
+  b = fake("status-b", "x\\n", 1)
+  input = Compare::Input.new(path: "a.rn", all_drops: false)
+  d = Compare.describe(Compare.dump(a, "ir", input), Compare.dump(b, "ir", input))
+  assert_eq(d, "  exit status: 0 (old), 1 (new)\n")
+  File.delete?(a)
+  File.delete?(b)
+end
+
+test "shorter output differs at the line after its last" do
+  assert_eq(Compare.first_difference("a\nb\n", "a\n"), 2)
+  assert_eq(Compare.line_at("a\n", 3), "(no line 3)")
+end
+
+test "bad arguments exit with 2" do
+  assert_eq(Compare.main(["--old=a", "--new=b"]), 2)
+  assert_eq(Compare.main(["--old=a", "--new=b", "--layers=tokens", "x.rn"]), 2)
+  assert_eq(Compare.main(["--old=a", "--new=b", "--jobs=0", "x.rn"]), 2)
+  assert_eq(Compare.main(["--bogus"]), 2)
+end
+
+# A stand-in for the old compiler that prints `LISTING` for `dump input`
+# and for every other layer, and one for the new compiler that prints the
+# file given with `--input`, or fails without one.
+test "--feed-input gives the new compiler the old one's listing" do
+  old = scratch("feed-old")
+  assert File.write(old, "#!/bin/sh\nprintf 'LISTING\\n'\n", perm: 0o755).nil?
+  new_compiler = scratch("feed-new")
+  assert File.write(new_compiler, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --input ]; then cat \"$2\"; exit 0; fi\n  shift\ndone\necho 'no listing'\nexit 1\n", perm: 0o755).nil?
+  input = Compare::Input.new(path: "a.rn", all_drops: true)
+  fed = Compare.dump_fed(old, new_compiler, "ir-release", input)
+  assert_eq(fed.output, "LISTING\n")
+  assert_eq(fed.status, 0)
+  assert_eq(Compare.main(["--old=#{old}", "--new=#{new_compiler}", "--feed-input", "--layers=ast,hir,mir,ir,ir-release,diagnostics", "a.rn"]), 0)
+  # Without it, or at the syntax layer, the new compiler gets no listing.
+  assert_eq(Compare.main(["--old=#{old}", "--new=#{new_compiler}", "--layers=hir", "a.rn"]), 1)
+  assert_eq(Compare.main(["--old=#{old}", "--new=#{new_compiler}", "--feed-input", "--layers=syntax", "a.rn"]), 1)
+  File.delete?(old)
+  File.delete?(new_compiler)
+end
+
+# `hir-signatures` is `dump hir --no-bodies`, fed like `hir`.
+test "hir-signatures dumps hir with --no-bodies" do
+  a = scratch("sig-args")
+  assert File.write(a, "#!/bin/sh\necho \"$@\"\n", perm: 0o755).nil?
+  input = Compare::Input.new(path: "a.rn", all_drops: false)
+  assert_eq(Compare.dump(a, "hir-signatures", input).output, "dump hir --no-bodies a.rn\n")
+  assert Compare.fed?("hir-signatures")
+  old = scratch("sig-old")
+  assert File.write(old, "#!/bin/sh\nprintf 'LISTING\\n'\n", perm: 0o755).nil?
+  fed = Compare.dump_fed(old, a, "hir-signatures", input)
+  assert fed.output.starts_with?("dump hir --input ")
+  assert fed.output.ends_with?(" --no-bodies a.rn\n")
+  File.delete?(a)
+  File.delete?(old)
+end
+
+# `codec` is `dump codec`, fed like `hir`.
+test "codec dumps codec, fed a listing" do
+  a = scratch("codec-args")
+  assert File.write(a, "#!/bin/sh\necho \"$@\"\n", perm: 0o755).nil?
+  input = Compare::Input.new(path: "a.rn", all_drops: true)
+  assert_eq(Compare.dump(a, "codec", input).output, "dump codec --all-drops a.rn\n")
+  assert Compare.fed?("codec")
+  old = scratch("codec-old")
+  assert File.write(old, "#!/bin/sh\nprintf 'LISTING\\n'\n", perm: 0o755).nil?
+  fed = Compare.dump_fed(old, a, "codec", input)
+  assert fed.output.starts_with?("dump codec --input ")
+  assert fed.output.ends_with?(" --all-drops a.rn\n")
+  File.delete?(a)
+  File.delete?(old)
+end

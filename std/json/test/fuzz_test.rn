@@ -1,0 +1,140 @@
+require "json"
+require "./helper"
+
+# Reads the value that's next with the reads a program would choose for
+# `like`, the tree `parse` made of it, and returns what they give. Without
+# it, `choices` says what to try.
+def read_like!(mut r : Json::Reader, like : Json::Any?, mut choices : Array(UInt8)) : Json::Any
+  if like.nil?
+    pick = (choices.pop! || 0_u8) % 10
+    return Json::Any::Null if r.null!
+    return Json::Any::String(r.string!) if pick == 1
+    return Json::Any::Int(r.int!) if pick == 2
+    return Json::Any::Float(r.float!) if pick == 3
+    return Json::Any::Bool(r.bool!) if pick == 4
+    return r.any! if pick == 5
+    if pick < 8
+      items = [] of Json::Any
+      _ = r.start_array!
+      while r.next_item!
+        items << read_like!(mut r, nil, mut choices)
+      end
+      return Json::Any::Array(items)
+    end
+    members = {} of String => Json::Any
+    _ = r.start_object!
+    while r.next_key!
+      members[r.key] = read_like!(mut r, nil, mut choices)
+    end
+    return Json::Any::Object(members)
+  end
+  case like
+  in Null
+    # Another value is one whose name comes again, with this one.
+    r.stop_if!(!r.null!)
+    Json::Any::Null
+  in Bool(_) then Json::Any::Bool(r.bool!)
+  in Int(v)
+    # As a Float it's the same number.
+    if (choices.pop! || 0_u8) % 4 == 1
+      f = r.float!
+      assert(r.failed? || f == v.to_f64)
+      Json::Any::Int(v)
+    else
+      Json::Any::Int(r.int!)
+    end
+  in Float(_) then Json::Any::Float(r.float!)
+  in String(_) then Json::Any::String(r.string!)
+  in Array(v)
+    items = [] of Json::Any
+    _ = r.start_array!
+    while r.next_item!
+      if (choices.pop! || 0_u8) % 4 == 1 && items.size < v.size
+        r.skip!
+        items << v[items.size].clone
+      else
+        items << read_like!(mut r, v[items.size]?, mut choices)
+      end
+    end
+    Json::Any::Array(items)
+  in Object(v)
+    members = {} of String => Json::Any
+    _ = r.start_object!
+    while r.next_key!
+      name = r.key
+      assert(r.key?(name) && !r.key?(name + "x"))
+      # A repeated name: only the last value is in the tree.
+      if members.has_key?(name)
+        r.stop_if!(cond: true)
+      else
+        members[name] = read_like!(mut r, v[name]?, mut choices)
+      end
+    end
+    Json::Any::Object(members)
+  end
+end
+
+def check(text : String, own choices : Array(UInt8))
+  parsed = Json.parse(text)
+  tree : Json::Any? = nil
+  if parsed.is_a?(Json::Any)
+    tree = parsed.clone
+    # It reads back the same, either way it's written.
+    [parsed.to_json, parsed.to_pretty_json].each do |written|
+      back = Json.parse(written)
+      assert(back.is_a?(Json::Any) && back == parsed && back.to_json == parsed.to_json)
+    end
+  else
+    assert(parsed.line > 0 && parsed.column > 0)
+    assert(parsed.message.ends_with?(" at line #{parsed.line}, column #{parsed.column}"))
+    assert(parsed.message.size < 200)
+  end
+
+  whole = Json::Reader.from(text)
+  v = whole.any!
+  assert_eq(whole.done!, !tree.nil?)
+  assert(tree.nil? || v == tree)
+  past = Json::Reader.from(text)
+  past.skip!
+  assert_eq(past.done!, !tree.nil?)
+
+  r = Json::Reader.from(text)
+  got = read_like!(mut r, tree, mut choices)
+  if r.done!
+    # It never takes what `parse` doesn't, and gives the same.
+    assert(!tree.nil?)
+    assert(got == tree) unless tree.nil?
+  else
+    assert(r.failed?)
+    # With a tree to go by, only a name with an escape in it, or a repeated
+    # one, stops it.
+    assert(tree.nil? || text.includes?("\\") || text.includes?("{"))
+  end
+end
+
+fuzz "json reads" do |data : Array(UInt8)|
+  check(String.from_bytes(data), data.reverse)
+  nil
+end
+
+# Pieces of JSON put together at random: more of them are nearly right
+# than of random bytes.
+PIECES = ["{", "}", "[", "]", ",", ":", "\"a\"", "\"\"", "\"b\\n\"", "\"a\":", "\"é\":", "1", "-0", "1.5", "1e400", "99999999999999999999", "0.1e-3", "null", "true", "false", " ", "\n", "\\", "\"", "\\u00e9", "\\ud800", "\u2028", "é", "[]", "{}", "[1,", "{\"a\":1,"]
+
+fuzz "json reads pieces" do |data : Array(UInt8)|
+  text = ""
+  data.each { |b| text << PIECES[b.to_i64 % PIECES.size] }
+  check(text, data.reverse)
+  # And the same, wrapped in something right.
+  check("{\"k\":[" + text + "]}", data)
+  nil
+end
+
+fuzz "json writes" do |data : Array(UInt8)|
+  text = String.from_bytes(data)
+  quoted = Json.quote(text)
+  quoted.each_char { |c| assert(c.ord >= 32 && (c.ord < 127 || c.ord >= 160) && c.ord != 0x2028 && c.ord != 0x2029) }
+  assert_eq(parsed(quoted).as_s, text)
+  assert_eq(parsed("{" + quoted + ":" + quoted + "}")[text].as_s, text)
+  nil
+end

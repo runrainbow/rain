@@ -1,0 +1,162 @@
+# Damaged conversations: what a MySQL 26.10 server sent in a whole session
+# (../tests/fixtures/mysql/session.hex, a line for each time it had the word) is
+# changed at random and played back. Whatever comes, the client must
+# neither panic, nor hang, nor take a lot of memory.
+require "./helper"
+require "./session"
+require "./fake"
+
+# More of them, from another start, with FUZZ_SESSIONS and FUZZ_SEED set.
+def setting(name : String, usual : Int64) : Int64
+  # A test has variables of its own unless it asks for the real ones.
+  ENV.use_real
+  (ENV[name]? || "").to_i64 || usual
+end
+
+# Random numbers that are the same each run (a linear congruential
+# generator, of which the high bits are used).
+struct Dice
+  @state : UInt64
+
+  # From 0 up to `n` - 1.
+  def roll!(n : Int64) : Int64
+    @state = @state &* 6_364_136_223_846_793_005_u64 &+ 1_442_695_040_888_963_407_u64
+    ((@state >> 33) % n.to_u64).to_i64
+  end
+end
+
+def recording : Array(Array(UInt8))
+  text = File.read(FIXTURES + "session.hex")
+  parts = [] of Array(UInt8)
+  return parts if !text.is_a?(String)
+  text.lines.each do |line|
+    part = [] of UInt8
+    i = 0
+    while i + 1 < line.size
+      part << (line[i, 2].to_i64(16) || 0).to_u8
+      i += 2
+    end
+    parts << part if !part.empty?
+  end
+  parts
+end
+
+# The lengths, markers and flags the protocol gives a meaning.
+def telling_byte!(mut dice : Dice) : UInt8
+  [0_u8, 1_u8, 2_u8, 4_u8, 127_u8, 128_u8, 250_u8, 251_u8, 252_u8, 253_u8, 254_u8, 255_u8][dice.roll!(12)]
+end
+
+def damage!(mut bytes : Array(UInt8), other : Array(UInt8), mut dice : Dice)
+  return if bytes.empty?
+  at = dice.roll!(bytes.size)
+  case dice.roll!(7)
+  when 0 then bytes[at] = dice.roll!(256).to_u8
+  when 1 then bytes[at] = telling_byte!(mut dice)
+  when 2 then bytes[at] = bytes[at] ^ (1_u8 << dice.roll!(8).to_u8)
+  when 3 then bytes.insert!(at, telling_byte!(mut dice))
+  when 4 then bytes.delete_at!(at)
+  when 5 then bytes.resize!(at, 0_u8)
+  else
+    # A piece of something else the server says, in its place.
+    from = dice.roll!(other.size)
+    size = dice.roll!(other.size - from < 40 ? other.size - from : 40)
+    bytes = bytes[0, at] + other[from, size] + bytes[at, bytes.size - at]
+  end
+end
+
+# The payloads of the whole frames in `bytes`.
+def payloads(bytes : Array(UInt8)) : Array(Array(UInt8))
+  out = [] of Array(UInt8)
+  at = 0
+  while at + 4 <= bytes.size
+    size = bytes[at].to_i64 + bytes[at + 1].to_i64 * 256 + bytes[at + 2].to_i64 * 65_536
+    break if at + 4 + size > bytes.size
+    out << bytes[at + 4, size]
+    at += 4 + size
+  end
+  out
+end
+
+def damaged!(parts : Array(Array(UInt8)), mut dice : Dice) : Array(Array(UInt8))
+  out = parts.clone
+  (dice.roll!(3) + 1).times do |_|
+    i = dice.roll!(out.size)
+    other = parts[dice.roll!(parts.size)]
+    if dice.roll!(3) == 0
+      damage!(mut out[i], other, mut dice)
+    elsif out[i].size > 4
+      # Damage inside a message, in frames that are right: it gets past
+      # the first checks.
+      first = out[i][3].to_i64
+      messages = payloads(out[i])
+      if !messages.empty?
+        damage!(mut messages[dice.roll!(messages.size)], other, mut dice)
+        out[i] = frames(first, messages)
+      end
+    end
+  end
+  out
+end
+
+# Says each part once the client has said something, and stops when it
+# doesn't for a while: it's waiting for bytes that were cut out.
+def replay(server : UnixListener, parts : Array(Array(UInt8)), patience : Duration) : Nil | IoError | Cancelled
+  conn = try server.accept
+  i = 0
+  while i < parts.size
+    try conn.write_bytes(parts[i], Time.monotonic + 1.second)
+    heard = try conn.read_bytes(65_536, Time.monotonic + patience)
+    return nil if heard.empty?
+    i += 1
+  end
+  nil
+end
+
+def play(parts : Array(Array(UInt8)), patience : Duration) : String
+  path = File.tempname(".sock")
+  server = UnixListener.bind(path)
+  return "no listener" if !server.is_a?(UnixListener)
+  options = Options.new(socket: path, user: "ada", password: "secret", database: "t", io_timeout: 3.seconds)
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn do
+      _ = replay(server, parts, patience)
+      1
+    end
+    got = use_all(options)
+    case got
+    in Int64 then got.to_s
+    in MysqlError then got.to_s
+    in Cancelled then "cancelled"
+    end
+  end
+  r.is_a?(String) ? r : "hung"
+end
+
+test "the recording as it was gives what the server gave" do
+  assert_eq(play(recording, 5.seconds), "2362")
+end
+
+test "damaged messages end in a value or an error" do
+  parts = recording
+  assert_eq(parts.size, 12)
+  before = peak_memory
+  sessions = setting("FUZZ_SESSIONS", 3000)
+  dice = Dice.new(setting("FUZZ_SEED", 20_261_226).to_u64)
+  errors = 0
+  whole = 0
+  sessions.times do |_|
+    said = play(damaged!(parts, mut dice), 5.milliseconds)
+    assert(said != "hung" && said != "cancelled" && said != "no listener")
+    if said.starts_with?("MySQL ")
+      errors += 1
+    else
+      whole += 1
+    end
+  end
+  # Both happen often, so the damage is neither all caught at the door nor
+  # all harmless.
+  assert(errors > sessions // 10)
+  assert(whole > sessions // 10)
+  assert(peak_memory - before < 32_000_000)
+  STDERR.puts("#{sessions} sessions: #{errors} ended in an error, #{whole} went on to the end; #{(peak_memory - before) // 1024} KiB more memory")
+end

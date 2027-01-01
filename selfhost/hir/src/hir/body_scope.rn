@@ -1,0 +1,879 @@
+# crates/hir/src/body.rs, part 7 of 9: proc calls, lent iterators,
+# arenas, `scope`, spawning, detached fibers, `par_map`, C pointers,
+# `sizeof`, `super` (Rust lines 6564-7577: `proc_call` through
+# `core_type`). See body_cx.rn for how the port's body checker is shaped.
+# Rust's `scope` parameter of `spawn_call` is `scope_local`. Helpers of
+# the port's own: `sco_lent_walk` (`lent_iterator_ty`'s inner `walk`),
+# `sco_keep_plain_locals!` and `sco_forget_within!` (Rust's
+# `narrow.retain(...)` with the two conditions this part uses).
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+require "./body"
+
+struct Checker
+  # A call of a proc value.
+  def proc_call!(own recv : Expr, own args : Array(CallArg), span : Diagnostics::Span, catching : Bool) : Expr
+    pid = ProcId.new(0)
+    case recv.ty
+    in Proc(p) then pid = p
+    else
+      panic("a proc")
+    end
+    called = @prog.procs[pid.index].clone
+    ps = called.params
+    ret = called.ret
+    if args.size != ps.size
+      pn = @prog.ty_name(recv.ty)
+      check_args_only!(args)
+      err_at!("E0404", "this #{pn} takes #{ps.size} argument#{ps.size == 1 ? "" : "s"}", span)
+      return Bodies.error(span)
+    end
+    if catching && called.muts.includes?(true)
+      d = Checker.dg("E0418", "`call_catching` can't call a proc that takes a `mut` parameter", span)
+      d.note!("a panic would leave what it was changing half changed, and the program would go on using it")
+      d.help = "use `call`, or have the proc return what to change and change it after the call (SPEC §8)"
+      err!(d)
+    end
+    out = [] of Expr
+    i = 0
+    while i < args.size
+      t = ps[i]
+      plain = args[i].name.nil?
+      case args[i].value
+      in Block then plain = false
+      else
+        nil
+      end
+      if !plain
+        err_at!("E0418", "a proc takes plain arguments", args[i].span)
+        i += 1
+        next
+      end
+      v : Expr? = nil
+      case args[i].value
+      in Mut(e) then v = block_value!(e, given: true, ty: t, taken: called.muts[i], what: "the proc")
+      in Ast(e)
+        if called.muts[i]
+          v = block_value!(e, given: false, ty: t, taken: true, what: "the proc")
+        else
+          v = expr!(e, Want::Typed(t))
+        end
+      in Typed(x) then v = x.clone
+      else
+        nil
+      end
+      if got = v
+        out << coerce!(got.clone, t, "the proc's argument")
+      end
+      i += 1
+    end
+    ty = ret
+    if catching
+      panic_t = core_type("Panic")
+      if pt = panic_t
+        ty = @prog.union_of!([ret, Ty::Named(pt)])
+      else
+        return unsupported_expr!(span, "`call_catching` without the core library", "never")
+      end
+    end
+    Bodies.ex(ExprKind::ProcCall(Box.new(recv), out, catching), ty, span)
+  end
+
+  # An explicit arena used by a single `use` block reads better as `arena
+  # do ... end` (L0003).
+  # Whether values of `ty` hold an iterator over a borrowed collection (an
+  # `ArrayIterator` or `DequeIterator`), which is lent for its expression
+  # (SPEC §14, "Iterators").
+  def lent_iterator_ty(ty : Ty) : Bool = sco_lent_walk(ty, 0)
+
+  # `lent_iterator_ty`'s walk.
+  private def sco_lent_walk(ty : Ty, depth : Int64) : Bool
+    return false if depth > 16
+    if @prog.is_union(ty)
+      return @prog.union_members(ty).any? { |m| sco_lent_walk(m, depth + 1) }
+    end
+    h = @prog.head(ty)
+    return false if h.nil?
+    t = h[0]
+    n = @prog.types[t.index].name
+    if (n == "ArrayIterator" || n == "DequeIterator") && @prog.core_drop == @prog.types[t.index].drop
+      return true
+    end
+    h[1].any? { |a| sco_lent_walk(a, depth + 1) }
+  end
+
+  # E0306 for an iterator over a borrowed collection that would outlive its
+  # expression: anywhere but as the receiver or an argument of a standard
+  # iterator method (the chain), or a statement's discarded value. `ok`
+  # says whether `e` itself may be one.
+  def lent_iterators!(e : Expr, ok : Bool) : Nil
+    return if @prog.core_drop == @cx.sc.drop
+    is_call = false
+    case e.kind
+    in Call then is_call = true
+    else
+      nil
+    end
+    if !ok && is_call && lent_iterator_ty(e.ty)
+      d = Checker.dg("E0306", "this iterator borrows a collection, so it's lent for this expression only and can't be kept", e.span)
+      d.label = "lent for this expression only"
+      d.help = "use it up in the same expression (`.to_a`, `.first(3)`, `.each { ... }`), or iterate over an iterator that owns the collection: `xs.into_iter`, or `xs.clone.into_iter` to keep `xs` (SPEC §14)"
+      err!(d)
+      return
+    end
+    case e.kind
+    in Call(func, recv, args, _, block)
+      chain = false
+      if @prog.core_drop == @prog.funcs[func.index].drop
+        case @prog.funcs[func.index].owner
+        in Instance(t) then chain = @prog.is_iterator_type(t)
+        else
+          nil
+        end
+      end
+      if r = recv
+        lent_iterators!(r.value, chain)
+      end
+      args.each do |a|
+        if x = a
+          lent_iterators!(x, chain)
+        end
+      end
+      # The children that aren't the receiver or an argument: the block.
+      if b = block
+        lent_iterators!(b.value.body, ok: false)
+      end
+    in Block(items)
+      n = items.size
+      i = 0
+      while i < n
+        lent_iterators!(items[i], i + 1 < n || ok)
+        i += 1
+      end
+    else
+      e.each_child { |c| lent_iterators!(c, ok: false) }
+    end
+  end
+
+  # The lint that suggests `arena do` for an explicit arena used once.
+  def arena_lint! : Nil
+    uses = replace(mut @cx.arena_uses, SortedMap(LocalId, {Int64, Diagnostics::Span}).new)
+    uses.values.each do |u|
+      if u[0] == 1
+        err_help!("L0003", "this arena is used for one block: write `arena do ... end`", u[1], "an explicit `Arena` pays off when its memory is reused by several `use` blocks (SPEC §10)")
+      end
+    end
+  end
+
+  # `arena do ... end` or `a.use do ... end` (SPEC §10). The body is a
+  # boundary for `break` and `next`; leaving through `return` releases the
+  # arena too.
+  def arena_block!(own arena : Expr?, b : Syntax::Block, span : Diagnostics::Span) : Expr
+    if !b.params.empty?
+      err_at!("E0404", "an arena block takes no parameters", b.span)
+    end
+    if a = arena
+      case a.kind
+      in Local(id)
+        @cx.arena_uses.update!(id, {0, a.span}) { |v| {v[0] + 1, v[1]} }
+      else
+        nil
+      end
+    end
+    jumps = replace(mut @cx.jumps, [] of Jump)
+    body = block!(b.body, Want::Value, b.span)
+    @cx.jumps = jumps
+    ty = body.ty
+    boxed : Box(Expr)? = nil
+    if a = arena
+      boxed = Box.new(a.clone)
+    end
+    Bodies.ex(ExprKind::Arena(boxed, Box.new(body)), ty, span)
+  end
+
+  # `self` or `@x` inside a proc: an error.
+  def self_in_proc!(span : Diagnostics::Span) : Expr
+    what = "a proc"
+    if !@cx.procs.empty?
+      what = @cx.procs[@cx.procs.size - 1].what
+    end
+    short = what
+    while short.starts_with?("a ")
+      short = short.byte_slice(2, short.bytesize - 2)
+    end
+    err_help!("E0418", "#{what} can't use `self` or its fields", span, "copy what the #{short} needs into a local before it, and use that (SPEC §8, §9)")
+    Bodies.error(span)
+  end
+
+  # Whether the code being checked is a `scope` block's own (not a proc or
+  # spawned block inside it).
+  def in_scope_body : Bool
+    return false if @cx.scope_frames.empty?
+    @cx.scope_frames[@cx.scope_frames.size - 1].procs == @cx.procs.size
+  end
+
+  # The indices of the members of `ty` that are `Error`s.
+  def error_members!(ty : Ty) : Array(Int64)
+    out = [] of Int64
+    err = core_type("Error")
+    return out if err.nil?
+    err_ty = Ty::Named(err)
+    members = @prog.union_members(ty)
+    i = 0
+    while i < members.size
+      out << i if members[i] == err_ty || satisfies!(members[i], err_ty)
+      i += 1
+    end
+    out
+  end
+
+  # `scope do |s| ... end` or `scope(timeout: d) do |s| ... end` (SPEC §9).
+  # Its value is the block's, or the error of a fiber that failed and that
+  # nothing waited for, or a `TimeoutError`.
+  def scope_block!(own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    timeout : Box(Expr)? = nil
+    parallel = false
+    parallel_set = false
+    block : Syntax::Block? = nil
+    args.each do |a|
+      named = ""
+      if n = a.name
+        named = n.text
+      end
+      case a.value
+      in Block(b)
+        block = b.clone
+        next
+      in Ast(e)
+        if named == "timeout" && timeout.nil?
+          dur : Ty? = nil
+          if dt = core_type("Duration")
+            dur = Ty::Named(dt)
+          end
+          timeout = Box.new(value!(e, dur))
+          next
+        end
+        # Written out, so whether fibers may run on other threads (and
+        # must return `Send` values) is known where it's read.
+        if named == "parallel" && !parallel_set
+          parallel_set = true
+          case e.kind
+          in BoolLit(v) then parallel = v
+          else
+            expr!(e, Want::Value)
+            parallel = false
+            err_help!("E0404", "`parallel:` takes `true` or `false`, written out", e.span, "write `scope(parallel: true) do |s| ... end`; choose between two scopes with `if` if it depends on a value")
+          end
+          next
+        end
+        expr!(e, Want::Value)
+      in Mut(e)
+        expr!(e, Want::Value)
+      else
+        nil
+      end
+      err_help!("E0404", "`scope` takes only `timeout:`, `parallel:` and its block", a.span, "write `scope do |s| ... end`, `scope(timeout: 2.seconds) do |s| ... end` or `scope(parallel: true) do |s| ... end`")
+    end
+    panic("a block") if block.nil?
+    scope_t = @prog.prims[Prim::Scope]?
+    if scope_t.nil?
+      return unsupported_expr!(span, "`scope` without the core library", "never")
+    end
+    scope_ty = Ty::Named(scope_t)
+    saved_names = @cx.names.size
+    s = LocalId.new(0)
+    if block.params.size == 1
+      no_mut!(block.params[0], "a scope's handle is only read")
+      s = declare_local!(block.params[0].name.text, scope_ty, block.params[0].name.span)
+    else
+      err_help!("E0404", "a scope's block takes one parameter, its handle", block.span, "write `scope do |s| ... end` and spawn with `s.spawn { ... }`")
+      s = declare_local!("%scope", scope_ty, block.span)
+    end
+    @cx.scope_frames << ScopeFrame.new(local: s, procs: @cx.procs.size, parallel: parallel)
+    @cx.jumps << Jump::Scope
+    body = block!(block.body, Want::Value, block.span)
+    @cx.jumps.pop!
+    frame = @cx.scope_frames.pop!
+    panic("pushed") if frame.nil?
+    while @cx.names.size > saved_names
+      @cx.names.pop!
+    end
+    return body if body.ty == Ty::Error
+    # The scope's type: the block's, each site's errors, and a timeout.
+    all = [body.ty]
+    site_errs = [] of {Array(Int64), Ty}
+    frame.sites.each do |t|
+      errs = error_members!(t)
+      members = @prog.union_members(t)
+      picked = errs.map { |i| members[i] }
+      e = @prog.union_of!(picked)
+      all << e if !errs.empty?
+      site_errs << {errs, e}
+    end
+    timeout_ty : TypeId? = nil
+    if !timeout.nil?
+      if tt = core_type("TimeoutError")
+        timeout_ty = tt
+      else
+        return unsupported_expr!(span, "timeouts without the core library", "never")
+      end
+    end
+    if tt = timeout_ty
+      all << Ty::Named(tt)
+    end
+    result_ty = @prog.union_of!(all)
+    int = @prog.prim(Prim::Int64)
+    status = temp!(int, span)
+    failed = [] of LocalId?
+    k = 0
+    while k < frame.sites.size
+      if site_errs[k][0].empty?
+        failed << nil
+      else
+        ft = fiber_of!(frame.sites[k])
+        failed << temp!(ft, span)
+      end
+      k += 1
+    end
+    errs = error_members!(body.ty)
+    body_ty = body.ty
+    v = temp!(body_ty, span)
+    node = Bodies.ex(ExprKind::Scope(timeout, parallel, s, Box.new(body), status, failed.clone, errs), body_ty, span)
+    stmts = [Bodies.ex(ExprKind::Assign(v, Box.new(node)), body_ty, span)]
+    # Pick the value: the block's unless the status says otherwise.
+    read_v = Bodies.ex(ExprKind::Local(v), body_ty, span)
+    result = coerce!(read_v, result_ty, "the scope's value")
+    i = failed.size - 1
+    while i >= 0
+      if f = failed[i]
+        t = frame.sites[i]
+        ft = @cx.locals[f.index].ty
+        w = temp!(t, span)
+        wait = Bodies.ex(ExprKind::Wait(Box.new(Bodies.ex(ExprKind::Local(f), ft, span))), t, span)
+        read_w = Bodies.ex(ExprKind::Local(w), t, span)
+        err_ty = site_errs[i][1]
+        as_err = @prog.is_union(t) ? view!(read_w, err_ty) : read_w
+        set_w = Bodies.ex(ExprKind::Assign(w, Box.new(wait)), t, span)
+        then_v = Bodies.ex(ExprKind::Block([set_w, coerce!(as_err, result_ty, "the scope's value")]), result_ty, span)
+        cond = status_is!(status, 2 + i, span)
+        result = Bodies.ex(ExprKind::If(Box.new(cond), Box.new(then_v), Box.new(result)), result_ty, span)
+      end
+      i -= 1
+    end
+    if tt = timeout_ty
+      name = Syntax::Name.new(text: "new", span: span)
+      made = class_call!(tt, name, [] of CallArg, span)
+      then_t = coerce!(made, result_ty, "the scope's value")
+      cond = status_is!(status, 1, span)
+      result = Bodies.ex(ExprKind::If(Box.new(cond), Box.new(then_t), Box.new(result)), result_ty, span)
+    end
+    stmts << result
+    Bodies.ex(ExprKind::Block(stmts), result_ty, span)
+  end
+
+  # `h.wait` (SPEC §9): the fiber's value. A fiber that failed gave its
+  # error to its scope, so waiting for it gives `Cancelled` instead: the
+  # type is the value's non-error members and `Cancelled`.
+  def wait_call!(own recv : Expr, t : Ty, span : Diagnostics::Span) : Expr
+    errs = error_members!(t)
+    if errs.empty?
+      return Bodies.ex(ExprKind::Wait(Box.new(recv)), t, span)
+    end
+    cancelled = core_type("Cancelled")
+    if cancelled.nil?
+      return unsupported_expr!(span, "fibers without the core library", "never")
+    end
+    members = @prog.union_members(t)
+    oks = [] of Ty
+    i = 0
+    while i < members.size
+      oks << members[i] if !errs.includes?(i)
+      i += 1
+    end
+    ok_ty = @prog.union_of!(oks)
+    all = oks.clone
+    all << Ty::Named(cancelled)
+    w_ty = @prog.union_of!(all)
+    b = @prog.prim(Prim::Bool)
+    hty = recv.ty
+    h = temp!(hty, span)
+    name = Syntax::Name.new(text: "new", span: span)
+    made = class_call!(cancelled, name, [] of CallArg, span)
+    gave_up = coerce!(made, w_ty, "the fiber's value")
+    joined = Bodies.ex(ExprKind::Join(Box.new(Bodies.ex(ExprKind::Local(h), hty, span))), b, span)
+    stmts = [Bodies.ex(ExprKind::Assign(h, Box.new(recv)), hty, span)]
+    if oks.empty?
+      stmts << joined
+      stmts << gave_up
+      return Bodies.ex(ExprKind::Block(stmts), w_ty, span)
+    end
+    r = temp!(t, span)
+    wait = Bodies.ex(ExprKind::Wait(Box.new(Bodies.ex(ExprKind::Local(h), hty, span))), t, span)
+    read_r = Bodies.ex(ExprKind::Local(r), t, span)
+    ok = view!(read_r, ok_ty)
+    ok = coerce!(ok, w_ty, "the fiber's value")
+    els = Bodies.ex(ExprKind::Block([Bodies.ex(ExprKind::Assign(r, Box.new(wait)), t, span), ok]), w_ty, span)
+    stmts << Bodies.ex(ExprKind::If(Box.new(joined), Box.new(gave_up), Box.new(els)), w_ty, span)
+    Bodies.ex(ExprKind::Block(stmts), w_ty, span)
+  end
+
+  # `spawn_detached { ... }` (SPEC §9): background work beyond any scope.
+  # Its block owns what it captures (moved in) and its value can't be an
+  # error, which nobody would see (E0707).
+  def detach_block!(own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    block : Syntax::Block? = nil
+    args.each do |a|
+      case a.value
+      in Block(b)
+        block = b.clone
+        next
+      in Ast(e) then expr!(e, Want::Value)
+      in Mut(e) then expr!(e, Want::Value)
+      else
+        nil
+      end
+      err_help!("E0404", "`spawn_detached` takes only a block", a.span, "the block captures what it needs, moving it in")
+    end
+    panic("a block") if block.nil?
+    if !block.params.empty?
+      err_at!("E0404", "a detached fiber's block takes no parameters", block.span)
+    end
+    base = @cx.locals.size
+    saved_names = @cx.names.size
+    narrow = @cx.narrow.clone
+    sco_keep_plain_locals!
+    jumps = replace(mut @cx.jumps, [] of Jump)
+    returns = replace(mut @cx.returns, [] of Ty)
+    old_ret = @cx.ret
+    instance = @cx.instance
+    func = @cx.func
+    @cx.ret = nil
+    @cx.instance = false
+    @cx.func = nil
+    @cx.procs << ProcFrame.new(base: base, what: "a detached fiber", owns: true)
+    body = block!(block.body, Want::Value, block.span)
+    frame = @cx.procs.pop!
+    panic("pushed") if frame.nil?
+    all = replace(mut @cx.returns, [] of Ty)
+    all << body.ty
+    rty = @prog.union_of!(all)
+    restore_proc!(narrow, jumps, returns, old_ret, instance, func)
+    while @cx.names.size > saved_names
+      @cx.names.pop!
+    end
+    rty = @prog.prim(Prim::Nil) if rty == Ty::Never
+    errs = error_members!(rty)
+    if !errs.empty?
+      members = @prog.union_members(rty)
+      picked = errs.map { |i| members[i] }
+      et = @prog.union_of!(picked)
+      en = @prog.ty_name(et)
+      err_help!("E0707", "this detached fiber can fail with #{en}, and nothing would see it", block.span, "handle the error inside the block (`case ... in`), or run the work in a `scope`, which returns it (SPEC §9)")
+    end
+    body = coerce!(body, rty, "the fiber's value")
+    coerce_returns!(mut body, rty)
+    fin = @cx.locals.size
+    # Capturing moves the variable in: it's no longer narrowed.
+    frame.captures.each do |c|
+      sco_forget_within!(NarrowKey.local(c))
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    Bodies.ex(ExprKind::Detach(frame.captures.clone, {base, fin}, Box.new(body)), nil_ty, span)
+  end
+
+  # `array.par_map { |x| ... }` (SPEC §9): the block's body checked like a
+  # spawned block's, with the element lent as its parameter.
+  def par_map!(own recv : Expr, elem : Ty, b : Syntax::Block, span : Diagnostics::Span) : Expr
+    if b.params.size != 1
+      err_at!("E0404", "`par_map`'s block takes one parameter, the element", b.span)
+      return Bodies.error(span)
+    end
+    base = @cx.locals.size
+    saved_names = @cx.names.size
+    no_mut!(b.params[0], "`par_map` lends each element for reading")
+    param = declare_local!(b.params[0].name.text, elem, b.params[0].name.span)
+    narrow = @cx.narrow.clone
+    sco_keep_plain_locals!
+    jumps = replace(mut @cx.jumps, [] of Jump)
+    returns = replace(mut @cx.returns, [] of Ty)
+    old_ret = @cx.ret
+    instance = @cx.instance
+    func = @cx.func
+    @cx.ret = nil
+    @cx.instance = false
+    @cx.func = nil
+    @cx.procs << ProcFrame.new(base: base, what: "a par_map block", owns: false)
+    body = block!(b.body, Want::Value, b.span)
+    frame = @cx.procs.pop!
+    panic("pushed") if frame.nil?
+    all = replace(mut @cx.returns, [] of Ty)
+    all << body.ty
+    rty = @prog.union_of!(all)
+    restore_proc!(narrow, jumps, returns, old_ret, instance, func)
+    while @cx.names.size > saved_names
+      @cx.names.pop!
+    end
+    rty = @prog.prim(Prim::Nil) if rty == Ty::Never
+    body = coerce!(body, rty, "the block's value")
+    coerce_returns!(mut body, rty)
+    fin = @cx.locals.size
+    ty = @prog.array_of!(rty)
+    Bodies.ex(ExprKind::ParMap(Box.new(recv), param, frame.captures.clone, {base, fin}, Box.new(body)), ty, span)
+  end
+
+  # Whether `t` is `Pointer(Void)`.
+  def is_void_pointer(t : Ty) : Bool
+    h = @prog.head(t)
+    return false if h.nil?
+    @prog.types[h[0].index].kind == TypeKind::Primitive(Prim::Pointer) && @prog.prim_of(h[1][0]) == Prim::Void
+  end
+
+  # The pointer an argument of a C call makes, if it's `pointerof(x)` or
+  # `array.to_unsafe` (true for `pointerof`).
+  def c_pointer_arg(e : Syntax::Expr) : Bool?
+    case e.kind
+    in Call(recv, name, args, _, block, _)
+      return nil if !block.nil?
+      if recv.nil?
+        return true if name.text == "pointerof" && args.size == 1
+      else
+        return false if name.text == "to_unsafe" && args.empty?
+      end
+      nil
+    else
+      nil
+    end
+  end
+
+  # `pointerof(x)` or `array.to_unsafe`, as an argument of a C call.
+  def pointer_arg!(e : Syntax::Expr) : Expr
+    span = e.span
+    ptr = @prog.prims[Prim::Pointer]?
+    return Bodies.error(span) if ptr.nil?
+    case e.kind
+    in Call(recv, _, args, _, _, _)
+      if r = recv
+        a = expr!(r.value, Want::Value)
+        elem : Ty? = nil
+        if h = @prog.head(a.ty)
+          if @prog.types[h[0].index].kind == TypeKind::Primitive(Prim::Array)
+            elem = h[1][0]
+          end
+        end
+        if elem.nil?
+          tn = @prog.ty_name(a.ty)
+          err_at!("E0405", "#{tn} has no method `to_unsafe`", span)
+          return Bodies.error(span)
+        end
+        if !is_c_type(elem, void_ok: false)
+          tn = @prog.ty_name(elem)
+          err_help!("E0903", "C can't see #{tn} elements", span, "`to_unsafe` works on arrays of numbers, Bool, pointers or `lib` structs (SPEC §12)")
+          return Bodies.error(span)
+        end
+        if !is_place(a)
+          err_help!("E0908", "`to_unsafe` needs an array variable or field", span, "assign the array to a local first (SPEC §12)")
+          return Bodies.error(span)
+        end
+        invalidate!(a)
+        aty = @prog.app!(ptr, [elem])
+        return Bodies.ex(ExprKind::ArrayPointer(Box.new(a)), aty, span)
+      end
+      local : LocalId? = nil
+      if args.size == 1
+        case args[0]
+        in Pos(x)
+          case x.kind
+          in Ident(n) then local = local!(n)
+          else
+            nil
+          end
+        else
+          nil
+        end
+      end
+      if local.nil?
+        err_help!("E0908", "`pointerof` takes a local variable", span, "assign the value to a local first (SPEC §12)")
+        return Bodies.error(span)
+      end
+      t = @cx.locals[local.index].ty
+      if !is_c_type(t, void_ok: false)
+        tn = @prog.ty_name(t)
+        err_help!("E0903", "C can't see a #{tn}, so it can't have a pointer to one", span, "`pointerof` takes a variable of a number, Bool, pointer or `lib` struct type (SPEC §12)")
+        return Bodies.error(span)
+      end
+      # C may change it: what flow typing knew is gone.
+      k = NarrowKey.local(local)
+      sco_forget_within!(k)
+      note_change!(k, span)
+      ty = @prog.app!(ptr, [t])
+      Bodies.ex(ExprKind::PointerOf(local), ty, span)
+    else
+      panic("checked by c_pointer_arg")
+    end
+  end
+
+  # `sizeof(T)`: the C size of a C type.
+  def size_of!(args : Array(Syntax::Arg), span : Diagnostics::Span) : Expr
+    int = @prog.prim(Prim::Int64)
+    t : Ty? = nil
+    if args.size == 1
+      case args[0]
+      in TypeArg(ty) then t = resolve_ty!(ty, @cx.sc)
+      in Pos(e)
+        case e.kind
+        in PathExpr(p)
+          ty = Syntax::Type.new(kind: Syntax::TypeKind::Named(p.clone, [] of Syntax::Type), span: e.span)
+          t = resolve_ty!(ty, @cx.sc)
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+    if t.nil?
+      err_help!("E0404", "`sizeof` takes one type", span, "write `sizeof(Int64)` or `sizeof(LibC::Timeval)`")
+      return Bodies.error(span)
+    end
+    return Bodies.error(span) if t == Ty::Error
+    if !is_c_type(t, void_ok: false)
+      tn = @prog.ty_name(t)
+      err_help!("E0903", "`sizeof` measures C types, not #{tn}", span, "numbers, Bool, pointers and `lib` structs have a C size (SPEC §12)")
+      return Bodies.error(span)
+    end
+    Bodies.ex(ExprKind::SizeOf(t), int, span)
+  end
+
+  # `status == n`, for a scope's status local.
+  def status_is!(status : LocalId, n : Int64, span : Diagnostics::Span) : Expr
+    int = @prog.prim(Prim::Int64)
+    name = Syntax::Name.new(text: "==", span: span)
+    arg = CallArg.new(value: ArgIn::Typed(Bodies.ex(ExprKind::Int(I128.from_i64(n)), int, span)), span: span)
+    method_call!(Bodies.ex(ExprKind::Local(status), int, span), name, [arg], span)
+  end
+
+  # `Fiber(t)`.
+  def fiber_of!(t : Ty) : Ty
+    if f = @prog.prims[Prim::Fiber]?
+      return @prog.app!(f, [t])
+    end
+    Ty::Error
+  end
+
+  # `s.spawn(args) { |params| body }` (SPEC §9): checked like a proc's
+  # body, except that its captures are read in place and `args` move in as
+  # its parameters (Rust's `scope` is `scope_local`).
+  def spawn_call!(scope_local : LocalId, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    block : Syntax::Block? = nil
+    values = [] of Expr
+    args.each do |a|
+      plain = a.name.nil?
+      case a.value
+      in Block(b)
+        block = b.clone
+        next
+      in Ast(e)
+        if plain
+          values << expr!(e, Want::Value)
+          next
+        end
+        expr!(e, Want::Value)
+      in Typed(v)
+        if plain
+          values << v.clone
+          next
+        end
+      in Mut(e) then expr!(e, Want::Value)
+      end
+      err_help!("E0418", "`spawn` takes plain values to move into the fiber", a.span, "write `s.spawn(value) { |v| ... }`")
+    end
+    if block.nil?
+      err_help!("E0404", "`spawn` needs a block: the fiber's code", span, "write `s.spawn { ... }`")
+      return Bodies.error(span)
+    end
+    # Only in the scope's own block: its sites make up the scope's type.
+    fi = -1
+    j = @cx.scope_frames.size - 1
+    while j >= 0
+      if @cx.scope_frames[j].local == scope_local
+        fi = j if @cx.scope_frames[j].procs == @cx.procs.size
+        break
+      end
+      j -= 1
+    end
+    if fi < 0
+      name = @cx.locals[scope_local.index].name
+      err_help!("E0703", "`#{name}.spawn` only works in its scope's own block", span, "spawn from the scope's block; to start more work from a fiber, give it its own `scope` (SPEC §9)")
+      return Bodies.error(span)
+    end
+    if block.params.size != values.size
+      err_help!("E0404", "the block takes #{block.params.size} parameter(s), but `spawn` passes #{values.size} value(s)", block.span, "each value passed to `spawn` becomes one block parameter, owned by the fiber")
+      return Bodies.error(span)
+    end
+    base = @cx.locals.size
+    saved_names = @cx.names.size
+    params = [] of LocalId
+    k = 0
+    while k < block.params.size
+      no_mut!(block.params[k], "the fiber owns what `spawn` passes it")
+      params << declare_local!(block.params[k].name.text, values[k].ty, block.params[k].name.span)
+      k += 1
+    end
+    # The body runs elsewhere: no loops to leave, its own `return`. What's
+    # narrowed stays so, since what the fiber reads can't change until the
+    # scope ends (E0702); only variables, not `self`.
+    narrow = @cx.narrow.clone
+    sco_keep_plain_locals!
+    jumps = replace(mut @cx.jumps, [] of Jump)
+    returns = replace(mut @cx.returns, [] of Ty)
+    old_ret = @cx.ret
+    instance = @cx.instance
+    func = @cx.func
+    @cx.ret = nil
+    @cx.instance = false
+    @cx.func = nil
+    @cx.procs << ProcFrame.new(base: base, what: "a spawned block", owns: false)
+    body = block!(block.body, Want::Value, block.span)
+    pframe = @cx.procs.pop!
+    panic("pushed") if pframe.nil?
+    all = replace(mut @cx.returns, [] of Ty)
+    all << body.ty
+    rty = @prog.union_of!(all)
+    restore_proc!(narrow, jumps, returns, old_ret, instance, func)
+    while @cx.names.size > saved_names
+      @cx.names.pop!
+    end
+    rty = @prog.prim(Prim::Nil) if rty == Ty::Never
+    body = coerce!(body, rty, "the fiber's value")
+    coerce_returns!(mut body, rty)
+    fin = @cx.locals.size
+    # What the fiber reads stays narrowed after it, too: neither the fiber
+    # nor the code around it can change it until the scope ends (E0702),
+    # and the fiber reads it in place.
+    errs = error_members!(rty)
+    site = @cx.scope_frames[fi].sites.size
+    @cx.scope_frames[fi].sites << rty
+    parallel = @cx.scope_frames[fi].parallel
+    ty = fiber_of!(rty)
+    Bodies.ex(ExprKind::Spawn(scope_local, parallel, site, values, params, pframe.captures.clone, {base, fin}, Box.new(body), errs), ty, span)
+  end
+
+  # `super(args)`: the parent class's version of the method being
+  # checked, called on `self` without dynamic dispatch (SPEC §3).
+  def super_call!(args : Array(Syntax::Arg), span : Diagnostics::Span) : Expr
+    call_args = [] of CallArg
+    args.each do |a|
+      if x = call_arg!(a)
+        call_args << x
+      else
+        return Bodies.error(span)
+      end
+    end
+    target : FuncId? = nil
+    if f = @cx.func
+      owner_t : TypeId? = nil
+      case @prog.funcs[f.index].owner
+      in Instance(t) then owner_t = t
+      else
+        nil
+      end
+      if t = owner_t
+        fname = @prog.funcs[f.index].name
+        arity = call_args.size
+        a = @prog.types[t.index].parent
+        while target.nil?
+          x = a
+          break if x.nil?
+          if mi = @prog.types[x.index].methods.index_of(fname)
+            @prog.types[x.index].methods.values[mi].each do |g|
+              next if !target.nil?
+              next if @prog.funcs[g.index].params.size != arity
+              case @prog.funcs[g.index].body
+              in Code, Missing then target = g
+              else
+                nil
+              end
+            end
+          end
+          a = @prog.types[x.index].parent
+        end
+      end
+    end
+    if target.nil?
+      check_args_only!(call_args)
+      what = "`super` is only inside a method"
+      if f = @cx.func
+        what = "no parent class defines `#{@prog.funcs[f.index].name}` with a body and #{args.size} argument(s)"
+      end
+      err_at!("E0606", "nothing for `super` to call: #{what}", span)
+      return Bodies.error(span)
+    end
+    me = Ty::Error
+    if t = @cx.self_ty
+      me = self_type!(t)
+    end
+    recv = Bodies.ex(ExprKind::SelfRef, me, span)
+    name = Syntax::Name.new(text: @prog.funcs[target.index].name, span: span)
+    call = resolve_call!([target], recv, name, call_args, span, nil, nil)
+    is_call = false
+    case call.kind
+    in Call then is_call = true
+    else
+      nil
+    end
+    return call if call.ty == Ty::Error && !is_call
+    ty = call.ty
+    Bodies.ex(ExprKind::Super(Box.new(call)), ty, span)
+  end
+
+  # A type of the core library by name (`Hash`, `Error`).
+  def core_type(name : String) : TypeId?
+    core = @prog.core_drop
+    return nil if core.nil?
+    i = 0
+    while i < @prog.types.size
+      return TypeId.new(i) if @prog.types[i].name == name && @prog.types[i].drop == core
+      i += 1
+    end
+    nil
+  end
+
+  # Rust's `narrow.retain(|k, _| matches!(k.base, NBase::Local(_)) &&
+  # k.fields.is_empty())`: keeps only what's known about variables.
+  private def sco_keep_plain_locals! : Nil
+    kept = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < @cx.narrow.keys.size
+      is_local = false
+      case @cx.narrow.keys[i].base
+      in Local then is_local = true
+      else
+        nil
+      end
+      if is_local && @cx.narrow.keys[i].fields.empty?
+        kept[@cx.narrow.keys[i].clone] = @cx.narrow.values[i]
+      end
+      i += 1
+    end
+    @cx.narrow = kept
+  end
+
+  # Rust's `narrow.retain(|n, _| !n.within(&k))`: forgets what's known
+  # about `k` and everything inside it.
+  private def sco_forget_within!(k : NarrowKey) : Nil
+    kept = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < @cx.narrow.keys.size
+      if !@cx.narrow.keys[i].within(k)
+        kept[@cx.narrow.keys[i].clone] = @cx.narrow.values[i]
+      end
+      i += 1
+    end
+    @cx.narrow = kept
+  end
+end

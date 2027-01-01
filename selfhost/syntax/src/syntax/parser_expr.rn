@@ -1,0 +1,1281 @@
+# crates/syntax/src/parser/expr.rs: expressions, calls, blocks, literals
+# and control flow, as methods of `Parser` (parser.rn).
+#
+# Differences from the Rust file: `range`, `block`, `path` and the other
+# methods end in `!`; `arm_body` returns an `ArmBody` where the Rust one
+# returns a tuple; `is_assignable` and `has_int_arg` are class methods.
+
+require "diagnostics"
+require "./ast"
+require "./token"
+require "./lexer"
+require "./parser"
+
+# What `arm_body!` reads: the statements and whether they were written
+# `then stmt`.
+private struct ArmBody
+  getter body : Array(Expr)
+  getter then_form : Bool
+end
+
+struct Parser
+  # Binary operator levels, lowest first: the level of `op`, or -1.
+  private(drop) def self.level(op : String) : Int64
+    return 0 if op == "||"
+    return 1 if op == "&&"
+    return 2 if op == "==" || op == "!=" || op == "===" || op == "=~" || op == "!~"
+    return 3 if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "<=>"
+    return 4 if op == "|" || op == "^"
+    return 5 if op == "&"
+    return 6 if op == "<<" || op == ">>"
+    return 7 if op == "+" || op == "-" || op == "&+" || op == "&-"
+    return 8 if op == "*" || op == "/" || op == "//" || op == "%" || op == "&*"
+    return 9 if op == "**" || op == "&**"
+    -1
+  end
+
+  # How many levels `level` has.
+  LEVELS = 10
+
+  # Whether `op` is a compound assignment.
+  private(drop) def self.assign_op?(op : String) : Bool
+    ["+=", "-=", "*=", "/=", "//=", "%=", "**=", "<<=", ">>=", "&=", "|=", "^=", "&&=", "||=", "&+=", "&-=", "&*=", "&**="].includes?(op)
+  end
+
+  # Identifiers of other languages' features Rain leaves out, with advice.
+  private(drop) def self.excluded_call(name : String) : String?
+    return "Rain has no exceptions; return an error in a union (`T | MyError`) and propagate it with `try`" if name == "raise"
+    return "`typeof` isn't in Rain; write the type" if name == "typeof"
+    return "`responds_to?` isn't in Rain; use an interface (a module with abstract methods) and `is_a?`" if name == "responds_to?"
+    return "`forward_missing_to` isn't in Rain; list the forwarded methods with `delegate`" if name == "forward_missing_to"
+    return "`uninitialized` isn't in Rain; give the variable a value" if name == "uninitialized"
+    nil
+  end
+
+  # ----- statements -----
+
+  # An expression used as a statement: allows a command call at its head,
+  # multiple assignment and `if`/`unless` suffixes.
+  private(drop) def expr_statement! : Expr | Abort
+    start_tok = @pos
+    start = peek_span.start
+    saved = @stmt_start
+    @stmt_start = start_tok
+    result = expr_statement_inner!(start)
+    @stmt_start = saved
+    result
+  end
+
+  private(drop) def expr_statement_inner!(start : Int64) : Expr | Abort
+    # `name : Type = value`
+    ident : String? = nil
+    case @toks[cur].tok
+    in Ident(n) then ident = n
+    else
+      nil
+    end
+    if n = ident
+      ci = at(1)
+      if @toks[ci].op?(":") && @toks[ci].space_before
+        t = bump!
+        name = Name.new(text: n, span: t.span)
+        advance!
+        ty = try ty!
+        if !at_op("=")
+          return fatal!(Diag.at(Diagnostics::Codes::E0101, "`#{name.text}` needs a value", span_from(start), help: "write `#{name.text} : Type = value`; Rain has no uninitialized variables"))
+        end
+        advance!
+        skip_newlines!
+        saved = @stmt_start
+        @stmt_start = nil
+        value = try expr!
+        @stmt_start = saved
+        declare!(name.text)
+        return Expr.new(kind: ExprKind::LocalDecl(name, ty, Box.new(value)), span: span_from(start))
+      end
+    end
+    e = try expr!
+    if at_op(",") && Parser.assignable?(e)
+      targets = [e]
+      while eat_op!(",")
+        skip_newlines!
+        target = try postfix!
+        if !Parser.assignable?(target)
+          return fatal!(Diag.at(Diagnostics::Codes::E0101, "can't assign to this", target.span, label: "not a variable, field or index"))
+        end
+        targets << target
+      end
+      if !at_op("=")
+        return unexpected!("`=` in a multiple assignment")
+      end
+      advance!
+      skip_newlines!
+      saved = @stmt_start
+      @stmt_start = nil
+      values = [try expr!]
+      while eat_op!(",")
+        skip_newlines!
+        values << try expr!
+      end
+      @stmt_start = saved
+      targets.each do |tg|
+        case tg.kind
+        in Ident(nm) then declare!(nm)
+        else
+          nil
+        end
+      end
+      e = Expr.new(kind: ExprKind::MultiAssign(targets, values), span: span_from(start))
+    end
+    # `stmt if cond` / `stmt unless cond`.
+    while true
+      unless_form = false
+      if at_kw("if")
+        unless_form = false
+      elsif at_kw("unless")
+        unless_form = true
+      else
+        break
+      end
+      advance!
+      saved = @stmt_start
+      @stmt_start = nil
+      cond = try expr!
+      @stmt_start = saved
+      span = span_from(start)
+      if unless_form
+        e = Expr.new(kind: ExprKind::UnlessExpr(Box.new(cond), [e], nil, suffix: true), span: span)
+      else
+        e = Expr.new(kind: ExprKind::IfExpr(Box.new(cond), [e], [] of Elsif, nil, suffix: true), span: span)
+      end
+    end
+    e
+  end
+
+  # ----- expressions -----
+
+  # A full expression, including assignment.
+  private(drop) def expr! : Expr | Abort
+    try enter!
+    r = expr_inner!
+    @depth -= 1
+    r
+  end
+
+  private(drop) def expr_inner! : Expr | Abort
+    start = peek_span.start
+    lhs = try ternary!
+    if at_op("=")
+      if !Parser.assignable?(lhs)
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "can't assign to this", lhs.span, label: "not a variable, field, index, setter or constant", help: "use `==` to compare"))
+      end
+      advance!
+      skip_newlines!
+      value = try expr!
+      case lhs.kind
+      in Ident(n) then declare!(n)
+      else
+        nil
+      end
+      return Expr.new(kind: ExprKind::Assign(Box.new(lhs), Box.new(value)), span: span_from(start))
+    end
+    assign_op : String? = nil
+    case @toks[cur].tok
+    in Op(op) then assign_op = op if Parser.assign_op?(op)
+    else
+      nil
+    end
+    if op = assign_op
+      if !Parser.assignable?(lhs)
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "can't assign to this", lhs.span))
+      end
+      advance!
+      skip_newlines!
+      value = try expr!
+      case lhs.kind
+      in Ident(n) then declare!(n)
+      else
+        nil
+      end
+      return Expr.new(kind: ExprKind::OpAssign(Box.new(lhs), op.byte_slice(0, op.bytesize - 1), Box.new(value)), span: span_from(start))
+    end
+    lhs
+  end
+
+  private(drop) def ternary! : Expr | Abort
+    start = peek_span.start
+    cond = try range!
+    return cond if !at_op("?")
+    advance!
+    skip_newlines!
+    then_expr = try ternary!
+    skip_newlines!
+    if !at_op(":")
+      before = @pos > 0 ? @pos - 1 : 0
+      label = false
+      case @toks[before].tok
+      in Label then label = true
+      else
+        nil
+      end
+      if label
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "put spaces around `:` in a conditional expression", @toks[@pos - 1].span, help: "write `cond ? a : b`"))
+      end
+      return unexpected!("`:` in the conditional expression")
+    end
+    advance!
+    skip_newlines!
+    els = try ternary!
+    Expr.new(kind: ExprKind::Ternary(Box.new(cond), Box.new(then_expr), Box.new(els)), span: span_from(start))
+  end
+
+  private(drop) def range! : Expr | Abort
+    start = peek_span.start
+    from = try binary!(0)
+    if at_op("..") || at_op("...")
+      exclusive = at_op("...")
+      advance!
+      to : Box(Expr)? = nil
+      if can_start_expr(@pos) && !at_newline
+        to = Box.new(try binary!(0))
+      end
+      return Expr.new(kind: ExprKind::RangeExpr(Box.new(from), to, exclusive), span: span_from(start))
+    end
+    from
+  end
+
+  # Binary operators by precedence climbing: operators at `min_level` or
+  # tighter. One frame per operator, not per precedence level, so deeply
+  # nested input stays shallow on the stack.
+  private(drop) def binary!(min_level : Int64) : Expr | Abort
+    start = peek_span.start
+    lhs = try unary!
+    while true
+      op = ""
+      case @toks[cur].tok
+      in Op(o) then op = o
+      else
+        break
+      end
+      level = Parser.level(op)
+      break if level < 0
+      break if level < min_level
+      advance!
+      skip_newlines!
+      # `**` is right-associative; everything else is left-associative.
+      nxt = level == LEVELS - 1 ? level : level + 1
+      rhs = try binary!(nxt)
+      bin = BinOp.from_text(op)
+      if b = bin
+        lhs = Expr.new(kind: ExprKind::Binary(b, Box.new(lhs), Box.new(rhs)), span: span_from(start))
+      end
+    end
+    lhs
+  end
+
+  private(drop) def unary! : Expr | Abort
+    try enter!
+    r = unary_inner!
+    @depth -= 1
+    r
+  end
+
+  private(drop) def unary_inner! : Expr | Abort
+    start = peek_span.start
+    op : UnOp? = nil
+    if at_op("!")
+      op = UnOp::Not
+    elsif at_op("~")
+      op = UnOp::BitNot
+    elsif at_op("-")
+      op = UnOp::Neg
+    elsif at_op("+")
+      op = UnOp::Plus
+    elsif at_op("&-")
+      op = UnOp::WrapNeg
+    end
+    if o = op
+      advance!
+      e = try unary!
+      return Expr.new(kind: ExprKind::Unary(o, Box.new(e)), span: span_from(start))
+    end
+    if at_kw("try")
+      advance!
+      e = try postfix!
+      return Expr.new(kind: ExprKind::TryExpr(Box.new(e)), span: span_from(start))
+    end
+    if at_op("..") || at_op("...")
+      exclusive = at_op("...")
+      advance!
+      to = try binary!(0)
+      return Expr.new(kind: ExprKind::RangeExpr(nil, Box.new(to), exclusive), span: span_from(start))
+    end
+    postfix!
+  end
+
+  # A primary expression followed by calls, indexing and field access.
+  private(drop) def postfix! : Expr | Abort
+    chain_start = @pos
+    e = try primary!
+    postfix_from!(e, chain_start)
+  end
+
+  private(drop) def postfix_from!(own first : Expr, chain_start : Int64) : Expr | Abort
+    e = first
+    start = e.span.start
+    while true
+      # `.name`, possibly on the next line.
+      look = @pos
+      while look < @toks.size - 1
+        nl = false
+        case @toks[look].tok
+        in Newline then nl = true
+        else
+          nil
+        end
+        break if !nl
+        look += 1
+      end
+      dot_next = look != @pos && @toks[look].op?(".") && @toks[look].line_start
+      if at_op(".") || dot_next
+        skip_newlines!
+        advance!
+        skip_newlines!
+        e = try after_dot!(e, start, chain_start)
+        next
+      end
+      if at_op("[") && !@toks[cur].space_before
+        advance!
+        args = try call_args!("]")
+        nilable = false
+        if at_op("?") && !@toks[cur].space_before
+          advance!
+          nilable = true
+        end
+        e = Expr.new(kind: ExprKind::Index(Box.new(e), args, nilable), span: span_from(start))
+        next
+      end
+      break
+    end
+    e
+  end
+
+  private(drop) def after_dot!(own recv : Expr, start : Int64, chain_start : Int64) : Expr | Abort
+    t = bump!
+    case t.tok
+    in Field(name)
+      n = Name.new(text: name, span: t.span)
+      return Expr.new(kind: ExprKind::OtherField(Box.new(recv), n), span: span_from(start))
+    in Ident(name)
+      n = Name.new(text: name, span: t.span)
+      return call_rest!(recv, n, start, chain_start)
+    in Label(name)
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "unexpected `:` after `.#{name}`", t.span, help: "named arguments go inside parentheses: `obj.method(name: value)`"))
+    else
+      nil
+    end
+    @pos -= 1
+    unexpected!("a method name after `.`")
+  end
+
+  # Whether the token at `idx` can start an expression.
+  private(drop) def can_start_expr(idx : Int64) : Bool
+    i = idx < @toks.size - 1 ? idx : @toks.size - 1
+    case @toks[i].tok
+    in Ident, Const, Field, Int, Float, CharTok, Str, Heredoc, Symbol, RegexTok, Magic, Label then true
+    in Kw(k) then ["nil", "true", "false", "self", "if", "unless", "case", "while", "until", "try", "yield"].includes?(k)
+    in Op(o) then ["(", "[", "{", "->", "!", "~", "-", "+", "::", "&-", "..", "..."].includes?(o)
+    else
+      false
+    end
+  end
+
+  # Whether the token at `idx` starts the single argument of a command
+  # call (`puts x`): on the same line, after a space, and not a binary
+  # operator with spaces on both sides.
+  private(drop) def command_arg_start?(idx : Int64) : Bool
+    return false if !@toks[idx].space_before || @toks[idx].line_start
+    ni = idx + 1 < @toks.size - 1 ? idx + 1 : @toks.size - 1
+    next_end = false
+    case @toks[ni].tok
+    in Newline, Eof then next_end = true
+    else
+      nil
+    end
+    next_tight = !@toks[ni].space_before && !next_end
+    case @toks[idx].tok
+    in Op(o)
+      return true if ["(", "[", "->", "!", "~"].includes?(o)
+      return next_tight if ["-", "+", "*", "&", "&.", "::", "&-", "**"].includes?(o)
+      false
+    in Kw(k) then ["nil", "true", "false", "self", "try"].includes?(k)
+    in Ident(s) then s != "do"
+    else
+      can_start_expr(idx)
+    end
+  end
+
+  # The rest of a call after its name: arguments, block, command form.
+  private(drop) def call_rest!(own recv : Expr?, own name : Name, start : Int64, chain_start : Int64) : Expr | Abort
+    args = [] of Arg
+    parens = false
+    command = false
+    if at_op("(") && !@toks[cur].space_before
+      advance!
+      args = try call_args!(")")
+      parens = true
+    elsif command_arg_start?(@pos)
+      command = true
+      saved = @stmt_start
+      @stmt_start = nil
+      saved_no_do = @no_do
+      @no_do = true
+      first = arg!("")
+      case first
+      in Abort
+        @no_do = saved_no_do
+        return first
+      in Arg then args << first
+      end
+      while at_op(",")
+        advance!
+        skip_newlines!
+        a = arg!("")
+        case a
+        in Abort
+          @no_do = saved_no_do
+          return a
+        in Arg then args << a
+        end
+      end
+      @no_do = saved_no_do
+      @stmt_start = saved
+    end
+    block = try block!
+    if command
+      at_stmt_start = @stmt_start == chain_start
+      reason : String? = nil
+      if args.size > 1
+        reason = "a call with more than one argument needs parentheses"
+      elsif !block.nil?
+        reason = "a call with a block needs parentheses around its argument"
+      elsif !at_stmt_start
+        reason = "parentheses can be left out only when the call is a whole statement"
+      end
+      if why = reason
+        first_span = args[0].span
+        last_span = args[args.size - 1].span
+        open = span_of(name.span.finish, first_span.start)
+        d = Diag.at(Diagnostics::Codes::E0107, "parentheses required in the call to `#{name.text}`", span_of(name.span.start, last_span.finish), label: why)
+        d.fix = Diagnostics::Fix.new(message: "add parentheses", edits: [Diagnostics::Edit.new(span: open, replacement: "("), Diagnostics::Edit.new(span: Diagnostics::Span.at(@file, last_span.finish), replacement: ")")], applicability: Diagnostics::Applicability::Auto)
+        soft!(d)
+        command = false
+        parens = true
+      end
+    end
+    if advice = Parser.excluded_call(name.text)
+      if recv.nil? || name.text == "responds_to?"
+        soft!(Diag.at(Diagnostics::Codes::E0108, "`#{name.text}` isn't in Rain", name.span, help: advice))
+      end
+    end
+    if recv.nil? && args.empty? && !parens && block.nil?
+      return Expr.new(kind: ExprKind::Ident(name.text), span: name.span)
+    end
+    style = command ? CallStyle::Command : CallStyle::Normal
+    boxed_recv : Box(Expr)? = nil
+    if rv = recv
+      boxed_recv = Box.new(rv.clone)
+    end
+    boxed_block : Box(Block)? = nil
+    if b = block
+      boxed_block = Box.new(b.clone)
+    end
+    Expr.new(kind: ExprKind::Call(boxed_recv, name, args, parens, boxed_block, style), span: span_from(start))
+  end
+
+  # Arguments up to `close` (consumed).
+  private(drop) def call_args!(close : String) : Array(Arg) | Abort
+    saved_no_do = @no_do
+    @no_do = false
+    r = call_args_inner!(close)
+    @no_do = saved_no_do
+    r
+  end
+
+  private(drop) def call_args_inner!(close : String) : Array(Arg) | Abort
+    saved = @stmt_start
+    @stmt_start = nil
+    args = [] of Arg
+    skip_newlines!
+    while !at_op(close)
+      args << try arg!(close)
+      skip_newlines!
+      break if !eat_op!(",")
+      skip_newlines!
+    end
+    skip_newlines!
+    if !at_op(close)
+      @stmt_start = saved
+      return unexpected!("`,` or `#{close}`")
+    end
+    advance!
+    @stmt_start = saved
+    args
+  end
+
+  # One call argument.
+  private(drop) def arg!(close : String) : Arg | Abort
+    t = peek
+    case t.tok
+    in Label(name)
+      advance!
+      skip_newlines!
+      value = try expr!
+      return Arg::Named(Name.new(text: name, span: span_of(t.span.start, t.span.finish - 1)), value)
+    in Ident(s)
+      if s == "mut" && @toks[at(1)].space_before && can_start_expr(@pos + 1)
+        advance!
+        return Arg::Mut(try expr!)
+      end
+    in Const
+      # A type argument (`Box(Int64)`, `is_a?(String?)`), if the whole
+      # argument parses as a type.
+      save = @pos
+      @quiet += 1
+      ty = ty!
+      @quiet -= 1
+      # With an integer argument (`Shape::Count(99)`, or
+      # `StaticArray(UInt8, 16)`) it's read as an expression: the checker
+      # tells a type from an enum variant or a call.
+      case ty
+      in Type
+        if !Parser.int_arg?(ty)
+          ends = false
+          if close.empty?
+            ends = at_newline || at_body_end || at_kw("if") || at_kw("unless") || at_op(",")
+          else
+            ends = at_op(",") || at_op(close) || (at_newline && next_non_newline_is(close))
+          end
+          return Arg::TypeArg(ty) if ends
+        end
+      in Abort then nil
+      end
+      @pos = save
+    else
+      nil
+    end
+    if t.op?("*")
+      advance!
+      return Arg::Splat(try expr!)
+    end
+    if t.op?("**")
+      advance!
+      soft!(Diag.at(Diagnostics::Codes::E0108, "double splat (`**`) isn't in Rain", t.span, help: "pass the options as a struct"))
+      return Arg::Splat(try expr!)
+    end
+    if t.op?("&.")
+      advance!
+      recv = Expr.new(kind: ExprKind::ImplicitObj, span: Diagnostics::Span.at(@file, t.span.finish))
+      chain_start = @pos
+      start = t.span.start
+      first = try after_dot!(recv, start, chain_start)
+      chain = try postfix_from!(first, chain_start)
+      return Arg::ShortBlock(chain)
+    end
+    if t.op?("&")
+      advance!
+      return Arg::BlockPass(try expr!)
+    end
+    Arg::Pos(try expr!)
+  end
+
+  private(drop) def next_non_newline_is(op : String) : Bool
+    i = @pos
+    while i < @toks.size - 1
+      nl = false
+      case @toks[i].tok
+      in Newline then nl = true
+      else
+        nil
+      end
+      break if !nl
+      i += 1
+    end
+    @toks[i].op?(op) || @toks[i].op?(",")
+  end
+
+  # A `do ... end` or `{ ... }` block, if one follows.
+  private(drop) def block! : Block | Nil | Abort
+    brace = false
+    if at_kw("do") && !@no_do
+      brace = false
+    elsif at_op("{")
+      brace = true
+    else
+      return nil
+    end
+    open = bump!
+    saved = @stmt_start
+    @stmt_start = nil
+    push_scope!(boundary: false)
+    params = [] of BlockName
+    if at_op("||")
+      advance!
+    elsif at_op("|")
+      advance!
+      while true
+        t = peek
+        word = ""
+        case t.tok
+        in Ident(w) then word = w
+        else
+          nil
+        end
+        named = false
+        case @toks[at(1)].tok
+        in Ident then named = true
+        else
+          nil
+        end
+        modifier = named && (word == "mut" || word == "own")
+        if modifier
+          if word == "own"
+            soft!(Diag.at(Diagnostics::Codes::E0418, "a block's parameters are lent, never `own`", t.span, help: "write `mut` if the block changes it; to keep the value, take a copy (`.clone`)"))
+          end
+          advance!
+          t = peek
+        end
+        case t.tok
+        in Ident(n)
+          advance!
+          declare!(n)
+          params << BlockName.new(name: Name.new(text: n, span: t.span), mutable: modifier)
+        else
+          if t.op?("(")
+            return fatal!(Diag.at(Diagnostics::Codes::E0002, "block parameter unpacking (`|(a, b)|`) isn't supported yet", t.span, help: "take the tuple as one parameter and unpack it in the body: `a, b = pair`"))
+          end
+          return unexpected_name!("a block parameter name", "a block parameter")
+        end
+        break if !eat_op!(",")
+      end
+      try expect_op!("|")
+    end
+    body = try body!(Ctx::Code)
+    if brace
+      if !at_op("}")
+        if at_eof
+          return fatal!(Diag.at(Diagnostics::Codes::E0106, "`{` block is never closed", open.span, label: "opened here"))
+        end
+        return unexpected!("`}`")
+      end
+      advance!
+    else
+      try expect_end!(open)
+    end
+    pop_scope!
+    @stmt_start = saved
+    Block.new(params: params, body: body, brace: brace, span: span_from(open.span.start))
+  end
+
+  # ----- primary expressions -----
+
+  private(drop) def primary! : Expr | Abort
+    t = peek
+    start = t.span.start
+    chain_start = @pos
+    case t.tok
+    in Int(s)
+      advance!
+      return Expr.new(kind: ExprKind::IntLit(s), span: t.span)
+    in Float(s)
+      advance!
+      return Expr.new(kind: ExprKind::FloatLit(s), span: t.span)
+    in CharTok(c)
+      advance!
+      return Expr.new(kind: ExprKind::CharLit(c), span: t.span)
+    in Str(parts)
+      advance!
+      lit = try str_lit!(parts)
+      return Expr.new(kind: ExprKind::StrExpr(lit), span: t.span)
+    in Heredoc(parts, body)
+      advance!
+      lit = try str_lit!(parts)
+      return Expr.new(kind: ExprKind::Heredoc(lit, body), span: t.span)
+    in Symbol(s)
+      advance!
+      return Expr.new(kind: ExprKind::Symbol(s), span: t.span)
+    in RegexTok(source, flags)
+      advance!
+      return Expr.new(kind: ExprKind::RegexLit(source, flags), span: t.span)
+    in Magic(s)
+      advance!
+      return Expr.new(kind: ExprKind::Magic(s), span: t.span)
+    in Field(name)
+      advance!
+      return Expr.new(kind: ExprKind::FieldRead(name), span: t.span)
+    in Ident(name)
+      advance!
+      if local?(name) && !(at_op("(") && !@toks[cur].space_before)
+        return Expr.new(kind: ExprKind::Ident(name), span: t.span)
+      end
+      n = Name.new(text: name, span: t.span)
+      return call_rest!(nil, n, start, chain_start)
+    in Label(name)
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "unexpected label `#{name}:`", t.span, help: "named arguments go inside a call's parentheses; a type annotation needs a space before `:`"))
+    in Const then return path_or_call!(start)
+    in Kw(k)
+      if k == "true" || k == "false"
+        advance!
+        return Expr.new(kind: ExprKind::BoolLit(k == "true"), span: t.span)
+      end
+      if k == "nil"
+        advance!
+        return Expr.new(kind: ExprKind::NilLit, span: t.span)
+      end
+      if k == "self"
+        advance!
+        return Expr.new(kind: ExprKind::SelfValue, span: t.span)
+      end
+      return if_expr! if k == "if"
+      return unless_expr! if k == "unless"
+      return while_expr! if k == "while" || k == "until"
+      return case_expr! if k == "case"
+      return jump! if k == "return" || k == "next" || k == "break"
+      return yield_expr!(chain_start) if k == "yield"
+      return unsafe_expr! if k == "unsafe"
+      if k == "super"
+        advance!
+        if !at_op("(") || @toks[cur].space_before
+          return fatal!(Diag.at(Diagnostics::Codes::E0107, "`super` needs its arguments written: `super(...)`, or `super()` for none", t.span, help: "Rain doesn't pass the method's arguments along implicitly (SPEC §3)"))
+        end
+        advance!
+        args = try call_args!(")")
+        return Expr.new(kind: ExprKind::SuperCall(args), span: span_from(t.span.start))
+      end
+    in Op(o)
+      if o == "("
+        advance!
+        saved = @stmt_start
+        @stmt_start = nil
+        skip_newlines!
+        inner = try expr!
+        skip_newlines!
+        @stmt_start = saved
+        try expect_op!(")")
+        return Expr.new(kind: ExprKind::Paren(Box.new(inner)), span: span_from(start))
+      end
+      return array_lit! if o == "["
+      return brace_lit! if o == "{"
+      return proc_lit! if o == "->"
+      return path_or_call!(start) if o == "::"
+    else
+      nil
+    end
+    # `if of = x`: a keyword naming a local where it's bound.
+    kwn = ""
+    case @toks[cur].tok
+    in Kw(k) then kwn = k
+    else
+      nil
+    end
+    return keyword_as_name!(kwn, "a local variable") if !kwn.empty? && @toks[at(1)].op?("=")
+    unexpected!("an expression")
+  end
+
+  # `Foo`, `Foo::Bar` or `::Foo`, or a call of a path: the `Const`/`::`
+  # arm of the Rust `primary`.
+  private(drop) def path_or_call!(start : Int64) : Expr | Abort
+    path = try path!
+    if at_op("(") && !@toks[cur].space_before
+      # `Shape::Circle(1.0)` or `Box(Int64)`.
+      names = path.names.clone
+      last = names.pop!
+      recv : Box(Expr)? = nil
+      if !names.empty?
+        e = names[names.size - 1].span.finish
+        sp = span_of(start, e)
+        recv = Box.new(Expr.new(kind: ExprKind::PathExpr(AstPath.new(global: path.global, names: names, span: sp)), span: sp))
+      end
+      advance!
+      args = try call_args!(")")
+      if name = last
+        return Expr.new(kind: ExprKind::Call(recv, name.clone, args, parens: true, block: nil, style: CallStyle::Normal), span: span_from(start))
+      end
+    end
+    span = path.span
+    Expr.new(kind: ExprKind::PathExpr(path), span: span)
+  end
+
+  # `Foo`, `Foo::Bar`, `::Foo`.
+  private(drop) def path! : AstPath | Abort
+    start = peek_span.start
+    global = eat_op!("::")
+    names = [] of Name
+    while true
+      t = peek
+      case t.tok
+      in Const(n)
+        advance!
+        names << Name.new(text: n, span: t.span)
+      else
+        return unexpected!("a type or constant name")
+      end
+      next_const = false
+      case @toks[at(1)].tok
+      in Const then next_const = true
+      else
+        nil
+      end
+      if at_op("::") && !@toks[cur].space_before && next_const
+        advance!
+        next
+      end
+      break
+    end
+    AstPath.new(global: global, names: names, span: span_from(start))
+  end
+
+  private(drop) def array_lit! : Expr | Abort
+    start = bump!.span.start
+    saved = @stmt_start
+    @stmt_start = nil
+    elems = [] of Expr
+    skip_newlines!
+    while !at_op("]")
+      elems << try expr!
+      skip_newlines!
+      break if !eat_op!(",")
+      skip_newlines!
+    end
+    @stmt_start = saved
+    if !at_op("]")
+      open = span_of(start, start + 1)
+      t = peek
+      d = Diag.at(Diagnostics::Codes::E0101, "expected `,` or `]`, found #{Parser.describe(t.tok)}", t.span, label: "expected `,` or `]`")
+      d.secondary!(open, "this `[` is never closed")
+      return fatal!(d)
+    end
+    advance!
+    of_type : Type? = nil
+    if at_kw("of")
+      advance!
+      of_type = try ty!
+    end
+    Expr.new(kind: ExprKind::ArrayLit(elems, of_type), span: span_from(start))
+  end
+
+  # `{}`, `{k => v}`, `{a, b}`.
+  private(drop) def brace_lit! : Expr | Abort
+    open = bump!
+    start = open.span.start
+    saved = @stmt_start
+    @stmt_start = nil
+    skip_newlines!
+    if at_op("}")
+      advance!
+      @stmt_start = saved
+      of_type : HashOf? = nil
+      if at_kw("of")
+        advance!
+        kt = try ty!
+        try expect_op!("=>")
+        vt = try ty!
+        of_type = HashOf.new(key: kt, value: vt)
+      end
+      return Expr.new(kind: ExprKind::HashLit([] of HashItem, of_type), span: span_from(start))
+    end
+    if at_label
+      soft!(Diag.at(Diagnostics::Codes::E0108, "named tuples aren't in Rain", peek_span, help: "declare a struct with these fields, or use a hash with string keys (`{\"name\" => value}`)"))
+      while true
+        if !at_label
+          return unexpected!("`name: value`")
+        end
+        advance!
+        skip_newlines!
+        try expr!
+        skip_newlines!
+        break if !eat_op!(",")
+        skip_newlines!
+      end
+      @stmt_start = saved
+      try expect_op!("}")
+      # Not while trying whether tokens parse (`quiet`), as for errors.
+      @hole = true if @quiet == 0
+      return Expr.new(kind: ExprKind::ErrorNode, span: span_from(start))
+    end
+    first = try expr!
+    skip_newlines!
+    if eat_op!("=>")
+      skip_newlines!
+      v = try expr!
+      entries = [HashItem.new(key: first, value: v)]
+      skip_newlines!
+      while eat_op!(",")
+        skip_newlines!
+        break if at_op("}")
+        k = try expr!
+        skip_newlines!
+        try expect_op!("=>")
+        skip_newlines!
+        v2 = try expr!
+        entries << HashItem.new(key: k, value: v2)
+        skip_newlines!
+      end
+      @stmt_start = saved
+      if !at_op("}")
+        return unexpected!("`,` or `}`")
+      end
+      advance!
+      return Expr.new(kind: ExprKind::HashLit(entries, nil), span: span_from(start))
+    end
+    elems = [first]
+    while eat_op!(",")
+      skip_newlines!
+      break if at_op("}")
+      elems << try expr!
+      skip_newlines!
+    end
+    @stmt_start = saved
+    if !at_op("}")
+      return unexpected!("`,` or `}`")
+    end
+    advance!
+    Expr.new(kind: ExprKind::TupleLit(elems), span: span_from(start))
+  end
+
+  # Whether the current token is a label (`name:`).
+  private(drop) def at_label : Bool
+    case @toks[cur].tok
+    in Label then true
+    else
+      false
+    end
+  end
+
+  private(drop) def proc_lit! : Expr | Abort
+    start = bump!.span.start
+    push_scope!(boundary: false)
+    saved = @stmt_start
+    @stmt_start = nil
+    params = [] of Param
+    if at_op("(")
+      advance!
+      params = try params_until_close!(allow_modes: true)
+    end
+    ret : Type? = nil
+    if at_op(":")
+      advance!
+      ret = try ty!
+    end
+    body = [] of Expr
+    brace = false
+    if at_op("{")
+      open = bump!
+      body = try body!(Ctx::Code)
+      if !at_op("}")
+        if at_eof
+          return fatal!(Diag.at(Diagnostics::Codes::E0106, "proc is never closed", open.span, label: "opened here"))
+        end
+        return unexpected!("`}`")
+      end
+      advance!
+      brace = true
+    elsif at_kw("do")
+      open = bump!
+      body = try body!(Ctx::Code)
+      try expect_end!(open)
+      brace = false
+    else
+      return unexpected!("`{` or `do` starting the proc's body")
+    end
+    @stmt_start = saved
+    pop_scope!
+    Expr.new(kind: ExprKind::ProcLit(params, ret, body, brace), span: span_from(start))
+  end
+
+  # ----- control flow -----
+
+  # Parses a condition and the newline after it.
+  private(drop) def condition! : Expr | Abort
+    saved = @stmt_start
+    @stmt_start = nil
+    cond = try expr!
+    @stmt_start = saved
+    if !at_newline
+      if at_kw("then")
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "`then` is only used in `case` arms", peek_span, help: "put the body on the next line"))
+      end
+      return unexpected!("a new line after the condition")
+    end
+    cond
+  end
+
+  private(drop) def if_expr! : Expr | Abort
+    open = bump!
+    start = open.span.start
+    cond = try condition!
+    then_body = try body!(Ctx::Code)
+    elsifs = [] of Elsif
+    while at_kw("elsif")
+      advance!
+      c = try condition!
+      b = try body!(Ctx::Code)
+      elsifs << Elsif.new(cond: c, body: b)
+    end
+    els : Array(Expr)? = nil
+    if eat_kw!("else")
+      els = try body!(Ctx::Code)
+    end
+    try expect_end!(open)
+    Expr.new(kind: ExprKind::IfExpr(Box.new(cond), then_body, elsifs, els, suffix: false), span: span_from(start))
+  end
+
+  private(drop) def unless_expr! : Expr | Abort
+    open = bump!
+    start = open.span.start
+    cond = try condition!
+    then_body = try body!(Ctx::Code)
+    if at_kw("elsif")
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "`unless` can't have `elsif`", peek_span, help: "use `if` with the condition negated"))
+    end
+    els : Array(Expr)? = nil
+    if eat_kw!("else")
+      els = try body!(Ctx::Code)
+    end
+    try expect_end!(open)
+    Expr.new(kind: ExprKind::UnlessExpr(Box.new(cond), then_body, els, suffix: false), span: span_from(start))
+  end
+
+  private(drop) def while_expr! : Expr | Abort
+    open = bump!
+    is_until = open.kw?("until")
+    start = open.span.start
+    cond = try condition!
+    body = try body!(Ctx::Code)
+    try expect_end!(open)
+    Expr.new(kind: ExprKind::WhileExpr(Box.new(cond), body, is_until), span: span_from(start))
+  end
+
+  private(drop) def case_expr! : Expr | Abort
+    open = bump!
+    start = open.span.start
+    saved = @stmt_start
+    @stmt_start = nil
+    subject : Expr? = nil
+    if !at_newline
+      subject = try expr!
+    end
+    @stmt_start = saved
+    skip_newlines!
+    if at_kw("in")
+      if subject.nil?
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "`case ... in` needs a value to match", open.span, help: "write `case value` on the first line"))
+      end
+      arms = [] of InArm
+      while at_kw("in")
+        arm_start = bump!.span.start
+        push_scope!(boundary: false)
+        patterns = [try pattern!]
+        while eat_op!(",")
+          skip_newlines!
+          patterns << try pattern!
+        end
+        # `in Circle(r) if r > 1.0 then ...`: the guard sees the pattern's
+        # names, so it's read inside the arm's scope.
+        guard : Box(Expr)? = nil
+        if eat_kw!("if")
+          gsaved = @stmt_start
+          @stmt_start = nil
+          g = try expr!
+          @stmt_start = gsaved
+          guard = Box.new(g)
+        end
+        ab = try arm_body!
+        pop_scope!
+        arms << InArm.new(patterns: patterns, guard: guard, body: ab.body.clone, then_form: ab.then_form, span: span_from(arm_start))
+        skip_newlines!
+      end
+      if at_kw("when")
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "a `case` can't mix `in` and `when`", peek_span))
+      end
+      els : Array(Expr)? = nil
+      if eat_kw!("else")
+        els = try body!(Ctx::Code)
+      end
+      try expect_end!(open)
+      return Expr.new(kind: ExprKind::CaseIn(Box.new(subject), arms, els), span: span_from(start))
+    end
+    whens = [] of When
+    while at_kw("when")
+      arm_start = bump!.span.start
+      values = [try when_value!]
+      while eat_op!(",")
+        skip_newlines!
+        values << try when_value!
+      end
+      ab = try arm_body!
+      whens << When.new(values: values, body: ab.body.clone, then_form: ab.then_form, span: span_from(arm_start))
+      skip_newlines!
+    end
+    if whens.empty?
+      return unexpected!("`when` or `in`")
+    end
+    if at_kw("in")
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "a `case` can't mix `when` and `in`", peek_span))
+    end
+    welse : Array(Expr)? = nil
+    if eat_kw!("else")
+      welse = try body!(Ctx::Code)
+    end
+    try expect_end!(open)
+    boxed : Box(Expr)? = nil
+    if s = subject
+      boxed = Box.new(s.clone)
+    end
+    Expr.new(kind: ExprKind::CaseWhen(boxed, whens, welse), span: span_from(start))
+  end
+
+  private(drop) def when_value! : Expr | Abort
+    saved = @stmt_start
+    @stmt_start = nil
+    result = when_value_inner!
+    @stmt_start = saved
+    result
+  end
+
+  # The part of `when_value` between saving and restoring `stmt_start`.
+  private(drop) def when_value_inner! : Expr | Abort
+    if at_op(".")
+      t = bump!
+      recv = Expr.new(kind: ExprKind::ImplicitObj, span: Diagnostics::Span.at(@file, t.span.start))
+      chain_start = @pos
+      first = try after_dot!(recv, t.span.start, chain_start)
+      return postfix_from!(first, chain_start)
+    end
+    ternary!
+  end
+
+  # `then stmt` or a newline and a body.
+  private(drop) def arm_body! : ArmBody | Abort
+    if eat_kw!("then")
+      stmt = try statement!(Ctx::Code)
+      if !at_newline && !at_body_end
+        return unexpected!("the end of the line")
+      end
+      return ArmBody.new(body: [stmt], then_form: true)
+    end
+    if !at_newline
+      return unexpected!("`then` or a new line")
+    end
+    b = try body!(Ctx::Code)
+    ArmBody.new(body: b, then_form: false)
+  end
+
+  private(drop) def jump! : Expr | Abort
+    t = bump!
+    start = t.span.start
+    value : Box(Expr)? = nil
+    if !at_newline && !at_body_end && !at_kw("if") && !at_kw("unless") && can_start_expr(@pos)
+      saved = @stmt_start
+      @stmt_start = nil
+      v = try expr!
+      @stmt_start = saved
+      value = Box.new(v)
+    end
+    if t.kw?("return")
+      return Expr.new(kind: ExprKind::ReturnExpr(value), span: span_from(start))
+    end
+    if t.kw?("next")
+      return Expr.new(kind: ExprKind::NextExpr(value), span: span_from(start))
+    end
+    Expr.new(kind: ExprKind::BreakExpr(value), span: span_from(start))
+  end
+
+  private(drop) def yield_expr!(chain_start : Int64) : Expr | Abort
+    t = bump!
+    start = t.span.start
+    if at_op("(") && !@toks[cur].space_before
+      advance!
+      args = try call_args!(")")
+      return Expr.new(kind: ExprKind::YieldExpr(args, parens: true), span: span_from(start))
+    end
+    if command_arg_start?(@pos)
+      saved = @stmt_start
+      @stmt_start = nil
+      args = [try arg!("")]
+      while at_op(",")
+        advance!
+        skip_newlines!
+        args << try arg!("")
+      end
+      @stmt_start = saved
+      ok = args.size == 1 && @stmt_start == chain_start
+      if !ok
+        first_span = args[0].span
+        last_span = args[args.size - 1].span
+        label = args.size > 1 ? "`yield` with more than one value needs parentheses" : "parentheses can be left out only when `yield` is a whole statement"
+        d = Diag.at(Diagnostics::Codes::E0107, "parentheses required in `yield`", span_of(start, last_span.finish), label: label)
+        d.fix = Diagnostics::Fix.new(message: "add parentheses", edits: [Diagnostics::Edit.new(span: span_of(t.span.finish, first_span.start), replacement: "("), Diagnostics::Edit.new(span: Diagnostics::Span.at(@file, last_span.finish), replacement: ")")], applicability: Diagnostics::Applicability::Auto)
+        soft!(d)
+        return Expr.new(kind: ExprKind::YieldExpr(args, parens: true), span: span_from(start))
+      end
+      return Expr.new(kind: ExprKind::YieldExpr(args, parens: false), span: span_from(start))
+    end
+    Expr.new(kind: ExprKind::YieldExpr([] of Arg, parens: false), span: span_from(start))
+  end
+
+  private(drop) def unsafe_expr! : Expr | Abort
+    open = bump!
+    start = open.span.start
+    if !at_kw("do")
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "expected `do` after `unsafe`", peek_span, help: "write `unsafe do ... end`"))
+    end
+    do_tok = bump!
+    saved = @stmt_start
+    @stmt_start = nil
+    push_scope!(boundary: false)
+    body = try body!(Ctx::Code)
+    pop_scope!
+    @stmt_start = saved
+    try expect_end!(do_tok)
+    Expr.new(kind: ExprKind::UnsafeExpr(body), span: span_from(start))
+  end
+
+  # Reports an unexpected token found where Rain has no construct (unused,
+  # as in the Rust parser).
+  private(drop) def not_here!(t : Token) : Abort
+    d = Diag.at(Diagnostics::Codes::E0101, "unexpected #{Parser.describe(t.tok)}", t.span)
+    fatal!(d)
+  end
+
+  # Whether an expression can be assigned to.
+  private(drop) def self.assignable?(e : Expr) : Bool
+    case e.kind
+    in Ident, FieldRead, OtherField, Index then true
+    in PathExpr(p) then p.names.size == 1 && !p.global
+    in Call(recv, _, args, parens, block, _) then !recv.nil? && !parens && block.nil? && args.empty?
+    else
+      false
+    end
+  end
+
+  # Whether a type has an integer argument anywhere
+  # (`StaticArray(UInt8, 16)`).
+  private(drop) def self.int_arg?(t : Type) : Bool
+    case t.kind
+    in IntArg then true
+    in Named(_, args) then args.any? { |a| Parser.int_arg?(a) }
+    in Union(args) then args.any? { |a| Parser.int_arg?(a) }
+    in TupleType(args) then args.any? { |a| Parser.int_arg?(a) }
+    in Nilable(x) then Parser.int_arg?(x.value)
+    in PointerType(x) then Parser.int_arg?(x.value)
+    in ProcType(params, _, ret)
+      return true if params.any? { |a| Parser.int_arg?(a) }
+      if r = ret
+        return Parser.int_arg?(r.value)
+      end
+      false
+    in SelfType then false
+    end
+  end
+end

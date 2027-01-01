@@ -1,0 +1,108 @@
+require "./encoding"
+
+# What a host may be, shared by reading and writing one.
+
+# Characters that turn into one no host may hold when a program rewrites
+# them to their plain forms (Unicode's NFKC normalization, which domain
+# name lookups may do): `／` becomes `/`, `℀` becomes `a/c`. A host that
+# passed a check would then be another one (CVE-2019-9636).
+private LOOKALIKES = "⁇⁈⁉℀℁℅℆⩴︓︖﹇﹈﹕﹖﹟﹤﹥﹨﹪﹫＃％／：＜＞？＠［＼］＾｜"
+
+# Whether a host may not hold `b` once it's decoded: WHATWG's forbidden
+# domain code points.
+private def forbidden_in_host?(b : UInt8) : Bool
+  case b
+  when 0_u8..32_u8, 127_u8 then true
+  # `#`, `%`, `/`, `:`, `<`, `>?@`, `[\]^`, `|`.
+  when 35_u8, 37_u8, 47_u8, 58_u8, 60_u8, 62_u8..64_u8, 91_u8..94_u8, 124_u8 then true
+  else
+    false
+  end
+end
+
+# Whether a host as it's written needs a closer look: it has a forbidden
+# byte (`%` is one), or a character past ASCII.
+private def unusual_host?(host : String) : Bool = any_byte?(host) { |b| b > 127_u8 || forbidden_in_host?(b) }
+
+# The first character of `host`, decoded, that no host may hold, or nil.
+private def misplaced_in_host(host : String) : Char?
+  host.each_char do |c|
+    return c if c.ord < 128 ? forbidden_in_host?(c.ord.to_u8) : LOOKALIKES.includes_char?(c)
+  end
+  nil
+end
+
+# Whether the bytes of `from...to` can name an IPv6 address's zone: at
+# least one, all unreserved (RFC 6874 also has encoded ones; no system
+# names an interface that way).
+private def zone_at?(text : String, from : Int64, to : Int64) : Bool
+  from < to && find_byte(text, from, to) { |b| !Uri.unreserved?(b) } == to
+end
+
+# Whether `text` is an IPv6 address, with or without a zone after `%`.
+private def ipv6_with_zone?(text : String) : Bool
+  zone = text.byte_index("%")
+  address = IpAddress.parse(zone.nil? ? text.clone : text.byte_slice(0, zone))
+  return false if address.nil? || !address.ipv6?
+  zone.nil? || zone_at?(text, zone + 1, text.bytesize)
+end
+
+# `host` in lowercase but for an IPv6 zone, which names an interface of
+# this machine: those have case.
+private def lowercase_host(host : String) : String
+  zone = host.byte_index("%") || host.bytesize
+  ascii_downcase(host.byte_slice(0, zone)) + host.byte_slice(zone)
+end
+
+# Whether the host of a URI with this scheme, in lowercase, is a name to
+# look up, so that its capitals mean nothing. Elsewhere it may be something
+# else, such as a bucket (`s3:`), where they do.
+private def web_scheme?(scheme : String) : Bool
+  case scheme
+  when "http", "https", "ws", "wss", "ftp" then true
+  else
+    false
+  end
+end
+
+# Whether `host` is an IPv6 address that lacks its brackets.
+private def bare_ipv6?(host : String) : Bool
+  !host.byte_index(":").nil? && !host.starts_with?("[") && ipv6_with_zone?(host)
+end
+
+# Whether `host` can be written in brackets as it is: nothing in it could
+# end them early. (Whether it's an address is for whoever reads it.)
+private def bracketed?(host : String) : Bool
+  return false unless host.starts_with?("[") && host.ends_with?("]") && host.bytesize > 2
+  stop = host.bytesize - 1
+  zone = host.byte_index("%") || stop
+  return false if find_byte(host, 1, zone) { |b| !(hex?(b) || b == 58_u8 || b == 46_u8) } < zone
+  zone == stop || zone_at?(host, zone + 1, stop)
+end
+
+# Adds a host to `out` as a URI has it: percent-encoded, but for the
+# brackets of an IPv6 address.
+private def write_host(mut out : String, host : String) : Nil
+  if !any_byte?(host) { |b| !name_byte?(b) }
+    out << host
+  elsif bracketed?(host)
+    out << host.sub("%", "%25")
+  elsif bare_ipv6?(host)
+    out << "["
+    out << host.sub("%", "%25")
+    out << "]"
+  else
+    out << escape(host, plus: false) { |b| name_byte?(b) }
+  end
+end
+
+# What a host's name is written with as it is: unreserved characters and
+# `!$&'()*+,;=`.
+private def name_byte?(b : UInt8) : Bool
+  case b
+  when 97_u8..122_u8, 45_u8..46_u8, 48_u8..57_u8, 65_u8..90_u8, 95_u8, 126_u8 then true
+  when 33_u8, 36_u8, 38_u8..44_u8, 59_u8, 61_u8 then true
+  else
+    false
+  end
+end

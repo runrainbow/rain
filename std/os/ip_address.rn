@@ -1,0 +1,573 @@
+require "../alloc/string"
+require "../alloc/array"
+
+# An IPv4 or IPv6 address (SPEC §14, "IP addresses and the SSRF guard"),
+# like Go's `netip.Addr` and Rust's `IpAddr`. It
+# copies like a number. `parse` reads only the standard text forms, so an
+# address check can't be passed with a form the system's resolver reads
+# another way (`0x7f.1`, `127.1` and `2130706433` are all 127.0.0.1 to
+# `getaddrinfo`). Written for Rain, not ported.
+#
+# IPv4 addresses and IPv6 ones are different values, even when an IPv6
+# address carries an IPv4 one (`::ffff:1.2.3.4` isn't `1.2.3.4`; `unmap`
+# turns one into the other). The queries (`loopback?` and the rest) judge
+# an IPv4-mapped address (`::ffff:0:0/96`) by its IPv4 address, as Go's
+# do since CVE-2024-24790, so `::ffff:127.0.0.1` is a loopback address.
+#
+# ```rain
+# a = IpAddress.parse("::FFFF:127.0.0.1")
+# if a
+#   a.to_s # => "::ffff:127.0.0.1"
+#   a.loopback? # => true
+#   a.global? # => false
+# end
+# IpAddress.parse("0x7f.1") # => nil
+# ```
+@[Derive(Eq, Hash, Clone)]
+struct IpAddress
+  include Inspectable
+
+  private new
+
+  # The address as 128 bits, the first byte in the top bits of `@high`. An
+  # IPv4 address is kept as its IPv4-mapped form (`::ffff:a.b.c.d`).
+  @high : UInt64
+  @low : UInt64
+  # Whether it's an IPv4 address (not an IPv6 one, mapped or not).
+  @four : Bool
+
+  # The address `text` writes, or nil unless it's written the standard
+  # way:
+  #
+  # - IPv4 as four decimal numbers from 0 to 255 joined by dots, with no
+  #   leading zeros (`127.0.0.1`). Not octal (`0177.0.0.1`), hex
+  #   (`0x7f.1`), fewer parts (`127.1`, `2130706433`, `0`), or a final dot.
+  # - IPv6 as RFC 4291 §2.2 writes it: eight groups of one to four hex
+  #   digits, at most one `::` for one or more groups of zeros, and
+  #   optionally an IPv4 address (written as above) for the last two
+  #   groups (`::ffff:1.2.3.4`).
+  #
+  # No spaces, brackets (`[::1]`) or zones (`fe80::1%en0`).
+  #
+  # ```rain
+  # IpAddress.parse("10.0.0.1").nil? # => false
+  # IpAddress.parse("2001:DB8::1").nil? # => false
+  # IpAddress.parse("127.1") # => nil
+  # IpAddress.parse("2130706433") # => nil
+  # IpAddress.parse("0177.0.0.1") # => nil
+  # IpAddress.parse("[::1]") # => nil
+  # ```
+  def self.parse(text : String) : IpAddress?
+    # The longest: ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255.
+    return nil if text.empty? || text.bytesize > 45
+    if text.includes?(":")
+      return IpAddress.parse_v6(text)
+    end
+    v = IpAddress.parse_v4(text)
+    return nil if v < 0
+    IpAddress.new(0_u64, 0xffff00000000_u64 | v.to_u64, true)
+  end
+
+  # The address of 4 bytes (IPv4) or 16 (IPv6), the first byte first; nil
+  # for another count.
+  #
+  # ```rain
+  # if a = IpAddress.from_bytes([127_u8, 0_u8, 0_u8, 1_u8])
+  #   a.to_s # => "127.0.0.1"
+  # end
+  # IpAddress.from_bytes([1_u8, 2_u8]) # => nil
+  # ```
+  def self.from_bytes(bytes : Array(UInt8)) : IpAddress?
+    if bytes.size == 4
+      v = 0_u64
+      bytes.each { |b| v = (v << 8_u64) | b.to_u64 }
+      return IpAddress.new(0_u64, 0xffff00000000_u64 | v, true)
+    end
+    return nil if bytes.size != 16
+    high = 0_u64
+    low = 0_u64
+    i = 0
+    while i < 8
+      high = (high << 8_u64) | bytes[i].to_u64
+      low = (low << 8_u64) | bytes[i + 8].to_u64
+      i += 1
+    end
+    IpAddress.new(high, low, false)
+  end
+
+  # Whether it's an IPv4 address.
+  #
+  # ```rain
+  # if a = IpAddress.parse("1.2.3.4")
+  #   a.ipv4? # => true
+  # end
+  # if a = IpAddress.parse("::ffff:1.2.3.4")
+  #   a.ipv4? # => false
+  # end
+  # ```
+  def ipv4? : Bool = @four
+
+  # Whether it's an IPv6 address (an IPv4-mapped one included).
+  #
+  # ```rain
+  # if a = IpAddress.parse("::1")
+  #   a.ipv6? # => true
+  # end
+  # if a = IpAddress.parse("1.2.3.4")
+  #   a.ipv6? # => false
+  # end
+  # ```
+  def ipv6? : Bool = !@four
+
+  # Its bytes: 4 for IPv4, 16 for IPv6, the first byte first.
+  #
+  # ```rain
+  # if a = IpAddress.parse("10.0.0.1")
+  #   a.bytes # => [10, 0, 0, 1]
+  # end
+  # if a = IpAddress.parse("::1")
+  #   a.bytes.size # => 16
+  # end
+  # ```
+  def bytes : Array(UInt8)
+    out = [] of UInt8
+    if @four
+      k = 3
+      while k >= 0
+        out << ((@low >> (k * 8).to_u64) & 0xff_u64).to_u8
+        k -= 1
+      end
+      return out
+    end
+    k = 7
+    while k >= 0
+      out << ((@high >> (k * 8).to_u64) & 0xff_u64).to_u8
+      k -= 1
+    end
+    k = 7
+    while k >= 0
+      out << ((@low >> (k * 8).to_u64) & 0xff_u64).to_u8
+      k -= 1
+    end
+    out
+  end
+
+  # The IPv4 address an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
+  # carries; any other address as it is.
+  #
+  # ```rain
+  # if a = IpAddress.parse("::ffff:10.0.0.1")
+  #   a.unmap.to_s # => "10.0.0.1"
+  # end
+  # if a = IpAddress.parse("::1")
+  #   a.unmap.to_s # => "::1"
+  # end
+  # ```
+  def unmap : IpAddress
+    return IpAddress.new(@high, @low, true) if mapped?
+    self
+  end
+
+  # Whether it's a loopback address: 127.0.0.0/8 or ::1 (RFC 1122,
+  # RFC 4291).
+  #
+  # ```rain
+  # if a = IpAddress.parse("127.0.0.53")
+  #   a.loopback? # => true
+  # end
+  # if a = IpAddress.parse("::1")
+  #   a.loopback? # => true
+  # end
+  # if a = IpAddress.parse("::ffff:127.0.0.1")
+  #   a.loopback? # => true
+  # end
+  # if a = IpAddress.parse("10.0.0.1")
+  #   a.loopback? # => false
+  # end
+  # ```
+  def loopback? : Bool
+    v = ipv4_value
+    return (v >> 24) == 127 if v >= 0
+    @high == 0_u64 && @low == 1_u64
+  end
+
+  # Whether it's a private address: 10.0.0.0/8, 172.16.0.0/12 and
+  # 192.168.0.0/16 (RFC 1918), or a unique local IPv6 address, fc00::/7
+  # (RFC 4193). Other addresses that aren't reachable from the internet
+  # (loopback, link-local, shared, documentation) aren't private; use
+  # `global?` to ask whether an address is safe to fetch from.
+  #
+  # ```rain
+  # if a = IpAddress.parse("172.16.0.1")
+  #   a.private? # => true
+  # end
+  # if a = IpAddress.parse("fd00::1")
+  #   a.private? # => true
+  # end
+  # if a = IpAddress.parse("127.0.0.1")
+  #   a.private? # => false
+  # end
+  # ```
+  def private? : Bool
+    v = ipv4_value
+    if v >= 0
+      a = v >> 24
+      b = (v >> 16) & 255
+      return a == 10 || (a == 172 && (b & 0xf0) == 16) || (a == 192 && b == 168)
+    end
+    (@high >> 57_u64) == 0x7e_u64
+  end
+
+  # Whether it's a link-local address: 169.254.0.0/16 (RFC 3927, where
+  # cloud metadata services answer) or fe80::/10 (RFC 4291).
+  #
+  # ```rain
+  # if a = IpAddress.parse("169.254.169.254")
+  #   a.link_local? # => true
+  # end
+  # if a = IpAddress.parse("fe80::1")
+  #   a.link_local? # => true
+  # end
+  # ```
+  def link_local? : Bool
+    v = ipv4_value
+    return (v >> 16) == 0xa9fe if v >= 0
+    (@high >> 54_u64) == 0x3fa_u64
+  end
+
+  # Whether it's the unspecified address, 0.0.0.0 or `::`.
+  #
+  # ```rain
+  # if a = IpAddress.parse("0.0.0.0")
+  #   a.unspecified? # => true
+  # end
+  # if a = IpAddress.parse("::")
+  #   a.unspecified? # => true
+  # end
+  # ```
+  def unspecified? : Bool
+    v = ipv4_value
+    return v == 0 if v >= 0
+    @high == 0_u64 && @low == 0_u64
+  end
+
+  # Whether it's a multicast address: 224.0.0.0/4 or ff00::/8.
+  #
+  # ```rain
+  # if a = IpAddress.parse("224.0.0.1")
+  #   a.multicast? # => true
+  # end
+  # if a = IpAddress.parse("ff02::1")
+  #   a.multicast? # => true
+  # end
+  # ```
+  def multicast? : Bool
+    v = ipv4_value
+    return (v >> 28) == 0xe if v >= 0
+    (@high >> 56_u64) == 0xff_u64
+  end
+
+  # Whether it's a unicast address reachable on the public internet: what
+  # a server may fetch when a user gives it a URL, and what
+  # `Http::Client`'s `deny_private: true` requires of every address a host
+  # resolves to. Rust's (unstable) `is_global`, a little stricter. Built
+  # from IANA's IPv4 and IPv6 Special-Purpose Address Registries (2026):
+  # every block not marked globally reachable there is refused, and some
+  # that are, as noted.
+  #
+  # IPv4 (an IPv4-mapped IPv6 address too) is refused in:
+  #
+  # - 0.0.0.0/8, this network (0.0.0.0 reaches this host on Linux and macOS)
+  # - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, private (RFC 1918)
+  # - 100.64.0.0/10, shared address space, carrier-grade NAT (RFC 6598)
+  # - 127.0.0.0/8, loopback
+  # - 169.254.0.0/16, link-local (cloud metadata services)
+  # - 192.0.0.0/24, IETF protocol assignments, all of it (IANA lists
+  #   192.0.0.9 and 192.0.0.10 as globally reachable anycast)
+  # - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, documentation
+  # - 192.88.99.0/24, the deprecated 6to4 relay anycast (RFC 7526)
+  # - 198.18.0.0/15, benchmarking (RFC 2544)
+  # - 224.0.0.0/4, multicast
+  # - 240.0.0.0/4, reserved, with 255.255.255.255, broadcast
+  #
+  # IPv6 is global only inside 2000::/3, the block IANA allocates for
+  # global unicast, so `::1`, `::`, the IPv4-compatible `::/96`,
+  # 100::/64 (discard-only), 100:0:0:1::/64 (dummy), 64:ff9b:1::/48
+  # (local-use NAT64), 5f00::/16 (SRv6), fc00::/7 (unique local),
+  # fe80::/10 (link-local), fec0::/10 (site-local) and ff00::/8
+  # (multicast) are refused. Inside 2000::/3 it refuses:
+  #
+  # - 2001::/23, IETF protocol assignments, all of it: Teredo
+  #   (2001::/32, whose client address is hidden in the last 32 bits),
+  #   benchmarking (2001:2::/48), ORCHIDv2, and the anycast addresses
+  #   IANA lists as globally reachable
+  # - 2001:db8::/32 and 3fff::/20, documentation
+  # - 2002::/16, 6to4, unless the IPv4 address in bits 16 to 48 is global
+  #
+  # Two IPv6 forms are judged by the IPv4 address they carry: IPv4-mapped
+  # `::ffff:0:0/96` and NAT64 `64:ff9b::/96` (RFC 6052), whose gateway
+  # would connect to the IPv4 address inside.
+  #
+  # ```rain
+  # if a = IpAddress.parse("93.184.216.34")
+  #   a.global? # => true
+  # end
+  # if a = IpAddress.parse("2606:4700::1111")
+  #   a.global? # => true
+  # end
+  # if a = IpAddress.parse("100.64.0.1")
+  #   a.global? # => false
+  # end
+  # if a = IpAddress.parse("::ffff:10.0.0.1")
+  #   a.global? # => false
+  # end
+  # if a = IpAddress.parse("64:ff9b::7f00:1")
+  #   a.global? # => false
+  # end
+  # if a = IpAddress.parse("2002:a9fe:a9fe::")
+  #   a.global? # => false
+  # end
+  # ```
+  def global? : Bool
+    v = ipv4_value
+    return IpAddress.global_v4?(v) if v >= 0
+    # NAT64, 64:ff9b::/96.
+    if @high == 0x0064ff9b00000000_u64 && (@low >> 32_u64) == 0_u64
+      return IpAddress.global_v4?((@low & 0xffffffff_u64).to_i64)
+    end
+    # Global unicast is 2000::/3 only.
+    return false if (@high >> 61_u64) != 1_u64
+    # 2001::/23.
+    return false if (@high >> 41_u64) == 0x100080_u64
+    # 2001:db8::/32.
+    return false if (@high >> 32_u64) == 0x20010db8_u64
+    # 3fff::/20.
+    return false if (@high >> 44_u64) == 0x3fff0_u64
+    # 6to4, 2002::/16.
+    if (@high >> 48_u64) == 0x2002_u64
+      return IpAddress.global_v4?(((@high >> 16_u64) & 0xffffffff_u64).to_i64)
+    end
+    true
+  end
+
+  # The standard text: dotted decimal for IPv4; for IPv6 RFC 5952's form
+  # (lowercase, no leading zeros, the longest run of two or more zero
+  # groups as `::`, the first if two are as long), with an IPv4-mapped
+  # address's last 32 bits in dotted decimal.
+  #
+  # ```rain
+  # if a = IpAddress.parse("2001:0DB8:0:0:1:0:0:1")
+  #   a.to_s # => "2001:db8::1:0:0:1"
+  # end
+  # if a = IpAddress.parse("0:0:0:0:0:ffff:7f00:1")
+  #   a.to_s # => "::ffff:127.0.0.1"
+  # end
+  # if a = IpAddress.parse("192.168.0.1")
+  #   a.to_s # => "192.168.0.1"
+  # end
+  # ```
+  def to_s : String
+    return IpAddress.dotted(@low) if @four
+    return "::ffff:" + IpAddress.dotted(@low) if mapped?
+    groups = [] of UInt64
+    k = 3
+    while k >= 0
+      groups << ((@high >> (k * 16).to_u64) & 0xffff_u64)
+      k -= 1
+    end
+    k = 3
+    while k >= 0
+      groups << ((@low >> (k * 16).to_u64) & 0xffff_u64)
+      k -= 1
+    end
+    # The longest run of zero groups, at least two long.
+    best = -1
+    best_len = 1
+    i = 0
+    while i < 8
+      if groups[i] == 0_u64
+        j = i
+        while j < 8 && groups[j] == 0_u64
+          j += 1
+        end
+        if j - i > best_len
+          best = i
+          best_len = j - i
+        end
+        i = j
+      else
+        i += 1
+      end
+    end
+    out = ""
+    i = 0
+    while i < 8
+      if i == best
+        out << "::"
+        i += best_len
+      else
+        out << ":" if i > 0 && i != best + best_len
+        out << groups[i].to_s(16)
+        i += 1
+      end
+    end
+    out
+  end
+
+  # How `p` and doc examples show it: `IpAddress(...)`.
+  #
+  # ```rain
+  # if a = IpAddress.parse("::1")
+  #   a.inspect # => "IpAddress(::1)"
+  # end
+  # ```
+  def inspect : String = "IpAddress(#{to_s})"
+
+  # The address from its 128 bits as `@high` and `@low` keep them, for
+  # `SocketAddress`, which the runtime fills without allocating.
+  private(drop) def self.from_bits(high : UInt64, low : UInt64, four : Bool) : IpAddress = IpAddress.new(high, low, four)
+
+  # Its first 64 bits (`@high`), for `SocketAddress`.
+  private(drop) def high_bits : UInt64 = @high
+
+  # Its last 64 bits (`@low`), for `SocketAddress`.
+  private(drop) def low_bits : UInt64 = @low
+
+  # Whether it's an IPv6 address in `::ffff:0:0/96`.
+  private def mapped? : Bool = !@four && @high == 0_u64 && (@low >> 32_u64) == 0xffff_u64
+
+  # The IPv4 address it is or carries (IPv4-mapped) as a number, or -1.
+  private def ipv4_value : Int64
+    return (@low & 0xffffffff_u64).to_i64 if @four || mapped?
+    -1_i64
+  end
+
+  # Whether the IPv4 address `v` is global (see `global?`).
+  private def self.global_v4?(v : Int64) : Bool
+    a = v >> 24
+    b = (v >> 16) & 255
+    c = (v >> 8) & 255
+    return false if a == 0 || a == 10 || a == 127 || a >= 224
+    return false if a == 100 && (b & 0xc0) == 64
+    return false if a == 169 && b == 254
+    return false if a == 172 && (b & 0xf0) == 16
+    return false if a == 192 && b == 168
+    return false if a == 192 && b == 0 && (c == 0 || c == 2)
+    return false if a == 192 && b == 88 && c == 99
+    return false if a == 198 && (b & 0xfe) == 18
+    return false if a == 198 && b == 51 && c == 100
+    return false if a == 203 && b == 0 && c == 113
+    true
+  end
+
+  # The low 32 bits of `v` in dotted decimal.
+  private def self.dotted(v : UInt64) : String
+    "#{(v >> 24_u64) & 0xff_u64}.#{(v >> 16_u64) & 0xff_u64}.#{(v >> 8_u64) & 0xff_u64}.#{v & 0xff_u64}"
+  end
+
+  # A strict dotted-decimal IPv4 address as a number, or -1.
+  private def self.parse_v4(text : String) : Int64
+    value = 0_i64
+    parts = 0
+    part = 0_i64
+    digits = 0
+    i = 0
+    n = text.bytesize
+    while i <= n
+      b = i < n ? text.byte_at(i) : 46_u8
+      if b == 46_u8
+        # A part ends: one to three digits, no leading zero, at most 255.
+        return -1_i64 if digits == 0 || part > 255
+        parts += 1
+        return -1_i64 if parts > 4 || (i == n && parts != 4) || (i < n && parts == 4)
+        value = (value << 8) | part
+        part = 0
+        digits = 0
+      elsif b >= 48_u8 && b <= 57_u8
+        return -1_i64 if digits == 1 && part == 0
+        digits += 1
+        return -1_i64 if digits > 3
+        part = part * 10 + (b - 48_u8).to_i64
+      else
+        return -1_i64
+      end
+      i += 1
+    end
+    value
+  end
+
+  # A strict IPv6 address (see `parse`), or nil.
+  private def self.parse_v6(text : String) : IpAddress?
+    gap = text.byte_index("::")
+    head = IpAddress.groups(text, true)
+    tail = IpAddress.groups("", true)
+    if g = gap
+      after = text.byte_slice(g + 2)
+      return nil if after.includes?("::")
+      head = IpAddress.groups(text.byte_slice(0, g), false)
+      tail = IpAddress.groups(after, true)
+    end
+    return nil if head.nil? || tail.nil?
+    count = head.size + tail.size
+    all = [] of UInt64
+    if gap.nil?
+      return nil if count != 8
+      all = head
+    else
+      return nil if count > 7
+      all = head
+      (8 - count).times { all << 0_u64 }
+      tail.each { |g| all << g }
+    end
+    high = 0_u64
+    low = 0_u64
+    i = 0
+    while i < 4
+      high = (high << 16_u64) | all[i]
+      low = (low << 16_u64) | all[i + 4]
+      i += 1
+    end
+    IpAddress.new(high, low, false)
+  end
+
+  # The 16-bit groups of one side of an IPv6 address's `::` ("" is none);
+  # an IPv4 address may be its last part only when the side ends the
+  # address (`last`).
+  private def self.groups(text : String, last : Bool) : Array(UInt64)?
+    out = [] of UInt64
+    return out if text.empty?
+    parts = text.split(":")
+    i = 0
+    while i < parts.size
+      p = parts[i].clone
+      if p.includes?(".")
+        return nil unless last && i == parts.size - 1
+        v = IpAddress.parse_v4(p)
+        return nil if v < 0
+        out << (v >> 16).to_u64
+        out << (v & 0xffff).to_u64
+      else
+        return nil if p.empty? || p.bytesize > 4
+        g = 0_u64
+        fine = true
+        p.each_byte do |b|
+          d = if b >= 48_u8 && b <= 57_u8
+                (b - 48_u8).to_u64
+              elsif b >= 97_u8 && b <= 102_u8
+                (b - 87_u8).to_u64
+              elsif b >= 65_u8 && b <= 70_u8
+                (b - 55_u8).to_u64
+              else
+                fine = false
+                0_u64
+              end
+          g = (g << 4_u64) | d
+        end
+        return nil unless fine
+        out << g
+      end
+      i += 1
+    end
+    out
+  end
+end

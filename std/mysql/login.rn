@@ -1,0 +1,414 @@
+require "tls"
+require "digest"
+require "./errors"
+require "./options"
+require "./bytes"
+require "./wire"
+require "./trust"
+
+# The capabilities the driver has to tell apart, by the bits the protocol
+# gives them.
+private CAN_START_IN_DATABASE = 0x8
+private CAN_PROTOCOL_41 = 0x200
+private CAN_TLS = 0x800
+private CAN_SECURE_LOGIN = 0x8000
+private CAN_LOGIN_PLUGINS = 0x8_0000
+private CAN_LONG_LOGIN_ANSWER = 0x20_0000
+private CAN_END_WITH_OK = 0x100_0000
+
+# What's asked for when the server has it: the four above that aren't for
+# TLS or a database, and long passwords (0x1), all column flags (0x4),
+# status flags (0x2000) and results of stored procedures (0x20000 and
+# 0x40000). Several login methods for one account (0x10000000) are claimed
+# only so the server says that it wants another, which is then an error
+# that says so; without it the server calls the password wrong. Not asked
+# for, on purpose: LOCAL INFILE (0x80), several statements in one query
+# (0x10000), compression and session tracking.
+private CAPABILITIES = 0x112E_A205
+
+# The numbers of the collations that servers have for utf8mb4 by default:
+# utf8mb4_0900_ai_ci since MySQL 8.0, utf8mb4_general_ci before that and in
+# MariaDB.
+private COLLATION_0900_AI_CI = 255_u64
+private COLLATION_GENERAL_CI = 45_u64
+
+private NONCE_SIZE = 20
+
+private NATIVE_PASSWORD = "mysql_native_password"
+private SHA256_PASSWORD = "sha256_password"
+private CACHING_SHA2_PASSWORD = "caching_sha2_password"
+
+# What the server says first.
+private struct Greeting
+  getter version : String
+  getter id : Int64
+  getter nonce : Array(UInt8)
+  getter capabilities : Int64
+  getter plugin : String
+
+  def self.read(data : Array(UInt8), own scan : Scan) : Greeting | MysqlError
+    walk = scan
+    version = walk.until_zero!(data)
+    id = walk.int!(data, 4)
+    nonce = slice_run(data, walk.at, walk.rest < 8 ? walk.rest : 8)
+    # The nonce's first part and the zero byte after it.
+    walk.skip!(9)
+    capabilities = walk.int!(data, 2)
+    # The server's character set and status, which logging in sets anew.
+    walk.skip!(3)
+    capabilities = capabilities | (walk.int!(data, 2) << 16)
+    nonce_size = walk.int!(data, 1)
+    walk.skip!(10)
+    more = nonce_size - 8 > 13 ? nonce_size - 8 : 13
+    return MysqlError.protocol("the server's greeting makes no sense") if walk.failed || walk.rest < more
+    append_run(data, walk.at, more, mut nonce)
+    walk.skip!(more)
+    needed = CAN_PROTOCOL_41 | CAN_SECURE_LOGIN | CAN_LOGIN_PLUGINS
+    return MysqlError.protocol("the server is too old: MySQL 5.7 or later is needed") if capabilities & needed != needed
+    plugin = String.from_bytes(walk.until_zero!(data))
+    return MysqlError.protocol("the server's greeting makes no sense") if walk.failed
+    Greeting.new(shown(version, 0, version.size, 100), id, nonce, capabilities, plugin)
+  end
+
+  # The server's own default collation for utf8mb4, so text compares on
+  # this connection as the server's documentation says. MariaDB numbers its
+  # versions its own way, and names itself in them.
+  def collation : UInt64
+    return COLLATION_GENERAL_CI if @version.downcase.includes?("mariadb")
+    major = @version.split(".")[0].to_i64
+    major.is_a?(Int64) && major >= 8 ? COLLATION_0900_AI_CI : COLLATION_GENERAL_CI
+  end
+end
+
+# What a finished login leaves for the connection.
+private struct Session
+  getter version : String
+  getter id : Int64
+  getter plugin : String
+  getter capabilities : Int64
+  getter status : Int64
+end
+
+# The bytes `a` and `b`, of the same size, each combined with exclusive or.
+private def xor(a : Array(UInt8), b : Array(UInt8)) : Array(UInt8)
+  out = a.clone
+  i = 0
+  while i < out.size
+    out[i] = out[i] ^ b[i]
+    i += 1
+  end
+  out
+end
+
+private def joined(a : Array(UInt8), b : Array(UInt8)) : Array(UInt8)
+  out = a.clone
+  append_run(b, 0, b.size, mut out)
+  out
+end
+
+# The password as the plugins that take it whole want it: ended by a zero
+# byte.
+private def ended_password(password : String) : Array(UInt8)
+  out = password.bytes
+  out << 0_u8
+  out
+end
+
+# The proof of a password that `mysql_native_password` takes.
+private def native_proof(password : String, nonce : Array(UInt8)) : Array(UInt8)
+  once = Digest::Sha1.digest(password)
+  twice = Digest::Sha1.digest_bytes(once)
+  xor(once, Digest::Sha1.digest_bytes(joined(nonce, twice)))
+end
+
+# The proof of a password that `caching_sha2_password` takes.
+private def sha2_proof(password : String, nonce : Array(UInt8)) : Array(UInt8)
+  once = Digest::Sha256.digest(password)
+  twice = Digest::Sha256.digest_bytes(once)
+  xor(once, Digest::Sha256.digest_bytes(joined(twice, nonce)))
+end
+
+# The password, mixed with the nonce so a recording can't be used again,
+# encrypted for the holder of the server's private key.
+private def seal_password(password : String, nonce : Array(UInt8), key : Tls::PublicKey) : Array(UInt8) | MysqlError
+  return MysqlError.of(MysqlError::Kind::Auth, "the server's public key isn't an RSA key") if !key.rsa?
+  mixed = ended_password(password)
+  i = 0
+  while i < mixed.size
+    mixed[i] = mixed[i] ^ nonce[i % NONCE_SIZE]
+    i += 1
+  end
+  sealed = key.encrypt_oaep(mixed)
+  mixed.wipe!
+  case sealed
+  in Array(UInt8) then sealed
+  in Tls::TlsError then MysqlError.of(MysqlError::Kind::Auth, "the password can't be encrypted with the server's public key: it may be too long for it")
+  end
+end
+
+# Logging in: from the greeting to the server's OK. It holds the password,
+# so it doesn't outlive the login.
+private struct Login
+  @options : Options
+  @plugin : String = ""
+  @nonce : Array(UInt8) = [] of UInt8
+  @collation : UInt64 = 0_u64
+  @tls : Bool = false
+
+  def run!(mut wire : Wire) : Session | MysqlError | Cancelled
+    try wire.receive!
+    first = wire.first
+    return wire.fail!(server_error(wire.data, wire.scan(1), secret)) if first == 255
+    return wire.fail!(MysqlError.protocol("this isn't a MySQL server, or not one this driver knows")) if first != 10
+    read = Greeting.read(wire.data, wire.scan(1))
+    return wire.fail!(read) if read.is_a?(MysqlError)
+    greeting = read
+    # Nothing may come before the answer. Bytes that do were put there to
+    # be taken for the server's once the connection is private.
+    return wire.fail!(MysqlError.protocol("the server sent more than its greeting before an answer")) if wire.unread?
+    @collation = greeting.collation
+    capabilities = CAPABILITIES | (@options.database.nil? ? 0 : CAN_START_IN_DATABASE)
+    if try wants_tls(greeting, mut wire)
+      capabilities = capabilities | CAN_TLS
+      try start_tls!(capabilities & greeting.capabilities, mut wire)
+      @tls = true
+    end
+    capabilities = capabilities & greeting.capabilities
+    try use_plugin!(greeting.plugin, greeting.nonce, mut wire)
+    try answer!(capabilities, mut wire)
+    status = try converse!(mut wire)
+    wire.settle!
+    Session.new(greeting.version, greeting.id, @plugin, capabilities, status)
+  end
+
+  # What mustn't be in an error: the password, which a server that has been
+  # sent it may repeat. One that's in the user name too is left, since the
+  # server's own errors name the user, and a gap there would tell.
+  private def secret : String = @options.user.includes?(@options.password) ? "" : @options.password.clone
+
+  # A login method's name as the server gave it, fit for an error.
+  private def quoted(name : String) : String
+    hidden = secret
+    shown = hidden.empty? ? name.clone : name.gsub(hidden, "***")
+    printable(shown, 64).inspect
+  end
+
+  private def wants_tls(greeting : Greeting, mut wire : Wire) : Bool | MysqlError
+    offered = greeting.capabilities & CAN_TLS != 0
+    case @options.tls_mode
+    in SslMode::Disabled then false
+    in SslMode::Preferred then offered && !@options.unix?
+    in SslMode::Required, SslMode::VerifyCa, SslMode::VerifyIdentity
+      return wire.fail!(MysqlError.of(MysqlError::Kind::Tls, "the server doesn't offer TLS, which ssl_mode requires")) if !offered
+      true
+    end
+  end
+
+  # What an answer to the greeting starts with, and all there is of it
+  # before TLS.
+  private def put_opening!(capabilities : Int64, mut wire : Wire)
+    wire.put_int!(capabilities.to_u64, 4)
+    wire.put_int!(wire.max_packet.to_u64, 4)
+    # The collation's number, which says the character set too, and 23
+    # bytes that aren't used.
+    wire.put_int!(@collation, 8)
+    wire.put_int!(0_u64, 16)
+  end
+
+  private def start_tls!(capabilities : Int64, mut wire : Wire) : Nil | MysqlError | Cancelled
+    context = tls_context(@options)
+    case context
+    in MysqlError then wire.fail!(context)
+    in Tls::Context
+      wire.begin_message!(32)
+      put_opening!(capabilities, mut wire)
+      wire.end_message!
+      try wire.flush!
+      wire.start_tls!(context, @options.host, verify_name: @options.tls_mode == SslMode::VerifyIdentity)
+    end
+  end
+
+  # Takes the way of logging in the server names, if it's one that's safe
+  # to answer.
+  private def use_plugin!(name : String, nonce : Array(UInt8), mut wire : Wire) : Nil | MysqlError
+    if name != NATIVE_PASSWORD && name != SHA256_PASSWORD && name != CACHING_SHA2_PASSWORD
+      return wire.fail!(MysqlError.of(MysqlError::Kind::Auth, "the server asks for a login method this driver doesn't have: #{quoted(name)}"))
+    end
+    # A zero byte ends it.
+    size = nonce.size == NONCE_SIZE + 1 && nonce[NONCE_SIZE] == 0_u8 ? NONCE_SIZE : nonce.size
+    return wire.fail!(MysqlError.protocol("the server's login challenge has the wrong size")) if size != NONCE_SIZE
+    @plugin = name.clone
+    @nonce = slice_run(nonce, 0, NONCE_SIZE)
+    nil
+  end
+
+  # Whether the password itself may be sent: nobody between can read what
+  # goes over TLS or a Unix socket. The server's sha256_password takes a
+  # Unix socket for any other line and wants the password sealed there.
+  private def private_line? : Bool = @tls || (@options.unix? && @plugin == CACHING_SHA2_PASSWORD)
+
+  # The plugin's first answer.
+  private def first_answer : Array(UInt8) | MysqlError
+    empty = @options.password.empty?
+    if @plugin == SHA256_PASSWORD
+      return ended_password(@options.password) if empty || private_line?
+      if key = try known_key
+        return seal_password(@options.password, @nonce, key)
+      end
+      # Asks for the server's key.
+      return [1_u8]
+    end
+    return [] of UInt8 if empty
+    @plugin == NATIVE_PASSWORD ? native_proof(@options.password, @nonce) : sha2_proof(@options.password, @nonce)
+  end
+
+  # The server's key from the file the options name; nil when the server
+  # may be asked for it, and an error when it may not.
+  private def known_key : Tls::PublicKey | Nil | MysqlError
+    if path = @options.server_public_key
+      key = Tls::PublicKey.from_file(path)
+      case key
+      in Tls::PublicKey then return key
+      in Tls::TlsError then return MysqlError.of(MysqlError::Kind::Auth, "reading server_public_key: #{printable(key.message, 300)}")
+      in IoError then return MysqlError.of(MysqlError::Kind::Auth, "reading server_public_key: #{printable(key.message, 300)}")
+      end
+    end
+    return nil if @options.get_server_public_key
+    MysqlError.of(MysqlError::Kind::Auth, "#{@plugin} can't send the password without TLS: use TLS, give the server's key in server_public_key, or accept the key the server sends with get_server_public_key")
+  end
+
+  # The answer to the greeting: who is logging in, and the proof.
+  private def answer!(capabilities : Int64, mut wire : Wire) : Nil | MysqlError | Cancelled
+    made = first_answer
+    return wire.fail!(made) if made.is_a?(MysqlError)
+    proof = made
+    database = @options.database || ""
+    in_database = capabilities & CAN_START_IN_DATABASE != 0
+    long = capabilities & CAN_LONG_LOGIN_ANSWER != 0
+    return wire.fail!(MysqlError.of(MysqlError::Kind::Auth, "the password is too long for this server")) if !long && proof.size > 255
+    size = 32 + @options.user.bytesize + 1 + proof.size + @plugin.bytesize + 1
+    size += long ? lenenc_width(proof.size) : 1
+    size += database.bytesize + 1 if in_database
+    wire.begin_message!(size)
+    put_opening!(capabilities, mut wire)
+    try wire.put_text!(@options.user)
+    wire.put_byte!(0_u8)
+    if long
+      wire.put_lenenc!(proof.size)
+    else
+      wire.put_byte!(proof.size.to_u8)
+    end
+    try wire.put_bytes!(proof)
+    if in_database
+      try wire.put_text!(database)
+      wire.put_byte!(0_u8)
+    end
+    try wire.put_text!(@plugin)
+    wire.put_byte!(0_u8)
+    wire.end_message!
+    proof.wipe!
+    wire.flush_secret!
+  end
+
+  private def send!(own bytes : Array(UInt8), mut wire : Wire) : Nil | MysqlError | Cancelled
+    wire.begin_message!(bytes.size)
+    try wire.put_bytes!(bytes)
+    wire.end_message!
+    bytes.wipe!
+    wire.flush_secret!
+  end
+
+  # Answers the server until it says OK; that message's status flags.
+  # Each step can happen once, so this always ends.
+  private def converse!(mut wire : Wire) : Int64 | MysqlError | Cancelled
+    switched = false
+    # Whether the plugin may still get a message before the OK.
+    more = @plugin != NATIVE_PASSWORD
+    while true
+      try wire.receive!
+      case wire.first
+      when 0
+        walk = wire.scan(1)
+        walk.lenenc!(wire.data)
+        walk.lenenc!(wire.data)
+        status = walk.int!(wire.data, 2)
+        return wire.fail!(MysqlError.protocol("the server's OK can't be read")) if walk.failed
+        return status
+      when 255 then return wire.fail!(server_error(wire.data, wire.scan(1), secret))
+      when 254
+        return wire.fail!(MysqlError.protocol("the server changed the login method twice")) if switched
+        switched = true
+        walk = wire.scan(1)
+        name = String.from_bytes(walk.until_zero!(wire.data))
+        return wire.fail!(MysqlError.of(MysqlError::Kind::Auth, "the server asks for a login method from before MySQL 4.1")) if walk.failed
+        nonce = walk.rest!(wire.data)
+        try use_plugin!(name, nonce, mut wire)
+        more = @plugin != NATIVE_PASSWORD
+        proof = first_answer
+        return wire.fail!(proof) if proof.is_a?(MysqlError)
+        try send!(proof, mut wire)
+      when 1
+        return wire.fail!(MysqlError.protocol("the server sent login data that wasn't asked for")) if !more
+        more = false
+        walk = wire.scan(1)
+        extra = walk.rest!(wire.data)
+        if @plugin != CACHING_SHA2_PASSWORD
+          try send_sealed!(extra, mut wire)
+        elsif extra == [4_u8]
+          # The server needs the password itself.
+          try send_password!(mut wire)
+        elsif extra != [3_u8]
+          # 3 says the proof is right; the OK comes next.
+          return wire.fail!(MysqlError.protocol("the server sent login data that can't be read"))
+        end
+      when 2
+        walk = wire.scan(1)
+        name = String.from_bytes(walk.until_zero!(wire.data))
+        return wire.fail!(MysqlError.of(MysqlError::Kind::Auth, "the account needs a second login method after the password, which this driver doesn't have: #{quoted(name)}"))
+      else
+        return wire.fail!(MysqlError.protocol("the server's answer to the login can't be read"))
+      end
+    end
+    0
+  end
+
+  # The password itself, for `caching_sha2_password`: as it is over a
+  # private line, encrypted over any other.
+  private def send_password!(mut wire : Wire) : Nil | MysqlError | Cancelled
+    return send!(ended_password(@options.password), mut wire) if private_line?
+    key = known_key
+    case key
+    in MysqlError then wire.fail!(key)
+    in Tls::PublicKey then send_with_key!(key, mut wire)
+    in Nil
+      # Asks for the server's key.
+      try send!([2_u8], mut wire)
+      try wire.receive!
+      return wire.fail!(server_error(wire.data, wire.scan(1), secret)) if wire.first == 255
+      return wire.fail!(MysqlError.protocol("the server didn't send its public key")) if wire.first != 1
+      walk = wire.scan(1)
+      send_sealed!(walk.rest!(wire.data), mut wire)
+    end
+  end
+
+  # The password encrypted with the key the server sent, in PEM text. It's
+  # only used when the options accept it, whatever the server does.
+  private def send_sealed!(pem : Array(UInt8), mut wire : Wire) : Nil | MysqlError | Cancelled
+    if private_line? || !@options.get_server_public_key || !@options.server_public_key.nil? || @options.password.empty?
+      return wire.fail!(MysqlError.protocol("the server sent login data that wasn't asked for"))
+    end
+    key = Tls::PublicKey.from_pem(String.from_bytes(pem))
+    case key
+    in Tls::PublicKey then send_with_key!(key, mut wire)
+    in Tls::TlsError then wire.fail!(MysqlError.of(MysqlError::Kind::Auth, "the server's public key can't be read"))
+    end
+  end
+
+  private def send_with_key!(key : Tls::PublicKey, mut wire : Wire) : Nil | MysqlError | Cancelled
+    sealed = seal_password(@options.password, @nonce, key)
+    case sealed
+    in MysqlError then wire.fail!(sealed)
+    in Array(UInt8) then send!(sealed, mut wire)
+    end
+  end
+end

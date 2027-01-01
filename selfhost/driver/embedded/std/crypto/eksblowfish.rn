@@ -1,0 +1,124 @@
+require "./blowfish_tables"
+
+# Blowfish with the slow key setup that bcrypt is made of ("eksblowfish",
+# Provos and Mazières, 1999), set up for one key, salt and cost. All it
+# holds is wiped when it's dropped, also when a panic drops it: whoever has
+# its tables can test passwords without paying for the setup.
+private struct Eksblowfish
+  private SUBKEYS = 18
+  private BOX_SIZE = 256
+  private ROUNDS = 16
+  private SALT_WORDS = 4
+
+  # The 18 subkeys, then the four S-boxes. Each box is an array of its own
+  # because a lookup is then a pointer and an index: in one array of 1,024
+  # the compiler adds 256, 512 or 768 on the way, and the whole is a sixth
+  # slower.
+  @tables : Array(Array(UInt32))
+  # The key, repeated to fill the 18 subkeys.
+  @key : Array(UInt32)
+
+  private new
+
+  # Sets it up. The key is 1 to 72 bytes, the salt 16 and the cost 4 to
+  # 31: callers check.
+  def self.set_up(key : Array(UInt8), salt : Array(UInt8), cost : Int64) : Eksblowfish
+    tables = [BLOWFISH_P[0, SUBKEYS]]
+    4.times { |box| tables << BLOWFISH_S[box * BOX_SIZE, BOX_SIZE] }
+    cipher = Eksblowfish.new(tables, Eksblowfish.repeated(key, SUBKEYS))
+    cipher.mix!(salt, cost)
+    cipher
+  end
+
+  def finalize
+    @key.wipe!
+    @tables.size.times { |i| @tables[i].wipe! }
+  end
+
+  # Mixes key and salt into the tables: once both together, then 2^cost
+  # times the key and the salt by turns.
+  def mix!(salt : Array(UInt8), cost : Int64)
+    salt_as_key = Eksblowfish.repeated(salt, SUBKEYS)
+    no_salt = Eksblowfish.repeated([0_u8], SALT_WORDS)
+    Eksblowfish.xor!(mut @tables[0], @key)
+    replace_tables!(Eksblowfish.repeated(salt, SALT_WORDS))
+    (1_i64 << cost).times do
+      Eksblowfish.xor!(mut @tables[0], @key)
+      replace_tables!(no_salt)
+      Eksblowfish.xor!(mut @tables[0], salt_as_key)
+      replace_tables!(no_salt)
+    end
+  end
+
+  # Replaces every subkey and then every S-box entry, two at a time, with
+  # an encryption of the last two, which are first mixed with the salt's
+  # halves by turns. Each encryption uses what the ones before it replaced.
+  def replace_tables!(salt : Array(UInt32))
+    panic("bcrypt's salt has the wrong size") if salt.size != SALT_WORDS
+    left = 0_u32
+    right = 0_u32
+    half = 0
+    table = 0
+    while table < @tables.size
+      i = 0
+      while i + 1 < @tables[table].size
+        left, right = encrypt(left ^ salt[half], right ^ salt[half + 1])
+        @tables[table][i] = left
+        @tables[table][i + 1] = right
+        half = half ^ 2
+        i += 2
+      end
+      table += 1
+    end
+  end
+
+  # One block encrypted: its two halves.
+  def encrypt(left : UInt32, right : UInt32) : {UInt32, UInt32}
+    Eksblowfish.run_rounds(@tables[0], @tables[1], @tables[2], @tables[3], @tables[4], left, right)
+  end
+
+  # `count` words, highest byte first, of the bytes repeated without end.
+  def self.repeated(bytes : Array(UInt8), count : Int64) : Array(UInt32)
+    words = [] of UInt32
+    # At its full size from the start: an array that grows leaves what it
+    # held, here pieces of the key, in memory it no longer owns.
+    words.resize!(count, 0_u32)
+    (count * 4).times do |i|
+      words[i // 4] = (words[i // 4] << 8_u32) | bytes[i % bytes.size].to_u32
+    end
+    words
+  end
+
+  # Mixes 18 words into the subkeys.
+  def self.xor!(mut subkeys : Array(UInt32), words : Array(UInt32))
+    SUBKEYS.times { |i| subkeys[i] = subkeys[i] ^ words[i] }
+  end
+
+  # Blowfish's 16 rounds. Nearly all of bcrypt's time goes here, 34 million
+  # rounds for a cost of 11, and that to waiting: a round can't start
+  # before the last one's lookups are back.
+  def self.run_rounds(subkeys : Array(UInt32), s1 : Array(UInt32), s2 : Array(UInt32), s3 : Array(UInt32), s4 : Array(UInt32), left : UInt32, right : UInt32) : {UInt32, UInt32}
+    # Said once here, this leaves no check to make at the lookups below,
+    # whose index is a byte.
+    if subkeys.size != SUBKEYS || s1.size != BOX_SIZE || s2.size != BOX_SIZE || s3.size != BOX_SIZE || s4.size != BOX_SIZE
+      panic("Blowfish's tables have the wrong size")
+    end
+    # `x` is the half a round looks up, its subkey already mixed in, and `y`
+    # the half it changes. Mixing `y` with its next subkey before the
+    # lookups are back, not after, saves a step in every round.
+    x = left ^ subkeys[0]
+    y = right
+    round = 1
+    while round <= ROUNDS
+      a = s1[(x >> 24_u32).to_i64]
+      b = s2[((x >> 16_u32) & 255_u32).to_i64]
+      c = s3[((x >> 8_u32) & 255_u32).to_i64]
+      d = s4[(x & 255_u32).to_i64]
+      changed = (y ^ subkeys[round]) ^ (((a &+ b) ^ c) &+ d)
+      y = x
+      x = changed
+      round += 1
+    end
+    {y ^ subkeys[ROUNDS + 1], x}
+  end
+end

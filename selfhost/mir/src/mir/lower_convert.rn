@@ -1,0 +1,416 @@
+# crates/mir/src/lower.rs, part 9 of 10: conversions and chains (Rust
+# lines 4717-5123: `convert` through `chain_lend`): converting values to
+# unions, lent conversions for borrowing parameters, nesting a member in
+# a union of unions, and iterator chains' borrows. `union_arm`'s closure
+# `part` is `lc_part`; `lend_convert`'s plan of `(Option<u32>, u32)`
+# pairs keeps -1 for `None`. See lower.rn for how the port is shaped.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+
+struct Lowerer
+  # A value converted to checked type `to`, a union: a member becomes that
+  # member of the union, and a union is re-tagged member by member.
+  def convert!(inner : Hir::Expr, to : Hir::Ty, span : Diagnostics::Span) : Val
+    # A type parameter narrowed to what it stands for: when that's one
+    # member of the concrete union (a plain type or an enum), it's read in
+    # place; when it's several (`T` a `P?`), it's converted below.
+    if @hir.is_union(inner.ty)
+      if i = @hir.union_members(inner.ty).index(to)
+        if !member!(inner.ty, i).nil?
+          p = place_or_temp!(inner)
+          return Val::Place(field_place!(p, inner.ty, i))
+        end
+      end
+    end
+    target = bty!(to)
+    targets = [] of Ty
+    case target
+    in Ty::Union(ms) then targets = ms.clone
+    else
+      return value!(inner)
+    end
+    source = bty!(inner.ty)
+    # A `T?` known not to be nil, with `T` itself a `P?`: one type.
+    return value!(inner) if source == target
+    # A member of the target (a plain value, or a whole enum inside a
+    # union): wrapped.
+    if j = targets.index(source)
+      op = operand!(inner, Use::Consume)
+      return temp_of!(Rvalue::Variant(Program.same(target), j, op), to, span)
+    end
+    sources = [] of Ty
+    case source
+    in Ty::Union(ms) then sources = ms.clone
+    else
+      # A variant into a union holding its enum: wrapped as the enum
+      # first.
+      op = operand!(inner, Use::Consume)
+      nested = nest!(targets, source, op, span)
+      return temp_of!(Rvalue::Variant(Program.same(target), nested[0], nested[1].clone), to, span)
+    end
+    v = place_or_temp!(inner)
+    result = temp!(Program.same(target))
+    join = new_block!(span)
+    usable = [] of {Int64, Int64}
+    si = 0_i64
+    while si < sources.size
+      s = sources[si].clone
+      if j = targets.index { |t| lc_holds(t, s) }
+        usable << {si, j}
+      end
+      si += 1
+    end
+    k = 0
+    while k < usable.size
+      ui = usable[k][0]
+      uj = usable[k][1]
+      last = k + 1 == usable.size
+      nxt = BlockId.new(0)
+      if !last
+        nxt = new_block!(span)
+        bool_ty = Ty::Prim(Prim::Bool)
+        is = temp!(bool_ty)
+        push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(v.clone), [ui])), span)
+        here = new_block!(span)
+        set_term!(Terminator::If(Operand::Copy(Place.local(is)), here, nxt), span)
+        switch_to!(here)
+      end
+      member = adapt(Val::Place(v.field(ui)), Use::Consume, span)
+      jj = uj
+      if targets[uj] != sources[ui]
+        nested = nest!(targets, sources[ui], member, span)
+        jj = nested[0]
+        member = nested[1].clone
+      end
+      push!(Statement::Assign(Place.local(result), Rvalue::Variant(Program.same(target), jj, member)), span)
+      set_term!(Terminator::Goto(join), span)
+      switch_to!(nxt) if !last
+      k += 1
+    end
+    if usable.empty?
+      set_term!(Terminator::Goto(join), span)
+    end
+    switch_to!(join)
+    Val::Place(Place.local(result))
+  end
+
+  # Whether target member `t` is `s` or a union holding it.
+  private def lc_holds(t : Ty, s : Ty) : Bool
+    return true if t == s
+    case t
+    in Ty::Union(ms) then ms.includes?(s)
+    else
+      false
+    end
+  end
+
+  # One member's branch of a union's method (`Lowerer#union_fn!`): `self`
+  # holds member `k`, of type `m`; the value goes in `result`.
+  def union_arm!(op : String, own m : Lty, k : Int64, s : Local, other : Local?, result : Local, uty : Ty, span : Diagnostics::Span) : Nil
+    mine = lc_part(s, k)
+    out = Place.local(result)
+    if op == "clone"
+      f = member_helper!("union_member_clone", m.clone)
+      mty = mir_ty!(m)
+      c = temp!(mty)
+      push!(Statement::Assign(Place.local(c), Rvalue::Call(Callee::Fn(f), [mine])), span)
+      v = adapt(Val::Place(Place.local(c)), Use::Consume, span)
+      push!(Statement::Assign(out, Rvalue::Variant(uty.clone, k, v)), span)
+    elsif op == "inspect"
+      f = member_helper!("union_member_inspect", m)
+      push!(Statement::Assign(out, Rvalue::Call(Callee::Fn(f), [mine])), span)
+    elsif op == "hash"
+      f = member_helper!("union_member_hash", m)
+      hl = Local.new(0)
+      if x = other
+        hl = x
+      else
+        panic("a hasher")
+      end
+      h = Place.local(hl)
+      tag = Operand::Const(Const::Int(Hir::I128.from_i64(k), Prim::Int64))
+      push!(Statement::Assign(out, Rvalue::Call(Callee::Fn(f), [mine, tag, Operand::RefMut(h)])), span)
+    else
+      # `==`: equal only when `other` holds the same member.
+      o = Local.new(0)
+      if x = other
+        o = x
+      else
+        panic("the other value")
+      end
+      bool_ty = Ty::Prim(Prim::Bool)
+      is = temp!(bool_ty)
+      push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(Place.local(o)), [k])), span)
+      same = new_block!(span)
+      differ = new_block!(span)
+      done = new_block!(span)
+      set_term!(Terminator::If(Operand::Copy(Place.local(is)), same, differ), span)
+      switch_to!(same)
+      f = member_helper!("union_member_eq", m)
+      theirs = lc_part(o, k)
+      push!(Statement::Assign(out.clone, Rvalue::Call(Callee::Fn(f), [mine, theirs])), span)
+      set_term!(Terminator::Goto(done), span)
+      switch_to!(differ)
+      falsy = Operand::Const(Const::Bool(false))
+      push!(Statement::Assign(out, Rvalue::Use(falsy)), span)
+      set_term!(Terminator::Goto(done), span)
+      switch_to!(done)
+    end
+  end
+
+  # `union_arm`'s `part`: member `k` of local `l`, copied or borrowed.
+  private def lc_part(l : Local, k : Int64) : Operand
+    p = Place.local(l).field(k)
+    ty = place_ty(p)
+    return Operand::Copy(p) if is_copy(ty)
+    Operand::Ref(p)
+  end
+
+  # A place converted to union type `to` for a borrowing parameter: lent
+  # rather than moved (SPEC §5). The union is a `Lent` local whose source
+  # is the place, so the place can't change in the same call (E0313), and
+  # it is never dropped. Nil when the value isn't a place of a type that
+  # needs this (copy types are copied, as before), or the conversion isn't
+  # a plain wrap or re-tag; it's then converted.
+  def lend_convert!(inner : Hir::Expr, to : Hir::Ty, span : Diagnostics::Span) : Operand?
+    target = bty!(to)
+    targets = [] of Ty
+    case target
+    in Ty::Union(ms) then targets = ms.clone
+    else
+      return nil
+    end
+    source = bty!(inner.ty)
+    return nil if is_copy(source)
+    # Where each member of the source goes in the target (-1: the whole
+    # source).
+    plan_i = [] of Int64
+    plan_j = [] of Int64
+    if j = targets.index(source)
+      plan_i << -1_i64
+      plan_j << j
+    else
+      case source
+      in Ty::Union(sources)
+        i = 0
+        while i < sources.size
+          if jx = targets.index(sources[i])
+            plan_i << i.to_i64
+            plan_j << jx
+          elsif targets.any? { |t| lc_holds(t, sources[i]) }
+            return nil
+          end
+          # Else flow typing ruled it out (the nil of a `T?`), as in
+          # `convert!`.
+          i += 1
+        end
+        return nil if plan_i.empty?
+      else
+        return nil
+      end
+    end
+    found = place_of!(inner)
+    return nil if found.nil?
+    p = found
+    src = p.clone
+    src.writable = false
+    t = add_local!(LocalDecl.new(source: src, ty: Program.same(target), kind: LocalKind::Lent))
+    join = new_block!(span)
+    k = 0
+    while k < plan_i.size
+      pi = plan_i[k]
+      pj = plan_j[k]
+      last = k + 1 == plan_i.size
+      has_next = pi >= 0 && !last
+      nxt = BlockId.new(0)
+      if has_next
+        bool_ty = Ty::Prim(Prim::Bool)
+        is = temp!(bool_ty)
+        push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(p.clone), [pi])), span)
+        here = new_block!(span)
+        nxt = new_block!(span)
+        set_term!(Terminator::If(Operand::Copy(Place.local(is)), here, nxt), span)
+        switch_to!(here)
+      end
+      part = pi >= 0 ? p.field(pi) : p.clone
+      ty = place_ty(part)
+      op = is_copy(ty) ? Operand::Copy(part) : Operand::Ref(part)
+      push!(Statement::Assign(Place.local(t), Rvalue::Variant(Program.same(target), pj, op)), span)
+      set_term!(Terminator::Goto(join), span)
+      switch_to!(nxt) if has_next
+      k += 1
+    end
+    switch_to!(join)
+    Operand::Ref(Place.local(t))
+  end
+
+  # A value of type `member` wrapped as the member of `targets` (an enum's
+  # union) that holds it; returns that member's index and the wrapped
+  # value.
+  def nest!(targets : Array(Ty), member : Ty, own op : Operand, span : Diagnostics::Span) : {Int64, Operand}
+    found = targets.index { |t| lc_union_holds(t, member) }
+    return {0_i64, op} if found.nil?
+    j = found
+    inner = targets[j].clone
+    k = 0_i64
+    case inner
+    in Ty::Union(ms)
+      if x = ms.index(member)
+        k = x
+      else
+        panic("found")
+      end
+    else
+      panic("a union")
+    end
+    t = temp!(Program.same(inner))
+    push!(Statement::Assign(Place.local(t), Rvalue::Variant(Program.same(inner), k, op)), span)
+    {j, Operand::Move(Place.local(t), span)}
+  end
+
+  # Whether `t` is a union holding `member`.
+  private def lc_union_holds(t : Ty, member : Ty) : Bool
+    case t
+    in Ty::Union(ms) then ms.includes?(member)
+    else
+      false
+    end
+  end
+
+  # The MIR member index of member `index` of union type `ut` (checked
+  # indices follow the checked union's order; the concrete union may
+  # order or merge members differently), or nil when the concrete type
+  # isn't a union at all (generic members that became the same).
+  def member!(ut : Hir::Ty, index : Int64) : Int64?
+    members = @hir.union_members(ut)
+    m = blty(members[index])
+    case blty(ut)
+    in Lty::Named(id)
+      return index if @hir.types[id.index].kind == Hir::TypeKind::Enum
+      nil
+    in Lty::Union(ms) then ms.index(m)
+    else
+      nil
+    end
+  end
+
+  # The MIR members that say a value of the union `ut` is one of its checked
+  # members `wanted`. A type parameter may stand for a union, whose members
+  # are then members of the whole (`T?` with `T` a `P?` is `P | Nil`), so one
+  # checked member can be several of them. The nil of a `T?` counts as its
+  # `Nil`, never as its `T`: `while x = it.next!` ends at a nil whatever `T`
+  # is, and `x.nil?` is its opposite (SPEC §14, "Iterators").
+  def tested(ut : Hir::Ty, wanted : Array(Int64)) : Array(Int64)
+    whole = [] of Lty
+    case blty(ut)
+    in Lty::Union(ms) then whole = ms.clone
+    else
+      return wanted.clone
+    end
+    skip_nil = nil_is_other(ut, wanted)
+    members = @hir.union_members(ut)
+    out = [] of Int64
+    wanted.each do |w|
+      parts = [] of Lty
+      case blty(members[w])
+      in Lty::Union(ms) then parts = ms.clone
+      else
+        parts << blty(members[w])
+      end
+      parts.each do |part|
+        next if skip_nil && part == nil_lty
+        if i = whole.index(part)
+          out << i unless out.includes?(i)
+        end
+      end
+    end
+    out
+  end
+
+  # Whether `Nil` is written among the members of the union `ut`, and not
+  # among those `wanted`.
+  def nil_is_other(ut : Hir::Ty, wanted : Array(Int64)) : Bool
+    found = false
+    @hir.union_members(ut).each_with_index do |m, i|
+      case m
+      in Hir::Ty::Param then nil
+      else
+        found = true if !wanted.includes?(i) && blty(m) == nil_lty
+      end
+    end
+    found
+  end
+
+  # Whether a call to `func` with result type `ty` is an iterator adapter:
+  # an iterator's method that takes it and returns another.
+  def chain_adapter(func : Hir::FuncId, ty : Hir::Ty) : Bool
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t)
+      return @hir.is_iterator_type(t) && @hir.takes_self(func) && @hir.is_iterator(ty)
+    else
+    end
+    false
+  end
+
+  # Whether a call to `func` with result type `ty` uses an iterator chain
+  # up: an iterator's method that returns something else (`to_a`,
+  # `each { }`, `next!`).
+  def chain_end(func : Hir::FuncId, ty : Hir::Ty) : Bool
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t)
+      return @hir.is_iterator_type(t) && !@hir.is_iterator(ty)
+    else
+    end
+    false
+  end
+
+  # Marks the blocks the adapters of a chain keep, from the receiver and
+  # arguments of the call that uses it up, as borrowing (SPEC §8).
+  def mark_chain!(recv : Box(Hir::Expr)?, args : Array(Hir::Expr?)) : Nil
+    args.each do |a|
+      if x = a
+        mark_link!(x)
+      end
+    end
+    if r = recv
+      mark_link!(r.value)
+    end
+  end
+
+  def mark_link!(e : Hir::Expr) : Nil
+    case e.kind
+    in Hir::ExprKind::Proc
+      @b.borrowing << Lowerer.proc_key(e)
+    in Hir::ExprKind::Call(func, recv, args, _, _)
+      mark_chain!(recv, args) if chain_adapter(func, e.ty)
+    else
+    end
+  end
+
+  # Something an iterator chain borrows until it's used up: read again
+  # there (`Statement::Hold`).
+  def hold!(own op : Operand) : Nil
+    return if @b.chains.empty?
+    @b.chains[@b.chains.size - 1] << op
+  end
+
+  # A lent copy of `place` for an iterator chain, which keeps `place` from
+  # changing or moving until the chain is used up (E0313).
+  def chain_lend!(place : Place, span : Diagnostics::Span) : Nil
+    ty = place_ty(place)
+    src = place.clone
+    src.lent = false
+    src.writable = false
+    anchor = add_local!(LocalDecl.new(name: "%chain", source: src, ty: ty, kind: LocalKind::Lent))
+    push!(Statement::Assign(Place.local(anchor), Rvalue::Use(Operand::Ref(place.clone))), span)
+    hold!(Operand::Ref(Place.local(anchor)))
+    # A place that's itself lent (an element, a condition's binding) keeps
+    # what it's lent from too, while it's read.
+    hold!(Operand::Ref(place.clone))
+  end
+end

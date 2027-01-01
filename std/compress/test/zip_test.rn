@@ -1,0 +1,338 @@
+# Archives there and back.
+require "compress"
+require "./drip"
+require "./forge"
+require "./support"
+
+alias Stored = Compress::Zip::CompressionMethod
+
+private def zip_file(own bytes : Array(UInt8)) : Compress::Zip::File
+  zip = Compress::Zip::File.from_bytes(bytes)
+  panic(zip.message) if zip.is_a?(IoError)
+  zip
+end
+
+private def u16(bytes : Array(UInt8), at : Int64) : Int64 = bytes[at].to_i64 | bytes[at + 1].to_i64 << 8
+
+private def u32(bytes : Array(UInt8), at : Int64) : Int64 = u16(bytes, at) | u16(bytes, at + 2) << 16
+
+test "the bytes of an archive (APPNOTE 4.3)" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  assert_eq(shown(writer.add("a.txt", "rain".bytes, method: Compress::Zip::CompressionMethod::Stored, time: Time.utc(2020, 5, 6, 7, 8, 9), comment: "wet")), "nil")
+  assert_eq(shown(writer.close(comment: "all")), "nil")
+  bytes = out.to_bytes
+  crc = crc_by_hand("rain".bytes)
+  # The local header, name and data.
+  assert_eq(u32(bytes, 0), 0x04034B50)
+  assert_eq(u16(bytes, 4), 20)
+  assert_eq(u16(bytes, 6), 0)
+  assert_eq(u16(bytes, 8), 0)
+  assert_eq(u16(bytes, 10), 7 << 11 | 8 << 5 | 4)
+  assert_eq(u16(bytes, 12), 40 << 9 | 5 << 5 | 6)
+  assert_eq(u32(bytes, 14), crc)
+  assert_eq(u32(bytes, 18), 4)
+  assert_eq(u32(bytes, 22), 4)
+  assert_eq(u16(bytes, 26), 5)
+  assert_eq(u16(bytes, 28), 0)
+  assert_eq(bytes[30, 9], "a.txtrain".bytes)
+  # The directory's.
+  assert_eq(u32(bytes, 39), 0x02014B50)
+  assert_eq(u32(bytes, 39 + 16), crc)
+  assert_eq(u16(bytes, 39 + 28), 5)
+  assert_eq(u16(bytes, 39 + 32), 3)
+  assert_eq(u32(bytes, 39 + 42), 0)
+  assert_eq(bytes[39 + 46, 8], "a.txtwet".bytes)
+  # The end record.
+  assert_eq(u32(bytes, 93), 0x06054B50)
+  assert_eq(u16(bytes, 93 + 10), 1)
+  assert_eq(u32(bytes, 93 + 12), 54)
+  assert_eq(u32(bytes, 93 + 16), 39)
+  assert_eq(bytes[93 + 20, 5], [3_u8, 0_u8, 97_u8, 108_u8, 108_u8])
+  assert_eq(bytes.size, 118)
+end
+
+test "what an entry says" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  _ = writer.add_dir("docs")
+  _ = writer.add_dir("more/")
+  _ = writer.add("docs/a.txt", ("rain" * 50).bytes, time: Time.utc(2020, 5, 6, 7, 8, 9), extra: hex("9999 0200 abcd"), comment: "wet")
+  _ = writer.close(comment: "all of it")
+  zip = zip_file(out.to_bytes)
+  assert_eq(zip.comment, "all of it")
+  assert_eq(zip.entries.map { |entry| entry.filename }, ["docs/", "more/", "docs/a.txt"])
+  folder = zip.entries[0]
+  assert(folder.dir? && !folder.file? && folder.compression_method == Stored::Stored && folder.uncompressed_size == 0_u64)
+  assert_eq(shown(zip.read("docs/")), "")
+  entry = zip["docs/a.txt"]?
+  if entry.nil?
+    assert(false)
+  else
+    assert(entry.file? && entry.compression_method == Stored::Deflated)
+    assert(entry.time == Time.utc(2020, 5, 6, 7, 8, 8))
+    assert_eq(entry.crc32.to_i64, crc_by_hand(("rain" * 50).bytes))
+    assert_eq(entry.uncompressed_size, 200_u64)
+    assert(entry.compressed_size < 20_u64)
+    assert_eq(entry.extra, hex("9999 0200 abcd"))
+    assert_eq(entry.comment, "wet")
+    assert(entry.offset > 0_u64)
+  end
+  assert(zip["docs"]?.nil?)
+end
+
+test "an entry made by hand has the documented defaults" do
+  entry = Compress::Zip::Entry.new("a")
+  assert(entry.time == Time.utc(1980, 1, 1) && entry.compression_method == Stored::Deflated)
+  assert(entry.crc32 == 0_u64 && entry.extra.empty? && entry.comment == "" && entry.flags == 0_u16)
+end
+
+test "two entries with a name are read by their place" do
+  bytes = Compress::Zip.build([{"a", "first".bytes}, {"a", "second".bytes}])
+  zip = zip_file(bytes.clone)
+  assert_eq(shown(zip.read("a")), "Several zip entries are called a; read them with read_at")
+  assert_eq(shown(zip.read_at(0)), "first")
+  assert_eq(shown(zip.read_at(1)), "second")
+  assert_eq(streamed(bytes), "a: first; a: second")
+end
+
+test "an empty archive" do
+  bytes = Compress::Zip.build([] of {String, Array(UInt8)})
+  assert_eq(bytes.size, 22)
+  assert(zip_file(bytes.clone).entries.empty?)
+  assert_eq(streamed(bytes), "")
+end
+
+test "a missing name, and names in messages" do
+  zip = zip_file(Compress::Zip.build([{"a", "x".bytes}]))
+  missing = zip.read("b")
+  assert(missing.is_a?(IoError) && missing.kind == IoError::Kind::NotFound && missing.message == "Missing zip entry: b")
+  assert_eq(shown(zip.read_string("b")), "Missing zip entry: b")
+  assert(!shown(zip.read("a\e[31m\nb")).includes?("\e"))
+  assert(shown(zip.read("n" * 10_000)).size < 130)
+end
+
+test "non-ASCII names are marked as UTF-8 and others aren't" do
+  bytes = Compress::Zip.build([{"café.txt", "x".bytes}, {"cafe.txt", "y".bytes}])
+  assert_eq(u16(bytes, 6), 0x800)
+  zip = zip_file(bytes)
+  assert_eq(zip.entries.map { |entry| entry.flags }, [0x800_u16, 0_u16])
+  assert_eq(shown(zip.read("café.txt")), "x")
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  _ = writer.add("a", "x".bytes, comment: "é")
+  _ = writer.close
+  assert_eq(zip_file(out.to_bytes).entries[0].flags, 0x800_u16)
+end
+
+test "times outside 1980 to 2107 are the nearest" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  _ = writer.add("a", [] of UInt8, time: Time.utc(1979, 12, 31, 23, 59, 59))
+  _ = writer.add("b", [] of UInt8, time: Time.utc(2108, 1, 1))
+  _ = writer.add("c", [] of UInt8, time: Time.utc(2107, 12, 31, 23, 59, 59))
+  _ = writer.close
+  entries = zip_file(out.to_bytes).entries.clone
+  assert(entries[0].time == Time.utc(1980, 1, 1))
+  assert(entries[1].time == Time.utc(2107, 12, 31, 23, 59, 58))
+  assert(entries[2].time == Time.utc(2107, 12, 31, 23, 59, 58))
+end
+
+test "a date that's none reads as 1980-01-01" do
+  bytes = Compress::Zip.build([{"a", "x".bytes}])
+  at = bytes.size - 22 - 47
+  4.times { |i| bytes[at + 12 + i] = 0_u8 }
+  assert(zip_file(bytes.clone).entries[0].time == Time.utc(1980, 1, 1))
+  4.times { |i| bytes[at + 12 + i] = 255_u8 }
+  assert(zip_file(bytes.clone).entries[0].time == Time.utc(1980, 1, 1))
+  # February 31st, then an hour of 24.
+  [[0_u8, 0_u8, 0x5F_u8, 0x28_u8], [0_u8, 0xC0_u8, 0x21_u8, 0x28_u8]].each do |bits|
+    bits.each_with_index { |b, i| bytes[at + 12 + i] = b }
+    assert(zip_file(bytes.clone).entries[0].time == Time.utc(1980, 1, 1))
+  end
+end
+
+test "what's too long for its field isn't written at all" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  long = "n" * 65_536
+  assert(shown(writer.add(long, "x".bytes)).includes?("65536"))
+  assert(shown(writer.add("a", "x".bytes, comment: long)).includes?("65536"))
+  assert(shown(writer.add("a", "x".bytes, extra: many(0_u8, 65_536))).includes?("65536"))
+  assert(shown(writer.add_dir("n" * 65_535)).includes?("65536"))
+  assert_eq(out.size, 0)
+  assert_eq(shown(writer.add("n" * 65_535, "x".bytes, comment: "c" * 65_535, extra: hex("9999 fbff") + many(7_u8, 65_531))), "nil")
+  assert(shown(writer.close(comment: long)).includes?("65536"))
+  assert(shown(writer.close(comment: "a PK\u0005\u0006 b")) != "nil")
+  assert_eq(shown(writer.close(comment: "c" * 65_535)), "nil")
+  zip = zip_file(out.to_bytes)
+  assert_eq(zip.comment.size, 65_535)
+  assert_eq(zip.entries.size, 1)
+  assert_eq(shown(zip.read("n" * 65_535)), "x")
+  assert(panic_of(->{ _ = Compress::Zip.build([{"n" * 65_536, [] of UInt8}]) }).includes?("65536"))
+end
+
+test "closing twice, adding after it, and an Io that fails" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  assert_eq(shown(writer.close), "nil")
+  assert_eq(shown(writer.close(comment: "late")), "nil")
+  assert_eq(shown(writer.add_string("a", "x")), "Closed stream")
+  assert_eq(shown(writer.add_dir("a")), "Closed stream")
+  assert_eq(out.size, 22)
+  writer = Compress::Zip::Writer.from(Full.after(1))
+  assert_eq(shown(writer.add_string("a", "x")), "disk full")
+  assert_eq(shown(writer.add_string("b", "x")), "disk full")
+  assert_eq(shown(writer.close), "disk full")
+end
+
+test "a descriptor has the numbers the header leaves out" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  _ = writer.add("a", "rain".bytes, method: Stored::Stored, descriptor: true)
+  _ = writer.add("b", "snow".bytes, descriptor: true)
+  _ = writer.close
+  bytes = out.to_bytes
+  assert_eq(u16(bytes, 6), 8)
+  assert_eq(bytes[14, 12], many(0_u8, 12))
+  crc = crc_by_hand("rain".bytes)
+  assert_eq([u32(bytes, 35), u32(bytes, 39), u32(bytes, 43), u32(bytes, 47)], [0x08074B50, crc, 4, 4])
+  assert_eq(opened(bytes), "a: rain; b: snow")
+  assert_eq(streamed(bytes), "a: Can't stream a stored entry whose size follows its data (a); read it with Zip::File; Can't stream a stored entry whose size follows its data (a); read it with Zip::File")
+end
+
+test "a reader reads each entry once, and passes over the rest" do
+  bytes = Compress::Zip.build([{"a", "rain".bytes}, {"b", noise(100_000)}, {"c", "snow".bytes}])
+  bytes.concat!("after".bytes)
+  [1, 100, 1_000_000].each do |most|
+    reader = Compress::Zip::Reader.from(Drip.of(bytes, most))
+    assert_eq(shown(reader.read!), "nil")
+    assert(reader.next_entry!.is_a?(Compress::Zip::Entry))
+    assert_eq(shown(reader.read!), "rain")
+    assert_eq(shown(reader.read!), "nil")
+    assert(reader.next_entry!.is_a?(Compress::Zip::Entry))
+    entry = reader.next_entry!
+    assert(entry.is_a?(Compress::Zip::Entry) && entry.filename == "c")
+    assert_eq(shown(reader.read!), "snow")
+    assert(reader.next_entry!.nil?)
+    assert(reader.next_entry!.nil?)
+    assert_eq(shown(reader.read!), "nil")
+  end
+end
+
+test "a reader passes over an entry whose sizes follow it" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  _ = writer.add("a", lines(20_000).bytes, descriptor: true)
+  _ = writer.add("b", [] of UInt8, descriptor: true)
+  _ = writer.add("c", "snow".bytes)
+  _ = writer.close
+  reader = Compress::Zip::Reader.from(Io::Memory.from_bytes(out.to_bytes))
+  names = [] of String
+  while true
+    entry = reader.next_entry!
+    break if !entry.is_a?(Compress::Zip::Entry)
+    names << entry.filename
+  end
+  assert_eq(names, ["a", "b", "c"])
+  assert_eq(streamed(out.to_bytes, most: 1).size, streamed(out.to_bytes).size)
+end
+
+test "a file on the disk, opened by its path or already open" do
+  path = File.tempname("compress", ".zip")
+  assert(File.write_bytes(path, Compress::Zip.build([{"a", "rain".bytes}, {"b", noise(70_000)}])).nil?)
+  zip = Compress::Zip::File.open(path)
+  assert(zip.is_a?(Compress::Zip::File) && zip.read("b") == noise(70_000) && shown(zip.read("a")) == "rain")
+  file = File.open(path)
+  if file.is_a?(File)
+    _ = file.read_bytes(10)
+    zip = Compress::Zip::File.from_file(file)
+    assert(zip.is_a?(Compress::Zip::File) && shown(zip.read("a")) == "rain" && shown(zip.read("a")) == "rain")
+  else
+    assert(false)
+  end
+  _ = File.delete(path)
+  missing = Compress::Zip::File.open(path)
+  assert(missing.is_a?(IoError) && missing.not_found?)
+end
+
+test "a file that shrinks after it was opened is an error" do
+  path = File.tempname("compress", ".zip")
+  assert(File.write_bytes(path, Compress::Zip.build([{"a", noise(70_000)}])).nil?)
+  zip = Compress::Zip::File.open(path)
+  assert(File.write_bytes(path, [1_u8]).nil?)
+  assert(zip.is_a?(Compress::Zip::File) && shown(zip.read("a")).includes?("shorter"))
+  _ = File.delete(path)
+end
+
+test "65,535 entries, each read by its name, take time in proportion" do
+  entries = [] of {String, Array(UInt8)}
+  65_535.times { |i| entries << {"folder/entry-#{i}", [(i & 255).to_u8]} }
+  began = Time.monotonic
+  bytes = Compress::Zip.build(entries)
+  # Just what the plain end record can say is one less.
+  assert_eq(u16(bytes, bytes.size - 12), 65_535)
+  zip = zip_file(bytes)
+  assert_eq(zip.entries.size, 65_535)
+  i = 0
+  while i < 65_535
+    data = zip.read("folder/entry-#{i}")
+    assert(data.is_a?(Array(UInt8)) && data[0] == (i & 255).to_u8)
+    i += 1
+  end
+  assert((Time.monotonic - began) < 10.seconds)
+end
+
+test "a reader needs an Io that only goes forward" do
+  bytes = Compress::Zip.build([{"a", "rain".bytes}])
+  reader = Compress::Zip::Reader.from(OneWay.new(below: Drip.of(bytes, 100)))
+  assert(reader.next_entry!.is_a?(Compress::Zip::Entry))
+  assert_eq(shown(reader.read!), "rain")
+  assert(reader.next_entry!.nil?)
+end
+
+# A Zip64 end record and its locator, as an attacker would put them last in
+# a name or a comment. All of it is text.
+def false_records : String
+  "PK\u0006\u0006" + "\u{2c}" + "\0" * 51 + "PK\u0006\u0007" + "\0" * 12 + "\u0001\0\0\0"
+end
+
+test "texts in an entry can't stand in for the end records" do
+  [{"name" + false_records, "", ""}, {"a", false_records, ""}].each do |t|
+    io = Io::Memory.new
+    writer = Compress::Zip::Writer.from(io.share)
+    assert_eq(shown(writer.add(t[0], "rain".bytes, comment: t[1])), "nil")
+    assert_eq(shown(writer.close), "nil")
+    zip = zip_file(io.to_bytes)
+    assert_eq(zip.entries.size, 1)
+    assert_eq(shown(zip.read_at(0)), "rain")
+    # The real locator is the one just before the end record.
+    bytes = io.to_bytes
+    assert_eq(bytes[bytes.size - 42, 4], "PK\u0006\u0007".bytes)
+    assert_eq(bytes[bytes.size - 98, 4], "PK\u0006\u0006".bytes)
+  end
+end
+
+test "a comment whose length completes an end record's signature" do
+  # 19,280 is `PK`.
+  io = Io::Memory.new
+  writer = Compress::Zip::Writer.from(io.share)
+  comment = "\u0005\u0006" + "x" * 19_278
+  _ = writer.add("a", "rain".bytes)
+  assert_eq(shown(writer.close(comment)), "A zip archive's comment can't hold an end record")
+  assert_eq(shown(writer.close("\u0005\u0006" + "x" * 19_277)), "nil")
+end
+
+test "extra fields that some readers take another way" do
+  io = Io::Memory.new
+  writer = Compress::Zip::Writer.from(io.share)
+  cut = "A zip entry's extra field has a part that's cut short"
+  assert_eq(shown(writer.add("a", "x".bytes, extra: hex("9999 f401 78"))), cut)
+  assert_eq(shown(writer.add("a", "x".bytes, extra: hex("9999 00"))), cut)
+  # Padding.
+  assert_eq(shown(writer.add("b", "x".bytes, extra: hex("9999 0000 000000"))), "nil")
+  # The Unicode name and comment go; the rest stays.
+  assert_eq(shown(writer.add("a", "x".bytes, extra: hex("7570 0600 01 00000000 62 9999 0100 07 7563 0500 01 00000000"))), "nil")
+  assert_eq(shown(writer.close), "nil")
+  assert_eq(zip_file(io.to_bytes).entries[1].extra, hex("9999 0100 07"))
+end

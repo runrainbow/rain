@@ -1,0 +1,83 @@
+# timeout: 120
+# A TLS server and client in one program, over a real TCP connection: the
+# handshake (the client checks the certificate and the name), text both
+# ways, 256 KiB that take many records and partial writes, a character
+# split between reads, ALPN, and the end of the stream.
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+def show(s : String?) : String
+  if t = s
+    t.clone
+  else
+    "none"
+  end
+end
+
+def serve(listener : TcpListener, ctx : Tls::Context) : Nil | Tls::TlsError | IoError | Cancelled
+  tcp = try listener.accept
+  tls = try Tls::Socket.server(tcp, ctx)
+  puts "server: SNI #{show(tls.hostname)}, ALPN #{show(tls.alpn_protocol)}"
+  line = try tls.read!(100)
+  puts "server got: #{line}"
+  try tls.write!("hello, client\n")
+  # 256 KiB, counted as it comes.
+  total = 0
+  while total < 262_144
+    chunk = try tls.read_bytes!(65536)
+    break if chunk.empty?
+    total += chunk.size
+  end
+  puts "server got #{total} bytes"
+  # "é" is two bytes; the first ends one record and the second starts the next.
+  try tls.write_bytes!([104_u8, 0xC3_u8])
+  try tls.write_bytes!([0xA9_u8, 33_u8])
+  nil
+end
+
+def talk(port : Int64, ctx : Tls::Context) : Nil | Tls::TlsError | IoError | Cancelled
+  tls = try Tls::Socket.connect("localhost", port, ctx)
+  puts "client: #{tls.tls_version}, cipher named: #{!tls.cipher.empty?}, ALPN #{show(tls.alpn_protocol)}, SNI #{show(tls.hostname)}"
+  try tls.write!("hello, server\n")
+  puts "client got: #{try tls.read!(100)}"
+  big = [] of UInt8
+  big.resize!(262_144, 120_u8)
+  try tls.write_bytes!(big)
+  text = ""
+  while text.size < 3
+    chunk = try tls.read!(100)
+    break if chunk.empty?
+    text << chunk
+  end
+  puts "client got: #{text} (#{text.size} chars)"
+  rest = try tls.read!(100)
+  puts "then the end: #{rest.empty?}"
+  nil
+end
+
+server_ctx = Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+client_ctx = Tls::Context.client
+listener = TcpListener.bind("127.0.0.1", 0)
+if server_ctx.is_a?(Tls::Context) && client_ctx.is_a?(Tls::Context) && listener.is_a?(TcpListener)
+  server_ctx.alpn_protocols = ["h2", "http/1.1"]
+  client_ctx.alpn_protocols = ["http/1.1"]
+  puts client_ctx.ca_certificates!(FIXTURES + "ca.pem").nil?
+  port = listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    server = s.spawn { serve(listener, server_ctx) }
+    client = s.spawn(port) { |p| talk(p, client_ctx) }
+    # The scope's result reports a fiber that failed.
+    _ = server.wait
+    _ = client.wait
+    nil
+  end
+  puts r.nil? ? "done" : "failed"
+  case r
+  in Tls::TlsError then puts r.message
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  in Nil then nil
+  end
+end

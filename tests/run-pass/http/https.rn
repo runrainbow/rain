@@ -1,0 +1,111 @@
+# timeout: 120
+# HTTPS both ways: `Http::Server` serving TLS (`serve(listener, tls: ctx)`,
+# with a server-name proc), and `Http::Client` talking to it: GET and POST
+# on one kept connection, headers, cookies, a 404, plain HTTP to the same
+# handler, one-shot requests, and an https:// URL whose certificate the
+# system doesn't trust, and a request for another name than the
+# handshake's. (Certificates per name are checked against curl
+# and openssl in crates/driver/tests/tls.rs, which can point names at
+# 127.0.0.1.)
+require "http"
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def or_none(s : String?) : String
+  if t = s
+    t.clone
+  else
+    "?"
+  end
+end
+
+def server_context : Tls::Context | Tls::TlsError | IoError
+  main = try Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+  a = try Tls::Context.server(FIXTURES + "a.test.pem", FIXTURES + "a.test.key")
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? a.share : nil })
+  main
+end
+
+def client_context : Tls::Context | Tls::TlsError | IoError
+  ctx = try Tls::Context.client
+  try ctx.ca_certificates!(FIXTURES + "ca.pem")
+  ctx
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response
+    lines = [] of String
+    r.cookies.each { |c| lines << c.to_set_cookie_header }
+    cookies = lines.empty? ? "" : " cookies #{lines.join("; ")}"
+    "#{r.status} #{r.headers.has_key?("content-type") ? r.headers["content-type"].clone : "?"} #{r.body}#{cookies}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then r.message.downcase.includes?("hostname mismatch") ? "TLS: not that name's certificate" : "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def requests(tls_port : Int64, plain_port : Int64) : Stop | Tls::TlsError | IoError
+  ctx = try client_context
+  client = Http::Client.new("localhost", tls_port, tls: ctx.share)
+  puts show(client.get!("/hello"))
+  puts show(client.post!("/echo", "héllo", {"content-type" => "text/plain", "x-name" => "Rain"}))
+  puts show(client.get!("/cookies"))
+  puts show(client.get!("/missing"))
+  # The handshake was for localhost; a request for a.test, whose context
+  # the server-name proc picks, is misdirected. The
+  # same name in capitals and with a port is the same host.
+  puts show(client.get!("/hello", {"host" => "a.test"}))
+  puts show(client.get!("/hello", {"host" => "LOCALHOST:#{tls_port}"}))
+  plain = Http::Client.new("127.0.0.1", plain_port)
+  puts show(plain.get!("/hello"))
+  puts show(Http::Client.get("http://127.0.0.1:#{plain_port}/hello?x=1"))
+  # https:// with the system's trust store doesn't know the test CA.
+  puts show(Http::Client.get("https://127.0.0.1:#{tls_port}/hello")).includes?("certificate verify failed")
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  if req.path.starts_with?("/hello")
+    Http::Response.text("hello from #{req.method} #{or_none(req.header("host")).split(":")[0]}")
+  elsif req.path == "/echo"
+    Http::Response.text("#{or_none(req.header("x-name"))} sent #{req.body} (#{req.body.size} chars)")
+  elsif req.path == "/cookies"
+    r = Http::Response.text("cookies")
+    a = Http::Cookie.create("a", "1", path: "/")
+    r.cookies << a if a.is_a?(Http::Cookie)
+    r.cookies["b"] = "2"
+    r
+  else
+    Http::Response.text("no page", 404)
+  end
+end
+ctx = server_context
+tls_listener = TcpListener.bind("127.0.0.1", 0)
+plain_listener = TcpListener.bind("127.0.0.1", 0)
+if ctx.is_a?(Tls::Context) && tls_listener.is_a?(TcpListener) && plain_listener.is_a?(TcpListener)
+  tls_port = tls_listener.port
+  plain_port = plain_listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { server.serve(tls_listener, tls: ctx) }
+    s.spawn { server.serve(plain_listener) }
+    s.spawn { requests(tls_port, plain_port) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "the server ended?"
+  in Tls::TlsError then puts r.message
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  end
+end

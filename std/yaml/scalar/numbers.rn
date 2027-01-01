@@ -1,0 +1,187 @@
+require "../any"
+require "../bytes"
+
+# The number in bytes `from` to `to` of `text`, or nil if that's none, or
+# one that neither an `Int64` nor a `Float64` holds.
+private def number(text : String, from : Int64, to : Int64) : Any?
+  sign = byte_of(text, from)
+  negative = sign == MINUS
+  start = negative || sign == PLUS ? from + 1 : from
+  first = byte_of(text, start)
+  return special_float(text, from, start, to) if first == POINT && !digit?(byte_of(text, start + 1))
+  if first == ZERO && to - start > 1
+    base = base_of(byte_of(text, start + 1))
+    if base > 0
+      size = radix(text, start + 2, to, base)
+      return size.nil? ? nil : signed(size, negative)
+    end
+    size = radix(text, start, to, 8)
+    return signed(size, negative) unless size.nil?
+  end
+  decimal(text, start, to, negative)
+end
+
+# An infinity or "not a number": `.inf` with or without a sign, or `.nan`.
+private def special_float(text : String, from : Int64, start : Int64, to : Int64) : Any?
+  return nil if to - start != 4
+  letters = text.byte_slice(start + 1, 3)
+  case letters
+  when "inf", "Inf", "INF"
+    Any::Float(byte_of(text, from) == MINUS ? -Float64::INFINITY : Float64::INFINITY)
+  when "nan", "NaN", "NAN"
+    start == from ? Any::Float(Float64::NAN) : nil
+  else
+    nil
+  end
+end
+
+# The base a letter after a 0 stands for, or 0 for none.
+private def base_of(letter : UInt8) : Int64
+  case letter
+  when 120_u8 then 16
+  when 111_u8 then 8
+  when 98_u8 then 2
+  else
+    0
+  end
+end
+
+# The whole number the digits in `from` to `to` are in a base, or nil if
+# something else is there or it's more than a `UInt64` holds.
+private def radix(text : String, from : Int64, to : Int64, base : Int64) : UInt64?
+  value = 0_u64
+  at = from
+  while at < to
+    b = byte_of(text, at)
+    if b == UNDERSCORE
+      return nil unless at > from && at + 1 < to && byte_of(text, at + 1) != UNDERSCORE
+    else
+      digit = hex_value(b)
+      return nil if digit >= base
+      value = (value.checked_mul(base.to_u64) || return nil).checked_add(digit.to_u64) || return nil
+    end
+    at += 1
+  end
+  from < to ? value : nil
+end
+
+# `size` with its sign, if an `Int64` holds that.
+private def signed(size : UInt64, negative : Bool) : Any?
+  return Any::Int(negative ? -size.to_i64 : size.to_i64) if size <= INT_MAX
+  negative && size == INT_MAX + 1_u64 ? Any::Int(Int64::MIN) : nil
+end
+
+# The digits of a decimal number as they're read: together they are
+# `digits * 10 ** scale`.
+private struct Digits
+  # Wraps around past 19 digits, and then isn't used.
+  getter digits : UInt64 = 0_u64
+  getter count : Int64 = 0
+
+  # Reads the digits from `from` on, with single `_` between them. Where
+  # they end.
+  def read!(text : String, from : Int64, to : Int64) : Int64
+    at = from
+    while at < to
+      b = byte_of(text, at)
+      if digit?(b)
+        @digits = @digits &* 10_u64 &+ (b &- ZERO).to_u64
+        @count = @count &+ 1
+      elsif b != UNDERSCORE || at == from || !digit?(byte_of(text, at &+ 1)) || byte_of(text, at &- 1) == UNDERSCORE
+        break
+      end
+      at = at &+ 1
+    end
+    at
+  end
+end
+
+# The number written with decimal digits from `start` to `to`: whole, or
+# with a point, an exponent or both.
+private def decimal(text : String, start : Int64, to : Int64, negative : Bool) : Any?
+  read = Digits.new
+  at = read.read!(text, start, to)
+  if at == to
+    return nil if read.count == 0 || read.count > 1 && byte_of(text, start) == ZERO
+    whole = read.count <= 19 ? signed(read.digits, negative) : nil
+    return whole unless whole.nil?
+  end
+
+  scale = 0
+  if at < to && byte_of(text, at) == POINT
+    before = read.count
+    at = read.read!(text, at + 1, to)
+    scale = before - read.count
+  end
+  return nil if read.count == 0
+  digits_end = at
+  if at < to && byte_of(text, at) | 32_u8 == 101_u8
+    sign = byte_of(text, at + 1)
+    at += sign == MINUS || sign == PLUS ? 2 : 1
+    return nil if at >= to
+    exponent = 0
+    while at < to
+      b = byte_of(text, at)
+      return nil unless digit?(b)
+      # Past this any number is 0 or too large, whatever its digits.
+      exponent = exponent * 10 + (b - ZERO).to_i64 if exponent < 100000000000000
+      at += 1
+    end
+    scale += sign == MINUS ? -exponent : exponent
+  end
+  return nil if at < to
+
+  size = 0.0
+  if read.count <= 19 && read.digits <= EXACT_DIGITS && scale >= -22 && scale <= 22
+    # Both are exactly a Float64, so the one division or multiplication
+    # rounds correctly (Clinger, "How to read floating point numbers
+    # accurately", 1990).
+    size = read.digits.to_f64
+    size = scale < 0 ? size / POWERS_OF_TEN[-scale] : size * POWERS_OF_TEN[scale]
+  else
+    size = rounded(text, start, digits_end, scale)
+  end
+  size.infinite? ? nil : Any::Float(negative ? -size : size)
+end
+
+# The `Float64` nearest to the number whose digits are in `start` to
+# `stop`, the last of them worth `10 ** scale`. `String#to_f64` rounds
+# correctly, but may take much longer than a long number has digits, so
+# it's given at most `ENOUGH_DIGITS` of them.
+private def rounded(text : String, start : Int64, stop : Int64, scale : Int64) : Float64
+  kept = [] of UInt8
+  dropped = 0
+  # Whether the digits dropped are more than zeros. Then a 1 stands for
+  # them all: no number that two Float64s are equally near to has so many
+  # digits, so it's only which side of one it's on that they decide.
+  more = false
+  at = start
+  while at < stop
+    b = byte_of(text, at)
+    if !digit?(b) || b == ZERO && kept.empty?
+      # Not a digit, or one that says nothing.
+    elsif kept.size < ENOUGH_DIGITS
+      kept << b
+    else
+      dropped += 1
+      more = more || b != ZERO
+    end
+    at += 1
+  end
+  return 0.0 if kept.empty?
+  if more
+    kept << ONE
+    dropped -= 1
+  end
+  # It's always a number, so it's never infinite for want of one.
+  "#{String.from_bytes(kept)}e#{scale + dropped}".to_f64 || Float64::INFINITY
+end
+
+private INT_MAX = 9223372036854775807_u64
+# 2 ** 53: every whole number up to it is exactly a Float64.
+private EXACT_DIGITS = 9007199254740992_u64
+# More digits than any number halfway between two Float64s has: at most 767.
+private ENOUGH_DIGITS = 800
+
+# Those that are exactly a Float64.
+private POWERS_OF_TEN = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]

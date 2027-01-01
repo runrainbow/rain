@@ -1,0 +1,125 @@
+require "./bytes"
+require "./deflater"
+require "./errors"
+require "./gzip/header"
+require "./lib"
+require "./wrapping"
+
+# The first size of a writer's buffer, and the largest. The `Io` gets a
+# full buffer at a time.
+private FIRST_BUFFER = 4_096
+private LARGEST_BUFFER = 65_536
+
+# What a writer's handles share.
+private struct Packer
+  @io : Io
+  @wrapping : Wrapping
+  # Closed with the stream, so its memory goes then.
+  @deflater : Deflater
+  # Compressed bytes the `Io` doesn't have yet.
+  @buffer : Array(UInt8)
+  @filled : Int64
+  # The CRC-32 and size of what was written, for gzip's trailer.
+  @crc : UInt64 = 0_u64
+  @size : Int64 = 0
+  # What went wrong. There's a hole in the stream then, so nothing more is
+  # written.
+  @failure : IoError? = nil
+
+  def self.open(own io : Io, wrapping : Wrapping, level : Int32, strategy : Int32) : Packer
+    start(io, wrapping, Deflater.open(level, strategy, wrapping.window), [] of UInt8, nil)
+  end
+
+  def self.open_gzip(own io : Io, level : Int32, header : Gzip::Header) : Packer
+    deflater = Deflater.open(level, 0_i32, RAW_WINDOW)
+    head = header.encode
+    case head
+    in IoError then start(io, Wrapping::Gzip, deflater, [] of UInt8, head)
+    in Array(UInt8) then start(io, Wrapping::Gzip, deflater, head, nil)
+    end
+  end
+
+  private def self.start(own io : Io, wrapping : Wrapping, own deflater : Deflater, own head : Array(UInt8), own failure : IoError?) : Packer
+    filled = head.size
+    buffer = head
+    buffer.resize!(filled + FIRST_BUFFER, 0_u8)
+    Packer.new(io: io, wrapping: wrapping, deflater: deflater, buffer: buffer, filled: filled, failure: failure)
+  end
+
+  def write!(bytes : Array(UInt8)) : IoError?
+    try ready
+    from = 0
+    while from < bytes.size
+      piece = bytes[from, PIECE]
+      from += piece.size
+      if @wrapping == Wrapping::Gzip
+        @crc = crc_of(@crc, mut piece, 0, piece.size)
+        @size += piece.size
+      end
+      try deflate!(mut piece, NO_FLUSH)
+    end
+    nil
+  end
+
+  def flush! : IoError?
+    try ready
+    nothing = [] of UInt8
+    try deflate!(mut nothing, SYNC_FLUSH)
+    drain!
+  end
+
+  def close! : IoError?
+    return nil if @deflater.closed?
+    done = finish!
+    @deflater.close!
+    @buffer = [] of UInt8
+    done
+  end
+
+  private def finish! : IoError?
+    try ready
+    nothing = [] of UInt8
+    try deflate!(mut nothing, FINISH)
+    if @wrapping == Wrapping::Gzip
+      trailer = [] of UInt8
+      put!(mut trailer, @crc, 4)
+      put!(mut trailer, @size.to_u64, 4)
+      @buffer.resize!(@filled, 0_u8)
+      @buffer.concat!(trailer)
+      @filled = @buffer.size
+    end
+    drain!
+  end
+
+  # An error if nothing more can be written.
+  private def ready : IoError?
+    return closed_stream if @deflater.closed?
+    copy_of(@failure)
+  end
+
+  # Compresses `piece`, and does what `flush` asks.
+  private def deflate!(mut piece : Array(UInt8), flush : Int32) : IoError?
+    taken = 0
+    while true
+      if @filled == @buffer.size
+        try drain!
+        @buffer.resize!(Math.min(@buffer.size * 2, LARGEST_BUFFER), 0_u8)
+      end
+      ended = @deflater.run!(mut piece, taken, mut @buffer, @filled, flush)
+      taken += @deflater.used
+      @filled += @deflater.made
+      # Room left over means that all that was asked for is done.
+      return nil if ended || @filled < @buffer.size
+    end
+    nil
+  end
+
+  # Writes what's in the buffer to the `Io`.
+  private def drain! : IoError?
+    return nil if @filled == 0
+    error = @filled == @buffer.size ? @io.write(@buffer) : @io.write(@buffer[0, @filled])
+    @filled = 0
+    @failure = copy_of(error)
+    error
+  end
+end

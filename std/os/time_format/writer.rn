@@ -1,0 +1,185 @@
+require "./calendar"
+require "./directive"
+
+private SHORT_MONTHS = Time::MONTH_NAMES.map { |name| name.byte_slice(0, 3) }
+private SHORT_DAYS = Time::DAY_NAMES.map { |name| name.byte_slice(0, 3) }
+
+# How an offset from UTC is written.
+private enum TimeOffsetForm
+  # `+0100`
+  Basic
+  # `+01:00`
+  Extended
+  # `+01:00`, or `+01:30:01` when it has seconds.
+  Exact
+  # `+01:00:00`
+  Seconds
+end
+
+# Text put together byte by byte: one buffer to grow, where joining strings
+# would make one for each piece.
+private struct TimeWriter
+  @bytes : Array(UInt8)
+
+  # `room` bytes fit before the buffer has to grow.
+  def self.with_room(room : Int64) : TimeWriter
+    bytes = [] of UInt8
+    bytes.resize!(room, 0_u8)
+    bytes.clear!
+    TimeWriter.new(bytes: bytes)
+  end
+
+  def to_s : String = String.from_bytes(@bytes)
+
+  # An ASCII character.
+  def char!(c : Char)
+    @bytes << c.ord.to_u8
+  end
+
+  def text!(text : String)
+    text.each_byte { |b| @bytes << b }
+  end
+
+  # One of the months' or days' names.
+  def name!(names : Array(String), index : Int64, capitals : Bool)
+    names[index].each_byte { |b| @bytes << (capitals && b >= 97_u8 ? b - 32_u8 : b) }
+  end
+
+  # `n` in decimal, with `fill` before it up to `width`.
+  def number!(n : Int64, width : Int64, fill : Char = '0')
+    # Most are two digits, which need no counting first.
+    if width == 2 && n >= 0 && n < 100
+      @bytes << (n < 10 ? fill.ord.to_u8 : (n // 10).to_u8 + 48_u8)
+      @bytes << (n % 10).to_u8 + 48_u8
+      return
+    end
+    char!('-') if n < 0
+    left = n.abs
+    size = 1
+    rest = left // 10
+    while rest > 0
+      size += 1
+      rest = rest // 10
+    end
+    @bytes.resize!(@bytes.size + (size < width ? width : size), fill.ord.to_u8)
+    at = @bytes.size
+    while size > 0
+      size -= 1
+      at -= 1
+      @bytes[at] = (left % 10).to_u8 + 48_u8
+      left = left // 10
+    end
+  end
+
+  # `2016-02-15`
+  def date!(m : TimeMoment)
+    number!(m.year, 4)
+    char!('-')
+    number!(m.month, 2)
+    char!('-')
+    number!(m.day, 2)
+  end
+
+  # `10:20:30`
+  def clock!(m : TimeMoment)
+    number!(m.hour, 2)
+    char!(':')
+    number!(m.minute, 2)
+    char!(':')
+    number!(m.second, 2)
+  end
+
+  # The first `digits` (up to 9) digits of the second's fraction.
+  def fraction!(nanosecond : Int64, digits : Int64)
+    cut = nanosecond
+    i = digits
+    while i < 9
+      cut = cut // 10
+      i += 1
+    end
+    number!(cut, digits)
+  end
+
+  def offset!(offset : Int64, form : TimeOffsetForm)
+    char!(offset < 0 ? '-' : '+')
+    left = offset.abs
+    number!(left // 3600, 2)
+    char!(':') if form != TimeOffsetForm::Basic
+    number!(left // 60 % 60, 2)
+    if form == TimeOffsetForm::Seconds || (form == TimeOffsetForm::Exact && left % 60 != 0)
+      char!(':')
+      number!(left % 60, 2)
+    end
+  end
+
+  # `m`, which is `time` taken apart, as `pattern` says.
+  def pattern!(pattern : String, m : TimeMoment, time : Time)
+    i = 0
+    # Not `byte_at`, which is a slower call: it can panic.
+    while b = pattern.byte_at_or_nil(i)
+      i += 1
+      if b != 37_u8
+        @bytes << b
+        next
+      end
+      directive = TimeDirective.at(pattern, i)
+      if directive!(directive, m, time)
+        i += directive.size
+      else
+        char!('%')
+      end
+    end
+  end
+
+  private def zone_name!(time : Time, abbreviated : Bool)
+    if abbreviated
+      text!(time.zone.name)
+    else
+      text!(time.location.name)
+    end
+  end
+
+  # Writes what one directive stands for; false, with nothing written, if it
+  # isn't one.
+  private def directive!(directive : TimeDirective, m : TimeMoment, time : Time) : Bool
+    flag = directive.flag
+    case directive.letter
+    when 'Y' then number!(m.year, 4)
+    when 'C' then number!(m.year // 100, 2)
+    when 'y' then number!(m.year % 100, 2)
+    when 'm' then number!(m.month, flag == '-' ? 1 : 2, flag == '_' ? ' ' : '0')
+    when 'B' then name!(Time::MONTH_NAMES, m.month - 1, capitals: flag == '^')
+    when 'b', 'h' then name!(SHORT_MONTHS, m.month - 1, capitals: flag == '^')
+    when 'd' then number!(m.day, flag == '-' ? 1 : 2)
+    when 'e' then number!(m.day, 2, ' ')
+    when 'j' then number!(m.day_of_year, 3)
+    when 'A' then name!(Time::DAY_NAMES, m.day_from_sunday, capitals: flag == '^')
+    when 'a' then name!(SHORT_DAYS, m.day_from_sunday, capitals: flag == '^')
+    when 'u' then number!(m.weekday + 1, 1)
+    when 'w' then number!(m.day_from_sunday, 1)
+    when 'G' then number!(m.thursday.year, 4)
+    when 'g' then number!(m.thursday.year % 100, 2)
+    when 'V' then number!(m.thursday.index // 7 + 1, 2)
+    when 'H' then number!(m.hour, 2)
+    when 'k' then number!(m.hour, 2, ' ')
+    when 'I' then number!((m.hour + 11) % 12 + 1, 2)
+    when 'l' then number!((m.hour + 11) % 12 + 1, 2, ' ')
+    when 'M' then number!(m.minute, 2)
+    when 'S' then number!(m.second, 2)
+    when 'L' then fraction!(m.nanosecond, 3)
+    when 'N' then fraction!(m.nanosecond, flag == '3' ? 3 : flag == '6' ? 6 : 9)
+    when 'z' then offset!(m.offset, flag == ':' ? TimeOffsetForm::Extended : flag == ';' ? TimeOffsetForm::Seconds : TimeOffsetForm::Basic)
+    when 'Z' then zone_name!(time, abbreviated: flag == '^')
+    when 'p' then text!(m.hour < 12 ? "am" : "pm")
+    when 'P' then text!(m.hour < 12 ? "AM" : "PM")
+    when 's' then text!(time.to_unix.to_s)
+    when 'n' then char!('\n')
+    when 't' then char!('\t')
+    when '%' then char!('%')
+    else
+      longer = directive.shorthand || return false
+      pattern!(longer, m, time)
+    end
+    true
+  end
+end

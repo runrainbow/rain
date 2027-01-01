@@ -1,0 +1,1480 @@
+# crates/mir/src/lib.rs: MIR, functions as basic blocks over explicit
+# places. Lowered from the checked program (lower.rn), checked for
+# ownership (borrowck.rn), then compiled by the backend.
+#
+# Names and shapes that differ from the Rust ones:
+# - The ids (`FnId`, `Local`, `BlockId`) are copy structs whose `index`
+#   is Rust's `.0`, an `Int64` (Rust's `u32`): `FnId.new(3)`, `f.index`.
+#   Every other `u32` and `usize` index (a struct's, a field's, a drop's)
+#   is an `Int64` too; `INDEX` and `DEREF` keep their `u32` values.
+# - Inside `Ty`, whose variants share std types' names (`Array`,
+#   `Shared`, `Atomic`, `Lock`, ...), the std types are written
+#   `::Array(Ty)`, `::String` (PORTING.md gap 9). Rust's `Box<Ty>` is
+#   `Box(Ty)`; `b.value` lends the type.
+# - Rust's `&'static str` operation names (`Callee::Array("push!")`,
+#   `Callee::Intrinsic(p, "+")`) are `String`s.
+# - Rust's `i128` integer constants (`Const::Int`) are `Hir::I128`, which
+#   holds every value from `Int64`'s minimum to `UInt64`'s maximum, all an
+#   integer type here can hold.
+# - Rust's tuples are tuples (`{String, Ty}` for a struct's field), or
+#   structs where Rust names them (`TestEntry`, `LinkUse`).
+# - Rust's `Program::fn_refs` borrows the program; here `FnRefs` holds the
+#   `finalize` lists only, and `of` takes the program.
+# - `OS_OPS` is `Mir.os_ops`, built once per call (`Mir.os_op` and
+#   `Mir.prim_op` search it).
+
+require "diagnostics"
+require "syntax"
+require "hir"
+
+# Index of a function in `Program#funcs`.
+#
+# ```rain
+# FnId.new(3).index # => 3
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+struct FnId
+  include Comparable(FnId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a local in a function.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct Local
+  include Comparable(Local)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Index of a basic block in a function.
+@[Derive(Eq, Hash, Compare, Clone)]
+struct BlockId
+  include Comparable(BlockId)
+
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Primitive kinds the backends implement directly.
+#
+# ```rain
+# Prim::UInt8.name # => "UInt8"
+# Prim.int_of(16, signed: true) == Prim::Int16 # => true
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+enum Prim
+  include Comparable(Prim)
+
+  Int32
+  Int64
+  Int8
+  Int16
+  UInt8
+  UInt16
+  UInt32
+  UInt64
+  Float32
+  Float64
+  Bool
+  Char
+  Nil
+  String
+
+  # An integer type's width in bits and whether it's signed.
+  def int_bits : {::Int64, ::Bool}?
+    case self
+    in Int8 then {8_i64, true}
+    in Int16 then {16_i64, true}
+    in Int32 then {32_i64, true}
+    in Int64 then {64_i64, true}
+    in UInt8 then {8_i64, false}
+    in UInt16 then {16_i64, false}
+    in UInt32 then {32_i64, false}
+    in UInt64 then {64_i64, false}
+    else
+      nil
+    end
+  end
+
+  # The integer type of this width and signedness.
+  def self.int_of(bits : ::Int64, signed : ::Bool) : Prim
+    if signed
+      return Prim::Int8 if bits == 8
+      return Prim::Int16 if bits == 16
+      return Prim::Int32 if bits == 32
+      return Prim::Int64 if bits == 64
+    else
+      return Prim::UInt8 if bits == 8
+      return Prim::UInt16 if bits == 16
+      return Prim::UInt32 if bits == 32
+    end
+    Prim::UInt64
+  end
+
+  # The range of an integer type.
+  def int_range : {Hir::I128, Hir::I128}?
+    case self
+    in Int8 then {Hir::I128.from_i64(-128), Hir::I128.from_i64(127)}
+    in Int16 then {Hir::I128.from_i64(-32768), Hir::I128.from_i64(32767)}
+    in Int32 then {Hir::I128.from_i64(-2147483648), Hir::I128.from_i64(2147483647)}
+    in Int64 then {Hir::I128.from_i64(-9223372036854775807 - 1), Hir::I128.from_i64(9223372036854775807)}
+    in UInt8 then {Hir::I128.from_i64(0), Hir::I128.from_i64(255)}
+    in UInt16 then {Hir::I128.from_i64(0), Hir::I128.from_i64(65535)}
+    in UInt32 then {Hir::I128.from_i64(0), Hir::I128.from_i64(4294967295)}
+    in UInt64 then {Hir::I128.from_i64(0), Hir::I128.from_u64(18446744073709551615_u64)}
+    else
+      nil
+    end
+  end
+
+  # Name as written in Rain.
+  def name : ::String
+    case self
+    in Int32 then "Int32"
+    in Int64 then "Int64"
+    in Int8 then "Int8"
+    in Int16 then "Int16"
+    in UInt8 then "UInt8"
+    in UInt16 then "UInt16"
+    in UInt32 then "UInt32"
+    in UInt64 then "UInt64"
+    in Float32 then "Float32"
+    in Float64 then "Float64"
+    in Bool then "Bool"
+    in Char then "Char"
+    in Nil then "Nil"
+    in String then "String"
+    end
+  end
+end
+
+# A value's type, as far as the backends care. (Not `Hash`: an enum
+# holding an `Array` of itself can't derive it.)
+#
+# ```rain
+# Ty::Prim(Prim::Int64) == Ty::Prim(Prim::Int64) # => true
+# Ty::Array(Box.new((Ty::Prim(Prim::Bool)))) == Ty::Array(Box.new((Ty::Prim(Prim::Bool)))) # => true
+# ```
+@[Derive(Eq, Clone)]
+enum Ty
+  # A primitive.
+  Prim(prim : ::Prim)
+  # A struct, by index into `Program#structs`.
+  Struct(index : ::Int64)
+  # A union: a tag saying which member it holds, and that member. The
+  # members are in one canonical order (`Nil` last), whatever code built
+  # it, and the same in every program: by drop and type name, not by
+  # type id. Member `i` is reached like field `i` of a struct.
+  Union(members : ::Array(Ty))
+  # `Array(T)`: a growable buffer of owned elements.
+  Array(elem : Box(Ty))
+  # A generic parameter, only in the check-only copy of a generic
+  # function (see `Function#check_only`): treated as moved, not copied,
+  # and as needing a drop, the strictest assumption.
+  Param(index : ::Int64)
+  # `Shared(T)`: a handle to a reference-counted control block holding
+  # the value (strong count, weak count, borrow flag, value).
+  Shared(elem : Box(Ty))
+  # `Weak(T)`: a handle to the same block that doesn't keep the value.
+  Weak(elem : Box(Ty))
+  # An explicit `Arena`: memory that `use` blocks allocate in.
+  Arena
+  # `Atomic(T)` of an `Int32`, `Int64` or `Bool`: the value, changed only
+  # atomically, never copied.
+  Atomic(elem : Box(Ty))
+  # A borrow of a `Shared` value, held for the rest of the statement;
+  # dropping it releases the borrow (see `Rvalue::Guard`).
+  Guard
+  # A value of an interface, by index into `Program#dyns`.
+  Dyn(index : ::Int64)
+  # `Fiber(T)`: a handle to a spawned fiber.
+  Fiber(elem : Box(Ty))
+  # A running scope (the `s` of `scope do |s|`).
+  Scope
+  # A `Lock`: a mutex, changed through a read-only borrow.
+  Lock
+  # `T*`: a raw pointer to a C value (`Nil` for `Void*`).
+  Ptr(elem : Box(Ty))
+  # `StaticArray(T, N)`: `N` elements stored inline. The size is nil only
+  # in a check-only copy of code generic over it.
+  StaticArray(elem : Box(Ty), size : ::Int64?)
+end
+
+# An abstract method callable through an interface value.
+@[Derive(Clone)]
+struct DynSlot
+  # The method's name.
+  property name : String
+  # How it takes `self`.
+  property self_kind : ParamKind
+  # Its other parameters.
+  property params : Array({Ty, ParamKind}) = [] of {Ty, ParamKind}
+  # What it returns.
+  property ret : Ty
+end
+
+# An interface used as a value type.
+@[Derive(Clone)]
+struct DynDef
+  # The interface's name, e.g. `Shape`.
+  property name : String
+  # Its abstract methods, in a fixed order: what a `VTable` holds.
+  property slots : Array(DynSlot) = [] of DynSlot
+end
+
+# One type's implementation of an interface.
+@[Derive(Clone)]
+struct Vtable
+  # The interface (`Program#dyns`).
+  property iface : Int64
+  # The type.
+  property ty : Ty
+  # The type's method for each of the interface's slots.
+  property methods : Array(FnId) = [] of FnId
+end
+
+# A struct's layout.
+@[Derive(Clone)]
+struct StructDef
+  # Full name.
+  property name : String
+  # Field names and types, in order.
+  property fields : Array({String, Ty}) = [] of {String, Ty}
+  # Copied rather than moved.
+  property is_copy : Bool = false
+  # Its `finalize` method, if any (Rust's `finalize`: a method can't be
+  # named that).
+  property finalizer : FnId? = nil
+  # It has `finalize` or a field (recursively) needs dropping.
+  property needs_drop : Bool = false
+  # A class: values are pointers to a heap object they own (SPEC §3).
+  property heap : Bool = false
+end
+
+# How a parameter is passed (SPEC §1).
+@[Derive(Eq, Hash, Clone)]
+enum ParamKind
+  # Borrowed read-only.
+  Read
+  # Borrowed for writing (`mut`, or `self` of a method that may change it).
+  Mut
+  # Owned (`own`, or `self` of an `into_` method).
+  Own
+end
+
+# What a local is.
+@[Derive(Eq, Clone)]
+enum LocalKind
+  # A variable in the source.
+  Var
+  # A compiler temporary.
+  Temp
+  # The temporary holding a function's return value.
+  Return
+  # A constant's value, lent for the expression that reads it (SPEC
+  # §1.9): never moved out of, changed or dropped. Named after the
+  # constant.
+  Lent
+  # A parameter.
+  Param(kind : ParamKind)
+  # The receiver of an instance method.
+  SelfParam(kind : ParamKind)
+end
+
+# A local variable or temporary.
+@[Derive(Clone)]
+struct LocalDecl
+  # Source name, for messages and panic reports; nil for temporaries.
+  property name : String? = nil
+  # Where a named local or parameter is declared.
+  property span : Diagnostics::Span? = nil
+  # For a `Lent` local holding an array element: the array it was lent
+  # from, which can't change while the local is still used (E0313).
+  property source : Place? = nil
+  # A name first assigned in a condition (`if a = x`, or inside `&&` or
+  # `||`): it has a value only where that part of the condition ran.
+  property binding : Bool = false
+  # Type.
+  property ty : Ty
+  # What it is.
+  property kind : LocalKind
+end
+
+# The `Place#fields` step that is an array element: its index is the next
+# local in `Place#indices` (Rust's `u32::MAX`).
+INDEX = 4294967295_i64
+
+# The `Place#fields` step into the value a `Shared` handle points at
+# (Rust's `u32::MAX - 1`).
+DEREF = 4294967294_i64
+
+# How a place named by a block's `mut` parameter was handed to the block
+# (SPEC §8).
+@[Derive(Clone)]
+struct Hand
+  # The `Statement::HandOut` that lent it. Nil for a parameter of a proc,
+  # or of a block none of whose parameters is written `mut`.
+  property out : Int64? = nil
+  # Which of the block's parameters it is.
+  property param : Int64 = 0
+  # How many of the place's fields the parameter itself has; the rest are
+  # fields of it.
+  property depth : Int64 = 0
+  # Lent `mut` but not written so: the block only reads it. Where the
+  # parameter is.
+  property offered : Diagnostics::Span? = nil
+end
+
+# A memory location: a local and a path of field indices (and array
+# elements, `INDEX`). Two places are equal when their locals and field
+# paths are (Rust's hand-written `PartialEq`).
+#
+# ```rain
+# p = Place.local(Local.new(2)).field(1)
+# p.fields # => [1]
+# p == Place.local(Local.new(2)).field(1) # => true
+# ```
+@[Derive(Clone)]
+struct Place
+  include Equatable
+
+  # The local.
+  property local : Local
+  # Field indices from the outside in; `INDEX` for an array element.
+  property fields : Array(Int64) = [] of Int64
+  # The `Int64` locals holding each `INDEX` step's index, in order.
+  property indices : Array(Local) = [] of Local
+  # Reached through a generated getter, which only lends it (SPEC §1.7).
+  property lent : Bool = false
+  # For a lent place: whether it may be changed (a `property`) rather
+  # than only read (a `getter`).
+  property writable : Bool = false
+  # Named by a `case ... in` pattern binding (for messages).
+  property pattern : Bool = false
+  # Named by a block's or a proc's parameter that's lent `mut`.
+  property hand : Hand? = nil
+
+  # Rust's `PartialEq`: the local and the field path.
+  def ==(other : Place) : Bool = @local == other.local && @fields == other.fields
+
+  # Rust's `!=`.
+  def !=(other : Place) : Bool = !(self == other)
+
+  # The whole local.
+  def self.local(l : Local) : Place = Place.new(local: l)
+
+  # This place's field `i`.
+  def field(i : Int64) : Place
+    p = clone
+    p.fields << i
+    p
+  end
+
+  # The element of the array at this place whose index is in `index`.
+  def index(i : Local) : Place
+    p = clone
+    p.fields << INDEX
+    p.indices << i
+    p
+  end
+
+  # Whether the two places share memory: one contains the other. Any two
+  # elements of one array count as overlapping.
+  def overlaps(other : Place) : Bool
+    return false if @local != other.local
+    n = @fields.size < other.fields.size ? @fields.size : other.fields.size
+    i = 0
+    while i < n
+      return false if @fields[i] != other.fields[i]
+      i += 1
+    end
+    true
+  end
+end
+
+# A constant.
+@[Derive(Eq, Clone)]
+enum Const
+  # Integer of the given type.
+  Int(value : Hir::I128, prim : Prim)
+  # Float of the given type (`Float32` values are exact as `Float64`).
+  Float(value : Float64, prim : Prim)
+  # Bool.
+  Bool(value : ::Bool)
+  # Char.
+  Char(value : ::Char)
+  # Nil.
+  Nil
+  # String.
+  Str(value : String)
+  # `true` in dev builds, `false` in release builds: a `dev` contract
+  # clause runs behind it (SPEC §3, "Contracts"), so release code skips it
+  # whole.
+  DevBuild
+end
+
+# An input to a statement.
+@[Derive(Eq, Clone)]
+enum Operand
+  # Copy a place of a copy type.
+  Copy(place : Place)
+  # Move a value out of a place; the span is the expression moved.
+  Move(place : Place, span : Diagnostics::Span)
+  # Borrow a place read-only for the statement.
+  Ref(place : Place)
+  # Borrow a place exclusively for writing, for the statement.
+  RefMut(place : Place)
+  # A constant.
+  Const(value : ::Const)
+
+  # The place this operand uses, if any (a copy).
+  def place : Place?
+    case self
+    in Copy(p) then p.clone
+    in Move(p, _) then p.clone
+    in Ref(p) then p.clone
+    in RefMut(p) then p.clone
+    in Const then nil
+    end
+  end
+end
+
+# What a function is.
+@[Derive(Eq, Clone)]
+enum Callee
+  # A function with a MIR body.
+  Fn(id : FnId)
+  # A method implemented by the backend: `(type, method)`.
+  Intrinsic(prim : Prim, name : String)
+  # A C function: index into `Program#externs`.
+  Extern(index : Int64)
+  # Some function, in a check-only copy of generic code: only how the
+  # arguments are passed matters there.
+  Check
+  # An `Array` operation: `size`, `[]=`, `push!`, `pop!`, `insert!`,
+  # `delete_at!`, `clear!`. The array is the first operand.
+  Array(op : String)
+  # Slot `slot` of interface `iface`, called through the interface value
+  # that is the first operand (borrowed).
+  Dyn(iface : Int64, slot : Int64)
+  # A `StaticArray` operation: `zeroed` and `swap!`.
+  StaticArray(op : String)
+  # `p.call_catching(args)` (SPEC §7): slot 0 of proc interface `iface`;
+  # the result is a union of the proc's value and the `Panic` struct
+  # `panic`.
+  DynCatch(iface : Int64, panic : Int64)
+  # A `Shared`/`Weak` operation: `new`, `share`, `weak`, `upgrade`.
+  Shared(op : String)
+  # An `Atomic` operation: `new`, `get`, `set`, `add`, `sub`, `swap`,
+  # `compare_and_set`.
+  Atomic(op : String)
+  # `Arena.new`.
+  ArenaNew
+  # `replace(mut place, value)` (SPEC §1.10).
+  Replace
+  # A `Scheduler` class method (SPEC §9).
+  Sched(op : String)
+  # A `Net` class method (std/os/net.rn).
+  Net(op : String)
+  # A `Lock` operation: `new`, `acquire`, `release`.
+  Lock(op : String)
+  # An `Os` class method (std/os/os.rn); see `Mir.os_ops`.
+  Os(op : String)
+  # A `Pointer` operation (std/core/pointer.rn), and `from_c`.
+  Ptr(op : String)
+end
+
+# A C function from a `lib` block (SPEC §12).
+@[Derive(Eq, Clone)]
+struct ExternFn
+  # The C symbol.
+  property c_name : String
+  # Parameter types.
+  property params : Array(Ty) = [] of Ty
+  # Result type.
+  property ret : Ty
+  # The `fun` declaration's name.
+  property span : Diagnostics::Span
+end
+
+# A computed value.
+@[Derive(Eq, Clone)]
+enum Rvalue
+  # An operand.
+  Use(op : Operand)
+  # Build a struct from field values.
+  Struct(index : Int64, ops : ::Array(Operand))
+  # Concatenate strings.
+  Concat(ops : ::Array(Operand))
+  # `!b`.
+  Not(op : Operand)
+  # Call a function.
+  Call(callee : Callee, ops : ::Array(Operand))
+  # Read a constant, initializing it on first use.
+  Global(index : Int64)
+  # Build a union (the type) holding member `member` with this value.
+  Variant(ty : Ty, member : Int64, op : Operand)
+  # Whether a union value holds one of these members. A `Bool`. On an
+  # interface value, the members are vtables.
+  IsMember(op : Operand, members : ::Array(Int64))
+  # An array literal of this element type; the values move in.
+  Array(elem : Ty, ops : ::Array(Operand))
+  # A `StaticArray` literal: the values move in, in order.
+  StaticArray(ops : ::Array(Operand))
+  # The element of an array (the first operand, borrowed) at an index: a
+  # shallow copy, lent. With `nilable` (`[]?`) the result is a union with
+  # `Nil`. With a field, that field of the element instead.
+  Index(array : Operand, at : Operand, nilable : Bool, field : Int64?)
+  # A value as an interface value, using `Program#vtables[vtable]`.
+  Dyn(vtable : Int64, op : Operand)
+  # The value inside an interface value (borrowed), as a lent shallow
+  # copy.
+  Inner(op : Operand)
+  # Borrows the value of the `Shared` handle (borrowed) for reading, or
+  # with `writable` for changing. The result is a `Ty::Guard`.
+  Guard(op : Operand, writable : Bool)
+  # Starts a fiber in the scope (the first operand) running the function
+  # with these arguments; `site` is the spawn site.
+  Spawn(scope : Operand, func : FnId, ops : ::Array(Operand), site : Int64)
+  # Waits for the fiber whose handle is the operand (moved) to finish,
+  # and moves its value out.
+  Wait(op : Operand)
+  # `par_map` (SPEC §9): calls the function with these arguments (its
+  # captures) and each element of the array (the last operand, borrowed).
+  ParMap(func : FnId, ops : ::Array(Operand), array : Operand)
+
+  # The operands, in evaluation order (copies).
+  def operands : ::Array(Operand)
+    case self
+    in Use(o) then [o.clone]
+    in Not(o) then [o.clone]
+    in Variant(_, _, o) then [o.clone]
+    in IsMember(o, _) then [o.clone]
+    in Inner(o) then [o.clone]
+    in Guard(o, _) then [o.clone]
+    in Wait(o) then [o.clone]
+    in Dyn(_, o) then [o.clone]
+    in Spawn(s, _, os, _)
+      out = [s.clone]
+      os.each { |o| out << o.clone }
+      out
+    in ParMap(_, os, a)
+      out = os.clone
+      out << a.clone
+      out
+    in Array(_, os) then os.clone
+    in StaticArray(os) then os.clone
+    in Index(a, i, _, _) then [a.clone, i.clone]
+    in Struct(_, os) then os.clone
+    in Concat(os) then os.clone
+    in Call(_, os) then os.clone
+    in Global then [] of ::Operand
+    end
+  end
+
+  # The same computed from `ops` instead (as many, in the order `operands`
+  # gives them).
+  def with_operands(ops : ::Array(Operand)) : Rvalue
+    case self
+    in Use then Rvalue::Use(ops[0].clone)
+    in Not then Rvalue::Not(ops[0].clone)
+    in Variant(t, m, _) then Rvalue::Variant(t.clone, m, ops[0].clone)
+    in IsMember(_, ms) then Rvalue::IsMember(ops[0].clone, ms.clone)
+    in Inner then Rvalue::Inner(ops[0].clone)
+    in Guard(_, w) then Rvalue::Guard(ops[0].clone, w)
+    in Wait then Rvalue::Wait(ops[0].clone)
+    in Dyn(v, _) then Rvalue::Dyn(v, ops[0].clone)
+    in Spawn(_, f, _, site) then Rvalue::Spawn(ops[0].clone, f, ops[1..], site)
+    in ParMap(f, _, _) then Rvalue::ParMap(f, ops[...ops.size - 1], ops[ops.size - 1].clone)
+    in Array(t, _) then Rvalue::Array(t.clone, ops.clone)
+    in StaticArray then Rvalue::StaticArray(ops.clone)
+    in Index(_, _, n, f) then Rvalue::Index(ops[0].clone, ops[1].clone, n, f)
+    in Struct(i, _) then Rvalue::Struct(i, ops.clone)
+    in Concat then Rvalue::Concat(ops.clone)
+    in Call(c, _) then Rvalue::Call(c.clone, ops.clone)
+    in Global then clone
+    end
+  end
+end
+
+# Why a value is dropped, for panic reports.
+@[Derive(Eq, Clone)]
+enum DropReason
+  # Its owner goes away as the function returns or reaches its end.
+  Exit
+  # It is being overwritten by an assignment.
+  Overwrite
+  # It is a temporary, at the end of its statement.
+  Temporary
+  # Its arena block ends, and the arena's memory with it.
+  Arena
+end
+
+# A statement.
+@[Derive(Eq, Clone)]
+enum Statement
+  # `place = rvalue`.
+  Assign(place : Place, rv : Rvalue)
+  # Print a string and a newline.
+  Puts(op : Operand)
+  # Panic with R0106 unless the operand is true.
+  Assert(op : Operand)
+  # Panic with R0112 and the operand (a `String`) as the message.
+  Panic(op : Operand)
+  # A contract clause (SPEC §3, "Contracts"): panic with R0115 and the
+  # message (a `String` constant naming the clause and who broke it) unless
+  # `cond` is true.
+  Contract(cond : Operand, message : Operand)
+  # `assert_eq`: panic with R0106 unless `cond` is true, showing the
+  # actual and expected values (strings; quoted if `quote`).
+  AssertEq(cond : Operand, actual : Operand, expected : Operand, quote : Bool)
+  # Panic with R0107 unless the index (the second operand) is in range
+  # for the array (the first, borrowed).
+  CheckIndex(array : Operand, at : Operand)
+  # Panic with R0108 unless the operand, a `Hash` slot's index, isn't
+  # negative.
+  CheckKey(op : Operand)
+  # Starts an arena block (SPEC §10), in a new arena or the explicit one
+  # the operand borrows.
+  ArenaEnter(arena : Operand?)
+  # Ends the innermost arena block.
+  ArenaLeave
+  # Allocate in the arena of this depth (0: the normal heap) from here.
+  AllocAt(depth : Int64)
+  # Starts a scope (SPEC §9), stored in the place, with a timeout in
+  # nanoseconds; parallel if the flag is set.
+  ScopeEnter(place : Place, timeout : Operand?, parallel : Bool)
+  # Cancels the scope.
+  ScopeCancel(op : Operand)
+  # Waits for every fiber of the scope to finish and ends it, setting
+  # `status`; a failed fiber's handle goes to `failed[i]`.
+  ScopeLeave(scope : Operand, status : Place, failed : Array(Place?))
+  # The running fiber's value is an error: it fails its scope.
+  FiberFail
+  # Starts a detached fiber running the function with these arguments,
+  # moved in (SPEC §9).
+  Detach(func : FnId, ops : Array(Operand))
+  # Drop the value at a place if it's still there. The type is the
+  # place's.
+  Drop(place : Place, ty : Ty, reason : DropReason)
+  # The end of an iterator chain's borrows (SPEC §14, "Iterators").
+  # Generates no code.
+  Hold(ops : Array(Operand))
+  # A block with a `mut` parameter starts (SPEC §8): until the `HandBack`
+  # with the same number (unique in the function), only places handed out
+  # here (`Place#hand`) may reach what `ops` and `lent` name. `method` is
+  # the method that yields and `names` the block's parameters, for
+  # messages; `ops` is what the block is given (`Operand::RefMut` for its
+  # `mut` parameters) and `lent` what the caller lent the method `mut`.
+  # Generates no code.
+  HandOut(id : Int64, method : String, names : Array(String), ops : Array(Operand), lent : Array(Place))
+  # The block ends, or is left.
+  HandBack(id : Int64)
+
+  # The operands, in evaluation order (copies).
+  def operands : Array(Operand)
+    case self
+    in Assign(_, rv) then rv.operands
+    in Puts(o) then [o.clone]
+    in Assert(o) then [o.clone]
+    in Panic(o) then [o.clone]
+    in Contract(c, m) then [c.clone, m.clone]
+    in CheckKey(o) then [o.clone]
+    in ArenaEnter(a)
+      if o = a
+        return [o.clone]
+      end
+      [] of Operand
+    in ArenaLeave, AllocAt then [] of Operand
+    in AssertEq(c, a, e, _) then [c.clone, a.clone, e.clone]
+    in Drop, FiberFail, HandBack then [] of Operand
+    in CheckIndex(a, i) then [a.clone, i.clone]
+    in ScopeEnter(_, t, _)
+      if o = t
+        return [o.clone]
+      end
+      [] of Operand
+    in ScopeCancel(o) then [o.clone]
+    in ScopeLeave(s, _, _) then [s.clone]
+    in Detach(_, os) then os.clone
+    in Hold(os) then os.clone
+    in HandOut(_, _, _, os, _) then os.clone
+    end
+  end
+
+  # The same statement using `ops` instead (as many, in the order
+  # `operands` gives them).
+  def with_operands(ops : Array(Operand)) : Statement
+    case self
+    in Assign(p, rv) then Statement::Assign(p.clone, rv.with_operands(ops))
+    in Puts then Statement::Puts(ops[0].clone)
+    in Assert then Statement::Assert(ops[0].clone)
+    in Panic then Statement::Panic(ops[0].clone)
+    in Contract then Statement::Contract(ops[0].clone, ops[1].clone)
+    in CheckKey then Statement::CheckKey(ops[0].clone)
+    in ArenaEnter then Statement::ArenaEnter(ops[0]?.clone)
+    in ArenaLeave, AllocAt, Drop, FiberFail, HandBack then clone
+    in AssertEq(_, _, _, q) then Statement::AssertEq(ops[0].clone, ops[1].clone, ops[2].clone, q)
+    in CheckIndex then Statement::CheckIndex(ops[0].clone, ops[1].clone)
+    in ScopeEnter(p, _, par) then Statement::ScopeEnter(p.clone, ops[0]?.clone, par)
+    in ScopeCancel then Statement::ScopeCancel(ops[0].clone)
+    in ScopeLeave(_, st, f) then Statement::ScopeLeave(ops[0].clone, st.clone, f.clone)
+    in Detach(f, _) then Statement::Detach(f, ops.clone)
+    in Hold then Statement::Hold(ops.clone)
+    in HandOut(id, method, names, _, lent) then Statement::HandOut(id, method.clone, names.clone, ops.clone, lent.clone)
+    end
+  end
+end
+
+# A statement with its source span (Rust's `(Statement, Span)`).
+@[Derive(Eq, Clone)]
+struct Stmt
+  # The statement.
+  property s : Statement
+  # Where it comes from.
+  property span : Diagnostics::Span
+end
+
+# How a block ends.
+@[Derive(Eq, Clone)]
+enum Terminator
+  # Jump.
+  Goto(to : BlockId)
+  # Branch on a `Bool`.
+  If(cond : Operand, yes : BlockId, no : BlockId)
+  # Return a value.
+  Return(op : Operand)
+  # Can't be reached (after `return`/`break` in the same source block).
+  Unreachable
+end
+
+# A basic block.
+@[Derive(Clone)]
+struct Block
+  # Statements with their source spans.
+  property stmts : Array(Stmt) = [] of Stmt
+  # The end.
+  property term : Terminator
+  # Where the terminator comes from.
+  property term_span : Diagnostics::Span
+end
+
+# A function.
+@[Derive(Clone)]
+struct Function
+  # Readable name: `main`, `Point#plus`, `Point.origin`, `greet`.
+  property name : String
+  # Linker symbol, stable across builds (`rn.geometry.Point$23plus.1`).
+  property symbol : String
+  # The number of parameters; they are the first locals.
+  property params : Int64
+  # Return type.
+  property ret : Ty
+  # The drop it belongs to (index into `Program#drops`).
+  property drop : Int64
+  # A copy of generic code with its parameters left opaque, for the
+  # ownership checker only: never run or compiled.
+  property check_only : Bool = false
+  # An instance of generic code for particular type arguments.
+  property instance : Bool = false
+  # A function whose body `rain check`'s cache left unchecked.
+  property skipped : Bool = false
+  # For a proc's or spawned block's body: the function whose code made
+  # it, and which of that function's procs and spawned blocks it is.
+  property parent : {FnId, Int64}? = nil
+  # Locals.
+  property locals : Array(LocalDecl) = [] of LocalDecl
+  # Blocks; block 0 is the entry.
+  property blocks : Array(Block) = [] of Block
+  # Declaration, for stack traces.
+  property span : Diagnostics::Span
+end
+
+# A proc made in some function, for the ownership checker's messages.
+@[Derive(Clone)]
+struct ProcNote
+  # The proc's span: its `->` literal, or the block given to the call.
+  property span : Diagnostics::Span
+  # Its environment struct (index into `Program#structs`).
+  property env_struct : Int64
+  # What keeps it, when that's known.
+  property kept_by : Hir::KeptBy? = nil
+  # For `rain fix`: how to copy what it captures instead.
+  property copy_fix : Hir::CopyFix? = nil
+end
+
+# A test: name, function, drop index, source (Rust's tuple).
+@[Derive(Clone)]
+struct TestEntry
+  # The test's name.
+  property name : String
+  # Its function.
+  property func : FnId
+  # Its drop.
+  property drop : Int64
+  # The `test` block.
+  property span : Diagnostics::Span
+end
+
+# A drop of the program, for compiling drops separately.
+@[Derive(Clone)]
+struct DropInfo
+  # Name.
+  property name : String
+  # Its source files, entry first.
+  property files : Array(Int64) = [] of Int64
+  # Drops it uses directly (indices), including the core library.
+  property deps : Array(Int64) = [] of Int64
+  # The core library.
+  property core : Bool = false
+end
+
+# A lowered program. `Program.new` is Rust's `Program::default()`.
+@[Derive(Clone)]
+struct Program
+  # Functions.
+  property funcs : Array(Function) = [] of Function
+  # Every proc made, for messages.
+  property proc_notes : Array(ProcNote) = [] of ProcNote
+  # Struct layouts.
+  property structs : Array(StructDef) = [] of StructDef
+  # Constants: name and the function computing the value.
+  property globals : Array({String, FnId}) = [] of {String, FnId}
+  # The entry point.
+  property main : FnId? = nil
+  # Tests.
+  property tests : Array(TestEntry) = [] of TestEntry
+  # For each property test: the function that prints its inputs.
+  property test_describe : Array({FnId, FnId}) = [] of {FnId, FnId}
+  # C functions called through `lib` blocks.
+  property externs : Array(ExternFn) = [] of ExternFn
+  # C libraries to link.
+  property links : Array(String) = [] of String
+  # Each `ldflags:` string of `@[Link(...)]`.
+  property link_flags : Array(String) = [] of String
+  # Each `@[Link]` annotation: its drop, where it is and the library.
+  property link_uses : Array({Int64, Diagnostics::Span, String}) = [] of {Int64, Diagnostics::Span, String}
+  # Where a lent `String` (or a constant) is kept, so a copy of it is made
+  # (SPEC §1): `rain audit --copies` lists them. With the name, for one a
+  # proc or a detached fiber captures there. In the order they were found,
+  # one place maybe more than once.
+  property copies : Array({Diagnostics::Span, String?}) = [] of {Diagnostics::Span, String?}
+  # `@[Export]` functions and their C names (SPEC §12).
+  property exports : Array({FnId, String}) = [] of {FnId, String}
+  # The drops the program is made of; index 0 is the one being built.
+  property drops : Array(DropInfo) = [] of DropInfo
+  # Problems found while lowering (values escaping an arena, E0701).
+  property diags : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # The functions whose lowering found one of `diags`.
+  property diag_fns : Array(FnId) = [] of FnId
+  # Per function, the HIR function whose code it was lowered from; nil
+  # for constants' initializers.
+  property origins : Array(Hir::FuncId?) = [] of Hir::FuncId?
+  # Generic functions compiled for some type arguments whose bodies
+  # `rain check`'s cache left out (sorted).
+  property missing : Array(Hir::FuncId) = [] of Hir::FuncId
+  # Interfaces used as value types.
+  property dyns : Array(DynDef) = [] of DynDef
+  # Types' implementations of them.
+  property vtables : Array(Vtable) = [] of Vtable
+  # Every file `embed` and `embed_text` put into the program, by id.
+  property embeds : Array(Hir::Embedded) = [] of Hir::Embedded
+
+  # What functions' code needs (`FnRefs#of`).
+  def fn_refs : FnRefs
+    fins = [] of Array(Int64)?
+    @structs.size.times { fins << nil }
+    root = 0
+    while root < @structs.size
+      if fins[root].nil?
+        seen = Hir::SortedSet(Int64).new
+        found = [] of Int64
+        todo = [root]
+        while !todo.empty?
+          s = todo[todo.size - 1]
+          todo.pop!
+          next if !seen.add!(s)
+          if done = fins[s]
+            done.each { |x| found << x }
+            next
+          end
+          if fin = @structs[s].finalizer
+            found << fin.index
+          end
+          inner = [] of Ty
+          @structs[s].fields.each { |f| Program.walk_structs(f[1], mut inner) }
+          inner.each do |t|
+            case t
+            in Ty::Struct(x)
+              todo << x if x < @structs.size
+            else
+            end
+          end
+        end
+        found.sort!
+        fins[root] = Program.dedup(found)
+      end
+      root += 1
+    end
+    FnRefs.new(fins: fins)
+  end
+
+  # Rust's `fn_refs`' `walk`: the struct types inside `t`.
+  private def self.walk_structs(t : Ty, mut out : Array(Ty)) : Nil
+    case t
+    in Ty::Struct(x) then out << Ty::Struct(x)
+    in Ty::Union(ms) then ms.each { |m| Program.walk_structs(m, mut out) }
+    in Ty::Array(x) then Program.walk_structs(x.value, mut out)
+    in Ty::Shared(x) then Program.walk_structs(x.value, mut out)
+    in Ty::Weak(x) then Program.walk_structs(x.value, mut out)
+    in Ty::Atomic(x) then Program.walk_structs(x.value, mut out)
+    in Ty::Fiber(x) then Program.walk_structs(x.value, mut out)
+    in Ty::StaticArray(x, _) then Program.walk_structs(x.value, mut out)
+    in Ty::Ptr(x) then Program.walk_structs(x.value, mut out)
+    else
+    end
+  end
+
+  # A sorted array without repeats (Rust's `dedup` after `sort`).
+  def self.dedup(a : Array(Int64)) : Array(Int64)
+    out = [] of Int64
+    a.each { |x| out << x if out.empty? || out[out.size - 1] != x }
+    out
+  end
+
+  # Whether values of this type are copied rather than moved.
+  def is_copy(ty : Ty) : Bool
+    case ty
+    in Ty::Prim(p) then p != Prim::String
+    in Ty::Struct(s) then @structs[s].is_copy
+    in Ty::Union(ms) then ms.all? { |m| is_copy(m) }
+    in Ty::StaticArray(e, _) then is_copy(e.value)
+    in Ty::Param, Ty::Array, Ty::Dyn, Ty::Shared, Ty::Weak, Ty::Guard, Ty::Arena, Ty::Atomic, Ty::Fiber, Ty::Lock then false
+    in Ty::Scope, Ty::Ptr then true
+    end
+  end
+
+  # Whether a value of `ty` is (or holds) one that's changed where it is,
+  # through a read-only borrow: an `Atomic`, a `Lock`, an arena, a scope
+  # or a guard.
+  def changed_in_place(ty : Ty) : Bool
+    case ty
+    in Ty::Atomic, Ty::Lock, Ty::Arena, Ty::Scope, Ty::Guard then true
+    in Ty::Struct(s) then @structs[s].fields.any? { |f| changed_in_place(f[1]) }
+    in Ty::Union(ms) then ms.any? { |m| changed_in_place(m) }
+    in Ty::StaticArray(e, _) then changed_in_place(e.value)
+    else
+      false
+    end
+  end
+
+  # Whether function `id` can't panic, wait, run a `finalize` or call
+  # anything: it only compares, picks and combines plain values
+  # (`Math.min`, a small getter). A release build leaves out the note of
+  # where such a call is, which only a panic report reads.
+  #
+  # Every caller's code depends on this, so the driver's unit pre-keys hash
+  # it for each function a unit calls.
+  def quiet(id : FnId) : Bool
+    f = @funcs[id.index]
+    return false if f.check_only || f.skipped || f.blocks.empty?
+    f.blocks.each do |b|
+      b.stmts.each { |st| return false if !quiet_statement(st.s) }
+    end
+    true
+  end
+
+  private def quiet_statement(s : Statement) : Bool
+    case s
+    in Statement::Hold then true
+    in Statement::Drop(_, ty, _) then !needs_drop(ty)
+    in Statement::Assign(_, rv)
+      case rv
+      in Rvalue::Use, Rvalue::Not, Rvalue::Struct, Rvalue::Variant, Rvalue::IsMember then true
+      in Rvalue::Call(callee, _)
+        case callee
+        in Callee::Intrinsic(t, op) then Program.quiet_op(t, op)
+        else
+          false
+        end
+      else
+        false
+      end
+    else
+      false
+    end
+  end
+
+  # Whether a number's, `Bool`'s or `Char`'s operator is plain instructions
+  # that can't fail.
+  private def self.quiet_op(t : Prim, op : String) : Bool
+    float = t == Prim::Float32 || t == Prim::Float64
+    return true if ["==", "!=", "<", "<=", ">", ">=", "<=>"].includes?(op) && (float || t == Prim::Bool || t == Prim::Char || !t.int_bits.nil?)
+    return ["+", "-", "*", "/"].includes?(op) if float
+    return ["&", "|", "^", "~", "&+", "&-", "&*", "bits"].includes?(op) if !t.int_bits.nil?
+    false
+  end
+
+  # Whether dropping a value of this type runs code or frees memory.
+  def needs_drop(ty : Ty) : Bool
+    case ty
+    in Ty::Prim(p) then p == Prim::String
+    in Ty::Struct(s) then @structs[s].needs_drop
+    in Ty::Union(ms) then ms.any? { |m| needs_drop(m) }
+    in Ty::StaticArray(e, n) then n != 0 && needs_drop(e.value)
+    in Ty::Param, Ty::Array, Ty::Dyn, Ty::Shared, Ty::Weak, Ty::Guard, Ty::Arena, Ty::Fiber, Ty::Lock then true
+    in Ty::Atomic, Ty::Scope, Ty::Ptr then false
+    end
+  end
+
+  # Why a value of this type can't move to another thread (SPEC §9,
+  # `Send`): the type inside it that can't, or nil if it can.
+  def not_send(ty : Ty) : String?
+    seen = [] of Int64
+    thread_bound(ty, mut seen)
+  end
+
+  # Why a value of this type can't be read by fibers on several threads
+  # at once (SPEC §9, `Sync`), or nil if it can.
+  def not_sync(ty : Ty) : String?
+    seen = [] of Int64
+    thread_bound(ty, mut seen)
+  end
+
+  # Whether a value of this type may reach memory other owners reach too.
+  def may_share(ty : Ty) : Bool
+    seen = [] of Int64
+    shares(ty, mut seen)
+  end
+
+  private def shares(ty : Ty, mut seen : Array(Int64)) : Bool
+    case ty
+    in Ty::Shared, Ty::Weak, Ty::Dyn, Ty::Fiber, Ty::Param then true
+    in Ty::Prim, Ty::Atomic, Ty::Lock, Ty::Arena, Ty::Scope, Ty::Guard, Ty::Ptr then false
+    in Ty::Array(e) then shares(e.value, mut seen)
+    in Ty::StaticArray(e, _) then shares(e.value, mut seen)
+    in Ty::Union(ms)
+      ms.each { |m| return true if shares(m, mut seen) }
+      false
+    in Ty::Struct(s)
+      return false if seen.includes?(s)
+      seen << s
+      @structs[s].fields.each { |f| return true if shares(f[1], mut seen) }
+      false
+    end
+  end
+
+  private def thread_bound(ty : Ty, mut seen : Array(Int64)) : String?
+    case ty
+    in Ty::Prim, Ty::Dyn, Ty::Atomic, Ty::Param, Ty::Lock then nil
+    in Ty::Arena, Ty::Fiber, Ty::Scope, Ty::Guard, Ty::Ptr then ty_name(ty)
+    in Ty::Array(e) then thread_bound(e.value, mut seen)
+    in Ty::Shared(e) then thread_bound(e.value, mut seen)
+    in Ty::Weak(e) then thread_bound(e.value, mut seen)
+    in Ty::StaticArray(e, _) then thread_bound(e.value, mut seen)
+    in Ty::Union(ms)
+      ms.each do |m|
+        if r = thread_bound(m, mut seen)
+          return r
+        end
+      end
+      nil
+    in Ty::Struct(s)
+      return nil if seen.includes?(s)
+      seen << s
+      @structs[s].fields.each do |f|
+        if r = thread_bound(f[1], mut seen)
+          return r
+        end
+      end
+      nil
+    end
+  end
+
+  # The C size and alignment of a C type: a number, `Bool` (a byte), a
+  # pointer, or a struct of those laid out as C does.
+  def c_size_align(ty : Ty) : {Int64, Int64}
+    case ty
+    in Ty::Prim(p)
+      case p
+      in Prim::Int8, Prim::UInt8, Prim::Bool then {1_i64, 1_i64}
+      in Prim::Int16, Prim::UInt16 then {2_i64, 2_i64}
+      in Prim::Int32, Prim::UInt32, Prim::Float32, Prim::Char then {4_i64, 4_i64}
+      in Prim::Nil then {0_i64, 1_i64}
+      else
+        {8_i64, 8_i64}
+      end
+    in Ty::Struct(s)
+      size = 0_i64
+      align = 1_i64
+      @structs[s].fields.each do |f|
+        sa = c_size_align(f[1])
+        size = Program.div_ceil(size, sa[1]) * sa[1] + sa[0]
+        align = sa[1] if sa[1] > align
+      end
+      {Program.div_ceil(size, align) * align, align}
+    else
+      {8_i64, 8_i64}
+    end
+  end
+
+  # Rust's `u64::div_ceil`.
+  def self.div_ceil(a : Int64, b : Int64) : Int64 = (a + b - 1) // b
+
+  # The offset of each field of a C struct.
+  def c_offsets(s : Int64) : Array(Int64)
+    size = 0_i64
+    out = [] of Int64
+    @structs[s].fields.each do |f|
+      sa = c_size_align(f[1])
+      size = Program.div_ceil(size, sa[1]) * sa[1]
+      out << size
+      size += sa[0]
+    end
+    out
+  end
+
+  # The type of field (or union member) `i` of a value of type `ty`.
+  def field_ty(ty : Ty, i : Int64) : Ty
+    case ty
+    in Ty::Struct(s) then @structs[s].fields[i][1].clone
+    in Ty::Union(ms) then ms[i].clone
+    in Ty::Array(e) then e.value.clone
+    in Ty::Shared(e) then e.value.clone
+    in Ty::StaticArray(e, _) then e.value.clone
+    else
+      Program.same(ty)
+    end
+  end
+
+  # A copy of `ty` (`ty.clone` where `case` has narrowed it).
+  def self.same(ty : Ty) : Ty = ty.clone
+
+  # A type as Rain source writes it.
+  def ty_name(ty : Ty) : String
+    case ty
+    in Ty::Prim(p) then p.name
+    in Ty::Struct(s) then @structs[s].name.clone
+    in Ty::Param(p) then "T#{p}"
+    in Ty::Array(e) then "Array(#{ty_name(e.value)})"
+    in Ty::StaticArray(e, n)
+      if k = n
+        return "StaticArray(#{ty_name(e.value)}, #{k})"
+      end
+      "StaticArray(#{ty_name(e.value)}, N)"
+    in Ty::Dyn(d) then @dyns[d].name.clone
+    in Ty::Shared(e) then "Shared(#{ty_name(e.value)})"
+    in Ty::Weak(e) then "Weak(#{ty_name(e.value)})"
+    in Ty::Atomic(e) then "Atomic(#{ty_name(e.value)})"
+    in Ty::Guard then "(borrow)"
+    in Ty::Arena then "Arena"
+    in Ty::Fiber(e) then "Fiber(#{ty_name(e.value)})"
+    in Ty::Scope then "Scope"
+    in Ty::Lock then "Lock"
+    in Ty::Ptr(e)
+      return "Void*" if e.value == Ty::Prim(Prim::Nil)
+      "#{ty_name(e.value)}*"
+    in Ty::Union(ms)
+      if ms.size == 2 && ms[1] == Ty::Prim(Prim::Nil)
+        return "#{ty_name(ms[0])}?"
+      end
+      ms.map { |m| ty_name(m) }.join(" | ")
+    end
+  end
+
+  # The type of a place in a function.
+  def place_ty(f : Function, p : Place) : Ty
+    ty = f.locals[p.local.index].ty.clone
+    p.fields.each { |i| ty = field_ty(ty, i) }
+    ty
+  end
+end
+
+# What functions' code needs, from `Program#fn_refs`.
+struct FnRefs
+  # The `finalize` methods each struct's values may run.
+  getter fins : Array(Array(Int64)?)
+
+  # The functions function `f`'s code needs besides itself: those it
+  # calls, runs in fibers or `par_map`, the methods of the vtables it
+  # makes interface values with or narrows to, and the `finalize`
+  # methods its values' types run when dropped. Sorted, without repeats.
+  def of(p : Program, f : Int64) : Array(FnId)
+    out = [] of Int64
+    p.funcs[f].blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Statement::Assign(_, rv)
+          case rv
+          in Rvalue::Call(c, _)
+            case c
+            in Callee::Fn(id) then out << id.index
+            else
+            end
+          in Rvalue::Spawn(_, id, _, _) then out << id.index
+          in Rvalue::ParMap(id, _, _) then out << id.index
+          in Rvalue::Dyn(v, _) then FnRefs.vt(p, v, mut out)
+          in Rvalue::IsMember(op, ms)
+            if pl = op.place
+              case p.place_ty(p.funcs[f], pl)
+              in Ty::Dyn then ms.each { |m| FnRefs.vt(p, m, mut out) }
+              else
+              end
+            end
+          else
+          end
+        in Statement::Detach(id, _) then out << id.index
+        else
+        end
+      end
+    end
+    structs = Hir::SortedSet(Int64).new
+    todo = [] of Ty
+    p.funcs[f].locals.each { |l| todo << l.ty.clone }
+    while !todo.empty?
+      t = todo[todo.size - 1].clone
+      todo.pop!
+      case t
+      in Ty::Struct(s) then structs.add!(s)
+      in Ty::Union(ms) then ms.each { |m| todo << m.clone }
+      in Ty::Array(x) then todo << x.value.clone
+      in Ty::Shared(x) then todo << x.value.clone
+      in Ty::Weak(x) then todo << x.value.clone
+      in Ty::Atomic(x) then todo << x.value.clone
+      in Ty::Fiber(x) then todo << x.value.clone
+      in Ty::StaticArray(x, _) then todo << x.value.clone
+      in Ty::Ptr(x) then todo << x.value.clone
+      else
+      end
+    end
+    structs.each do |s|
+      if s < @fins.size
+        if v = @fins[s]
+          v.each { |x| out << x }
+        end
+      end
+    end
+    out.sort!
+    result = [] of FnId
+    Program.dedup(out).each { |i| result << FnId.new(i) if i != f }
+    result
+  end
+
+  # The methods of vtable `v`, if there is one.
+  def self.vt(p : Program, v : Int64, mut out : Array(Int64)) : Nil
+    return if v >= p.vtables.size
+    p.vtables[v].methods.each { |m| out << m.index }
+  end
+end
+
+# What an `Os` operation (std/os/os.rn) touches, for capability checks
+# (SPEC §12).
+@[Derive(Eq, Clone)]
+enum OsCap
+  # Nothing a drop must be granted.
+  None
+  # `fs.read`.
+  FsRead
+  # `fs.write`.
+  FsWrite
+  # `env`.
+  Env
+  # `exec`: running other programs.
+  Exec
+end
+
+# An `Os` operation: its name, its parameters and result as letters, and
+# what it touches. Letters: `S` `String`, `I` `Int64`, `i` `Int32`, `C`
+# `Char`, `F` `Float64`, `B` `Bool`, `Y` `Array(UInt8)`, `A`
+# `Array(String)`, `L` `Array(Int64)`, `N` `Nil`. The same table holds a
+# few intrinsics of primitive types (`str_`, `i32_`, `f64_`).
+@[Derive(Clone)]
+struct OsOp
+  # The method name.
+  getter name : String
+  # Parameter letters.
+  getter params : String
+  # Result letter.
+  getter ret : Char
+  # What it touches.
+  getter cap : OsCap
+end
+
+# lib.rs's free functions: `drop_labels`, `OS_OPS`, `prim_op`, `os_op`.
+module Mir
+  # The label for a panic inside a drop, at the drop statement, and the
+  # place to point at as well (where the variable is declared).
+  def self.drop_labels(p : Program, f : Function, place : Place, reason : DropReason) : {String, {Diagnostics::Span, String}?}
+    decl = f.locals[place.local.index].clone
+    name = decl.name.clone
+    ty = decl.ty.clone
+    place.fields.each do |i|
+      s = -1_i64
+      case ty
+      in Ty::Struct(x) then s = x
+      else
+      end
+      break if s < 0
+      fname = p.structs[s].fields[i][0]
+      if n = name
+        name = n == "self" ? "@#{fname}" : "#{n}.@#{fname}"
+      end
+      ty = p.structs[s].fields[i][1].clone
+    end
+    whole = place.fields.empty?
+    if n = name
+      declared = Mir.declared(decl, n, whole)
+      case reason
+      in DropReason::Exit then return {"`#{n}` is dropped here, as `#{f.name}` ends", declared}
+      in DropReason::Overwrite then return {"the old value of `#{n}` is dropped here", declared}
+      in DropReason::Arena then return {"`#{n}` is dropped here, as its arena block ends", declared}
+      in DropReason::Temporary
+      end
+    end
+    # A local narrowed to nil makes the tuple `{String, Nil}` (PORTING.md,
+    # gap 29): `declared` with `whole` false gives the typed nil.
+    {"a temporary value is dropped at the end of this statement", Mir.declared(decl, "", whole: false)}
+  end
+
+  # `drop_labels`' `declared`: where a whole named local was created.
+  private def self.declared(decl : LocalDecl, n : String, whole : Bool) : {Diagnostics::Span, String}?
+    return nil if !whole
+    if sp = decl.span
+      return {sp, "`#{n}` was created here"}
+    end
+    nil
+  end
+
+  # Every `Os` operation (std/os/os.rn documents each): Rust's `OS_OPS`.
+  def self.os_ops : Array(OsOp)
+    t = [] of OsOp
+    Mir.os(mut t, "read_file", "S", 'S', OsCap::FsRead)
+    Mir.os(mut t, "read_bytes", "S", 'Y', OsCap::FsRead)
+    Mir.os(mut t, "file_info", "SB", 'L', OsCap::FsRead)
+    Mir.os(mut t, "list_dir", "S", 'A', OsCap::FsRead)
+    Mir.os(mut t, "real_path", "S", 'S', OsCap::FsRead)
+    Mir.os(mut t, "read_link", "S", 'S', OsCap::FsRead)
+    Mir.os(mut t, "access", "SI", 'B', OsCap::FsRead)
+    Mir.os(mut t, "cwd", "", 'S', OsCap::FsRead)
+    Mir.os(mut t, "chdir", "S", 'I', OsCap::FsRead)
+    Mir.os(mut t, "open_read", "S", 'I', OsCap::FsRead)
+    Mir.os(mut t, "fd_read", "II", 'Y', OsCap::FsRead)
+    Mir.os(mut t, "fd_seek", "III", 'I', OsCap::FsRead)
+    Mir.os(mut t, "fd_close", "I", 'I', OsCap::FsRead)
+    Mir.os(mut t, "fd_info", "I", 'L', OsCap::FsRead)
+    Mir.os(mut t, "write_file", "SSB", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "write_bytes", "SYB", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "delete", "S", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "rmdir", "S", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "remove_tree", "S", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "mkdir", "SI", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "rename", "SS", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "symlink", "SS", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "chmod", "SI", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "set_mtime", "SI", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "set_times", "SIIB", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "link", "SS", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "fd_truncate", "II", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "fd_chmod", "II", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "fd_sync", "IB", 'I', OsCap::FsWrite)
+    # Locking changes nothing on disk, so it needs only `fs.read`.
+    Mir.os(mut t, "fd_flock", "II", 'I', OsCap::FsRead)
+    Mir.os(mut t, "open_write", "SII", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "fd_write", "IY", 'I', OsCap::FsWrite)
+    Mir.os(mut t, "env_has", "S", 'B', OsCap::Env)
+    Mir.os(mut t, "env_get", "S", 'S', OsCap::Env)
+    Mir.os(mut t, "env_set", "SS", 'N', OsCap::Env)
+    Mir.os(mut t, "env_unset", "S", 'N', OsCap::Env)
+    Mir.os(mut t, "env_keys", "", 'A', OsCap::Env)
+    Mir.os(mut t, "process_run", "SAASYI", 'I', OsCap::Exec)
+    Mir.os(mut t, "process_output", "I", 'Y', OsCap::None)
+    Mir.os(mut t, "process_spawn", "SAASLI", 'L', OsCap::Exec)
+    Mir.os(mut t, "process_wait", "IB", 'I', OsCap::Exec)
+    Mir.os(mut t, "process_exit_fd", "I", 'I', OsCap::Exec)
+    Mir.os(mut t, "process_kill", "II", 'I', OsCap::Exec)
+    Mir.os(mut t, "process_put_back", "II", 'I', OsCap::Exec)
+    Mir.os(mut t, "process_exec", "SAASI", 'I', OsCap::Exec)
+    Mir.os(mut t, "signal_watch", "L", 'I', OsCap::Exec)
+    Mir.os(mut t, "signal_take", "I", 'I', OsCap::None)
+    Mir.os(mut t, "signal_unwatch", "I", 'I', OsCap::None)
+    Mir.os(mut t, "signal_number", "I", 'I', OsCap::None)
+    Mir.os(mut t, "pipe_read", "II", 'Y', OsCap::Exec)
+    Mir.os(mut t, "pipe_write", "IYI", 'I', OsCap::Exec)
+    Mir.os(mut t, "pipe_close", "I", 'I', OsCap::Exec)
+    Mir.os(mut t, "ppid", "", 'I', OsCap::None)
+    Mir.os(mut t, "executable_path", "", 'S', OsCap::None)
+    Mir.os(mut t, "hostname", "", 'S', OsCap::None)
+    Mir.os(mut t, "cpu_count", "", 'I', OsCap::None)
+    Mir.os(mut t, "is_windows", "", 'B', OsCap::None)
+    Mir.os(mut t, "embed_read", "S", 'Y', OsCap::None)
+    Mir.os(mut t, "clock_real", "", 'I', OsCap::None)
+    Mir.os(mut t, "clock_mono", "", 'I', OsCap::None)
+    Mir.os(mut t, "random_bytes", "I", 'Y', OsCap::None)
+    Mir.os(mut t, "zone_data", "S", 'Y', OsCap::None)
+    Mir.os(mut t, "zone_name", "", 'S', OsCap::None)
+    Mir.os(mut t, "real_clock", "", 'N', OsCap::None)
+    Mir.os(mut t, "real_random", "", 'N', OsCap::None)
+    Mir.os(mut t, "real_env", "", 'N', OsCap::None)
+    # Whether little of the fiber's stack is left: readers of nested text
+    # stop then, since running out ends the program.
+    Mir.os(mut t, "stack_low", "", 'B', OsCap::None)
+    # In a test, the real files instead of its in-memory ones (`File.use_real`;
+    # runtime/rain_rt.c, "the files a test sees"); nothing elsewhere.
+    Mir.os(mut t, "real_files", "", 'N', OsCap::None)
+    # What `File.tempname` mixes into its names (the process id and the
+    # monotonic clock), or 0 on a test's in-memory files.
+    Mir.os(mut t, "temp_salt", "", 'I', OsCap::None)
+    Mir.os(mut t, "clock_advance", "I", 'B', OsCap::None)
+    Mir.os(mut t, "write_err", "S", 'N', OsCap::None)
+    Mir.os(mut t, "write_out", "S", 'N', OsCap::None)
+    Mir.os(mut t, "flush_out", "", 'N', OsCap::None)
+    Mir.os(mut t, "read_line", "", 'S', OsCap::None)
+    Mir.os(mut t, "fd_ready", "I", 'B', OsCap::None)
+    Mir.os(mut t, "fd_room", "I", 'B', OsCap::None)
+    Mir.os(mut t, "fd_tty", "I", 'B', OsCap::None)
+    Mir.os(mut t, "read_secret", "", 'S', OsCap::None)
+    Mir.os(mut t, "args", "", 'A', OsCap::None)
+    Mir.os(mut t, "test_choices", "", 'L', OsCap::None)
+    Mir.os(mut t, "exit", "I", 'N', OsCap::None)
+    Mir.os(mut t, "pid", "", 'I', OsCap::None)
+    Mir.os(mut t, "dev_swaps", "", 'I', OsCap::None)
+    Mir.os(mut t, "dev_diagnostics", "", 'S', OsCap::None)
+    Mir.os(mut t, "error", "", 'I', OsCap::None)
+    Mir.os(mut t, "error_message", "I", 'S', OsCap::None)
+    Mir.os(mut t, "error_kind", "I", 'I', OsCap::None)
+    Mir.os(mut t, "str_byte_raw", "SI", 'I', OsCap::None)
+    Mir.os(mut t, "str_byte_slice_raw", "SII", 'S', OsCap::None)
+    Mir.os(mut t, "str_from_bytes_raw", "YII", 'S', OsCap::None)
+    Mir.os(mut t, "str_byte_index_raw", "SSI", 'I', OsCap::None)
+    Mir.os(mut t, "str_bytes_at_raw", "SSII", 'I', OsCap::None)
+    Mir.os(mut t, "str_byte_rindex_raw", "SSI", 'I', OsCap::None)
+    Mir.os(mut t, "str_char_at_byte_raw", "SI", 'I', OsCap::None)
+    Mir.os(mut t, "str_to_f64_raw", "S", 'F', OsCap::None)
+    Mir.os(mut t, "i32_chr_raw", "i", 'C', OsCap::None)
+    Mir.os(mut t, "f64_round_raw", "FI", 'F', OsCap::None)
+    Mir.os(mut t, "f64_format_raw", "FI", 'S', OsCap::None)
+    t
+  end
+
+  # Rust's `os`: one entry of the table.
+  private def self.os(mut t : Array(OsOp), name : String, params : String, ret : Char, cap : OsCap) : Nil
+    t << OsOp.new(name: name.clone, params: params.clone, ret: ret, cap: cap)
+  end
+
+  # The table operation behind an intrinsic method of a primitive type:
+  # `String#byte_raw` is `str_byte_raw`.
+  def self.prim_op(prefix : String, method : String) : OsOp?
+    want = "#{prefix}_#{method}"
+    Mir.os_ops.each { |o| return o.clone if o.name == want }
+    nil
+  end
+
+  # The `Os` operation named `name`.
+  def self.os_op(name : String) : OsOp?
+    Mir.os_ops.each { |o| return o.clone if o.name == name }
+    nil
+  end
+end

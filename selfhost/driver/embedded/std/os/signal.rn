@@ -1,0 +1,140 @@
+# Signals: the numbers the system knows them by, and catching those sent
+# to this program. `Process.signal` and `Process#signal` send them.
+#
+# A program takes each signal's default action (for most, it ends) unless
+# it asks for the signal with `Signal.watch`. No code runs inside a signal
+# handler: a signal waits in the watcher until a fiber takes it.
+#
+# ```rain
+# w = Signal.watch([Signal::USR1])
+# if w.is_a?(Signal::Watcher)
+#   _ = Process.signal(Signal::USR1, Process.pid)
+#   w.wait == Signal::USR1 # => true
+# end
+# ```
+module Signal
+  # The terminal closed; a daemon is asked to read its settings again.
+  HUP = 1_i64
+  # Ctrl-C.
+  INT = 2_i64
+  # Ctrl-\.
+  QUIT = 3_i64
+  # Ends the program at once; it can't be caught.
+  KILL = 9_i64
+  # A write to a pipe that nothing reads. Rain programs ignore it and get
+  # an error from the write; the programs they start don't.
+  PIPE = 13_i64
+  # A timer (`alarm`) ran out.
+  ALRM = 14_i64
+  # Asks the program to end.
+  TERM = 15_i64
+  # The terminal changed its size.
+  WINCH = 28_i64
+  # For the program's own use: 30 on macOS, 10 on Linux.
+  USR1 = Os.signal_number(1)
+  # For the program's own use: 31 on macOS, 12 on Linux.
+  USR2 = Os.signal_number(2)
+
+  private CATCHABLE = [HUP, INT, QUIT, ALRM, TERM, USR1, USR2, WINCH]
+
+  # Whether `watch` takes this signal. The others can't be caught, say that
+  # the program itself is broken, or control its job in a shell.
+  #
+  # ```rain
+  # Signal.catchable?(Signal::TERM) # => true
+  # Signal.catchable?(Signal::KILL) # => false
+  # ```
+  def self.catchable?(signal : Int64) : Bool = CATCHABLE.includes?(signal)
+
+  # Catches these signals until the watcher is dropped, instead of letting
+  # them take their default action. Several watchers of one signal each get
+  # it. Programs started meanwhile still get the default action. The system
+  # limits how many watchers there can be at once (64).
+  #
+  # ```rain
+  # Signal.watch([Signal::HUP, Signal::TERM]).is_a?(Signal::Watcher) # => true
+  # e = Signal.watch([] of Int64)
+  # e.is_a?(IoError) # => true
+  # ```
+  def self.watch(signals : Array(Int64)) : Watcher | IoError
+    return unwatchable("No signals to watch") if signals.empty?
+    wanted = [] of Int64
+    signals.each do |signal|
+      if !catchable?(signal)
+        return unwatchable("Signal #{signal} can't be caught (only HUP, INT, QUIT, ALRM, TERM, USR1, USR2 and WINCH can)")
+      end
+      wanted << signal if !wanted.includes?(signal)
+    end
+    fd = Os.signal_watch(wanted)
+    return IoError.from_errno(-fd, "Error watching signals", "") if fd < 0
+    Watcher.new(wanted, fd)
+  end
+
+  private def self.unwatchable(own message : String) : IoError = IoError.new(IoError::Kind::InvalidInput, message, "")
+
+  # Signals being caught (`Signal.watch`). When it's dropped, each signal
+  # that no other watcher has gets back the action it had before.
+  #
+  # ```rain
+  # w = Signal.watch([Signal::USR2])
+  # if w.is_a?(Signal::Watcher)
+  #   w.check # => nil
+  # end
+  # ```
+  struct Watcher
+    # The signals it catches, each once.
+    #
+    # ```rain
+    # w = Signal.watch([Signal::HUP, Signal::HUP])
+    # if w.is_a?(Signal::Watcher)
+    #   w.signals # => [1]
+    # end
+    # ```
+    getter signals : Array(Int64)
+    @fd : Int64
+
+    private(drop) new
+
+    # The next signal, waiting for one while other fibers run. One fiber
+    # at a time may wait. A cancelled fiber takes none, so a signal that's
+    # there stays for the next to ask. Signals of one kind that come
+    # before any is taken count as one.
+    #
+    # ```rain
+    # w = Signal.watch([Signal::USR1])
+    # if w.is_a?(Signal::Watcher)
+    #   _ = Process.signal(Signal::USR1, Process.pid)
+    #   w.wait == Signal::USR1 # => true
+    # end
+    # ```
+    def wait : Int64 | IoError | Cancelled
+      cancelled = Scheduler.cancelled?
+      while !cancelled
+        if caught = try check
+          return caught
+        end
+        cancelled = Net.wait_readable(@fd)
+      end
+      Cancelled.new
+    end
+
+    # A signal that has come, or nil if none has.
+    #
+    # ```rain
+    # w = Signal.watch([Signal::USR2])
+    # if w.is_a?(Signal::Watcher)
+    #   w.check # => nil
+    # end
+    # ```
+    def check : Int64 | Nil | IoError
+      caught = Os.signal_take(@fd)
+      return IoError.from_errno(-caught, "Error watching signals", "") if caught < 0
+      caught == 0 ? nil : caught
+    end
+
+    # Stops catching them.
+    def finalize
+      _ = Os.signal_unwatch(@fd)
+    end
+  end
+end

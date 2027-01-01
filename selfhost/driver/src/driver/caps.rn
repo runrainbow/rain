@@ -1,0 +1,538 @@
+# crates/driver/src/caps.rs: capabilities (SPEC §12): which each drop's
+# code uses, inferred from the lowered program, against what its
+# `rain.yml` grants.
+#
+# A call to a `Net` operation uses `net`; a call to a C function, a raw
+# pointer operation and an `@[Link]` annotation use `ffi`, except in the
+# standard drops that bind a C library (`STD_C_DROPS`). The standard
+# library is part of the platform: what its code uses counts as used by
+# the code that calls it. Code of another (non-standard) drop answers for
+# itself, through the grant its user gives it.
+#
+# The rules, for a drop with a `rain.yml`:
+#
+# - its code uses only the capabilities its `rain.yml` lists;
+# - each dependency is granted at least what its own `rain.yml` lists;
+# - it grants a dependency only capabilities it has itself.
+#
+# How the port differs: Rust's `Project` is what `rain dump input`'s
+# `project` lines carry (`Hir::ListingProject`, in the project's drop
+# order); a `BTreeSet<Capability>` is a bit set (`Int64`, bit `c.index`)
+# and a `BTreeMap<Capability, Use>` an array of six `CapUse?`, both read
+# in `Capability`'s order as Rust's iterate. `rain check`'s cache isn't
+# ported, so `per_function` has no `cached` summaries (Rust's `Summary`,
+# `by_drop`'s `extra`): every function is lowered here.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./manifest"
+
+# Where a drop uses a capability first: the call, and what it calls
+# (Rust's `Use`).
+@[Derive(Clone)]
+struct CapUse
+  # The call in the drop's own code.
+  property span : Diagnostics::Span
+  # What it calls (`Net.listen`, `Server#listen`, `C function cbrt`).
+  property callee : String
+end
+
+# What a function whose body the check left out uses, from its record
+# (Rust's `Summary`): a bit set of capabilities, and its first use of
+# each.
+@[Derive(Clone)]
+struct CapSummary
+  # Every capability it uses (bit `c.index`).
+  property caps : Int64 = 0
+  # Its first use of each, with the location in today's source.
+  property uses : Array(CapUse?) = [] of CapUse?
+end
+
+# A use remembered for a skipped function's own code (Rust's
+# `(String, Use, Capability)`): its drop's name, the use and the
+# capability's index.
+@[Derive(Clone)]
+struct SkippedUse
+  property drop : String
+  property at : CapUse
+  property cap : Int64
+end
+
+# What a statement calls (Rust's `(Option<Capability>, Option<usize>)`):
+# a capability it uses directly (`cap`, -1 for none), or a function
+# (`func`, -1 for none).
+struct CapCall
+  getter cap : Int64
+  getter func : Int64
+end
+
+# Capabilities per MIR function (Rust's `PerFunction`).
+struct PerFunction
+  # By MIR function index: a bit set of capabilities.
+  property caps : Array(Int64) = [] of Int64
+  # By MIR function index: each capability's first use; empty for
+  # standard library code.
+  property uses : Array(Array(CapUse?)) = [] of Array(CapUse?)
+end
+
+# caps.rs's functions.
+module Caps
+  # Standard drops that bind a C library, and what their C calls count
+  # as for the code calling them instead of `ffi` (-1: nothing).
+  def self.std_c_drop(name : String) : Int64?
+    return Capability::Net.index if name == "tls"
+    return -1_i64 if name == "compress" || name == "zstd" || name == "crypto" || name == "base64"
+    nil
+  end
+
+  # Six empty first uses.
+  def self.no_uses : Array(CapUse?)
+    out = [] of CapUse?
+    6.times { out << nil }
+    out
+  end
+
+  # MIR drop index to project drop index (nil for the core library and
+  # drops the project doesn't have).
+  def self.drop_of(projects : Array(Hir::ListingProject), mir : Mir::Program) : Array(Int64?)
+    out = [] of Int64?
+    mir.drops.each do |d|
+      found : Int64? = nil
+      if !d.core
+        i = 0
+        while i < projects.size
+          if projects[i].name == d.name
+            found = i
+            break
+          end
+          i += 1
+        end
+      end
+      out << found
+    end
+    out
+  end
+
+  # Whether MIR drop `md`'s code counts as the platform's.
+  def self.trusted(projects : Array(Hir::ListingProject), drop_of : Array(Int64?), md : Int64) : Bool
+    return true if md >= drop_of.size
+    if i = drop_of[md]
+      return projects[i].std
+    end
+    true
+  end
+
+  # Capabilities per MIR function (Rust's `per_function`, with no cached
+  # summaries).
+  def self.per_function(projects : Array(Hir::ListingProject), mir : Mir::Program) : PerFunction
+    Caps.per_function_cached(projects, mir, {} of Int64 => CapSummary)
+  end
+
+  # Capabilities per MIR function (Rust's `per_function`): `cached` holds
+  # the summaries of stubs of functions whose bodies `rain check`'s
+  # cache left out, by MIR function index.
+  def self.per_function_cached(projects : Array(Hir::ListingProject), mir : Mir::Program, cached : Hash(Int64, CapSummary)) : PerFunction
+    drop_of = Caps.drop_of(projects, mir)
+    caps = [] of Int64
+    k0 = 0
+    while k0 < mir.funcs.size
+      if c0 = cached[k0]?
+        caps << c0.caps
+      else
+        caps << 0_i64
+      end
+      k0 += 1
+    end
+    changed = true
+    while changed
+      changed = false
+      i = 0
+      while i < mir.funcs.size
+        if !(mir.funcs[i].check_only && !mir.funcs[i].skipped) && !cached.has_key?(i)
+          c = Caps.function_caps(projects, drop_of, mir, mir.funcs[i], caps[i], caps)
+          if c != caps[i]
+            caps[i] = c
+            changed = true
+          end
+        end
+        i += 1
+      end
+    end
+    uses = [] of Array(CapUse?)
+    mir.funcs.size.times { uses << Caps.no_uses }
+    fi = 0
+    while fi < mir.funcs.size
+      own_code = false
+      if mir.funcs[fi].drop < drop_of.size
+        if d = drop_of[mir.funcs[fi].drop]
+          own_code = !projects[d].std
+        end
+      end
+      if own_code
+        if cs = cached[fi]?
+          uses[fi] = cs.uses.clone
+          fi += 1
+          next
+        end
+      end
+      if own_code && !mir.funcs[fi].check_only
+        mir.funcs[fi].blocks.each do |b|
+          b.stmts.each do |st|
+            Caps.calls(st.s).each do |call|
+              if call.cap >= 0
+                Caps.first_use(mut uses[fi], call.cap, st.span, Caps.direct_name(st.s, mir))
+              elsif call.func >= 0 && Caps.trusted(projects, drop_of, mir.funcs[call.func].drop)
+                k = 0_i64
+                while k < 6
+                  if caps[call.func] & (1_i64 << k) != 0
+                    Caps.first_use(mut uses[fi], k, st.span, mir.funcs[call.func].name)
+                  end
+                  k += 1
+                end
+              end
+            end
+          end
+        end
+      end
+      fi += 1
+    end
+    PerFunction.new(caps: caps, uses: uses)
+  end
+
+  # One function's capabilities: `start` (what it had so far), its own
+  # calls', and those of the standard library functions it calls.
+  private def self.function_caps(projects : Array(Hir::ListingProject), drop_of : Array(Int64?), mir : Mir::Program, f : Mir::Function, start : Int64, caps : Array(Int64)) : Int64
+    c = start
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        Caps.calls(st.s).each do |call|
+          if call.cap >= 0
+            c = c | (1_i64 << call.cap)
+          elsif call.func >= 0 && Caps.trusted(projects, drop_of, mir.funcs[call.func].drop)
+            c = c | caps[call.func]
+          end
+        end
+      end
+    end
+    ffi = 1_i64 << Capability::Ffi.index
+    if c & ffi != 0 && f.drop < drop_of.size
+      if pi = drop_of[f.drop]
+        if projects[pi].std
+          if instead = Caps.std_c_drop(projects[pi].name)
+            c = c & ~ffi
+            c = c | (1_i64 << instead) if instead >= 0
+          end
+        end
+      end
+    end
+    c
+  end
+
+  # Records `span` as the use of `cap` if it's the first in the source.
+  def self.first_use(mut out : Array(CapUse?), cap : Int64, span : Diagnostics::Span, callee : String) : Nil
+    if e = out[cap]
+      if span.file < e.span.file || (span.file == e.span.file && span.start < e.span.start)
+        out[cap] = CapUse.new(span: span, callee: callee.clone)
+      end
+    else
+      out[cap] = CapUse.new(span: span, callee: callee.clone)
+    end
+  end
+
+  # For each project drop (by index), the capabilities its code uses,
+  # with the first place each is used.
+  def self.infer(projects : Array(Hir::ListingProject), mir : Mir::Program) : Array(Array(CapUse?))
+    Caps.by_drop(projects, mir, Caps.per_function(projects, mir))
+  end
+
+  # `infer` from per-function results (Rust's `by_drop` without `extra`).
+  def self.by_drop(projects : Array(Hir::ListingProject), mir : Mir::Program, pf : PerFunction) : Array(Array(CapUse?))
+    Caps.by_drop_extra(projects, mir, pf, [] of SkippedUse)
+  end
+
+  # `by_drop` plus uses remembered for code the check left out (Rust's
+  # `extra`): they count for their drop like checked code's.
+  def self.by_drop_extra(projects : Array(Hir::ListingProject), mir : Mir::Program, pf : PerFunction, extra : Array(SkippedUse)) : Array(Array(CapUse?))
+    out = [] of Array(CapUse?)
+    projects.size.times { out << Caps.no_uses }
+    extra.each do |x|
+      i = 0
+      while i < projects.size
+        if projects[i].name == x.drop && !projects[i].std
+          Caps.first_use(mut out[i], x.cap, x.at.span, x.at.callee)
+          break
+        end
+        i += 1
+      end
+    end
+    # Linking a C library uses `ffi` whether or not it's called.
+    mir.link_uses.each do |lu|
+      md = lu[0]
+      if d = Caps.project_drop(projects, mir, md)
+        if !projects[d].std
+          Caps.first_use(mut out[d], Capability::Ffi.index, lu[1], "@[Link(\"#{lu[2]}\")]")
+        end
+      end
+    end
+    fi = 0
+    while fi < mir.funcs.size
+      if d = Caps.project_drop(projects, mir, mir.funcs[fi].drop)
+        k = 0
+        while k < 6
+          if u = pf.uses[fi][k]
+            Caps.first_use(mut out[d], k, u.span, u.callee)
+          end
+          k += 1
+        end
+      end
+      fi += 1
+    end
+    out
+  end
+
+  # The project drop of MIR drop `md`, unless it's the core library.
+  private def self.project_drop(projects : Array(Hir::ListingProject), mir : Mir::Program, md : Int64) : Int64?
+    return nil if md >= mir.drops.size || mir.drops[md].core
+    i = 0
+    while i < projects.size
+      return i if projects[i].name == mir.drops[md].name
+      i += 1
+    end
+    nil
+  end
+
+  # What a statement calls: a capability it uses directly, or a function.
+  def self.calls(s : Mir::Statement) : Array(CapCall)
+    out = [] of CapCall
+    case s
+    in Mir::Statement::Assign(_, rv)
+      case rv
+      in Mir::Rvalue::Call(callee, _)
+        case callee
+        in Mir::Callee::Net(op)
+          # Waiting for a descriptor reads and changes nothing.
+          if op != "wait_readable" && op != "wait_writable" && op != "wait_until"
+            out << CapCall.new(cap: Capability::Net.index, func: -1)
+          end
+        in Mir::Callee::Os(op)
+          cap = -1_i64
+          if o = Mir.os_op(op)
+            case o.cap
+            in Mir::OsCap::FsRead then cap = Capability::FsRead.index
+            in Mir::OsCap::FsWrite then cap = Capability::FsWrite.index
+            in Mir::OsCap::Env then cap = Capability::Env.index
+            in Mir::OsCap::Exec then cap = Capability::Exec.index
+            in Mir::OsCap::None
+            end
+          end
+          out << CapCall.new(cap: cap, func: -1)
+        in Mir::Callee::Extern, Mir::Callee::Ptr
+          # C calls, and raw pointers (`unsafe` code, SPEC §12).
+          out << CapCall.new(cap: Capability::Ffi.index, func: -1)
+        in Mir::Callee::Fn(g) then out << CapCall.new(cap: -1, func: g.index)
+        else
+        end
+      in Mir::Rvalue::Spawn(_, g, _, _) then out << CapCall.new(cap: -1, func: g.index)
+      else
+      end
+    else
+    end
+    out
+  end
+
+  # The name of what a statement that uses a capability itself calls.
+  def self.direct_name(s : Mir::Statement, mir : Mir::Program) : String
+    case s
+    in Mir::Statement::Assign(_, rv)
+      case rv
+      in Mir::Rvalue::Call(callee, _)
+        case callee
+        in Mir::Callee::Net(op) then return "Net.#{op}"
+        in Mir::Callee::Os(op) then return "Os.#{op}"
+        in Mir::Callee::Extern(e) then return "C function #{mir.externs[e].c_name}"
+        in Mir::Callee::Ptr(op)
+          return "String.from_c" if op == "from_c"
+          return "Pointer##{op}"
+        else
+        end
+      else
+      end
+    else
+    end
+    "this call"
+  end
+
+  # Every capability each function reaches, through any code.
+  private def self.reached(mir : Mir::Program, per_fn : PerFunction) : Array(Int64)
+    all = per_fn.caps.clone
+    changed = true
+    while changed
+      changed = false
+      i = 0
+      while i < mir.funcs.size
+        c = all[i]
+        mir.funcs[i].blocks.each do |b|
+          b.stmts.each do |st|
+            Caps.calls(st.s).each do |call|
+              c = c | (1_i64 << call.cap) if call.cap >= 0
+              c = c | all[call.func] if call.func >= 0
+            end
+          end
+        end
+        if c != all[i]
+          all[i] = c
+          changed = true
+        end
+        i += 1
+      end
+    end
+    all
+  end
+
+  # Whether a statement is a contract clause's: its check, or the mark of
+  # one that's only tested (`Lower.contract_mark`).
+  def self.clause?(s : Mir::Statement) : Bool
+    case s
+    in Mir::Statement::Contract then true
+    in Mir::Statement::Hold(ops) then ops.size == 1 && ops[0] == Mir::Lower.contract_mark
+    else
+      false
+    end
+  end
+
+  # Contract clauses that use a capability (E0912, SPEC §3, "Contracts"): a
+  # call inside a clause (a span within its check's, or its mark's) that
+  # uses one itself, or reaches code that does through any calls.
+  def self.contract_uses(projects : Array(Hir::ListingProject), mir : Mir::Program, per_fn : PerFunction) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    drop_of = Caps.drop_of(projects, mir)
+    all = [] of Int64
+    seen = Set(String).new
+    mir.funcs.each do |f|
+      own_code = false
+      if f.drop < drop_of.size
+        if pd = drop_of[f.drop]
+          own_code = !projects[pd].std
+        end
+      end
+      next if !own_code
+      clauses = [] of Diagnostics::Span
+      f.blocks.each do |b|
+        b.stmts.each { |st| clauses << st.span if Caps.clause?(st.s) }
+      end
+      next if clauses.empty?
+      all = Caps.reached(mir, per_fn) if all.empty?
+      f.blocks.each do |b|
+        b.stmts.each do |st|
+          at = st.span
+          inside = false
+          clauses.each { |c| inside = true if c.file == at.file && c.start <= at.start && at.finish <= c.finish }
+          next if !inside
+          Caps.calls(st.s).each do |call|
+            cap = call.cap
+            cap = Caps.lowest(all[call.func]) if cap < 0 && call.func >= 0
+            next if cap < 0
+            key = "#{at.file}:#{at.start}:#{at.finish}"
+            next if seen.includes?(key)
+            seen << key
+            name = Capability.all[cap].name
+            what = call.func >= 0 ? "`#{mir.funcs[call.func].name}` uses `#{name}`" : "this uses `#{name}`"
+            d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0912, "a contract clause can't use a capability", at)
+            d.label = what
+            d.help = "a contract only tests values: check what depends on files, the network, the environment or C in the method's body, and return an error (SPEC §3, \"Contracts\")"
+            out << d
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # The first capability in a bit set, or -1.
+  private def self.lowest(bits : Int64) : Int64
+    Capability.all.each { |c| return c.index if bits & (1_i64 << c.index) != 0 }
+    -1
+  end
+
+  # The capability errors (E0901) for a project, and the clauses that use
+  # one (E0912).
+  def self.check(projects : Array(Hir::ListingProject), mir : Mir::Program) : Array(Diagnostics::Diagnostic)
+    per_fn = Caps.per_function(projects, mir)
+    out = Caps.check_with(projects, Caps.by_drop(projects, mir, per_fn))
+    Caps.contract_uses(projects, mir, per_fn).each { |d| out << d.clone }
+    out
+  end
+
+  # Whether a list of capability names holds `cap`.
+  private def self.lists(names : Array(String), cap : Int64) : Bool
+    names.each do |n|
+      if c = Capability.from_name(n)
+        return true if c.index == cap
+      end
+    end
+    false
+  end
+
+  # `check` with the uses already inferred.
+  def self.check_with(projects : Array(Hir::ListingProject), used : Array(Array(CapUse?))) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    i = 0
+    while i < projects.size
+      Caps.check_drop(projects, projects[i], used[i], mut out)
+      i += 1
+    end
+    out
+  end
+
+  # `check_with` for one drop `d` whose code uses `used`.
+  private def self.check_drop(projects : Array(Hir::ListingProject), d : Hir::ListingProject, used : Array(CapUse?), mut out : Array(Diagnostics::Diagnostic)) : Nil
+    if d.manifest
+      k = 0
+      while k < 6
+        if u = used[k]
+          if !Caps.lists(d.capabilities, k)
+            c = Capability.all[k].name
+            label = "`#{u.callee}` uses `#{c}`"
+            if u.callee.starts_with?("C function ")
+              label = "the C function `#{u.callee.byte_slice(11, u.callee.bytesize - 11)}` uses `#{c}`"
+            end
+            diag = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0901, "`#{d.name}` uses `#{c}`, which its rain.yml doesn't list", u.span)
+            diag.label = label
+            diag.help = "add `#{c}` to `capabilities` in #{d.name}'s rain.yml (SPEC §12)"
+            out << diag
+          end
+        end
+        k += 1
+      end
+      d.dependencies.each do |dep|
+        target = -1
+        j = 0
+        while j < projects.size
+          if projects[j].name == dep.name
+            target = j
+            break
+          end
+          j += 1
+        end
+        next if target < 0
+        if projects[target].manifest
+          projects[target].capabilities.each do |cap|
+            if !dep.capabilities.includes?(cap)
+              diag = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0901, "`#{dep.name}` needs `#{cap}`, which isn't granted to it here", dep.name_span)
+              diag.help = "grant it with `capabilities: [#{cap}]` under `#{dep.name}`, if it should have it"
+              out << diag
+            end
+          end
+        end
+        dep.capabilities.each do |cap|
+          if !d.capabilities.includes?(cap)
+            diag = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0901, "`#{d.name}` can't grant `#{cap}` to `#{dep.name}`: it doesn't have `#{cap}` itself", dep.name_span)
+            diag.help = "add `#{cap}` to #{d.name}'s own `capabilities`, or don't grant it"
+            out << diag
+          end
+        end
+      end
+    end
+  end
+end

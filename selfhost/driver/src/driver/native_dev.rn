@@ -1,0 +1,1102 @@
+# crates/driver/src/native_dev.rs: `rain dev` on native code (docs/dev.md,
+# "Native dev mode"): the program is a dev build running as a child
+# process, and each edit becomes a patch it loads.
+#
+# The child connects to a Unix socket this side listens on
+# (`RAIN_DEV_SOCKET`); its runtime answers `load PATH` with `ok` or
+# `error ...` (runtime/rain_rt.c, `dev_agent`). When the socket closes,
+# the program has ended. With `--api`, a snapshot is a copy of the stopped
+# program made with `fork()`, waiting on a connection of its own.
+#
+# How the port differs:
+#
+# - Rust's reader threads are detached fibers (`DevAgent.start`), and its
+#   channels and `Arc<Mutex<...>>` a `DevMailbox` (dev.rn) and `Shared`
+#   atomics. A connection is a raw descriptor: the reader fiber reads it,
+#   this side writes it (`Net.write_bytes`), and `DevAgent#close` closes
+#   it.
+# - A panic report the program sends (`panic LEN`) goes to dev.rn's loop
+#   as an event, which renders it (Rust's reader thread renders it with
+#   the shared `PanicPositions`): it comes before the program's end all the
+#   same, since one fiber sends both in order.
+# - Rust waits 30 seconds for an answer and 10 for a connection; the port
+#   waits 10 seconds for a connection (`Net.wait_until`) and for an answer
+#   until the program answers or its socket closes (Rain's channels have
+#   no timeout).
+# - How a snapshot's processes ended (`ended PID CODE`) is kept per
+#   snapshot (`DevAgent#exit_pid`, `#exit_code`), since only the snapshot
+#   that started the program is asked.
+# - The child is watched with `Os.process_wait` (Rust's `try_wait`) and
+#   ended by its id.
+# - `cfg!(target_os = "macos")` is `Native.macos?` (gap 42).
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "codegen"
+require "./native"
+require "llvm"
+require "./cache"
+require "./sys"
+require "./main_build"
+require "./native_tests"
+require "./native_inspect"
+require "./macho"
+require "./dev_events"
+require "./core"
+require "file_utils"
+
+# A connection to a process of the program: the running one, or a
+# snapshot's copy (Rust's `Agent`).
+struct DevAgent
+  # The socket.
+  property fd : Int64 = -1
+  # The answers, one per line; `DevAgent::CLOSED` once the socket closed.
+  property answers : Channel(String) = Channel(String).new(capacity: 1024)
+  # Set once the process is being replaced: its end then isn't the
+  # program's.
+  property retired : Shared(Atomic(Bool)) = Shared.new(Atomic(Bool).new(false))
+  # How a process this snapshot started ended (`ended PID CODE`): its id
+  # (0 for none yet) and code (-1 for a signal).
+  property exit_pid : Shared(Atomic(Int64)) = Shared.new(Atomic(Int64).new(0))
+  property exit_code : Shared(Atomic(Int64)) = Shared.new(Atomic(Int64).new(-1))
+
+  # What the answers channel gives once the socket closed.
+  CLOSED = "\u{0}closed"
+
+  # Reads `fd`'s lines on a fiber of its own. A panic report goes to
+  # `events`; when the socket closes, `Ended(generation)` does too, unless
+  # `ends` is false or the agent was retired.
+  def self.start(fd : Int64, events : DevMailbox, generation : Int64, ends : Bool) : DevAgent
+    a = DevAgent.new(fd: fd)
+    answers = a.answers.share
+    retired = a.retired.share
+    pid = a.exit_pid.share
+    code = a.exit_code.share
+    ev = events.share
+    spawn_detached do
+      r = LineReader.new(fd: fd)
+      while true
+        line = r.read_line!
+        break if line.nil?
+        l = line
+        if l.starts_with?("panic ")
+          if n = l.byte_slice(6, l.bytesize - 6).to_i64
+            raw = r.read_exact!(n)
+            break if raw.nil?
+            ev.push(DevEvent::Panic(String.from_bytes(raw)))
+            next
+          end
+        end
+        if l.starts_with?("ended ")
+          w = l.byte_slice(6, l.bytesize - 6).split(" ")
+          if w.size >= 2
+            if p = w[0].to_i64
+              if c = w[1].to_i64
+                code.borrow.set(c >= 0 ? c : -1)
+                pid.borrow.set(p)
+              end
+            end
+          end
+          next
+        end
+        _ = answers.send(l)
+      end
+      _ = answers.send(DevAgent::CLOSED)
+      if ends && !retired.borrow.get
+        ev.push(DevEvent::Ended(generation))
+      end
+      nil
+    end
+    a
+  end
+
+  # Reads the line a process connects with (`WHAT PID`) and returns its
+  # id.
+  def hello(what : String) : Int64 | String
+    line = recv
+    return line if line == DevAgent::CLOSED
+    prefix = "#{what} "
+    if line.starts_with?(prefix)
+      if p = line.byte_slice(prefix.bytesize, line.bytesize - prefix.bytesize).to_i64
+        return p
+      end
+    end
+    "unexpected greeting: #{line}"
+  end
+
+  # Sends one line.
+  def send(line : String) : Nil | String
+    DevAgent.write(@fd, "#{line}\n".bytes)
+  end
+
+  # The next answer, as it came; `CLOSED` once the program has ended.
+  def recv : String
+    a = @answers.receive
+    return DevAgent::CLOSED if !a.is_a?(String)
+    a
+  end
+
+  # Sends a command (and bytes after it) and returns the answer after
+  # `ok`, or why it failed (`DevFail`).
+  def request(line : String, bytes : Array(UInt8)?) : String | DevFail
+    data = "#{line}\n".bytes
+    if b = bytes
+      b.each { |x| data << x }
+    end
+    if e = DevAgent.write(@fd, data)
+      return DevFail.new(message: e)
+    end
+    a = recv
+    return "" if a == "ok"
+    return a.byte_slice(3, a.bytesize - 3) if a.starts_with?("ok ")
+    return DevFail.new(message: "the program has ended") if a == DevAgent::CLOSED
+    return DevFail.new(message: a.byte_slice(6, a.bytesize - 6)) if a.starts_with?("error ")
+    DevFail.new(message: a)
+  end
+
+  # `len` bytes of the program's memory at `addr`.
+  def read(addr : Int64, len : Int64) : Array(UInt8) | DevFail
+    return [] of UInt8 if len == 0
+    hex = try request("read #{addr} #{len}", nil)
+    out = [] of UInt8
+    i = 0
+    while i + 1 < hex.bytesize
+      v = hex.byte_slice(i, 2).to_u64(16)
+      return DevFail.new(message: "invalid digit found in string") if v.nil?
+      out << v.to_u8
+      i += 2
+    end
+    out
+  end
+
+  # Closes the socket: the process sees it close.
+  def close! : Nil
+    Net.close(@fd) if @fd >= 0
+    @fd = -1
+  end
+
+  # Writes all of `data` to socket `fd`: nil, or why it couldn't.
+  def self.write(fd : Int64, data : Array(UInt8)) : String?
+    return "the program has ended" if fd < 0
+    offset = 0
+    while offset < data.size
+      n = Net.write_bytes(fd, data, offset)
+      if n >= 0
+        offset += n
+      elsif n == -1
+        return "the program has ended" if Net.wait_writable(fd)
+      else
+        return "the program has ended"
+      end
+    end
+    nil
+  end
+end
+
+# Why a request to the program failed.
+struct DevFail
+  include Error
+
+  getter message : String
+end
+
+# Lines and byte runs from a socket (Rust's `BufReader`).
+struct LineReader
+  property fd : Int64
+  property buf : Array(UInt8) = [] of UInt8
+  property at : Int64 = 0
+
+  # The next line without its newline; nil at the end.
+  def read_line! : String?
+    while true
+      i = @at
+      while i < @buf.size
+        if @buf[i] == 10_u8
+          line = String.from_bytes(@buf, @at, i - @at)
+          @at = i + 1
+          return line
+        end
+        i += 1
+      end
+      return nil if !fill!
+    end
+    nil
+  end
+
+  # The next `n` bytes; nil if the stream ends first.
+  def read_exact!(n : Int64) : Array(UInt8)?
+    while @buf.size - @at < n
+      return nil if !fill!
+    end
+    out = [] of UInt8
+    k = 0
+    while k < n
+      out << @buf[@at + k]
+      k += 1
+    end
+    @at += n
+    out
+  end
+
+  # Reads more; false at the end of the stream.
+  private def fill! : Bool
+    if @at > 0
+      rest = [] of UInt8
+      k = @at
+      while k < @buf.size
+        rest << @buf[k]
+        k += 1
+      end
+      @buf = rest
+      @at = 0
+    end
+    while true
+      data = Net.read_bytes(@fd, 65536)
+      if !data.empty?
+        data.each { |b| @buf << b }
+        return true
+      end
+      st = Net.status
+      return false if st == 0
+      if st == -1
+        return false if Net.wait_readable(@fd)
+      else
+        return false
+      end
+    end
+    false
+  end
+end
+
+# A snapshot: a copy of the program, waiting (Rust's `Snapshot`).
+struct DevSnapshot
+  property agent : DevAgent
+  # How many patches the program had loaded when it was taken.
+  property patches : Int64
+  # The loader as it was then.
+  property loader : MachoLoader? = nil
+end
+
+# A loaded patch: an object loaded into memory, or a library's path.
+@[Derive(Clone)]
+struct DevLoaded
+  property object : Array(UInt8)? = nil
+  property library : String = ""
+end
+
+# What a swap's patch gave: the swap, and an eval entry's address.
+struct DevSwapped
+  property swap : Mir::Swap
+  property entry : Int64? = nil
+end
+
+# What a panic report needs (Rust's `PanicPositions`): the source as it
+# is now and each function's span now, by symbol.
+struct PanicPositions
+  property map : Diagnostics::SourceMap = Diagnostics::SourceMap.new
+  property spans : Hash(String, Diagnostics::Span) = {} of String => Diagnostics::Span
+
+  # The program's functions' spans now, and the source they're in.
+  def update!(mir : Mir::Program, map : Diagnostics::SourceMap) : Nil
+    @map = Native.copy_map(map)
+    @spans = TestServer.function_spans(mir)
+  end
+
+  # A raw panic report as it's shown.
+  def render(raw : String) : String
+    r = PanicPositions.raw_text(raw)
+    if p = parse(r)
+      return Diagnostics::Render.human(@map, [BuildCmd.panic_diagnostic(@map, p)])
+    end
+    "#{r}\n"
+  end
+
+  # A raw panic report, its relative positions made absolute.
+  def parse(raw : String) : RawPanic? = BuildCmd.parse_raw_panic_at(@map, raw, @spans)
+
+  # A raw report without its newlines and its `\u{1e}rain-panic ` mark.
+  def self.raw_text(raw : String) : String
+    r = raw.clone
+    while r.ends_with?("\n")
+      r = r.byte_slice(0, r.bytesize - 1)
+    end
+    mark = "\u{1e}rain-panic "
+    r = r.byte_slice(mark.bytesize, r.bytesize - mark.bytesize) if r.starts_with?(mark)
+    r
+  end
+end
+
+# A running dev build (Rust's `Running`).
+struct DevRunning
+  # The program as it runs: what it started as, with each patch merged in.
+  property mir : Mir::Program
+  property index : Mir::Index
+  # The process `rain dev` started.
+  property first : Process
+  # Its exit status once reaped (`Os.process_wait`), or -1.
+  property first_status : Int64 = -1
+  # After a rollback, the program is a snapshot's copy instead: its id
+  # and the snapshot (by index) that started it; -1 for none.
+  property live_pid : Int64 = -1
+  property live_snapshot : Int64 = -1
+  property agent : DevAgent
+  # Where every process of the program connects.
+  property listener : Int64
+  property sock : String
+  property events : DevMailbox
+  property generation : Int64
+  property snapshots : Array(DevSnapshot) = [] of DevSnapshot
+  # Every patch loaded, in order, for a rollback (only with `--api`).
+  property loaded : Array(DevLoaded) = [] of DevLoaded
+  property exe : String
+  # Where patches are written.
+  property dir : String
+  # The last patch's number.
+  property patches : Int64 = 0
+  # Every trampoline symbol the program defines, patches included.
+  property symbols : Set(String) = Set(String).new
+  # The frames the last inspect found.
+  property frames : Array(InspectFrame) = [] of InspectFrame
+  # Set when a patch failed after its merge.
+  property broken : Bool = false
+  # Swaps of edited code so far (`Os.dev_swaps`).
+  property swaps : Int64 = 0
+  # The diagnostics the program has (`Os.dev_diagnostics`).
+  property diagnostics : String = DEV_NO_DIAGNOSTICS.clone
+  property opts : Codegen::Options
+  # On macOS (arm64), loading patches into memory (macho.rn); nil once it
+  # failed, or elsewhere.
+  property loader : MachoLoader? = nil
+  # What rendering its panics takes, kept current after each swap.
+  property positions : PanicPositions = PanicPositions.new
+  # This start said the standard library compiles first.
+  property announced : Bool = false
+  # Socket paths made so far (Rust's static `N`).
+  property sockets : Int64 = 0
+
+  # Builds `mir` as a dev build and starts it. `Ended(generation)` goes
+  # to `events` when it ends.
+  def self.start(hir : Hir::Program, own mir : Mir::Program, map : Diagnostics::SourceMap, name : String, inspect : Bool, events : DevMailbox, generation : Int64, threads : Int64, panic_abort : Bool, args : Array(String), announce : Bool) : DevRunning | String
+    opts = Codegen::Options.new(triple: Native.cc_triple, dev: true, inspect: inspect, relative_sites: true, panic_abort: panic_abort)
+    all = Cache.join(Native.cache_dir, "dev")
+    DevRunning.remove_abandoned(all)
+    dir = Cache.join(all, Process.pid.to_s)
+    if e = Dir.mkdir_p(dir)
+      return "can't create #{dir}: #{Native.io_reason(e)}"
+    end
+    exe = Cache.join(dir, name)
+    t = Os.clock_mono
+    built = Native.build_announcing(hir, mir, map, exe, opts, announce ? "rain dev" : "")
+    Native.timing("native dev build", t)
+    return built.text.clone if built.is_a?(BuildFail)
+    announced = announce
+    sock = DevRunning.socket_path("", 0)
+    _ = File.delete(sock)
+    listener = Net.listen_unix(sock, -1)
+    return "can't listen on #{sock}: #{Net.error_message(listener)}" if listener < 0
+    env = {} of String => String
+    env["RAIN_DEV_SOCKET"] = sock
+    # One thread unless `--threads` says otherwise, whatever the
+    # environment holds.
+    env["RAIN_THREADS"] = threads.to_s
+    child = Process.start(exe, args, env: env, input: Process::Redirect::Inherit, output: Process::Redirect::Inherit, error: Process::Redirect::Inherit)
+    if child.is_a?(IoError)
+      Net.close(listener)
+      _ = File.delete(sock)
+      return "can't run #{exe}: #{child.message}"
+    end
+    # The runtime connects before running anything.
+    fd = DevRunning.accept(listener, child.pid)
+    if fd.is_a?(String)
+      _ = child.signal(Signal::KILL)
+      _ = child.wait
+      Net.close(listener)
+      _ = File.delete(sock)
+      return fd
+    end
+    agent = DevAgent.start(fd, events, generation, ends: true)
+    pid = agent.hello("live")
+    return pid if pid.is_a?(String)
+    index = Mir::Index.make(mir)
+    symbols = Set(String).new
+    mir.funcs.each { |f| symbols << (f.symbol.clone) if !f.check_only }
+    r = DevRunning.new(mir: mir, index: index, first: child, agent: agent, listener: listener, sock: sock, events: events.share, generation: generation, exe: exe, dir: dir, symbols: symbols, opts: opts, announced: announced)
+    r.positions.update!(r.mir, map)
+    if DevRunning.loads_in_memory?
+      r.start_loader!
+    end
+    r
+  end
+
+  # Whether patches load into memory (macho.rn): on macOS on arm64,
+  # unless `RAIN_DEV_DLOPEN` is set.
+  def self.loads_in_memory? : Bool
+    t = Llvm::Compiler.default_triple
+    Native.macos? && (t.starts_with?("arm64") || t.starts_with?("aarch64")) && ENV["RAIN_DEV_DLOPEN"]?.nil?
+  end
+
+  # Removes the folders of `rain dev` processes that are gone: each is
+  # named after its process. Folders of older versions (named by a hash)
+  # go too.
+  def self.remove_abandoned(all : String) : Nil
+    names = Dir.children(all)
+    return if names.is_a?(IoError)
+    names.each do |name|
+      digits = !name.empty?
+      hexes = name.bytesize >= 16
+      name.each_char do |c|
+        digits = false if c < '0' || c > '9'
+        hexes = false if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+      end
+      next if !digits && !hexes
+      alive = false
+      if digits
+        if pid = name.to_i64
+          alive = pid == Process.pid || Sys.process_exists(pid)
+        end
+      end
+      _ = FileUtils.rm_rf(Cache.join(all, name)) if !alive
+    end
+  end
+
+  # A socket path, short enough for `sun_path` (104 bytes on macOS), in a
+  # folder only this user can enter.
+  def self.socket_path(tag : String, n : Int64) : String
+    base = Dir.exists?("/tmp") ? "/tmp" : Dir.tempdir
+    uid = Sys.current_uid
+    private_dir = "#{base}/rain-dev-#{uid}"
+    dir = private_dir
+    why = Cache.private_dir(private_dir)
+    if w = why
+      fresh = Native.fresh_private_dir(base, "rain-dev-#{uid}")
+      if fresh.is_a?(IoError)
+        STDERR.puts("warning: #{w}, and #{fresh.message}; using #{base} for rain dev's sockets")
+        dir = base
+      else
+        STDERR.puts("warning: #{w}; using #{fresh} for rain dev's sockets")
+        dir = fresh
+      end
+    else
+      _ = File.chmod(private_dir, 0o700)
+    end
+    "#{dir}/#{Process.pid}-#{tag}#{n}.sock"
+  end
+
+  # The next connection to `listener` within 10 seconds; gives up sooner
+  # when process `child` (if positive) ends first.
+  def self.accept(listener : Int64, child : Int64) : Int64 | String
+    started = Os.clock_mono
+    while true
+      fd = Net.accept(listener)
+      return fd if fd >= 0
+      return "socket: #{Net.error_message(fd)}" if fd != -1
+      if child > 0 && Sys.process_exists(child) && Os.process_wait(child, block: false) >= 0
+        return "the program ended before it started"
+      end
+      if Os.clock_mono - started > 10_000_000_000
+        return "the program didn't connect to rain dev"
+      end
+      _ = Net.wait_until(listener, write: false, deadline: Os.clock_mono + 1_000_000)
+    end
+    "the program didn't connect to rain dev"
+  end
+
+  # Reads the program's symbols and asks it for memory for patches.
+  def start_loader! : Nil
+    bytes = File.read_bytes(@exe)
+    return if bytes.is_a?(IoError)
+    program = Macho.program(bytes)
+    return if program.is_a?(String)
+    reply = request("region", nil)
+    return if reply.is_a?(DevFail)
+    nums = [] of Int64
+    reply.split(" ").each do |w|
+      if n = w.to_i64
+        nums << n
+      end
+    end
+    return if nums.size != 3
+    @loader = MachoLoader.new(program: program, base: nums[0], text: nums[1], data: nums[2])
+  end
+
+  # Sends a command (and bytes after it) and returns the answer after
+  # `ok`.
+  def request(line : String, bytes : Array(UInt8)?) : String | DevFail = @agent.request(line, bytes)
+
+  # A raw panic report from the program (an eval's, say), its positions
+  # made absolute.
+  def parse_panic(raw : String) : RawPanic? = @positions.parse(PanicPositions.raw_text(raw))
+
+  # Stops the program at its safe points and reads its fibers, frames and
+  # locals (`GET /inspect`); it goes on afterwards. Frame ids index
+  # `frames` until the next inspect.
+  def inspect!(map : Diagnostics::SourceMap) : Array(FiberInfo) | DevFail
+    return DevFail.new(message: "this build can't be inspected") if !@opts.inspect
+    _ = try @agent.request("pause", nil)
+    frames = [] of InspectFrame
+    result = DevRunning.inspect_stopped(@mir, map, mut @agent, mut frames)
+    _ = @agent.request("resume", nil)
+    return result if result.is_a?(DevFail)
+    @frames = frames
+    result
+  end
+
+  private def self.inspect_stopped(mir : Mir::Program, map : Diagnostics::SourceMap, mut agent : DevAgent, mut frames : Array(InspectFrame)) : Array(FiberInfo) | DevFail
+    answer = try agent.request("fibers", nil)
+    fibers = NativeInspect.parse_fibers(answer)
+    NativeInspect.inspect(mir, map, fibers, mut agent, mut frames)
+  end
+
+  # Links `obj` into the program's memory and runs its constructor.
+  def load_in_memory!(obj : Array(UInt8)) : Nil | DevFail
+    l = @loader.clone
+    return DevFail.new(message: "no loader") if l.nil?
+    loader = l
+    result = load_with!(mut loader, obj)
+    # Kept after a failure too: the regions and symbols stay valid.
+    @loader = loader
+    result
+  end
+
+  private def load_with!(mut l : MachoLoader, obj : Array(UInt8)) : Nil | DevFail
+    image : MachoImage? = nil
+    while image.nil?
+      linked = Macho.link(obj, l)
+      return DevFail.new(message: linked) if linked.is_a?(String)
+      if linked.is_a?(MachoImage)
+        image = linked
+      else
+        # From the system's libraries: ask the program.
+        q = "sym\n"
+        linked.each do |name|
+          n = name.starts_with?("_") ? name.byte_slice(1, name.bytesize - 1) : name
+          q << n
+          q << "\n"
+        end
+        reply = try request(q, nil)
+        addrs = [] of Int64
+        reply.split(" ").each do |w|
+          if a = w.to_i64
+            addrs << a
+          end
+        end
+        k = 0
+        while k < linked.size
+          a = k < addrs.size ? addrs[k] : 0
+          return DevFail.new(message: "the program has no `#{linked[k]}`") if a == 0
+          l.system[linked[k]] = a
+          k += 1
+        end
+      end
+    end
+    return nil if image.nil?
+    img = image
+    text_at = l.text
+    data_at = l.data
+    if !img.text.empty?
+      _ = try request("write #{text_at} #{img.text.size}", img.text)
+      _ = try request("exec #{text_at} #{img.text.size}", nil)
+    end
+    if !img.data.empty?
+      _ = try request("write #{data_at} #{img.data.size}", img.data)
+    end
+    l.text = (text_at + img.text.size + 16383) // 16384 * 16384
+    l.data = (data_at + img.data.size + 63) // 64 * 64
+    img.defined.each { |k, v| l.defined[k] = v }
+    # The unwinder learns the patch's frames before any of it runs.
+    img.frames.each { |f| _ = try request("frame #{f}", nil) }
+    img.inits.each { |f| _ = try request("call #{f}", nil) }
+    nil
+  end
+
+  # The program's exit code once it has ended (nil for a signal).
+  def exit_code! : Int64?
+    if @live_pid < 0
+      st = @first_status
+      if st < 0
+        w = @first.wait
+        return nil if !w.is_a?(Process::Status)
+        return nil if w.exit_signal != 0
+        return w.exit_code
+      end
+      s = Process::Status.from_wait(st)
+      return nil if s.exit_signal != 0
+      return s.exit_code
+    end
+    # The snapshot that started it says, on its connection.
+    started = Os.clock_mono
+    while Os.clock_mono - started < 5_000_000_000
+      if @snapshots[@live_snapshot].agent.exit_pid.borrow.get == @live_pid
+        c = @snapshots[@live_snapshot].agent.exit_code.borrow.get
+        return nil if c < 0
+        return c
+      end
+      _ = sleep(2.milliseconds)
+    end
+    nil
+  end
+
+  # Ends the program.
+  def stop! : Nil
+    if @live_pid >= 0
+      _ = @snapshots[@live_snapshot].agent.request("kill #{@live_pid}", nil)
+      @live_pid = -1
+    end
+    _ = @first.signal(Signal::KILL)
+    _ = @first.wait if @first_status < 0
+  end
+
+  # Ends the program and everything it had: its snapshots, socket and
+  # folder (Rust's `Drop`).
+  def close! : Nil
+    stop!
+    @agent.close!
+    # Their connections close: each waiting copy ends.
+    k = 0
+    while k < @snapshots.size
+      @snapshots[k].agent.close!
+      k += 1
+    end
+    @snapshots = [] of DevSnapshot
+    Net.close(@listener)
+    _ = File.delete(@sock)
+    _ = FileUtils.rm_rf(@dir)
+  end
+
+  # Copies the stopped program (`POST /snapshot`): the snapshot's id, from
+  # 1, or an HTTP status and why not.
+  def snapshot! : Int64 | {Int64, String}
+    return {500_i64, "this build can't take snapshots"} if !@opts.inspect
+    paused = @agent.request("pause", nil)
+    return {500_i64, paused.message} if paused.is_a?(DevFail)
+    r : Int64 | {Int64, String} = {409_i64, "a thread is in a system call; try again"}
+    r = take_snapshot! if paused == "stopped"
+    _ = @agent.request("resume", nil)
+    r
+  end
+
+  private def take_snapshot! : Int64 | {Int64, String}
+    a = @agent.request("snapshot", nil)
+    if a.is_a?(DevFail)
+      if a.message.starts_with?("threads ")
+        return {409_i64, "#{a.message.byte_slice(8, a.message.bytesize - 8)}; snapshots need one thread"}
+      end
+      return {500_i64, a.message}
+    end
+    pid = a.strip.to_i64
+    return {500_i64, "unexpected answer: #{a}"} if pid.nil?
+    fd = DevRunning.accept(@listener, 0)
+    return {500_i64, fd} if fd.is_a?(String)
+    agent = DevAgent.start(fd, @events, @generation, ends: false)
+    got = agent.hello("snapshot")
+    return {500_i64, got} if got.is_a?(String)
+    return {500_i64, "snapshot #{got} connected instead of #{pid}"} if got != pid
+    @snapshots << DevSnapshot.new(agent: agent, patches: @loaded.size, loader: @loader.clone)
+    @snapshots.size
+  end
+
+  # Makes snapshot `id` the program (`POST /rollback`), running the code
+  # as it is now; `alive`: the program hasn't ended, so its files go to
+  # the copy. False if there's no such snapshot.
+  def rollback!(id : Int64, alive : Bool) : Bool | DevFail
+    return false if id == 0 || id > @snapshots.size
+    return DevFail.new(message: "an earlier patch failed") if @broken
+    r = roll_back!(id - 1, alive)
+    if r.is_a?(DevFail)
+      @broken = true
+      return r
+    end
+    true
+  end
+
+  private def roll_back!(s : Int64, alive : Bool) : Nil | DevFail
+    @sockets += 1
+    files = DevRunning.socket_path("h", @sockets)
+    activate = alive ? "activate #{files}" : "activate"
+    reply = try @snapshots[s].agent.request(activate, nil)
+    pid = reply.strip.to_i64
+    return DevFail.new(message: "unexpected answer: #{reply}") if pid.nil?
+    if alive
+      _ = @agent.request("pause", nil)
+      @agent.retired.borrow.set(true)
+      # The program sends its files to the copy and ends.
+      h = @agent.request("handoff #{files}", nil)
+      if h.is_a?(DevFail)
+        _ = File.delete(files)
+        _ = @snapshots[s].agent.request("kill #{pid}", nil)
+        @agent.retired.borrow.set(false)
+        _ = @agent.request("resume", nil)
+        return DevFail.new(message: "the program couldn't hand over its files: #{h.message}")
+      end
+    end
+    _ = File.delete(files)
+    fd = DevRunning.accept(@listener, 0)
+    if fd.is_a?(String)
+      _ = @snapshots[s].agent.request("kill #{pid}", nil)
+      return DevFail.new(message: fd)
+    end
+    agent = DevAgent.start(fd, @events, @generation, ends: true)
+    got = agent.hello("live")
+    return DevFail.new(message: got) if got.is_a?(String)
+    return DevFail.new(message: "process #{got} connected instead of #{pid}") if got != pid
+    if @live_pid < 0 && @first_status < 0
+      # It handed over its files and ended (or had ended).
+      w = @first.wait
+      @first_status = 0 if w.is_a?(Process::Status)
+    end
+    old = replace(mut @agent, agent)
+    old.close!
+    @live_pid = pid
+    @live_snapshot = s
+    @frames = [] of InspectFrame
+    # The code as it is now: the patches loaded since the snapshot.
+    @loader = @snapshots[s].loader.clone
+    since = [] of DevLoaded
+    k = @snapshots[s].patches
+    while k < @loaded.size
+      since << @loaded[k].clone
+      k += 1
+    end
+    since.each do |l|
+      if o = l.object
+        _ = try load_in_memory!(o)
+      else
+        _ = try load!(l.library)
+      end
+    end
+    if @swaps > 0
+      _ = try request("swaps #{@swaps}", nil)
+    end
+    if @diagnostics != DEV_NO_DIAGNOSTICS
+      _ = try request("diagnostics #{@diagnostics.bytesize}", @diagnostics.bytes)
+    end
+    _ = try @agent.request("resume", nil)
+    nil
+  end
+
+  # Merges `new` into the running program and loads the changed code into
+  # it as a patch. An error means the program has to restart.
+  def swap!(nw : Mir::Program, map : Diagnostics::SourceMap) : Mir::Swap | DevFail
+    r = swap_with!(nw, map, eval: false, frame: nil)
+    return r if r.is_a?(DevFail)
+    replace(mut r.swap, Mir::Swap.new)
+  end
+
+  # `swap!`, and for an eval (`frame`: the function of the frame it sees,
+  # if any) a C entry for its snippet in the patch, whose address comes
+  # back.
+  def swap_with!(nw : Mir::Program, map : Diagnostics::SourceMap, eval : Bool, frame : Mir::FnId?) : DevSwapped | DevFail
+    return DevFail.new(message: "an earlier patch failed") if @broken
+    t = Os.clock_mono
+    merged = Mir::Hotswap.merge_indexed(mut @mir, mut @index, nw)
+    t = Native.timing("merge", t)
+    return DevFail.new(message: merged.message) if merged.is_a?(Mir::SwapError)
+    # Functions that moved have their new spans now.
+    @positions.update!(@mir, map)
+    Native.timing("positions", t)
+    eval_fn : Mir::FnId? = nil
+    if eval
+      eval_fn = eval_fn_of(nw)
+      if eval_fn.nil?
+        @broken = true
+        return DevFail.new(message: "the snippet wasn't lowered")
+      end
+    end
+    r = patch!(merged, map, eval, frame, eval_fn)
+    @broken = true if r.is_a?(DevFail)
+    r
+  end
+
+  # The eval snippet's function in the running program, once `nw` is
+  # merged in (by its key: a snippet the same as an earlier one appends
+  # nothing).
+  def eval_fn_of(nw : Mir::Program) : Mir::FnId?
+    i = nw.funcs.size - 1
+    while i >= 0
+      if nw.funcs[i].name == DEV_EVAL_FN
+        return @index.func(Mir::Hotswap.fn_keys(nw)[i])
+      end
+      i -= 1
+    end
+    nil
+  end
+
+  # Builds and loads the patch for a merge.
+  private def patch!(own swap : Mir::Swap, map : Diagnostics::SourceMap, eval : Bool, frame : Mir::FnId?, eval_fn : Mir::FnId?) : DevSwapped | DevFail
+    n = @patches + 1
+    tests = Set(Int64).new
+    @mir.tests.each { |x| tests << (x.func.index) }
+    replaces = Hir::SortedMap(Int64, String).new
+    funcs = [] of Mir::FnId
+    here = Set(String).new
+    swap.appended.each do |ap|
+      id = ap[0]
+      skip = @mir.funcs[id.index].check_only || tests.includes?(id.index)
+      if !skip
+        sym = ""
+        if o = ap[1]
+          # It takes over the old function's slot.
+          sym = @mir.funcs[o.index].symbol
+          replaces[id.index] = sym
+        else
+          # New to the program: a symbol of its own.
+          sym = @mir.funcs[id.index].symbol
+          sym = "#{sym}.p#{n}" if @symbols.includes?(sym)
+          @symbols << (sym.clone)
+        end
+        @mir.funcs[id.index].symbol = sym
+        # The same generic instance reached twice is defined once.
+        if !here.includes?(sym)
+          here << (sym.clone)
+          funcs << id
+        end
+      end
+    end
+    Native.timing_note("patch #{n} holds #{funcs.size} function#{funcs.size == 1 ? "" : "s"}")
+    return DevSwapped.new(swap: swap) if funcs.empty? && !eval
+    @patches = n
+    entry : Codegen::EvalEntry? = nil
+    if eval
+      if func = eval_fn
+        slots = [] of Int64
+        if fid = frame
+          s = DevRunning.eval_slots(@mir, @mir.funcs[fid.index], @mir.funcs[func.index])
+          return DevFail.new(message: s) if s.is_a?(String)
+          slots = s
+        end
+        entry = Codegen::EvalEntry.new(name: "rain_dev_eval_entry#{n}", func: func, slots: slots)
+      end
+    end
+    entry_name : String? = nil
+    if en = entry
+      entry_name = en.name
+    end
+    unit = Codegen::Unit.new(name: "<patch #{n}>", drop: 0, funcs: funcs, dev: true, relative_sites: @opts.relative_sites, panic_abort: @opts.panic_abort, inspect: @opts.inspect, eval_entry: entry, patch: Codegen::Patch.new(number: n, replaces: replaces))
+    obj = Native.patch_object(@mir, map, unit, @opts)
+    return DevFail.new(message: obj.text) if obj.is_a?(BuildFail)
+    if !@loader.nil?
+      t = Os.clock_mono
+      loaded = load_in_memory!(obj)
+      Native.timing("patch load", t)
+      if loaded.is_a?(DevFail)
+        Native.timing_note("loading patches with dlopen from now on: #{loaded.message}")
+        @loader = nil
+      else
+        @loaded << DevLoaded.new(object: obj) if @opts.inspect
+        found : Int64? = nil
+        if e = entry_name
+          found = 0
+          if l = @loader
+            if a = l.defined["_#{e}"]?
+              found = a
+            end
+          end
+        end
+        return DevSwapped.new(swap: swap, entry: found)
+      end
+    end
+    lib_path = Cache.join(@dir, "patch-#{n}.so")
+    t = Os.clock_mono
+    linked = Native.link_patch(obj, @exe, lib_path, @opts)
+    t = Native.timing("patch link", t)
+    return DevFail.new(message: linked.text) if linked.is_a?(BuildFail)
+    _ = try load!(lib_path)
+    Native.timing("patch load", t)
+    @loaded << DevLoaded.new(library: lib_path) if @opts.inspect
+    found2 : Int64? = nil
+    if e = entry_name
+      answer = try request("sym\n#{e}\n", nil)
+      found2 = 0
+      if addr = answer.strip.to_i64
+        found2 = addr
+      end
+    end
+    DevSwapped.new(swap: swap, entry: found2)
+  end
+
+  # Each eval parameter's slot in frame function `ff`'s table: the local
+  # of that name (the last, a later binding winning), from 1.
+  def self.eval_slots(mir : Mir::Program, ff : Mir::Function, f : Mir::Function) : Array(Int64) | String
+    listed = Codegen::Codegen.inspect_locals(ff)
+    slots = [] of Int64
+    k = 0
+    while k < f.params
+      found = -1
+      j = listed.size - 1
+      while j >= 0
+        if ff.locals[listed[j]].name == f.locals[k].name
+          found = j
+          break
+        end
+        j -= 1
+      end
+      if found < 0
+        n = "?"
+        if x = f.locals[k].name
+          n = x
+        end
+        return "the frame has no `#{n}`"
+      end
+      slots << found + 1
+      k += 1
+    end
+    slots
+  end
+
+  # The locals an eval may take from frame `frame` (an id from the last
+  # inspect): their names and types as Rain code; nil if there's no such
+  # frame.
+  def frame_locals(frame : Int64) : Array({String, String})?
+    return nil if frame < 0 || frame >= @frames.size
+    fid = @frames[frame].func
+    return nil if fid.index >= @mir.funcs.size
+    DevRunning.locals_of(@mir, @mir.funcs[fid.index])
+  end
+
+  private def self.locals_of(mir : Mir::Program, f : Mir::Function) : Array({String, String})
+    out = [] of {String, String}
+    Codegen::Codegen.inspect_locals(f).each do |i|
+      if name = f.locals[i].name
+        if ty = NativeInspect.type_syntax(mir, f.locals[i].ty)
+          if name != "self"
+            kept = [] of {String, String}
+            out.each { |x| kept << x.clone if x[0] != name }
+            kept << {name, ty}
+            out = kept
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # Runs an eval snippet (`nw` holds it) with frame `frame`'s locals while
+  # the program is stopped: the value its last line shows and its type
+  # (nil for none), a panic's raw report (`EvalPanic`), or why it can't
+  # run (`DevFail`).
+  def eval!(nw : Mir::Program, map : Diagnostics::SourceMap, frame : Int64?) : {String, String}? | EvalPanic | DevFail
+    fr : InspectFrame? = nil
+    if k = frame
+      return DevFail.new(message: "there's no frame #{k}") if k < 0 || k >= @frames.size
+      fr = @frames[k]
+    end
+    _ = try @agent.request("pause", nil)
+    result = eval_stopped!(nw, map, fr)
+    _ = @agent.request("resume", nil)
+    result
+  end
+
+  private def eval_stopped!(nw : Mir::Program, map : Diagnostics::SourceMap, fr : InspectFrame?) : {String, String}? | EvalPanic | DevFail
+    # The frame must still be running.
+    if f = fr
+      answer = try @agent.request("fibers", nil)
+      fibers = NativeInspect.parse_fibers(answer)
+      alive = try NativeInspect.frame_alive(fibers, mut @agent, f.table)
+      return DevFail.new(message: "that frame has returned; inspect again") if !alive
+    end
+    frame_fn : Mir::FnId? = nil
+    if f = fr
+      frame_fn = f.func
+    end
+    swapped = try swap_with!(nw, map, eval: true, frame: frame_fn)
+    entry = 0_i64
+    if e = swapped.entry
+      entry = e
+    end
+    return DevFail.new(message: "the snippet's entry wasn't found") if entry == 0
+    # The type `rain_dev_see` shows.
+    ev = eval_fn_of(nw)
+    return DevFail.new(message: "the snippet wasn't lowered") if ev.nil?
+    seen_ty : Mir::Ty? = nil
+    Mir::Hotswap.callees_of(@mir.funcs[ev.index]).each do |g|
+      if seen_ty.nil? && @mir.funcs[g.index].name.starts_with?(DEV_SEE_FN) && !@mir.funcs[g.index].locals.empty?
+        seen_ty = @mir.funcs[g.index].locals[0].ty.clone
+      end
+    end
+    table = 0_i64
+    if f = fr
+      table = f.table
+    end
+    if why = @agent.send("eval #{entry} #{table}")
+      return DevFail.new(message: why)
+    end
+    shown : {String, String}? = nil
+    while true
+      a = @agent.recv
+      return DevFail.new(message: "the program has ended") if a == DevAgent::CLOSED
+      if a.starts_with?("seen ")
+        if at = a.byte_slice(5, a.bytesize - 5).to_i64
+          if ty = seen_ty
+            v = try NativeInspect.render(@mir, mut @agent, at, ty, 0)
+            t = "?"
+            if x = NativeInspect.type_syntax(@mir, ty)
+              t = x
+            end
+            shown = {v, t}
+          end
+        end
+        if why2 = @agent.send("done")
+          return DevFail.new(message: why2)
+        end
+      elsif a == "ok"
+        return shown
+      elsif a.starts_with?("panic ")
+        hex = a.byte_slice(6, a.bytesize - 6)
+        bytes = [] of UInt8
+        i = 0
+        while i + 1 < hex.bytesize
+          if byte = hex.byte_slice(i, 2).to_u64(16)
+            bytes << byte.to_u8
+          end
+          i += 2
+        end
+        return EvalPanic.new(raw: String.from_bytes(bytes))
+      else
+        return DevFail.new(message: a.starts_with?("error ") ? a.byte_slice(6, a.bytesize - 6) : a)
+      end
+    end
+    nil
+  end
+
+  # Tells the program a swap of edited code is finished, for
+  # `Os.dev_swaps` (not sent for an eval's code).
+  def swapped! : Nil | DevFail
+    @swaps += 1
+    _ = try request("swaps #{@swaps}", nil)
+    nil
+  end
+
+  # Gives the program `rain dev`'s latest check, as JSON, for
+  # `Os.dev_diagnostics`, if it doesn't have it yet.
+  def tell_diagnostics!(json : String) : Nil | DevFail
+    return nil if @diagnostics == json
+    _ = try request("diagnostics #{json.bytesize}", json.bytes)
+    @diagnostics = json.clone
+    nil
+  end
+
+  # Asks the program to `dlopen` a patch and waits for its answer.
+  def load!(library : String) : Nil | DevFail
+    r = request("load #{library}", nil)
+    return DevFail.new(message: "the program couldn't load the new code: #{r.message}") if r.is_a?(DevFail)
+    nil
+  end
+
+  # Whether the first process has ended (reaped here, so `exit_code!`
+  # knows how).
+  def reap! : Nil
+    return if @first_status >= 0
+    r = Os.process_wait(@first.pid, block: false)
+    @first_status = r if r >= 0
+  end
+end
+
+# A snippet's panic: its raw report.
+struct EvalPanic
+  property raw : String
+end
+
+# What `rain dev` names an eval snippet's functions.
+DEV_EVAL_FN = "rain_dev_eval"
+DEV_SEE_FN = "rain_dev_see"

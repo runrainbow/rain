@@ -1,0 +1,81 @@
+# PKCE, sessions, and what `inspect` gives away.
+require "oauth2"
+require "./helper"
+require "uri"
+require "http"
+require "tls"
+
+test "RFC 7636, appendix B" do
+  pkce = Pkce.from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+  assert_eq(pkce.challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+  assert_eq(pkce.method, "S256")
+end
+
+test "generated pairs" do
+  seen = Set(String).new
+  100.times do
+    pkce = Pkce.generate
+    assert_eq(pkce.verifier.size, 43)
+    pkce.verifier.each_byte { |b| assert(Uri.unreserved?(b)) }
+    assert_eq(Pkce.from_verifier(pkce.verifier).challenge, pkce.challenge)
+    assert(!pkce.inspect.includes?(pkce.verifier))
+    seen << pkce.verifier
+  end
+  assert_eq(seen.size, 100)
+end
+
+# Two uses of a session, one after the other, and the headers after each.
+def twice(own session : Session) : String
+  out = [] of String
+  [1, 2].each do |n|
+    headers = {"Authorization" => "before"}
+    r = session.authenticate!(mut headers)
+    told = case r
+           in Bool then r.to_s
+           in Oauth2::TokenError then "[#{r.message}]"
+           in Http::ClientError, Tls::TlsError, IoError, Cancelled, TimeoutError then "other"
+           end
+    out << "#{told} #{headers.inspect} #{session.access_token.access_token} #{session.access_token.refresh_token || "-"}"
+  end
+  out.join("\n")
+end
+
+test "a session gets a new token when it has to" do
+  fresh = "{\"access_token\":\"new\",\"expires_in\":3600}"
+  all = with_endpoint([json_answer(fresh)], ->(port : Int64) : String {
+    twice(Session.new(client_at(port), AccessToken.bearer("abc", expires_in: 20, refresh_token: "r")))
+  })
+  assert_eq(all.size, 2)
+  assert_eq(body_of_request(all[0]), "grant_type=refresh_token&refresh_token=r")
+  assert_eq(all[1], "true {\"authorization\" => \"Bearer new\"} new r\nfalse {\"authorization\" => \"Bearer new\"} new r")
+end
+
+test "a token with time left, or without an end, stays" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    twice(Session.new(client_at(port), AccessToken.bearer("abc", expires_in: 40))) + twice(Session.new(client_at(port), AccessToken.bearer("abc")))
+  })
+  assert_eq(all.size, 1)
+end
+
+test "a refresh that fails changes nothing" do
+  all = with_endpoint([json_answer("{\"error\":\"invalid_grant\"}", "400 No")], ->(port : Int64) : String {
+    twice(Session.new(client_at(port), AccessToken.bearer("abc", expires_in: 0, refresh_token: "r")))
+  })
+  line = "[invalid_grant] {\"Authorization\" => \"before\"} abc r"
+  assert_eq(all[2], line + "\n" + line)
+end
+
+test "without a refresh token nothing is sent" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    twice(Session.new(client_at(port), AccessToken.bearer("abc", expires_in: 0))) + twice(Session.new(client_at(port), AccessToken.bearer("abc", expires_in: 0, refresh_token: "")))
+  })
+  assert_eq(all.size, 1)
+  assert(all[0].includes?("[There's no refresh token to get a new token with] {\"Authorization\" => \"before\"} abc -"))
+end
+
+test "inspect of a client and a session" do
+  c = Oauth2::Client.new("hunter2@h.example", "id\n", "hunter2", token_uri: "https://u:hunter2@h/", authorize_uri: "/a?key=hunter2", redirect_uri: "https://app/cb#hunter2")
+  assert_eq(c.inspect, "Client(host: [hidden], client_id: \"id\\n\", client_secret: [hidden], port: nil, scheme: \"https\", authorize_uri: \"/a\"..., token_uri: [hidden], redirect_uri: \"https://app/cb\"..., auth_scheme: HttpBasic, tls: nil, timeout: 00:00:30)")
+  told = Session.new(c, AccessToken.bearer("hunter2", refresh_token: "hunter2")).inspect
+  assert(told.starts_with?("Session(client: Client(") && !told.includes?("hunter2"))
+end

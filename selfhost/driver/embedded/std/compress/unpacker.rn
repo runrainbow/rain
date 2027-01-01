@@ -1,0 +1,100 @@
+require "./bytes"
+require "./gzip/header"
+require "./inflater"
+require "./intake"
+require "./wrapping"
+
+# Where in its input an unpacker is.
+private enum Place
+  # Before a gzip member, or at the end of the input.
+  Between
+  # In deflated data.
+  Data
+  # Before a gzip member's trailer.
+  Trailer
+  # After the end.
+  Done
+end
+
+# Decompresses one stream, or every member of a gzip file, from an intake.
+private struct Unpacker
+  @wrapping : Wrapping
+  # Handed to those who read what's around the deflated data too, as zip
+  # does.
+  property intake : Intake
+  @inflater : Inflater
+  @place : Place
+  # The gzip header read last.
+  getter header : Gzip::Header? = nil
+  # The CRC-32 and size of the gzip member so far. The trailer has the size
+  # in 32 bits.
+  @crc : UInt64 = 0_u64
+  @size : Int64 = 0
+
+  def self.of(wrapping : Wrapping, own intake : Intake) : Unpacker
+    place = wrapping == Wrapping::Gzip ? Place::Between : Place::Data
+    inflater = Inflater.open(wrapping.window)
+    Unpacker.new(wrapping: wrapping, intake: intake, inflater: inflater, place: place)
+  end
+
+  def done? : Bool = @place == Place::Done
+
+  # Begins another bare stream, where the last one ended.
+  def restart! : Nil
+    @inflater.reset!
+    @place = Place::Data
+  end
+
+  # Puts what comes next, at most `room` bytes, into `out` at `at`, and
+  # returns how many bytes that is: 0 at the end. The stream is `most` bytes
+  # of the input at most.
+  def pull!(io : Io, most : Int64, mut out : Array(UInt8), at : Int64, room : Int64) : Int64 | IoError
+    began = @intake.passed
+    while true
+      case @place
+      in Between then try begin_member!(io)
+      in Trailer then try end_member!(io)
+      in Done then return 0
+      in Data
+        left = most - (@intake.passed - began)
+        ended = try @intake.inflate!(io, mut @inflater, left, mut out, at, room)
+        made = @inflater.made
+        if @wrapping == Wrapping::Gzip
+          @crc = crc_of(@crc, mut out, at, made)
+          @size += made
+        end
+        @place = @wrapping == Wrapping::Gzip ? Place::Trailer : Place::Done if ended
+        # What's here is handed out before anything more is read, or found to
+        # be wrong.
+        return made if made > 0
+      end
+    end
+    0
+  end
+
+  # Reads the next member's header, unless the input ends here. There's at
+  # least one member.
+  def begin_member!(io : Io) : IoError?
+    if @intake.size == 0 && !@header.nil? && !try @intake.fill!(io)
+      @place = Place::Done
+      return nil
+    end
+    @header = try Gzip::Header.parse!(mut @intake, io)
+    @inflater.reset!
+    @crc = 0_u64
+    @size = 0
+    @place = Place::Data
+    nil
+  end
+
+  private def end_member!(io : Io) : IoError?
+    try @intake.need!(io, 8)
+    crc = little(@intake.data, @intake.at, 4)
+    size = little(@intake.data, @intake.at + 4, 4)
+    @intake.use!(8)
+    return IoError.invalid_data("CRC32 checksum mismatch") if crc != @crc
+    return IoError.invalid_data("isize mismatch") if size != @size.to_u64 & 0xFFFF_FFFF_u64
+    @place = Place::Between
+    nil
+  end
+end

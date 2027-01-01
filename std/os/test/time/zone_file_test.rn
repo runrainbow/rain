@@ -1,0 +1,267 @@
+# Zone files and rules, good, damaged and made to do harm.
+
+require "./helper"
+
+def malformed?(bytes : Array(UInt8)) : Bool = Location.read_zoneinfo("X", bytes).is_a?(Location::InvalidTzDataError)
+
+NO_TRANSITIONS = [] of {Int64, Int64}
+
+def typical(footer : String = "BBB-1CCC,M3.5.0,M10.5.0/3") : Array(UInt8) = zone_file([{0_i64, 1_i64}, {100_i64, 2_i64}, {200_i64, 1_i64}], [{60_i64, false, 0_i64}, {3600_i64, false, 4_i64}, {7200_i64, true, 8_i64}], "AAA\0BBB\0CCC\0", footer)
+
+test "a file's zones, changes and rule" do
+  location = Location.read_zoneinfo("Here", typical)
+  if !location.is_a?(Location)
+    panic("it's a good file")
+  end
+  assert_eq(location.name, "Here")
+  assert_eq(location.zones.map { |zone| "#{zone.name} #{zone.offset} #{zone.dst?}" }, ["AAA 60 false", "BBB 3600 false", "CCC 7200 true"])
+  assert_eq(location.transitions.map { |change| [change.at, change.index] }, [[0, 1], [100, 2], [200, 1]])
+  assert_eq(location.zone_range(-1), [Int64::MIN, 0])
+  assert_eq(location.zone_range(99), [0, 100])
+  assert_eq(location.zone_range(150), [100, 200])
+  # The last change is into the winter the rule has then, too.
+  assert_eq(location.zone_range(200), [200, 7_520_400])
+  assert_eq([location.zone_index(-1), location.zone_index(0), location.zone_index(150), location.zone_index(200)], [0, 1, 2, 1])
+  assert_eq(location.lookup(Int64::MIN).name, "AAA")
+  assert(!location.fixed? && !location.utc?)
+end
+
+test "a rule's own zones are added" do
+  location = Location.read_zoneinfo("Here", typical("BBB-1DDD-3,M3.5.0,M10.5.0/3"))
+  assert(location.is_a?(Location) && location.zones.map { |zone| zone.name } == ["AAA", "BBB", "CCC", "DDD"])
+end
+
+test "without a rule the last zone stays" do
+  location = Location.read_zoneinfo("Here", typical(""))
+  assert(location.is_a?(Location) && location.zone_range(4_000_000_000) == [200, Int64::MAX])
+end
+
+test "version 1, and versions to come" do
+  bytes = zone_block(0_u8, 4, [{-100_i64, 1_i64}, {100_i64, 0_i64}], [{-3600_i64, false, 0_i64}, {0_i64, true, 1_i64}], "XAAA\0")
+  location = Location.read_zoneinfo("Old", bytes)
+  assert(location.is_a?(Location) && location.zone_range(-100) == [-100, 100])
+  assert(location.is_a?(Location) && location.lookup(-101).name == "XAAA")
+  assert(location.is_a?(Location) && location.lookup(0).name == "AAA")
+  ['2', '3', '4', '5', '9'].each do |version|
+    bytes = typical
+    bytes[4] = version.ord.to_u8
+    assert(!malformed?(bytes))
+  end
+  bytes = typical
+  bytes[4] = 49_u8
+  assert(malformed?(bytes))
+end
+
+test "cut short, anywhere" do
+  bytes = typical
+  size = 0_i64
+  while size < bytes.size
+    assert(malformed?(bytes[0, size]))
+    size += 1
+  end
+end
+
+test "counts that don't fit" do
+  # Each count of both headers, as large as it can be and just too large.
+  second = 44 + 7
+  [0_i64, second].each do |header|
+    [20_i64, 24, 28, 32, 36, 40].each do |at|
+      [[255_u8, 255_u8, 255_u8, 255_u8], [127_u8, 255_u8, 255_u8, 255_u8], [0_u8, 0_u8, 1_u8, 0_u8]].each do |count|
+        bytes = typical
+        count.each_with_index { |byte, i| bytes[header + at + i] = byte }
+        assert(malformed?(bytes))
+      end
+    end
+  end
+  assert(malformed?(zone_file(NO_TRANSITIONS, [] of {Int64, Bool, Int64}, "AAA\0", "")))
+end
+
+test "zones that can't be" do
+  one = ->(kind : {Int64, Bool, Int64}, names : String) { malformed?(zone_file([] of {Int64, Int64}, [kind], names, "")) }
+  assert(!one.call({93_599_i64, true, 0_i64}, "AAA\0"))
+  assert(!one.call({-89_999_i64, true, 3_i64}, "AAA\0"))
+  assert(one.call({93_600_i64, false, 0_i64}, "AAA\0"))
+  assert(one.call({-90_000_i64, false, 0_i64}, "AAA\0"))
+  assert(one.call({-2_147_483_648_i64, false, 0_i64}, "AAA\0"))
+  # Names: past the end, without an end, with an escape, not ASCII, too long.
+  assert(one.call({0_i64, false, 4_i64}, "AAA\0"))
+  assert(one.call({0_i64, false, 255_i64}, "AAA\0"))
+  assert(one.call({0_i64, false, 0_i64}, "AAA"))
+  assert(one.call({0_i64, false, 0_i64}, "A\e[31m\0"))
+  assert(one.call({0_i64, false, 0_i64}, "é\0"))
+  assert(!one.call({0_i64, false, 0_i64}, "A" * 64 + "\0"))
+  assert(one.call({0_i64, false, 0_i64}, "A" * 65 + "\0"))
+  bytes = zone_file(NO_TRANSITIONS, [{0_i64, false, 0_i64}], "AAA\0", "")
+  bytes[51 + 44 + 4] = 2_u8
+  assert(malformed?(bytes))
+end
+
+test "transitions that can't be" do
+  wrong = ->(changes : Array({Int64, Int64})) { malformed?(zone_file(changes, [{0_i64, false, 0_i64}, {60_i64, false, 0_i64}], "AAA\0", "")) }
+  assert(!wrong.call([{Int64::MIN, 0_i64}, {Int64::MAX, 1_i64}]))
+  assert(wrong.call([{5_i64, 0_i64}, {5_i64, 1_i64}]))
+  assert(wrong.call([{5_i64, 0_i64}, {4_i64, 1_i64}]))
+  assert(wrong.call([{Int64::MIN, 0_i64}, {Int64::MIN, 1_i64}]))
+  assert(wrong.call([{5_i64, 2_i64}]))
+end
+
+test "many zones and long names cost no more than their bytes" do
+  kinds = [] of {Int64, Bool, Int64}
+  257.times { |i| kinds << {i, false, 0_i64} }
+  assert(malformed?(zone_file(NO_TRANSITIONS, kinds, "AAA\0", "")))
+  _ = kinds.pop!
+  assert(!malformed?(zone_file(NO_TRANSITIONS, kinds, "AAA\0", "")))
+  # Every zone with a name of a megabyte.
+  assert(malformed?(zone_file(NO_TRANSITIONS, kinds, "A" * 1_000_000 + "\0", "")))
+end
+
+test "rules as POSIX has them" do
+  good = [
+    "EST5EDT,M3.2.0,M11.1.0",
+    "<+03>-3",
+    "<-0330>3:30",
+    "AAA+3",
+    "AAA-24:59:59",
+    "AAA24:59:59BBB,J1,J200",
+    "EST5EDT4,M3.2.0/2,M11.1.0/02:00:00",
+    "EST5EDT4:30:15,0,365",
+    "IST-1GMT0,M10.5.0,M3.5.0/1",
+    "EET-2EEST,M3.4.4/50,M10.4.4/50",
+    "<-02>2<-01>,M3.5.0/-1,M10.5.0/0",
+    "EST5EDT,0/0,J365/25",
+    "XXX3EDT4,0/0,J365/23",
+    "AAA3BBB,J60/-167:59:59,J300/+167:59:59",
+    "UTC0",
+  ]
+  good.each { |rule| assert_eq({rule, ruled(rule).is_a?(Location)}, {rule, true}) }
+end
+
+test "rules that aren't" do
+  bad = [
+    "E",
+    "EST",
+    "ES5",
+    "5",
+    "EST5EDT",
+    "EST5EDT,",
+    "EST5EDT,M3.2.0",
+    "EST5EDT,M3.2.0,",
+    "EST5EDT,M3.2.0,M11.1.0,",
+    "EST5EDT,M3.2.0,M11.1.0 ",
+    " EST5",
+    "EST5EDT,M0.2.0,M11.1.0",
+    "EST5EDT,M13.2.0,M11.1.0",
+    "EST5EDT,M3.0.0,M11.1.0",
+    "EST5EDT,M3.6.0,M11.1.0",
+    "EST5EDT,M3.2.7,M11.1.0",
+    "EST5EDT,M3.2,M11.1.0",
+    "EST5EDT,J0,J200",
+    "EST5EDT,J366,J200",
+    "EST5EDT,366,200",
+    "EST5EDT,1000,200",
+    "EST25",
+    "EST-25",
+    "EST5:60",
+    "EST5:1",
+    "EST5:00:60",
+    "EST5:",
+    "EST--5",
+    "EST+-5",
+    "EST5EDT,M3.2.0/168,M11.1.0",
+    "EST5EDT,M3.2.0/-168,M11.1.0",
+    "EST5EDT,M3.2.0/,M11.1.0",
+    "<EST5",
+    "<>5",
+    "<AB>5",
+    "<A B>5",
+    "EST5<EDT,M3.2.0,M11.1.0",
+    "EST99999999999999999999",
+    "EST5EDT,99999999999999999999,1",
+    "É́́ST5",
+    "EST5\0",
+    "ES1T5",
+    "EST5EDT25,M3.2.0,M11.1.0",
+    ":EST5",
+    "A" * 65 + "5",
+    # One change always or sometimes with, or past, the other.
+    "AAA0BBB0,J60,J60",
+    "AAA0BBB,59,J60/3",
+    "AAA0BBB,M3.2.0,M3.2.0/3",
+  ]
+  bad.each { |rule| assert_eq({rule, ruled(rule).is_a?(Location)}, {rule, false}) }
+end
+
+test "summer time all year round" do
+  ["EST5EDT,0/0,J365/25", "XXX5EDT4,0/0,J365/167"].each do |rule|
+    location = by_rule(rule)
+    assert_eq(location.zone_range(0), [Int64::MIN, Int64::MAX])
+    assert_eq(location.lookup(1_800_000_000).name, "EDT")
+    assert_eq(location.lookup(1_800_000_000).offset, -14_400)
+    assert(location.fixed?)
+  end
+  # And a winter that is.
+  never = by_rule("AAA3BBB,J365/167,0/-167")
+  assert(never.fixed? && never.lookup(0).name == "AAA")
+end
+
+test "the southern summer" do
+  south = by_rule("<-04>4<-03>,M9.1.6/24,M4.1.6/24")
+  # 2026-09-06 04:00 UTC and 2027-04-04 03:00 UTC.
+  assert_eq(south.zone_range(Time.utc(2026, 12, 1).to_unix), [Time.utc(2026, 9, 6, 4).to_unix, Time.utc(2027, 4, 4, 3).to_unix])
+  assert_eq(south.lookup(Time.utc(2026, 9, 6, 3, 59, 59).to_unix).name, "-04")
+  assert(south.lookup(Time.utc(2026, 9, 6, 4).to_unix).dst?)
+end
+
+test "a rule at the ends of time" do
+  rules = ["EST5EDT,M3.2.0,M11.1.0", "<-04>4<-03>,M9.1.6/24,M4.1.6/24", "AAA-24:59:59BBB,J1/-167,J200/167", "AAA24:59:59BBB,J100/-167,365/167", "EST5EDT,0/0,J365/25"]
+  rules.each do |rule|
+    location = by_rule(rule)
+    # The calendar comes round every 400 years, to the second.
+    cycle = 12_622_780_800_i64
+    [Int64::MIN, Int64::MIN + 1, Int64::MIN + 20_000_000, -cycle * 100_000_000, cycle * 100_000_000, Int64::MAX - 40_000_000, Int64::MAX - 1, Int64::MAX].each do |unix|
+      range = location.zone_range(unix)
+      assert(range[0] <= unix && (unix < range[1] || range[1] == Int64::MAX))
+      assert_eq(location.lookup(unix).name, location.lookup(unix % cycle).name)
+    end
+  end
+end
+
+test "equal locations" do
+  ny = zone("America/New_York")
+  assert(ny == zone("America/New_York") && ny == ny.clone)
+  assert(ny != zone("America/Toronto") && ny != Location.utc)
+  assert(by_rule("EST5EDT,M3.2.0,M11.1.0") != by_rule("EST5EDT,M3.2.0,M11.1.0/3"))
+  assert(by_rule("EST5EDT,M3.2.0,M11.1.0") == by_rule("EST5EDT,M3.2.0/2,M11.1.0"))
+  assert(Location.utc == Location.fixed("UTC", 0) && Location.fixed("UTC", 0) == Location.utc)
+  assert(Location.utc != Location.fixed("UTC", 1) && Location.fixed(0) != Location.utc)
+end
+
+fuzz "zone files" do |data : Array(UInt8)|
+  tried(data)
+  # Past the headers more often: the same bytes as what follows good ones.
+  half = data.size // 2
+  tried(typical(String.from_bytes(data)))
+  bytes = typical
+  data.each_with_index { |byte, i| bytes[(byte.to_i64 * 7 + i * 31) % bytes.size] = data[(i + half) % data.size] }
+  tried(bytes)
+  nil
+end
+
+# Whatever is made of any bytes answers for any time.
+def tried(bytes : Array(UInt8))
+  location = Location.read_zoneinfo("F", bytes)
+  return if !location.is_a?(Location)
+  _ = location.fixed?
+  _ = location.utc?
+  assert(location == location.clone)
+  [Int64::MIN, -9_000_000_000_i64, -1_i64, 0_i64, 50_i64, 199_i64, 1_800_000_000_i64, 1_815_000_000_i64, 90_000_000_000_i64, Int64::MAX].each do |unix|
+    range = location.zone_range(unix)
+    assert(range[0] <= unix && (unix < range[1] || range[1] == Int64::MAX))
+    zone = location.lookup(unix)
+    assert(zone.offset >= -89_999 && zone.offset <= 93_599)
+    time = Time.unix(unix).in(location)
+    _ = time.calendar_week
+    offset = Time.zone_offset_at(unix, location)
+    assert(offset >= -89_999 && offset <= 93_599)
+  end
+end

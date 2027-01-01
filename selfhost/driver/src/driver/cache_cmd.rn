@@ -1,0 +1,442 @@
+# crates/driver/src/cache_cmd.rs: `rain cache` (status and trim), with
+# cache.rs's `last_trim`.
+#
+# `rain cache` and `rain cache trim --dry-run` only read: no entry is
+# marked used, no compiler build recorded and no trim started (they never
+# call `Cache.dir`, which does those; Rust's `read_only`).
+#
+# How the port differs: Rust's `{:.1}` of a size or an age is computed
+# exactly from the integers (`CacheCmd.fixed`, rounding half to even on
+# the exact value, as Rust's formatter does); `--older-than`'s days are
+# printed from a float (`trim_float`). JSON is a `JsonValue` (iface.rn).
+# Rust's `u64` sizes are `Int64`s (a cache can't reach 2^63 bytes).
+require "json"
+require "./cache"
+require "./cache_trim"
+require "./iface"
+require "./native"
+
+# The last trim, from the marker (cache.rs's `last_trim`): when, and what
+# it says (false and 0 for what's missing).
+@[Derive(Clone)]
+struct LastTrim
+  # When the marker was set, in nanoseconds.
+  property at : Int64
+  # A trim ran (not only the clock started).
+  property trimmed : Bool = false
+  # It was an automatic one.
+  property auto : Bool = false
+  # How many entries it removed.
+  property entries : Int64 = 0
+  # How many bytes.
+  property bytes : Int64 = 0
+end
+
+# `rain cache`.
+module CacheCmd
+  # `--max-size`'s value in bytes (`10G`, `500M`, `1.5g`, `2KiB`; powers
+  # of 1024), or nil when it isn't a size.
+  #
+  # ```rain
+  # CacheCmd.parse_size("10G") # => 10737418240
+  # CacheCmd.parse_size("1.5k") # => 1536
+  # CacheCmd.parse_size("3Q").nil? # => true
+  # ```
+  def self.parse_size(s : String) : UInt64?
+    t = s.strip
+    split = t.bytesize
+    i = 0
+    while i < t.bytesize
+      b = t.byte_at(i)
+      if !((b >= 48_u8 && b <= 57_u8) || b == 46_u8)
+        split = i
+        break
+      end
+      i += 1
+    end
+    num = t.byte_slice(0, split)
+    return nil if !CacheCmd.plain_float?(num)
+    n = 0.0
+    if f = num.to_f64
+      n = f
+    end
+    unit = t.byte_slice(split, t.bytesize - split).strip.downcase
+    while unit.ends_with?("ib")
+      unit = unit.byte_slice(0, unit.bytesize - 2)
+    end
+    while unit.ends_with?("b")
+      unit = unit.byte_slice(0, unit.bytesize - 1)
+    end
+    mult = 0_u64
+    if unit.empty?
+      mult = 1_u64
+    elsif unit == "k"
+      mult = 1024_u64
+    elsif unit == "m"
+      mult = 1048576_u64
+    elsif unit == "g"
+      mult = 1073741824_u64
+    elsif unit == "t"
+      mult = 1099511627776_u64
+    else
+      return nil
+    end
+    v = n * mult.to_f64
+    # Rust's `as u64` saturates.
+    return 18446744073709551615_u64 if v >= 18446744073709551615.0
+    half = 9223372036854775808.0
+    return (v - half).to_i64.to_u64 + 9223372036854775808_u64 if v >= half
+    v.to_i64.to_u64
+  end
+
+  # Why `s` isn't a size (`parse_size`'s error), or nil.
+  #
+  # ```rain
+  # CacheCmd.size_error("5X") # => "`5X` isn't a size (try 10G or 500M)"
+  # ```
+  def self.size_error(s : String) : String?
+    return nil if !CacheCmd.parse_size(s).nil?
+    "`#{s}` isn't a size (try 10G or 500M)"
+  end
+
+  # Whether Rust's `f64` parser takes `num`, made only of digits and
+  # points: at least one digit and at most one point.
+  private def self.plain_float?(num : String) : Bool
+    digits = 0
+    points = 0
+    num.each_char do |c|
+      if c == '.'
+        points += 1
+      else
+        digits += 1
+      end
+    end
+    digits > 0 && points <= 1
+  end
+
+  # The units sizes are printed in.
+  def self.units : Array(String) = ["B", "KiB", "MiB", "GiB", "TiB"]
+
+  # `num / den` (both 0 or more) with `places` decimals (1 or 2), rounded
+  # half to even on the exact value, as Rust's `{:.N}` prints it.
+  #
+  # ```rain
+  # CacheCmd.fixed(5, 4, 1) # => "1.2"
+  # CacheCmd.fixed(7, 4, 1) # => "1.8"
+  # CacheCmd.fixed(1, 3, 2) # => "0.33"
+  # ```
+  def self.fixed(num : Int64, den : Int64, places : Int64) : String
+    scale = places == 1 ? 10_i64 : 100_i64
+    whole = num // den
+    rem = num % den
+    frac = rem * scale // den
+    r = rem * scale % den
+    if r * 2 > den || (r * 2 == den && frac % 2 == 1)
+      frac += 1
+    end
+    if frac == scale
+      whole += 1
+      frac = 0
+    end
+    digits = frac.to_s
+    while digits.bytesize < places
+      digits = "0" + digits
+    end
+    "#{whole}.#{digits}"
+  end
+
+  # Bytes as people read them: `512 B`, `3.4 KiB`, `5.1 GiB`.
+  #
+  # ```rain
+  # CacheCmd.size_text(512) # => "512 B"
+  # CacheCmd.size_text(5368709120) # => "5.0 GiB"
+  # ```
+  def self.size_text(n : Int64) : String
+    u = 0
+    den = 1_i64
+    while u + 1 < 5 && n // den >= 1024
+      den *= 1024
+      u += 1
+    end
+    return "#{n} B" if u == 0
+    "#{CacheCmd.fixed(n, den, 1)} #{CacheCmd.units[u]}"
+  end
+
+  # How long ago `t` was from `now` (both nanoseconds), for people.
+  #
+  # ```rain
+  # CacheCmd.ago(5400000000000, 0) # => "1.5 hours ago"
+  # CacheCmd.ago(0, 5) # => "just now"
+  # ```
+  def self.ago(now : Int64, t : Int64) : String
+    s = now > t ? (now - t) // 1000000000 : 0_i64
+    return "just now" if s < 60
+    return "#{s // 60} minutes ago" if s < 3600
+    return "#{CacheCmd.fixed(s, 3600, 1)} hours ago" if s < 86400
+    "#{CacheCmd.fixed(s, 86400, 1)} days ago"
+  end
+
+  # A number of days with two decimals, without trailing zeros.
+  #
+  # ```rain
+  # CacheCmd.trim_float(5.0) # => "5"
+  # CacheCmd.trim_float(0.25) # => "0.25"
+  # CacheCmd.trim_float(1.5) # => "1.5"
+  # ```
+  def self.trim_float(v : Float64) : String
+    h = (v * 100.0).round_even
+    s = CacheCmd.fixed(h.to_i64, 100, 2)
+    while s.ends_with?("0")
+      s = s.byte_slice(0, s.bytesize - 1)
+    end
+    s = s.byte_slice(0, s.bytesize - 1) if s.ends_with?(".")
+    s
+  end
+
+  # A rule as `rain cache` describes it.
+  def self.rule_text(r : Int64, rules : CacheRules) : String
+    return "leftovers (partial writes, ended processes, trash)" if r == CacheRule::LEFTOVER
+    return "from compiler builds that haven't run for 1 day" if r == CacheRule::COMPILER
+    return "unused for #{CacheCmd.trim_float(rules.max_age_days)} days" if r == CacheRule::AGE
+    "least recently used, over --max-size"
+  end
+
+  # A tally as JSON: totals, and each rule's (none for an empty tally).
+  def self.tally_json(t : Array(CacheTally)) : JsonValue
+    entries = 0_i64
+    bytes = 0_i64
+    rules = [] of {String, JsonValue}
+    k = 0
+    while k < t.size
+      entries += t[k].entries
+      bytes += t[k].bytes
+      rules << {CacheRule.name(k), JsonValue::Obj([{"entries", JsonValue::Int(t[k].entries)}, {"bytes", JsonValue::Int(t[k].bytes)}])}
+      k += 1
+    end
+    JsonValue::Obj([{"entries", JsonValue::Int(entries)}, {"bytes", JsonValue::Int(bytes)}, {"rules", JsonValue::Obj(rules)}])
+  end
+
+  # Each rule that removes something, a line each.
+  def self.print_tally(t : Array(CacheTally), rules : CacheRules) : Nil
+    k = 0
+    while k < t.size
+      if t[k].entries > 0
+        puts "  #{CacheCmd.size_text(t[k].bytes).rjust(10)}  #{t[k].entries.to_s.rjust(8)} entries  #{CacheCmd.rule_text(k, rules)}"
+      end
+      k += 1
+    end
+    nil
+  end
+
+  # The last trim: when the marker was set, and what it says; nil when
+  # there's no marker.
+  def self.last_trim(cache : String) : LastTrim?
+    file = Cache.join(cache, Cache::MARKER)
+    info = File.info(file)
+    return nil if info.is_a?(IoError)
+    out = LastTrim.new(at: info.modification_seconds * 1000000000 + info.modification_nanoseconds)
+    text = File.read(file)
+    return out if text.is_a?(IoError)
+    v = Json.parse(text)
+    return out if v.is_a?(Json::ParseError)
+    if x = v["trimmed"]?
+      out.trimmed = x.as_bool_or_nil == true
+    end
+    if x = v["auto"]?
+      out.auto = x.as_bool_or_nil == true
+    end
+    if x = v["entries"]?
+      if n = x.as_i_or_nil
+        out.entries = n if n >= 0
+      end
+    end
+    if x = v["bytes"]?
+      if n = x.as_i_or_nil
+        out.bytes = n if n >= 0
+      end
+    end
+    out
+  end
+
+  # `rain cache` / `rain cache status`.
+  def self.status(json : Bool) : Int64
+    dir = Cache.dir_named
+    now = Os.clock_real
+    scan = CacheTrim.scan(dir, Native.macos?)
+    rules = CacheRules.new
+    CacheTrim.decide(mut scan, rules, now)
+    would = CacheTrim.tally(scan)
+    kinds = Cache.kinds
+    sizes = [] of Int64
+    counts = [] of Int64
+    kinds.size.times do
+      sizes << 0
+      counts << 0
+    end
+    scan.entries.each do |e|
+      sizes[e.kind] += e.size
+      counts[e.kind] += 1
+    end
+    total = 0_i64
+    count = 0_i64
+    sizes.each { |x| total += x }
+    counts.each { |x| count += x }
+    recent = 0
+    scan.ids.each { |_, t| recent += 1 if CacheTrim.age(now, t) < CacheTrim::GONE_AFTER_NS }
+    last = CacheCmd.last_trim(dir)
+    auto = Cache.auto_enabled
+    if json
+      CacheCmd.status_json(dir, scan, kinds, sizes, counts, total, count, recent, last, auto, would)
+      return 0
+    end
+    puts "cache: #{dir}"
+    k = 0
+    while k < kinds.size
+      CacheCmd.print_folder(kinds[k], sizes[k], counts[k])
+      k += 1
+    end
+    puts "  #{"total".ljust(14)} #{CacheCmd.size_text(total).rjust(10)} #{count.to_s.rjust(8)}"
+    if !scan.other.empty?
+      bytes = 0_i64
+      names = [] of String
+      scan.other.each do |o|
+        bytes += o[1]
+        names << o[0] if names.size < 5
+      end
+      more = scan.other.size > 5 ? ", ..." : ""
+      puts "  not Rain's, left alone: #{scan.other.size} (#{names.join(", ")}#{more}), #{CacheCmd.size_text(bytes)}"
+    end
+    puts "compiler builds: #{scan.ids.size} known, #{recent} ran in the last day"
+    when_text = "no trim yet"
+    if l = last
+      if l.trimmed
+        when_text = "last trim #{CacheCmd.ago(now, l.at)} (#{l.entries} entries, #{CacheCmd.size_text(l.bytes)})"
+      else
+        when_text = "no trim yet; the clock started #{CacheCmd.ago(now, l.at)}"
+      end
+    end
+    on = auto ? "on" : "off"
+    puts "automatic trim: #{on} (at most daily; #{Cache::AUTO_VAR}=0 turns it off); #{when_text}"
+    entries = 0_i64
+    bytes = 0_i64
+    would.each do |t|
+      entries += t.entries
+      bytes += t.bytes
+    end
+    colon = entries > 0 ? ":" : ""
+    puts "an automatic trim now would free #{CacheCmd.size_text(bytes)} (#{entries} entries)#{colon}"
+    CacheCmd.print_tally(would, rules)
+    0
+  end
+
+  private def self.status_json(dir : String, scan : CacheScan, kinds : Array(CacheKind), sizes : Array(Int64), counts : Array(Int64), total : Int64, count : Int64, recent : Int64, last : LastTrim?, auto : Bool, would : Array(CacheTally)) : Nil
+    folders = [] of JsonValue
+    k = 0
+    while k < kinds.size
+      folders << CacheCmd.folder_json(kinds[k], sizes[k], counts[k])
+      k += 1
+    end
+    other = [] of JsonValue
+    scan.other.each { |o| other << JsonValue::Obj([{"path", JsonValue::Str(o[0])}, {"bytes", JsonValue::Int(o[1])}]) }
+    last_json = JsonValue::Null
+    if l = last
+      last_json = JsonValue::Obj([
+        {"at", JsonValue::Int(l.at // 1000000000)},
+        {"trimmed", JsonValue::Boolean(l.trimmed)},
+        {"auto", JsonValue::Boolean(l.auto)},
+        {"entries", JsonValue::Int(l.entries)},
+        {"bytes", JsonValue::Int(l.bytes)},
+      ])
+    end
+    v = JsonValue::Obj([
+      {"version", JsonValue::Int(1)},
+      {"dir", JsonValue::Str(dir.clone)},
+      {"folders", JsonValue::Arr(folders)},
+      {"other", JsonValue::Arr(other)},
+      {"total", JsonValue::Obj([{"bytes", JsonValue::Int(total)}, {"entries", JsonValue::Int(count)}])},
+      {"compilers", JsonValue::Obj([{"known", JsonValue::Int(scan.ids.size)}, {"ran_in_the_last_day", JsonValue::Int(recent)}])},
+      {"auto_trim", JsonValue::Obj([{"enabled", JsonValue::Boolean(auto)}, {"last", last_json}])},
+      {"auto_trim_would_free", CacheCmd.tally_json(would)},
+    ])
+    puts v.to_s
+    nil
+  end
+
+  private def self.folder_json(k : CacheKind, bytes : Int64, entries : Int64) : JsonValue
+    folder = k.folder.empty? ? "." : k.folder
+    JsonValue::Obj([
+      {"folder", JsonValue::Str(folder)},
+      {"about", JsonValue::Str(k.about)},
+      {"bytes", JsonValue::Int(bytes)},
+      {"entries", JsonValue::Int(entries)},
+      {"auto", JsonValue::Boolean(k.auto)},
+    ])
+  end
+
+  private def self.print_folder(k : CacheKind, bytes : Int64, entries : Int64) : Nil
+    return if entries == 0 && (k.folder.empty? || k.folder == "trash")
+    folder = k.folder.empty? ? "setup-*" : k.folder
+    note = k.auto ? "" : " (trimmed only with --git)"
+    puts "  #{folder.ljust(14)} #{CacheCmd.size_text(bytes).rjust(10)} #{entries.to_s.rjust(8)}  #{k.about}#{note}"
+    nil
+  end
+
+  # `rain cache trim`.
+  def self.trim(rules : CacheRules, dry_run : Bool, auto : Bool, json : Bool) : Int64
+    dir = Cache.dir_named
+    if !File.directory?(dir)
+      return CacheCmd.report(dir, [] of CacheTally, rules, dry_run, json)
+    end
+    macos = Native.macos?
+    if dry_run
+      scan = CacheTrim.scan(dir, macos)
+      CacheTrim.decide(mut scan, rules, Os.clock_real)
+      return CacheCmd.report(dir, CacheTrim.tally(scan), rules, dry_run: true, json: json)
+    end
+    if why = Cache.private_dir(dir)
+      STDERR.puts("error: can't use the cache directory: #{why}")
+      return 1
+    end
+    # An automatic trim gives way to one already running; one asked for
+    # waits for it.
+    lock = CacheTrim.take_lock(dir, !auto)
+    if lock.nil?
+      return 0 if auto
+      STDERR.puts("error: can't take #{Cache.join(dir, CacheTrim::LOCK)}")
+      return 1
+    end
+    scan = CacheTrim.scan(dir, macos)
+    CacheTrim.decide(mut scan, rules, Os.clock_real)
+    removed = CacheTrim.remove(dir, mut scan)
+    CacheTrim.record_trim(dir, removed, auto)
+    # `lock` is narrowed to a `File` here (PORTING.md gap 25).
+    _ = lock.close!
+    return 0 if auto
+    CacheCmd.report(dir, removed, rules, dry_run: false, json: json)
+  end
+
+  private def self.report(dir : String, t : Array(CacheTally), rules : CacheRules, dry_run : Bool, json : Bool) : Int64
+    if json
+      key = dry_run ? "would_free" : "freed"
+      v = JsonValue::Obj([
+        {"version", JsonValue::Int(1)},
+        {"dir", JsonValue::Str(dir.clone)},
+        {"dry_run", JsonValue::Boolean(dry_run)},
+        {key, CacheCmd.tally_json(t)},
+      ])
+      puts v.to_s
+      return 0
+    end
+    entries = 0_i64
+    bytes = 0_i64
+    t.each do |x|
+      entries += x.entries
+      bytes += x.bytes
+    end
+    verb = dry_run ? "would free" : "freed"
+    colon = entries > 0 ? ":" : ""
+    puts "#{verb} #{CacheCmd.size_text(bytes)} (#{entries} entries) from #{dir}#{colon}"
+    CacheCmd.print_tally(t, rules)
+    0
+  end
+end

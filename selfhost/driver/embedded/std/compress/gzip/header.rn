@@ -1,0 +1,187 @@
+require "../bytes"
+require "../errors"
+require "../intake"
+
+# What a gzip member's header says about the data after it (RFC 1952). None
+# of it is needed to decompress the data, and none of it is to be trusted: a
+# name may hold `../`, or not be the file's.
+#
+# ```rain
+# require "compress"
+#
+# header = Compress::Gzip::Header.new(name: "notes.txt")
+# header.name # => "notes.txt"
+# header.os # => 255
+# ```
+module Gzip
+  # The most bytes of a name, or of a comment, that a header may have to be
+  # read: 65,536. A header can go on without end.
+  MAX_HEADER_FIELD = 65_536_i64
+
+  private MAGIC_1 = 31_u8
+  private MAGIC_2 = 139_u8
+  private DEFLATE_METHOD = 8_u8
+
+  # The header's flags. (Another, of value 1, says the data is probably
+  # text, and changes nothing.)
+  private HAS_CRC = 2_u8
+  private HAS_EXTRA = 4_u8
+  private HAS_NAME = 8_u8
+  private HAS_COMMENT = 16_u8
+  private RESERVED_FLAGS = 0xE0_u8
+
+  private MAX_EXTRA = 65_535
+
+  # A gzip header: when and from what the data was made.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # header = Compress::Gzip::Header.new(name: "a.txt", comment: "first")
+  # bytes = Compress::Gzip.compress("hi".bytes, header: header)
+  # reader = Compress::Gzip::Reader.from(Io::Memory.from_bytes(bytes))
+  # reader.is_a?(Compress::Gzip::Reader) && reader.header == header # => true
+  # ```
+  @[Derive(Clone, Eq)]
+  struct Header
+    # When the data was last changed, to the second. A header holds it in 32
+    # bits; one that doesn't fit (before 1970, or after 2106) is written as
+    # 0, which means no time.
+    property modification_time : Time = Time.unix(0)
+    # The number of the system it was made on: 3 for Unix, 255 for unknown.
+    property os : UInt8 = 255_u8
+    # Fields for programs that agree on them; at most 65,535 bytes.
+    property extra : Array(UInt8) = [] of UInt8
+    # The file's name, if there was one. RFC 1952 says Latin-1; it's read
+    # and written as UTF-8 here, as nearly everyone does. A NUL ends it.
+    property name : String? = nil
+    # A comment for people, which works as the name does.
+    property comment : String? = nil
+
+    # The header as a file has it. Panics if `extra` is too long to write.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # Compress::Gzip::Header.new.to_bytes # => [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+    # ```
+    def to_bytes : Array(UInt8)
+      bytes = encode
+      panic(bytes.message) if bytes.is_a?(IoError)
+      bytes
+    end
+
+    # The header as a file has it, or an error if it can't be written.
+    private(drop) def encode : Array(UInt8) | IoError
+      return IoError.new(IoError::Kind::InvalidInput, "A gzip header's extra field is over #{MAX_EXTRA} bytes", "") if @extra.size > MAX_EXTRA
+      flags = 0_u8
+      flags = flags | HAS_EXTRA if !@extra.empty?
+      flags = flags | HAS_NAME if @name
+      flags = flags | HAS_COMMENT if @comment
+      seconds = @modification_time.to_unix
+      seconds = 0_i64 if seconds < 0 || seconds > UInt32::MAX.to_i64
+      out = [MAGIC_1, MAGIC_2, DEFLATE_METHOD, flags]
+      put!(mut out, seconds.to_u64, 4)
+      # How hard the compressor tried, which is left unsaid.
+      out << 0_u8
+      out << @os
+      if !@extra.empty?
+        put!(mut out, @extra.size.to_u64, 2)
+        out.concat!(@extra.clone)
+      end
+      if name = @name
+        Header.put_text(mut out, name)
+      end
+      if comment = @comment
+        Header.put_text(mut out, comment)
+      end
+      out
+    end
+
+    # Adds `text` up to its first NUL, and the NUL that ends it.
+    private def self.put_text(mut out : Array(UInt8), text : String) : Nil
+      stop = text.byte_index("\0") || text.bytesize
+      out.concat!(text.byte_slice(0, stop).bytes)
+      out << 0_u8
+    end
+
+    # Reads a header from `io`, whose first byte, `first`, was read already
+    # (to see whether anything was there). After it, `io` is at the
+    # compressed data.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # io = Io::Memory.from_bytes(Compress::Gzip.compress("hi".bytes))
+    # first = io.read_byte
+    # if first.is_a?(UInt8)
+    #   header = Compress::Gzip::Header.read(first, io)
+    #   header == Compress::Gzip::Header.new # => true
+    # end
+    # ```
+    def self.read(first : UInt8, io : Io) : IoError | Header
+      intake = Intake.of([first])
+      header = try parse!(mut intake, io)
+      try intake.give_back!(io)
+      header
+    end
+
+    # Reads a header from `intake`.
+    private(drop) def self.parse!(mut intake : Intake, io : Io) : Header | IoError
+      # What isn't gzip is said to be that, however short it is.
+      try intake.need!(io, 1)
+      return invalid if intake.data[intake.at] != MAGIC_1
+      try intake.need!(io, 2)
+      return invalid if intake.data[intake.at + 1] != MAGIC_2
+      try intake.need!(io, 10)
+      at = intake.at
+      flags = intake.data[at + 3]
+      return invalid if intake.data[at + 2] != DEFLATE_METHOD || flags & RESERVED_FLAGS != 0_u8
+      header = Header.new
+      header.modification_time = Time.unix(little(intake.data, at + 4, 4).to_i64)
+      header.os = intake.data[at + 9]
+      crc = intake.sum!(0_u64, 10)
+
+      if flags & HAS_EXTRA != 0_u8
+        try intake.need!(io, 2)
+        size = little(intake.data, intake.at, 2).to_i64
+        try intake.need!(io, 2 + size)
+        header.extra = intake.data[intake.at + 2, size]
+        crc = intake.sum!(crc, 2 + size)
+      end
+      if flags & HAS_NAME != 0_u8
+        size = try text_size!(mut intake, io, "name")
+        header.name = String.from_bytes(intake.data, intake.at, size)
+        crc = intake.sum!(crc, size + 1)
+      end
+      if flags & HAS_COMMENT != 0_u8
+        size = try text_size!(mut intake, io, "comment")
+        header.comment = String.from_bytes(intake.data, intake.at, size)
+        crc = intake.sum!(crc, size + 1)
+      end
+      if flags & HAS_CRC != 0_u8
+        try intake.need!(io, 2)
+        return IoError.invalid_data("Gzip header checksum mismatch") if little(intake.data, intake.at, 2) != crc & 0xFFFF_u64
+        intake.use!(2)
+      end
+      header
+    end
+
+    # How long the text that comes next is, up to the NUL that ends it, once
+    # all of it is here.
+    private def self.text_size!(mut intake : Intake, io : Io, what : String) : Int64 | IoError
+      size = 0
+      while true
+        while size < intake.size
+          return size if intake.data[intake.at + size] == 0_u8
+          return IoError.invalid_data("Gzip header's #{what} is over #{MAX_HEADER_FIELD} bytes") if size == MAX_HEADER_FIELD
+          size += 1
+        end
+        return cut_short if !try intake.fill!(io)
+      end
+      size
+    end
+
+    private def self.invalid : IoError = IoError.invalid_data("Invalid gzip header")
+  end
+end

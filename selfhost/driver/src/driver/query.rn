@@ -1,0 +1,931 @@
+# crates/driver/src/query.rs: `rain query` (SPEC §16): answers questions
+# about a checked program, as text or JSON.
+#
+# - `signatures [PATH]`: the public declarations of a drop, or of one file;
+# - `type FILE:LINE:COL`: the type of the expression there;
+# - `refs NAME`: where a function, method, type or constant is used;
+# - `affected`: what changed since the last `rain check`, what calls it,
+#   and which tests reach it;
+# - `expand TYPE`: the methods a type's `@[Derive]` writes;
+# - `embeds`: each `embed` call and the files it matched.
+#
+# How the port differs:
+# - Rust hands `rain check`'s cache a closure that picks the bodies to
+#   check (`AlsoFn`); the port hands it a `QueryPick` and the cache asks
+#   `Query.pick` (check_cache.rn's `start!`).
+# - Rust's `Fingerprint` body cache is the print worked out once the
+#   checker has resolved the signatures (`Query.checked`), as main_test.rn's
+#   `analyze_probe!` does.
+# - `type`'s word for other expressions is Rust's `{:?}` of the expression
+#   kind up to its first `(`, ` ` or `{`, lowercased (`Query.kind_word`).
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./drop"
+require "./paths"
+require "./analyze"
+require "./check_cmd"
+require "./check_cache"
+require "./iface"
+require "./doc"
+require "./dump"
+require "./index"
+
+# Which bodies a query checks although the cache would leave them out.
+@[Derive(Clone)]
+enum QueryPick
+  # Those whose records name what `refs NAME` looks for.
+  Refs(name : String)
+  # Those that changed, and what names them (`affected`).
+  Changes
+end
+
+# A checked program (Rust's `Checked`).
+struct QueryChecked
+  property project : Project
+  property program : Hir::Program
+  # The declarations' fingerprint.
+  property print : String = ""
+end
+
+# What a `refs` name stands for (Rust's `Target`).
+enum QueryTarget
+  Funcs(ids : Array(Int64))
+  Const(index : Int64)
+  TypeOf(id : Int64)
+end
+
+# What changed since `rain check` last saved its cache (Rust's
+# `Changes`).
+struct QueryChanges
+  property declarations_changed : Bool = false
+  property changed : Array(Int64) = [] of Int64
+  # Functions that call a changed one, directly or not.
+  property callers : Array(Int64) = [] of Int64
+end
+
+# query.rs's functions.
+module Query
+  # The bodies `pick` asks to check, by key, from the program's
+  # declarations, today's text hash of each function and the saved
+  # records.
+  def self.pick(pick : QueryPick, p : Hir::Program, today : Hash(String, String), saved : Hash(String, Hir::Record)) : Array(String)
+    out = [] of String
+    case pick
+    in QueryPick::Refs(name)
+      names = Query.target_refs(p, Query.resolve(p, name))
+      saved.each do |k, r|
+        hit = false
+        r.refs.each { |x| hit = true if names.includes?(x) }
+        out << k if hit
+      end
+    in QueryPick::Changes
+      keys = p.func_keys
+      with_code = Set(String).new
+      k = 0
+      while k < p.funcs.size
+        with_code << keys[k] if Query.has_code?(p.funcs[k].body)
+        k += 1
+      end
+      named_by = {} of String => Array(String)
+      saved.each do |key, r|
+        r.refs.each do |x|
+          if x.starts_with?("f:")
+            f = x.byte_slice(2, x.bytesize - 2)
+            list = [] of String
+            if l = named_by[f]?
+              list = l.clone
+            end
+            list << key
+            named_by[f] = list
+          end
+        end
+      end
+      seen = Set(String).new
+      todo = [] of String
+      today.each do |key, h|
+        if with_code.includes?(key)
+          if r = saved[key]?
+            todo << key if r.hash != h
+          else
+            todo << key
+          end
+        end
+      end
+      while !todo.empty?
+        key = todo[todo.size - 1].clone
+        todo.pop!
+        next if seen.includes?(key)
+        seen << key
+        out << key
+        if l = named_by[key]?
+          l.each { |x| todo << x }
+        end
+      end
+    end
+    out
+  end
+
+  # Functions with code of their own (not intrinsics, C functions,
+  # abstract or generated ones, which have no records).
+  def self.has_code?(b : Hir::FuncBody) : Bool
+    case b
+    in Hir::FuncBody::Intrinsic then return false
+    in Hir::FuncBody::Extern(_) then return false
+    in Hir::FuncBody::Abstract then return false
+    in Hir::FuncBody::Constructor(_) then return false
+    in Hir::FuncBody::Getter(_) then return false
+    in Hir::FuncBody::Setter(_) then return false
+    else
+    end
+    true
+  end
+
+  # Loads and checks the project at `path`, every body; the program with
+  # its fingerprint, or the project with its errors.
+  def self.checked(path : String) : QueryChecked | Project
+    project = Drops.load(Drops.project_root(path))
+    program = Hir::Program.new
+    print = ""
+    ran = Query.type_check_print!(mut project, mut program, mut print)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if ran && Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) == 0
+      return QueryChecked.new(project: project, program: program, print: print)
+    end
+    project
+  end
+
+  # Type-checks every body, with the declarations' fingerprint in `print`
+  # (Rust's `type_check` with a `Fingerprint` probe).
+  private def self.type_check_print!(mut project : Project, mut out : Hir::Program, mut print : String) : Bool
+    return false if !Analyze.checks?(project)
+    pp = ProjectPrint.project_print(project)
+    had_core = !project.core.nil?
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    ck = Hir::Check.begin(input)
+    print = ProjectPrint.hash("#{pp}\n#{ProjectPrint.declarations(ck.prog, input.map, nil)}")
+    bc = Hir::BodyCache.new
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    project.core = core if had_core
+    out = replace(mut checked.program, Hir::Program.new)
+    true
+  end
+
+  # Loads and checks the project at `path` with `rain check`'s cache,
+  # leaving out the bodies its records say are unchanged and clean, except
+  # those `pick` picks. Nothing is saved. With the cache whose records it
+  # used.
+  def self.checked_leaving_out(path : String, pick : QueryPick) : {QueryChecked, CheckCache} | Project
+    root = Drops.project_root(path)
+    project = Drops.load_with_interfaces(root)
+    cache = CheckCache.open(root, project)
+    cache.also = pick.clone
+    program = Hir::Program.new
+    ran = CheckCmd.type_check_cached!(mut project, mut cache, mut program)
+    if ran && !cache.inferred_unchanged(program)
+      # A type inferred from a body changed: check every body (with a
+      # cache that remembers nothing; the one returned is a fresh one,
+      # never started, as Rust's is).
+      project = Drops.load_with_interfaces(root)
+      cache = CheckCache.open(root, project)
+      all = CheckCache.open(root, project)
+      all.forget!
+      program = Hir::Program.new
+      ran = CheckCmd.type_check_cached!(mut project, mut all, mut program)
+    end
+    Driver.mark_root_causes(mut project.diagnostics)
+    if ran
+      total = 0
+      program.def_spans.each { |sp| total += 1 if !sp.nil? }
+      CheckCmd.timing_note("query left out #{program.skipped.size} of #{total} bodies")
+    end
+    if ran && Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) == 0
+      print = cache.print
+      return {QueryChecked.new(project: project, program: program, print: print), cache}
+    end
+    project
+  end
+
+  # The file loaded from `path`, if any: its drop and id.
+  def self.file_of(project : Project, path : String) : {Int64, Int64}?
+    want = Paths.canonicalize(path)
+    return nil if want.nil?
+    d = 0
+    while d < project.drops.size
+      found = Query.file_in(project.drops[d], want)
+      return {d, found} if !found.nil?
+      d += 1
+    end
+    nil
+  end
+
+  private def self.file_in(d : LoadedDrop, want : String) : Int64?
+    d.files.each do |f|
+      return f.id if Paths.canonicalize(f.path) == want
+    end
+    nil
+  end
+
+  # A span as JSON.
+  def self.loc(map : Diagnostics::SourceMap, s : Diagnostics::Span) : JsonValue
+    a = map.line_col(s.file, s.start)
+    b = map.line_col(s.file, s.finish)
+    JsonValue::Obj([{"file", JsonValue::Str(map.files[s.file].name)}, {"line", JsonValue::Int(a.line)}, {"col", JsonValue::Int(a.col)}, {"end_line", JsonValue::Int(b.line)}, {"end_col", JsonValue::Int(b.col)}])
+  end
+
+  # A span as JSON with one more entry.
+  def self.loc_with(map : Diagnostics::SourceMap, s : Diagnostics::Span, key : String, own value : JsonValue) : JsonValue
+    a = map.line_col(s.file, s.start)
+    b = map.line_col(s.file, s.finish)
+    JsonValue::Obj([{"file", JsonValue::Str(map.files[s.file].name)}, {"line", JsonValue::Int(a.line)}, {"col", JsonValue::Int(a.col)}, {"end_line", JsonValue::Int(b.line)}, {"end_col", JsonValue::Int(b.col)}, {key.clone, value}])
+  end
+
+  # `file:line:col`.
+  def self.at(map : Diagnostics::SourceMap, s : Diagnostics::Span) : String
+    a = map.line_col(s.file, s.start)
+    "#{map.files[s.file].name}:#{a.line}:#{a.col}"
+  end
+
+  # A function's name as people write it: `Cart#total`, `Cart.new`,
+  # `tax_for`, `main`, `test "name"`.
+  def self.name_of(p : Hir::Program, id : Int64) : String
+    p.tests.each do |t|
+      return "test #{Syntax::RustDebug.str(t.name)}" if t.func.index == id
+    end
+    case p.funcs[id].owner
+    in Hir::Owner::Free then p.funcs[id].name.clone
+    in Hir::Owner::Instance(t) then "#{p.types[t.index].name}##{p.funcs[id].name}"
+    in Hir::Owner::Class(t) then "#{p.types[t.index].name}.#{p.funcs[id].name}"
+    end
+  end
+
+  # Errors as text, for a query that couldn't check the program.
+  def self.report(project : Project) : String = Diagnostics::Render.human(project.map, project.diagnostics)
+
+  # `rain query signatures [PATH]`.
+  def self.signatures(path : String, json : Bool) : String | QueryError
+    got = Query.checked(path)
+    return QueryError.new(Query.report(got)) if got.is_a?(Project)
+    d = 0_i64
+    file : Int64? = nil
+    if path.ends_with?(".rn") && path.bytesize > 3
+      if f = Query.file_of(got.project, path)
+        d = f[0]
+        file = f[1]
+      else
+        return QueryError.new("#{Paths.display(path)} isn't part of the drop")
+      end
+    end
+    return "#{Doc.json(got.program, d, file).to_s}\n" if json
+    Doc.text(got.program, d, file)
+  end
+
+  # `rain query embeds`: each `embed`/`embed_text` call of the project's
+  # own drops, by file, with the files it matched.
+  def self.embeds(path : String, json : Bool) : String
+    project = Drops.load(Drops.project_root(path))
+    text = ""
+    calls = [] of JsonValue
+    project.drops.each do |d|
+      next if d.std
+      d.files.each do |f|
+        f.embeds.each do |c|
+          what = c.text ? "embed_text" : "embed"
+          file = Paths.display(f.path)
+          text << "#{file}: #{what}(#{Syntax::RustDebug.str(c.pattern)})\n"
+          files = [] of JsonValue
+          c.files.each do |x|
+            text << "  #{x.key}  (#{x.id}, #{x.bytes.size} bytes)\n"
+            files << JsonValue::Obj([{"key", JsonValue::Str(x.key)}, {"id", JsonValue::Str(x.id)}, {"size", JsonValue::Int(x.bytes.size)}])
+          end
+          calls << JsonValue::Obj([{"file", JsonValue::Str(file)}, {"call", JsonValue::Str(what)}, {"pattern", JsonValue::Str(c.pattern)}, {"files", JsonValue::Arr(files)}])
+        end
+      end
+    end
+    return "#{JsonValue::Obj([{"version", JsonValue::Int(1)}, {"embeds", JsonValue::Arr(calls)}]).to_s}\n" if json
+    return "no `embed` or `embed_text` calls\n" if text.empty?
+    text
+  end
+
+  # Whether position `pos` is inside `s` (an empty span holds its start).
+  def self.holds(s : Diagnostics::Span, pos : Int64) : Bool
+    stop = s.finish > s.start + 1 ? s.finish : s.start + 1
+    s.start <= pos && pos < stop
+  end
+
+  # The innermost expression of `e` whose span holds `pos`, as what
+  # `type` reports: its type, what it is, and its span.
+  def self.innermost(p : Hir::Program, body : Hir::Body, e : Hir::Expr, pos : Int64) : {String, String, Diagnostics::Span}?
+    return nil if !Query.holds(e.span, pos)
+    found : {String, String, Diagnostics::Span}? = nil
+    e.each_child do |c|
+      if found.nil?
+        # An implicit `self` receiver shares its call's span: the call is
+        # what's there.
+        if !(Query.self_ref?(c) && c.span == e.span)
+          found = Query.innermost(p, body, c, pos)
+        end
+      end
+    end
+    return found if !found.nil?
+    {p.ty_name(e.ty), Query.what(p, body, e), e.span}
+  end
+
+  private def self.self_ref?(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::SelfRef then return true
+    else
+    end
+    false
+  end
+
+  # What an expression is, as `type` says it.
+  private def self.what(p : Hir::Program, body : Hir::Body, e : Hir::Expr) : String
+    case e.kind
+    in Hir::ExprKind::Call(func, _, _, _, _) then return "call to `#{Query.name_of(p, func.index)}`"
+    in Hir::ExprKind::Local(l) then return "local `#{body.locals[l.index].name}`"
+    in Hir::ExprKind::Assign(l, _) then return "assignment to `#{body.locals[l.index].name}`"
+    in Hir::ExprKind::Field(recv, index) then return "field `@#{Query.field_name(p, recv.value.ty, index)}`"
+    in Hir::ExprKind::Const(k) then return "constant `#{p.consts[k.index].name}`"
+    in Hir::ExprKind::Int(_) then return "literal"
+    in Hir::ExprKind::Float(_) then return "literal"
+    in Hir::ExprKind::Str(_) then return "literal"
+    in Hir::ExprKind::Bool(_) then return "literal"
+    in Hir::ExprKind::Char(_) then return "literal"
+    in Hir::ExprKind::Nil then return "literal"
+    in Hir::ExprKind::SelfRef then return "`self`"
+    else
+    end
+    Query.kind_word(e.kind)
+  end
+
+  private def self.field_name(p : Hir::Program, ty : Hir::Ty, index : Int64) : String
+    case ty
+    in Hir::Ty::Named(t)
+      return p.types[t.index].fields[index].name.clone if index < p.types[t.index].fields.size
+    else
+    end
+    ""
+  end
+
+  # Rust's `{:?}` of an expression kind up to its first `(`, ` ` or `{`,
+  # lowercased.
+  def self.kind_word(k : Hir::ExprKind) : String
+    case k
+    in Hir::ExprKind::Interp then "interp"
+    in Hir::ExprKind::SetField then "setfield"
+    in Hir::ExprKind::Yield then "yield"
+    in Hir::ExprKind::Puts then "puts"
+    in Hir::ExprKind::Assert then "assert"
+    in Hir::ExprKind::Panic then "panic"
+    in Hir::ExprKind::AssertEq then "asserteq"
+    in Hir::ExprKind::IntParam then "intparam"
+    in Hir::ExprKind::ArrayLit then "arraylit"
+    in Hir::ExprKind::Convert then "convert"
+    in Hir::ExprKind::Dyn then "dyn"
+    in Hir::ExprKind::Proc then "proc"
+    in Hir::ExprKind::Super then "super"
+    in Hir::ExprKind::Arena then "arena"
+    in Hir::ExprKind::Scope then "scope"
+    in Hir::ExprKind::Spawn then "spawn"
+    in Hir::ExprKind::ParMap then "parmap"
+    in Hir::ExprKind::Detach then "detach"
+    in Hir::ExprKind::PointerOf then "pointerof"
+    in Hir::ExprKind::ArrayPointer then "arraypointer"
+    in Hir::ExprKind::SizeOf then "sizeof"
+    in Hir::ExprKind::Wait then "wait"
+    in Hir::ExprKind::Join then "join"
+    in Hir::ExprKind::ProcCall then "proccall"
+    in Hir::ExprKind::IsMember then "ismember"
+    in Hir::ExprKind::If then "if"
+    in Hir::ExprKind::While then "while"
+    in Hir::ExprKind::Block then "block"
+    in Hir::ExprKind::And then "and"
+    in Hir::ExprKind::Or then "or"
+    in Hir::ExprKind::Not then "not"
+    in Hir::ExprKind::Return then "return"
+    in Hir::ExprKind::Break then "break"
+    in Hir::ExprKind::Next then "next"
+    in Hir::ExprKind::Error then "error"
+    in Hir::ExprKind::Int then "int"
+    in Hir::ExprKind::Float then "float"
+    in Hir::ExprKind::Bool then "bool"
+    in Hir::ExprKind::Char then "char"
+    in Hir::ExprKind::Nil then "nil"
+    in Hir::ExprKind::Str then "str"
+    in Hir::ExprKind::Local then "local"
+    in Hir::ExprKind::Assign then "assign"
+    in Hir::ExprKind::SelfRef then "selfref"
+    in Hir::ExprKind::Field then "field"
+    in Hir::ExprKind::Call then "call"
+    in Hir::ExprKind::Const then "const"
+    end
+  end
+
+  # A position written `n` (a `u32`, an optional `+`), or nil.
+  def self.u32_of(text : String) : Int64?
+    t = text.starts_with?("+") ? text.byte_slice(1, text.bytesize - 1) : text.clone
+    return nil if t.empty? || t.bytesize > 10
+    t.each_char { |c| return nil if c < '0' || c > '9' }
+    n = t.to_i64
+    if v = n
+      return v if v <= 4294967295
+    end
+    nil
+  end
+
+  # `rain query type FILE:LINE:COL`.
+  def self.type_at(spec : String, json : Bool) : String | QueryError
+    c1 = spec.byte_rindex(":")
+    return QueryError.new("give a position as FILE:LINE:COL") if c1.nil?
+    head = spec.byte_slice(0, c1)
+    c2 = head.byte_rindex(":")
+    return QueryError.new("give a position as FILE:LINE:COL") if c2.nil?
+    col_text = spec.byte_slice(c1 + 1, spec.bytesize - c1 - 1)
+    line_text = head.byte_slice(c2 + 1, head.bytesize - c2 - 1)
+    file = head.byte_slice(0, c2)
+    line = Query.u32_of(line_text)
+    col = Query.u32_of(col_text)
+    return QueryError.new("give a position as FILE:LINE:COL, with numbers") if line.nil? || col.nil?
+    got = Query.checked(file)
+    return QueryError.new(Query.report(got)) if got.is_a?(Project)
+    fid = 0_i64
+    if f = Query.file_of(got.project, file)
+      fid = f[1]
+    else
+      return QueryError.new("#{file} isn't part of the program")
+    end
+    Query.type_in_file(got.project.map, got.program, got.project.map.files[fid].text, fid, file, line, col, spec, json)
+  end
+
+  private def self.type_in_file(map : Diagnostics::SourceMap, p : Hir::Program, text : String, fid : Int64, file : String, line : Int64, col : Int64, spec : String, json : Bool) : String | QueryError
+    count = DefIndex.lines(text).size
+    count = 1 if count < 1
+    return QueryError.new("#{file} has no line #{line}") if line == 0 || line > count
+    line_start = 0_i64
+    k = 1
+    while k < line
+      if nl = text.byte_index("\n", line_start)
+        line_start = nl + 1
+      else
+        line_start = text.bytesize
+      end
+      k += 1
+    end
+    pos = line_start
+    taken = 0
+    want = col > 0 ? col - 1 : 0
+    while taken < want && pos < text.bytesize
+      ch = text.char_at_byte(pos)
+      if c = ch
+        pos += c.bytesize
+      else
+        pos += 1
+      end
+      taken += 1
+    end
+    found : {String, String, Diagnostics::Span}? = nil
+    i = 0
+    while i < p.funcs.size
+      if Query.code_def_at(p, i, fid, pos)
+        found = Query.type_in(p, i, fid, pos)
+        break
+      end
+      i += 1
+    end
+    if f = found
+      if json
+        v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"type", JsonValue::Str(f[0])}, {"what", JsonValue::Str(f[1])}, {"span", Query.loc(map, f[2])}])
+        return "#{v.to_s}\n"
+      end
+      return "#{f[0]} (#{f[1]}, #{Query.at(map, f[2])})\n"
+    end
+    QueryError.new("nothing typed at #{spec}")
+  end
+
+  # Whether function `i` has code and its definition holds `pos` in file
+  # `fid`.
+  private def self.code_def_at(p : Hir::Program, i : Int64, fid : Int64, pos : Int64) : Bool
+    is_code = false
+    case p.funcs[i].body
+    in Hir::FuncBody::Code(_) then is_code = true
+    else
+    end
+    return false if !is_code || i >= p.def_spans.size
+    if d = p.def_spans[i]
+      return d.file == fid && d.start <= pos && pos < d.finish
+    end
+    false
+  end
+
+  # What `type` finds at `pos` in function `i`'s body.
+  private def self.type_in(p : Hir::Program, i : Int64, fid : Int64, pos : Int64) : {String, String, Diagnostics::Span}?
+    case p.funcs[i].body
+    in Hir::FuncBody::Code(body)
+      found : {String, String, Diagnostics::Span}? = nil
+      # A local's declaration.
+      body.locals.each do |l|
+        if l.span.file == fid && Query.holds(l.span, pos)
+          found = {p.ty_name(l.ty), "local `#{l.name}`", l.span}
+        end
+      end
+      return found if !found.nil?
+      body.clauses.each do |e|
+        if x = (e.span.file == fid ? Query.innermost(p, body, e, pos) : nil)
+          return x
+        end
+      end
+      return Query.innermost(p, body, body.expr, pos)
+    else
+    end
+    nil
+  end
+
+  # Whether type `t` is the one `name` means (full or last part).
+  def self.type_named(p : Hir::Program, t : Int64, name : String) : Bool
+    p.types[t].name == name || Doc.last_segment(p.types[t].name) == name
+  end
+
+  # What a `refs` name stands for in `p`.
+  def self.resolve(p : Hir::Program, name : String) : QueryTarget
+    if k = name.byte_index("#")
+      ty = name.byte_slice(0, k)
+      m = name.byte_slice(k + 1, name.bytesize - k - 1)
+      out = [] of Int64
+      i = 0
+      while i < p.funcs.size
+        out << i if Query.method_named(p, p.funcs[i], ty, m, instance: true)
+        i += 1
+      end
+      return QueryTarget::Funcs(out)
+    end
+    if k = name.byte_index(".")
+      ty = name.byte_slice(0, k)
+      m = name.byte_slice(k + 1, name.bytesize - k - 1)
+      out = [] of Int64
+      i = 0
+      while i < p.funcs.size
+        out << i if Query.method_named(p, p.funcs[i], ty, m, instance: false)
+        i += 1
+      end
+      return QueryTarget::Funcs(out)
+    end
+    i = 0
+    while i < p.consts.size
+      if !p.consts[i].hidden && (p.consts[i].name == name || Doc.last_segment(p.consts[i].name) == name)
+        return QueryTarget::Const(i)
+      end
+      i += 1
+    end
+    i = 0
+    while i < p.types.size
+      return QueryTarget::TypeOf(i) if Query.type_named(p, i, name)
+      i += 1
+    end
+    out = [] of Int64
+    i = 0
+    while i < p.funcs.size
+      out << i if Query.free_named(p.funcs[i], name)
+      i += 1
+    end
+    QueryTarget::Funcs(out)
+  end
+
+  private def self.method_named(p : Hir::Program, f : Hir::FuncDef, ty : String, m : String, instance : Bool) : Bool
+    return false if f.name != m
+    case f.owner
+    in Hir::Owner::Instance(t) then return instance && Query.type_named(p, t.index, ty)
+    in Hir::Owner::Class(t) then return !instance && Query.type_named(p, t.index, ty)
+    else
+    end
+    false
+  end
+
+  private def self.free_named(f : Hir::FuncDef, name : String) : Bool
+    case f.owner
+    in Hir::Owner::Free then return f.name == name
+    else
+    end
+    false
+  end
+
+  # Type `t` as the records' references name it (a variant as its enum).
+  private def self.ty_ref(p : Hir::Program, t : Int64) : String
+    i = t
+    if v = p.types[t].variant_of
+      i = v[0].index
+    end
+    "t:#{p.drops[p.types[i].drop]}|#{p.types[i].name}"
+  end
+
+  # Function `f` as the records' references name it: a generated
+  # constructor, getter or setter as its type.
+  private def self.func_ref(p : Hir::Program, keys : Array(String), f : Int64) : String
+    if !Query.has_code?(p.funcs[f].body) && Query.generated?(p.funcs[f].body)
+      case p.funcs[f].owner
+      in Hir::Owner::Instance(t) then return Query.ty_ref(p, t.index)
+      in Hir::Owner::Class(t) then return Query.ty_ref(p, t.index)
+      else
+      end
+    end
+    "f:#{keys[f]}"
+  end
+
+  private def self.generated?(b : Hir::FuncBody) : Bool
+    case b
+    in Hir::FuncBody::Constructor(_) then return true
+    in Hir::FuncBody::Getter(_) then return true
+    in Hir::FuncBody::Setter(_) then return true
+    else
+    end
+    false
+  end
+
+  # How the records' references name what `target` stands for.
+  def self.target_refs(p : Hir::Program, target : QueryTarget) : Set(String)
+    keys = p.func_keys
+    out = Set(String).new
+    case target
+    in QueryTarget::Funcs(ids)
+      ids.each { |f| out << Query.func_ref(p, keys, f) }
+    in QueryTarget::Const(k)
+      out << "c:#{p.drops[p.consts[k].drop]}|#{p.consts[k].name}"
+    in QueryTarget::TypeOf(t)
+      p.types[t].class_methods.values.each { |l| l.each { |f| out << Query.func_ref(p, keys, f.index) } }
+      out << Query.ty_ref(p, t)
+    end
+    out
+  end
+
+  # `rain query refs NAME`.
+  def self.refs(path : String, name : String, json : Bool) : String | QueryError
+    got = Query.checked_leaving_out(path, QueryPick::Refs(name.clone))
+    return QueryError.new(Query.report(got)) if got.is_a?(Project)
+    Query.refs_in(got[0].project, got[0].program, name, json)
+  end
+
+  private def self.refs_in(project : Project, p : Hir::Program, name : String, json : Bool) : String | QueryError
+    target = Query.resolve(p, name)
+    defs = [] of Diagnostics::Span
+    funcs = Set(Int64).new
+    konst = -1_i64
+    case target
+    in QueryTarget::Funcs(ids)
+      ids.each do |f|
+        defs << p.funcs[f].span
+        funcs << f
+      end
+    in QueryTarget::Const(k)
+      defs << p.consts[k].span
+      konst = k
+    in QueryTarget::TypeOf(t)
+      p.types[t].class_methods.values.each { |l| l.each { |f| funcs << f.index } }
+      defs << p.types[t].span
+    end
+    return QueryError.new("nothing is named `#{name}`") if defs.empty?
+    # Uses in the project's own code (not the standard library's).
+    ours = Set(Int64).new
+    k = 0
+    while k < project.drops.size
+      ours << k if !project.drops[k].std
+      k += 1
+    end
+    uses = [] of {Diagnostics::Span, String, Int64}
+    i = 0
+    while i < p.funcs.size
+      if ours.includes?(p.funcs[i].drop)
+        found = [] of Diagnostics::Span
+        Query.uses_in(p.funcs[i].body, funcs, konst, mut found)
+        found.each { |s| uses << {s, Query.name_of(p, i), uses.size} }
+      end
+      i += 1
+    end
+    # Rust's stable sort by (file, start).
+    uses.sort! do |a, b|
+      if a[0].file != b[0].file
+        a[0].file <=> b[0].file
+      elsif a[0].start != b[0].start
+        a[0].start <=> b[0].start
+      else
+        a[2] <=> b[2]
+      end
+    end
+    if json
+      refs = [] of JsonValue
+      uses.each { |u| refs << Query.loc_with(project.map, u[0], "in", JsonValue::Str(u[1])) }
+      ds = [] of JsonValue
+      defs.each { |s| ds << Query.loc(project.map, s) }
+      v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"name", JsonValue::Str(name.clone)}, {"definitions", JsonValue::Arr(ds)}, {"references", JsonValue::Arr(refs)}])
+      return "#{v.to_s}\n"
+    end
+    out = ""
+    defs.each { |s| out << "#{Query.at(project.map, s)}: defined\n" }
+    uses.each { |u| out << "#{Query.at(project.map, u[0])}: in #{u[1]}\n" }
+    out
+  end
+
+  # The uses in a function's body of the functions `funcs` or the
+  # constant `konst`.
+  private def self.uses_in(b : Hir::FuncBody, funcs : Set(Int64), konst : Int64, mut out : Array(Diagnostics::Span)) : Nil
+    case b
+    in Hir::FuncBody::Code(body)
+      Query.walk_uses(body.expr, funcs, konst, mut out)
+      # An inherited clause is in every method that inherits it: once is
+      # enough.
+      found = [] of Diagnostics::Span
+      body.clauses.each { |e| Query.walk_uses(e, funcs, konst, mut found) }
+      found.each { |s| out << s if !out.includes?(s) }
+    else
+    end
+    nil
+  end
+
+  private def self.walk_uses(e : Hir::Expr, funcs : Set(Int64), konst : Int64, mut out : Array(Diagnostics::Span)) : Nil
+    case e.kind
+    in Hir::ExprKind::Call(func, _, _, _, _)
+      out << e.span if funcs.includes?(func.index)
+    in Hir::ExprKind::Const(c)
+      out << e.span if c.index == konst
+    else
+    end
+    e.each_child { |c| Query.walk_uses(c, funcs, konst, mut out) }
+  end
+
+  # `rain query expand TYPE`.
+  def self.expand(path : String, name : String, json : Bool) : String | QueryError
+    got = Query.checked(path)
+    return QueryError.new(Query.report(got)) if got.is_a?(Project)
+    Query.expand_in(got.program, name, json)
+  end
+
+  private def self.expand_in(p : Hir::Program, name : String, json : Bool) : String | QueryError
+    t = -1_i64
+    i = 0
+    while i < p.types.size
+      if Query.type_named(p, i, name)
+        t = i
+        break
+      end
+      i += 1
+    end
+    return QueryError.new("there's no type `#{name}`") if t < 0
+    methods = [] of String
+    p.derived.each { |d| methods << d[1] if d[0].index == t }
+    if json
+      v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"type", JsonValue::Str(p.types[t].name)}, {"methods", JsonValue.strs(methods)}])
+      return "#{v.to_s}\n"
+    end
+    return "#{p.types[t].name} derives nothing\n" if methods.empty?
+    methods.join("\n")
+  end
+
+  # Who calls each function (Rust's `Calls`).
+  def self.callers_map(p : Hir::Program) : Hash(Int64, Array(Int64))
+    callers = {} of Int64 => Array(Int64)
+    i = 0
+    while i < p.funcs.size
+      calls = [] of Hir::FuncId
+      Query.calls_of(p.funcs[i].body, mut calls)
+      calls.each do |c|
+        list = [] of Int64
+        if l = callers[c.index]?
+          list = l.clone
+        end
+        list << i if !list.includes?(i)
+        callers[c.index] = list
+      end
+      i += 1
+    end
+    callers
+  end
+
+  private def self.calls_of(b : Hir::FuncBody, mut out : Array(Hir::FuncId)) : Nil
+    case b
+    in Hir::FuncBody::Code(body) then body.calls(mut out)
+    else
+    end
+    nil
+  end
+
+  # Everything that calls one of `from`, directly or not.
+  def self.callers_of(callers : Hash(Int64, Array(Int64)), from : Array(Int64)) : Set(Int64)
+    out = Set(Int64).new
+    todo = from.clone
+    while !todo.empty?
+      f = todo[todo.size - 1]
+      todo.pop!
+      if l = callers[f]?
+        l.each do |c|
+          if !out.includes?(c)
+            out << c
+            todo << c
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # What changed since `rain check` last saved its cache: the functions
+  # whose text differs (or that are new), and those that call them
+  # (Rust's `changes`, given the check `checked_leaving_out` made).
+  def self.changes(project : Project, p : Hir::Program, print : String, cache : CheckCache) : QueryChanges | QueryError
+    saved = cache.all_saved_hashes
+    if saved.empty?
+      return QueryError.new("there's no earlier `rain check` to compare with; run `rain check` first")
+    end
+    keys = p.func_keys
+    ours = Set(Int64).new
+    k = 0
+    while k < project.drops.size
+      ours << k if !project.drops[k].std
+      k += 1
+    end
+    changed = [] of Int64
+    i = 0
+    while i < p.funcs.size
+      if ours.includes?(p.funcs[i].drop) && Query.code?(p.funcs[i].body) && i < p.def_spans.size
+        if sp = p.def_spans[i]
+          if !saved.has_key?(keys[i]) || saved[keys[i]] != ProjectPrint.text_hash(project.map, sp)
+            changed << i
+          end
+        end
+      end
+      i += 1
+    end
+    all = Query.callers_of(Query.callers_map(p), changed)
+    callers = [] of Int64
+    all.each { |f| callers << f if !changed.includes?(f) }
+    callers.sort!
+    QueryChanges.new(declarations_changed: !cache.same_fingerprint(print), changed: changed, callers: callers)
+  end
+
+  private def self.code?(b : Hir::FuncBody) : Bool
+    case b
+    in Hir::FuncBody::Code(_) then return true
+    else
+    end
+    false
+  end
+
+  # `rain query affected`.
+  def self.affected(path : String, json : Bool) : String | QueryError
+    left = Query.checked_leaving_out(path, QueryPick::Changes)
+    return QueryError.new(Query.report(left)) if left.is_a?(Project)
+    got = Query.changes(left[0].project, left[0].program, left[0].print, left[1])
+    return got if got.is_a?(QueryError)
+    Query.affected_in(left[0].project.map, left[0].program, got, json)
+  end
+
+  private def self.affected_in(map : Diagnostics::SourceMap, p : Hir::Program, got : QueryChanges, json : Bool) : String
+    tests = [] of Int64
+    test_funcs = Set(Int64).new
+    k = 0
+    while k < p.tests.size
+      f = p.tests[k].func.index
+      test_funcs << f
+      tests << k if got.changed.includes?(f) || got.callers.includes?(f)
+      k += 1
+    end
+    changed = [] of Int64
+    got.changed.each { |f| changed << f if !test_funcs.includes?(f) }
+    callers = [] of Int64
+    got.callers.each { |f| callers << f if !test_funcs.includes?(f) }
+    if json
+      cj = [] of JsonValue
+      changed.each { |f| cj << JsonValue::Obj([{"name", JsonValue::Str(Query.name_of(p, f))}, {"at", Query.loc(map, p.funcs[f].span)}]) }
+      lj = [] of JsonValue
+      callers.each { |f| lj << JsonValue::Obj([{"name", JsonValue::Str(Query.name_of(p, f))}, {"at", Query.loc(map, p.funcs[f].span)}]) }
+      tj = [] of JsonValue
+      tests.each { |t| tj << JsonValue::Obj([{"name", JsonValue::Str(p.tests[t].name)}, {"at", Query.loc(map, p.tests[t].span)}]) }
+      v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"declarations_changed", JsonValue::Boolean(got.declarations_changed)}, {"changed", JsonValue::Arr(cj)}, {"callers", JsonValue::Arr(lj)}, {"tests", JsonValue::Arr(tj)}])
+      return "#{v.to_s}\n"
+    end
+    out = ""
+    out << "declarations changed since the last check\n" if got.declarations_changed
+    if !changed.empty?
+      out << "changed:\n"
+      changed.each { |f| out << "  #{Query.name_of(p, f)}\n" }
+    end
+    if !callers.empty?
+      out << "callers:\n"
+      callers.each { |f| out << "  #{Query.name_of(p, f)}\n" }
+    end
+    if !tests.empty?
+      out << "tests:\n"
+      tests.each { |t| out << "  #{Syntax::RustDebug.str(p.tests[t].name)}\n" }
+    end
+    out << "nothing changed since the last check\n" if out.empty?
+    out
+  end
+end
+
+# A query's error message (Rust's `Err(String)`).
+struct QueryError
+  property message : String
+end

@@ -1,0 +1,358 @@
+require "./bytes"
+require "./builder/escapes"
+require "./builder/numbers"
+
+# Writes JSON a value at a time, into bytes that become a `String` at the
+# end.
+#
+# ```rain
+# require "json"
+#
+# b = Json::Builder.new
+# b.start_object!
+# b.field!("id")
+# b.int!(7)
+# b.field!("tags")
+# b.start_array!
+# b.string!("new")
+# b.end_array!
+# b.end_object!
+# b.to_s # => "{\"id\":7,\"tags\":[\"new\"]}"
+# ```
+struct Builder
+  # What each level is indented by. With "" everything is on one line,
+  # without spaces.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new(indent: "  ")
+  # b.start_array!
+  # b.int!(1)
+  # b.end_array!
+  # b.to_s # => "[\n  1\n]"
+  # ```
+  getter indent : String = ""
+  # The text is the first `@used` of these; the rest is room for more.
+  @bytes : Array(UInt8) = [] of UInt8
+  @used : Int64 = 0
+  @depth : Int64 = 0
+  # Whether something comes before the next value or name at its level, so a
+  # comma goes between them.
+  @comma_due : Bool = false
+  # Whether a name was just written, so a value goes right after it.
+  @named : Bool = false
+
+  # The text so far.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Builder.new.to_s # => ""
+  # ```
+  def to_s : String = String.from_bytes(@bytes, 0, @used)
+
+  # Writes `null`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.null!
+  # b.to_s # => "null"
+  # ```
+  def null!
+    begin_value!
+    copy!("null")
+  end
+
+  # Writes `true` or `false`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.bool!(1 < 2)
+  # b.to_s # => "true"
+  # ```
+  def bool!(value : Bool)
+    begin_value!
+    if value
+      copy!("true")
+    else
+      copy!("false")
+    end
+  end
+
+  # Writes a whole number.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.int!(-42)
+  # b.to_s # => "-42"
+  # ```
+  def int!(value : Int64)
+    begin_value!
+    digits!(value)
+  end
+
+  # Writes a number as `Float64#to_s` does, which reads back as the same
+  # one. JSON has no way to write what isn't a finite number, so that
+  # panics.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.float!(2.0)
+  # b.to_s # => "2.0"
+  # ```
+  def float!(value : Float64)
+    panic("NaN not allowed in JSON") if value.nan?
+    panic("Infinity not allowed in JSON") if value.infinite?
+    begin_value!
+    copy!(value.to_s) unless short_float!(value)
+  end
+
+  # Writes a time as a string, in RFC 3339's form and to the second.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.time!(Time.utc(2026, 12, 27, 9, 30, 0))
+  # b.to_s # => "\"2026-12-27T09:30:00Z\""
+  # ```
+  def time!(value : Time)
+    string!(value.to_rfc3339)
+  end
+
+  # Writes a string, quoted and escaped as `Json.quote` does.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.string!("say \"hi\"")
+  # b.to_s # => "\"say \\\"hi\\\"\""
+  # ```
+  def string!(value : String)
+    begin_value!
+    quoted!(value)
+  end
+
+  # Writes `text`, which must be a JSON value already, as it is. It isn't
+  # checked.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.start_array!
+  # b.int!(1)
+  # b.raw!("{\"a\": 2}")
+  # b.end_array!
+  # b.to_s # => "[1,{\"a\": 2}]"
+  # ```
+  def raw!(text : String)
+    begin_value!
+    copy!(text)
+  end
+
+  # Begins an array: the values up to `end_array!` are its elements.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.start_array!
+  # b.null!
+  # b.null!
+  # b.end_array!
+  # b.to_s # => "[null,null]"
+  # ```
+  def start_array!
+    open!(OPEN_ARRAY)
+  end
+
+  # Ends the array begun last. Panics if nothing is open.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new(indent: "  ")
+  # b.start_array!
+  # b.end_array!
+  # b.to_s # => "[]"
+  # ```
+  def end_array!
+    close!(CLOSE_ARRAY)
+  end
+
+  # Begins an object: up to `end_object!`, each member is a `field!` and a
+  # value.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.start_object!
+  # b.end_object!
+  # b.to_s # => "{}"
+  # ```
+  def start_object!
+    open!(OPEN_OBJECT)
+  end
+
+  # Ends the object begun last. Panics if nothing is open.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # b.start_object!
+  # b.field!("a")
+  # b.null!
+  # b.end_object!
+  # b.to_s # => "{\"a\":null}"
+  # ```
+  def end_object!
+    close!(CLOSE_OBJECT)
+  end
+
+  # Writes a member's name. Its value comes next.
+  #
+  # ```rain
+  # require "json"
+  #
+  # b = Json::Builder.new(indent: "  ")
+  # b.start_object!
+  # b.field!("ok")
+  # b.bool!(1 < 2)
+  # b.end_object!
+  # b.to_s # => "{\n  \"ok\": true\n}"
+  # ```
+  def field!(name : String)
+    begin_value!
+    quoted!(name)
+    byte!(COLON)
+    byte!(SPACE) unless @indent.empty?
+    @named = true
+  end
+
+  # Writes what goes between the value or name that comes next and what's
+  # there.
+  private def begin_value! : Nil
+    if @named
+      @named = false
+    else
+      byte!(COMMA) if @comma_due
+      new_line! if @depth > 0 && !@indent.empty?
+    end
+    @comma_due = true
+  end
+
+  private def open!(bracket : UInt8) : Nil
+    begin_value!
+    byte!(bracket)
+    @depth += 1
+    @comma_due = false
+  end
+
+  private def close!(bracket : UInt8) : Nil
+    panic("no array or object to end") if @depth <= 0
+    @depth -= 1
+    new_line! if @comma_due && !@indent.empty?
+    byte!(bracket)
+    @comma_due = true
+  end
+
+  private def new_line! : Nil
+    indent = @indent.clone
+    # Deep in a value all lines are indented alike: a million small numbers,
+    # 510 levels deep, would else be a gigabyte of spaces.
+    levels = @depth < MOST_INDENTED ? @depth : MOST_INDENTED
+    room!(1 + levels * indent.bytesize)
+    put!(LINE_FEED)
+    level = 0
+    while level < levels
+      put_text!(indent)
+      level += 1
+    end
+  end
+
+  # Makes sure `count` more bytes fit.
+  private def room!(count : Int64) : Nil
+    grow!(count) if @bytes.size &- @used < count
+  end
+
+  # Apart from `room!`, so that's small enough to go where it's called.
+  private def grow!(count : Int64) : Nil
+    needed = @used + count
+    size = needed + needed // 4 + 64
+    size = @bytes.size * 2 if size < @bytes.size * 2
+    @bytes.resize!(size, 0_u8)
+  end
+
+  private def byte!(b : UInt8) : Nil
+    room!(1)
+    put!(b)
+  end
+
+  private def copy!(text : String) : Nil
+    room!(text.bytesize)
+    put_text!(text)
+  end
+
+  private def quoted!(text : String) : Nil
+    room!(text.bytesize &+ 2)
+    put!(QUOTE)
+    if plain?(text)
+      put_text!(text)
+      put!(QUOTE)
+    else
+      escaped!(text)
+      byte!(QUOTE)
+    end
+  end
+
+  # Writes a byte where there is room.
+  private def put!(b : UInt8) : Nil
+    @bytes[@used] = b
+    @used = @used &+ 1
+  end
+
+  # Writes `text` as it is, where there is room.
+  private def put_text!(text : String) : Nil
+    size = text.bytesize
+    at = @used
+    # Never so, but it tells the compiler that every byte below fits, so it
+    # copies many at once.
+    panic("no room") if at < 0 || at > @bytes.size - size
+    i = 0
+    while i < size
+      b = text.byte_at_or_nil(i)
+      @bytes[at &+ i] = b.nil? ? SPACE : b
+      i = i &+ 1
+    end
+    @used = at &+ size
+  end
+end
+
+# Whether `text` is ASCII without anything that needs an escape, as most
+# text in JSON is. It looks at every byte, and without a branch for each,
+# so that the compiler looks at many at once.
+private def plain?(text : String) : Bool
+  # The high bit is set once there's a byte that is less than a space, a
+  # quote, a backslash, or 127 or more.
+  marks = 0_u8
+  text.each_byte do |b|
+    marks = marks | (b &- SPACE) | ((b ^ QUOTE) &- 1_u8) | ((b ^ BACKSLASH) &- 1_u8) | (b &+ 1_u8)
+  end
+  marks < 128_u8
+end
+
+# From how many levels on lines aren't indented further.
+private MOST_INDENTED = 32

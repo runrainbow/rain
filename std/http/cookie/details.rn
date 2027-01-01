@@ -1,0 +1,121 @@
+require "./attribute"
+require "./grammar"
+require "./http_date"
+require "./instant"
+require "./cookie"
+
+private HOST_RULE = "a cookie named __Host-... must be secure, with path / and no domain"
+private SECURE_RULE = "a cookie named __Secure-... must be secure"
+
+# What the start of a cookie's name promises of its details.
+private enum Prefix
+  Plain
+  Secure
+  Host
+
+  # The promise of the name at `from` in `text`, in any case, as browsers
+  # read it. (To look in the header is quicker than in a fresh copy of the
+  # name.)
+  def self.of(text : String, from : Int64 = 0) : Prefix
+    return Prefix::Plain unless byte(text, from) == UNDERSCORE
+    return Prefix::Host if text.bytes_at?(from, "__host-", ignore_case: true)
+    text.bytes_at?(from, "__secure-", ignore_case: true) ? Prefix::Secure : Prefix::Plain
+  end
+end
+
+# What a cookie has besides its name, its value and the time it was made.
+@[Derive(Clone)]
+private struct Details
+  property path : String? = nil
+  property domain : String? = nil
+  property extension : String? = nil
+  property max_age : Duration? = nil
+  property expires : Instant? = nil
+  property samesite : Cookie::SameSite? = nil
+  property http_only : Bool = false
+  # Nil until somebody says: a prefix may then set it.
+  property secure : Bool? = nil
+
+  # Reads one attribute of a `set-cookie` line. One that can't be read, or
+  # isn't one, changes nothing.
+  def read!(header : String, part : Part) : Nil
+    value = part.value || Span.new(from: 0, to: 0)
+    case Attribute.named(header, part.name)
+    in Attribute::Domain
+      # Checked with its leading dot, of which only one may go.
+      @domain = value.of(header).lchop(".").downcase if domain_in?(header, value)
+    in Attribute::Path
+      @path = value.of(header) if path_in?(header, value)
+    in Attribute::Expires
+      seconds = parse_unix(value.of(header))
+      @expires = Instant.new(seconds: seconds, nanosecond: 0) unless seconds.nil?
+    in Attribute::MaxAge
+      seconds = max_age_in(header, value)
+      @max_age = seconds.seconds unless seconds.nil?
+    in Attribute::Secure then @secure = true
+    in Attribute::HttpOnly then @http_only = true
+    in Attribute::SameSite
+      if value.word?(header, "lax")
+        @samesite = Cookie::SameSite::Lax
+      elsif value.word?(header, "strict")
+        @samesite = Cookie::SameSite::Strict
+      elsif value.word?(header, "none")
+        @samesite = Cookie::SameSite::None
+      end
+    in Attribute::Other
+      whole = part.whole.trim(header)
+      @extension = whole.of(header) if path_in?(header, whole)
+    end
+  end
+
+  # Sets what `prefix` asks for and nobody said.
+  def fill_for!(prefix : Prefix) : Nil
+    return if prefix == Prefix::Plain
+    @secure = true if @secure.nil?
+    @path = "/" if prefix == Prefix::Host && @path.nil?
+  end
+
+  # What's wrong with these details for a name with `prefix`, if anything.
+  def broken_rule(prefix : Prefix) : String?
+    return nil if prefix == Prefix::Plain
+    return prefix == Prefix::Host ? HOST_RULE : SECURE_RULE if @secure != true
+    prefix == Prefix::Host && (@path != "/" || !@domain.nil?) ? HOST_RULE : nil
+  end
+
+  # Writes each one there is, as `; name=value`. What's here was checked
+  # when it was set, so nothing is checked or quoted.
+  def write(mut out : String) : Nil
+    if domain = @domain
+      out << "; domain="
+      out << domain
+    end
+    if path = @path
+      out << "; path="
+      out << path
+    end
+    if expires = @expires
+      out << "; expires="
+      out << format_unix(expires.seconds)
+    end
+    if age = @max_age
+      out << "; max-age="
+      out << age.to_seconds.to_s
+    end
+    out << "; Secure" if @secure == true
+    out << "; HttpOnly" if @http_only
+    if samesite = @samesite
+      out << "; SameSite="
+      out << samesite.to_s
+    end
+    if extension = @extension
+      out << "; "
+      out << extension
+    end
+  end
+
+  # Whether both say the same to a browser. `max_age` doesn't count.
+  def same?(other : Details) : Bool
+    return false if @path != other.path || @domain != other.domain || @extension != other.extension
+    @expires == other.expires && @samesite == other.samesite && @http_only == other.http_only && (@secure == true) == (other.secure == true)
+  end
+end

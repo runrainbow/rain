@@ -1,0 +1,142 @@
+# A handler's panic ends only its request (SPEC §7, security review
+# finding 13): that request gets a 500 and its connection closes, while
+# other clients, on other connections and kept-alive ones, are served
+# throughout. Each panic here ended the whole server before 2026-11-04:
+# an `Int64` overflow on a client's number, an index out of range, and a
+# value stored once that makes every later listing panic.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# The status line of the reply to one request on `conn`, or "closed" if
+# the server closed it (a write to a closed connection may fail, or a read
+# find its end, whichever the timing gives).
+def status(conn : TcpStream, path : String) : String | IoError | Cancelled
+  sent = conn.write("GET #{path} HTTP/1.1\r\nHost: x\r\n\r\n")
+  return "closed" if sent.is_a?(IoError)
+  return sent if sent.is_a?(Cancelled)
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    chunk = conn.read(4096)
+    return "closed" if chunk.is_a?(IoError)
+    return chunk if chunk.is_a?(Cancelled)
+    return "closed" if chunk.empty?
+    reply << chunk
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  head = reply[0, head_end]
+  length = 0_i64
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = reply[head_end + 4, reply.size - head_end - 4]
+  while body.bytesize < length
+    body << try conn.read(4096)
+  end
+  head.split("\r\n")[0] + " " + body
+end
+
+def once(port : Int64, path : String) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  status(conn, path)
+end
+
+# A client that keeps one connection and asks for `/ok` again and again:
+# how many 200s it got.
+def steady(port : Int64, times : Int64) : Int64
+  conn = TcpStream.connect("127.0.0.1", port)
+  return 0_i64 unless conn.is_a?(TcpStream)
+  ok = 0_i64
+  times.times do |_|
+    s = status(conn, "/ok")
+    ok += 1 if s.is_a?(String) && s.starts_with?("HTTP/1.1 200")
+    _ = sleep(1.milliseconds)
+  end
+  ok
+end
+
+# The attacks, while two other clients are served on kept-alive
+# connections.
+def attacker(port : Int64) : Stop | IoError | Cancelled
+  served = scope do |s|
+    a = s.spawn(port) { |p| steady(p, 40) }
+    b = s.spawn(port) { |p| steady(p, 40) }
+    s.spawn(port) do |p|
+      _ = attacks(p)
+      nil
+    end
+    a.wait + b.wait
+  end
+  puts "the other clients got #{served} of 80 answers"
+  Stop.new
+end
+
+def attacks(port : Int64) : Nil | IoError | Cancelled
+  puts try once(port, "/ok")
+  # `(page - 1) * 20` overflows for this page (R0101).
+  puts try once(port, "/page/-9223372036854775807")
+  # An index out of range (R0107).
+  puts try once(port, "/tag/7")
+  # The panicking request's connection closes; others on it aren't read.
+  conn = try TcpStream.connect("127.0.0.1", port)
+  puts try status(conn, "/tag/7")
+  puts try status(conn, "/ok")
+  # Stored: a quantity that makes every listing overflow (`qty * price`).
+  puts try once(port, "/store/4611686018427387904")
+  puts try once(port, "/list")
+  puts try once(port, "/list")
+  puts try once(port, "/ok")
+  nil
+end
+
+def num(s : String) : Int64
+  n = s.to_i64
+  return 0_i64 if n.nil?
+  n
+end
+
+store = Shared.new([] of Int64)
+server = Http::Server.new do |req|
+  parts = req.path.split("/")
+  if req.path == "/ok"
+    Http::Response.text("fine")
+  elsif parts[1] == "page"
+    page = num(parts[2])
+    Http::Response.text("offset #{(page - 1) * 20}")
+  elsif parts[1] == "tag"
+    tags = [] of String
+    Http::Response.text(tags[num(parts[2])])
+  elsif parts[1] == "store"
+    store.borrow_mut << (num(parts[2]))
+    Http::Response.text("stored")
+  else
+    total = 0_i64
+    store.borrow.each { |q| total += q * 2 }
+    Http::Response.text("total #{total}")
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| attacker(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

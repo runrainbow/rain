@@ -1,0 +1,266 @@
+require "./os"
+require "./net"
+require "../alloc/string"
+require "../alloc/error"
+
+# A failed I/O call (SPEC §14, decided for M11): what kind of failure, the
+# system's message, and the path it was about. File, directory and socket
+# calls return it in a union (`File.read(path) : String | IoError`).
+#
+# ```rain
+# e = IoError.from_errno(2, "Unable to read", "a.txt")
+# e.message # => "Unable to read: 'a.txt': No such file or directory"
+# ```
+struct IoError
+  include Error
+
+  # What went wrong, independent of the operating system's error numbers.
+  #
+  # ```rain
+  # r = File.read("/nonexistent/rain")
+  # if r.is_a?(IoError)
+  #   r.kind == IoError::Kind::NotFound # => true
+  # end
+  # ```
+  enum Kind
+    Other
+    NotFound
+    PermissionDenied
+    AlreadyExists
+    NotADirectory
+    IsADirectory
+    DirectoryNotEmpty
+    InvalidInput
+    ReadOnly
+    NoSpace
+    Busy
+    CrossDevice
+    TooManySymlinks
+    EndOfFile
+    # Bytes that don't hold what was expected: corrupt compressed data, a
+    # bad checksum (added 2026-10-31 for std/compress, as Rust's
+    # `InvalidData`).
+    InvalidData
+    # A deadline passed before the call could finish: a socket read or
+    # write given `deadline:` (added 2026-11-02 for `Http::Server`'s
+    # timeouts, as Rust's `TimedOut`), or the system's ETIMEDOUT.
+    TimedOut
+  end
+
+  getter kind : Kind
+  getter message : String
+  # The path the call was about; "" when there's none.
+  getter path : String
+
+  # An error with a kind and message, about no path.
+  #
+  # ```rain
+  # e = IoError.other("closed stream")
+  # e.message # => "closed stream"
+  # ```
+  def self.other(own message : String) : IoError = IoError.new(Kind::Other, message, "")
+
+  # The end of input came before what was
+  # asked for.
+  #
+  # ```rain
+  # IoError.end_of_file.message # => "End of file reached"
+  # ```
+  def self.end_of_file : IoError = IoError.new(Kind::EndOfFile, "End of file reached", "")
+
+  # Bytes that don't hold what was expected, such as corrupt compressed
+  # data (kind `InvalidData`).
+  #
+  # ```rain
+  # e = IoError.invalid_data("CRC32 checksum mismatch")
+  # e.kind == IoError::Kind::InvalidData # => true
+  # ```
+  def self.invalid_data(own message : String) : IoError = IoError.new(Kind::InvalidData, message, "")
+
+  # A deadline passed first (kind `TimedOut`).
+  #
+  # ```rain
+  # e = IoError.timed_out
+  # e.kind == IoError::Kind::TimedOut # => true
+  # e.message # => "Timed out"
+  # ```
+  def self.timed_out : IoError = IoError.new(Kind::TimedOut, "Timed out", "")
+
+  # The error for a system error number, with what was being done:
+  # `"Error opening file with mode 'r': 'x.txt': No such file or directory"`.
+  #
+  # ```rain
+  # e = IoError.from_errno(2, "Unable to read", "x")
+  # e.kind == IoError::Kind::NotFound # => true
+  # ```
+  def self.from_errno(code : Int64, what : String, path : String) : IoError
+    reason = Os.error_message(code)
+    message = path.empty? ? "#{what}: #{reason}" : "#{what}: '#{shown(path)}': #{reason}"
+    IoError.new(kind_of(code), message, path.clone)
+  end
+
+  # `path` for a message: names can hold line breaks and what a terminal
+  # acts on, so those are escaped (`path` itself has the name as it is).
+  private def self.shown(path : String) : String
+    out = ""
+    path.each_char { |c| out << (c == '\\' ? "\\" : c.escaped('\\')) }
+    out
+  end
+
+  # The kind for a system error number.
+  #
+  # ```rain
+  # IoError.kind_of(2) == IoError::Kind::NotFound # => true
+  # ```
+  def self.kind_of(code : Int64) : Kind
+    case Os.error_kind(code)
+    when 1 then Kind::NotFound
+    when 2 then Kind::PermissionDenied
+    when 3 then Kind::AlreadyExists
+    when 4 then Kind::NotADirectory
+    when 5 then Kind::IsADirectory
+    when 6 then Kind::DirectoryNotEmpty
+    when 7 then Kind::InvalidInput
+    when 8 then Kind::ReadOnly
+    when 9 then Kind::NoSpace
+    when 10 then Kind::Busy
+    when 11 then Kind::CrossDevice
+    when 12 then Kind::TooManySymlinks
+    when 13 then Kind::EndOfFile
+    when 14 then Kind::TimedOut
+    else
+      Kind::Other
+    end
+  end
+
+  # The error for a code from `Net` (std/os/net.rn): -2 for a host that
+  # doesn't resolve, else `-(1000 + errno)`.
+  #
+  # ```rain
+  # IoError.net(-2).message # => "unknown host"
+  # ```
+  def self.net(code : Int64) : IoError
+    return IoError.new(Kind::NotFound, "unknown host", "") if code == -2
+    errno = code <= -1000 ? -code - 1000 : 0_i64
+    IoError.new(kind_of(errno), Net.error_message(code), "")
+  end
+
+  # Whether it's a missing file or directory.
+  #
+  # ```rain
+  # IoError.from_errno(2, "x", "").not_found? # => true
+  # ```
+  def not_found? : Bool = @kind == Kind::NotFound
+end
+
+# A standard stream: `STDIN`, `STDOUT` or `STDERR`.
+# Standard output is buffered together with
+# `puts` until `flush`, the next read of standard input or the program's
+# end; standard error isn't buffered.
+#
+# ```rain
+# STDOUT.print("")
+# ```
+struct StdStream
+  @fd : Int64
+
+  # Writes text.
+  #
+  # ```rain
+  # STDERR.print("")
+  # ```
+  def print(text : String)
+    if @fd == 2
+      Os.write_err(text)
+    else
+      Os.write_out(text)
+    end
+  end
+
+  # Writes text and a newline.
+  #
+  # ```rain
+  # STDOUT.puts("") # => nil
+  # ```
+  def puts(text : String = "")
+    print(text.ends_with?("\n") ? text.clone : text + "\n")
+  end
+
+  # Writes what's buffered now (for `STDOUT`: what `print` and `puts`
+  # wrote so far); nothing to do for `STDERR`, which isn't buffered, or
+  # `STDIN`. Needs no capability: it's the program's own output. A fiber
+  # that sends a message while another waits on standard input flushes
+  # after writing it.
+  #
+  # ```rain
+  # STDOUT.print("")
+  # STDOUT.flush # => nil
+  # ```
+  def flush
+    Os.flush_out if @fd == 1
+  end
+
+  # The next line of input without its line ending, or nil at the end
+  # (for `STDIN`). Until input comes, only this fiber waits (through the
+  # poller, as a socket's reader does); a line that comes in pieces is
+  # read to its end.
+  #
+  # ```rain
+  # STDERR.gets.nil? # => true
+  # ```
+  def gets : String?
+    return nil if @fd != 0
+    return nil if !Os.fd_ready(0) && Net.wait_readable(0)
+    line = Os.read_line
+    Os.error == 0 ? line : nil
+  end
+
+  # Whether the stream is a terminal:
+  # a program asks for a password only when a person can type it.
+  #
+  # ```rain
+  # STDIN.tty? || !STDIN.tty? # => true
+  # ```
+  def tty? : Bool = Os.fd_tty(@fd)
+
+  # Asks for a secret at the terminal:
+  # writes `prompt` to standard error, then reads a line from standard
+  # input without showing what's typed, and returns it without its line
+  # ending. Nil for a stream other than `STDIN`, when standard input isn't
+  # a terminal (`tty?`; read a piped secret with `gets`), at the end of
+  # input (Ctrl-D), or when a signal the program catches comes. Echo always
+  # comes back: after the line, and before Ctrl-C ends the program. Unlike
+  # `gets`, it blocks the thread, not just the fiber, while it waits.
+  #
+  # ```rain
+  # STDOUT.read_secret("Password: ") # => nil
+  # ```
+  def read_secret(prompt : String = "") : String?
+    return nil if @fd != 0 || !Os.fd_tty(0)
+    Os.flush_out
+    Os.write_err(prompt) if !prompt.empty?
+    secret = Os.read_secret
+    Os.error == 0 ? secret : nil
+  end
+end
+
+STDIN = StdStream.new(0)
+STDOUT = StdStream.new(1)
+STDERR = StdStream.new(2)
+
+# Writes text to standard output, without a newline.
+#
+# ```rain
+# print("")
+# ```
+def print(text : String)
+  Os.write_out(text)
+end
+
+# The next line of standard input without its line ending, or nil at the
+# end.
+#
+# ```rain
+# STDERR.gets.nil? # => true
+# ```
+def gets : String? = STDIN.gets

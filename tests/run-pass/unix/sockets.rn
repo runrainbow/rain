@@ -1,0 +1,167 @@
+# timeout: 60
+# Unix domain sockets in one program: a server fiber answering several
+# clients at once (each parks while it waits), text split between reads,
+# a pair, the socket file's permissions, the stale-file rule (a file left
+# by a server that's gone is replaced; a live server's isn't, nor a file
+# of another kind), errors, and the file deleted when the listener drops.
+# Everything happens in a fresh temporary folder, removed at the end.
+
+def echo(conn : UnixStream) : Nil | IoError | Cancelled
+  while true
+    line = try conn.read(100)
+    return nil if line.empty?
+    try conn.write("echo " + line)
+  end
+  nil
+end
+
+def serve(listener : UnixListener, n : Int64)
+  _ = scope do |s|
+    n.times do
+      conn = listener.accept
+      case conn
+      in UnixStream then s.spawn(conn) { |c| echo(c) }
+      in IoError then puts "accept failed: #{conn.message}"
+      in Cancelled then nil
+      end
+    end
+  end
+end
+
+def client(path : String, name : String) : String | IoError | Cancelled
+  conn = try UnixStream.connect(path)
+  try conn.write("héllo from #{name}")
+  reply = try conn.read(100)
+  # One character split across two writes arrives whole.
+  bytes = "wörld".bytes
+  try conn.write_bytes(bytes[0, 2])
+  try sleep(10.milliseconds)
+  try conn.write_bytes(bytes[2, bytes.size - 2])
+  # The server echoes each read: the "w" first, then "örld", whole.
+  more = try conn.read(100)
+  while !more.ends_with?("rld")
+    rest = try conn.read(100)
+    return "#{name}: the connection ended" if rest.empty?
+    more << rest
+  end
+  whole = !more.includes?("\uFFFD") && more.gsub("echo ", "") == "wörld"
+  "#{name} got: #{reply}; the split character came whole: #{whole}"
+end
+
+def show(r : UnixStream | IoError) : String
+  case r
+  in IoError then "error: #{r.message}"
+  in UnixStream then "connected"
+  end
+end
+
+def show_bind(r : UnixListener | IoError) : String
+  case r
+  in IoError then "error: #{r.message}"
+  in UnixListener then "bound"
+  end
+end
+
+def line(x : String | IoError | Cancelled) : String
+  case x
+  in String then x.clone
+  in IoError then "client error: #{x.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+def conversations(path : String) : Nil | IoError | Cancelled
+  listener = try UnixListener.bind(path, mode: 0o600)
+  info = File.info(path)
+  if info.is_a?(File::Info)
+    puts "permissions #{info.permissions.to_s(8)}, #{info.type}"
+  end
+  puts "path ends with s.sock: #{listener.path.ends_with?("/s.sock")}"
+  r = scope do |s|
+    a = s.spawn(path.clone) { |p| client(p, "a") }
+    b = s.spawn(path.clone) { |p| client(p, "b") }
+    c = s.spawn(path.clone) { |p| client(p, "c") }
+    serve(listener, 3)
+    puts line(a.wait)
+    puts line(b.wait)
+    puts line(c.wait)
+  end
+  puts "binding a live server's path: #{show_bind(UnixListener.bind(path))}"
+  nil
+end
+
+def bind_and_drop(path : String) : String = show_bind(UnixListener.bind(path))
+
+def replaced(path : String)
+  first = UnixListener.bind(path)
+  _ = File.delete(path)
+  keep_second(path, first)
+  puts "and goes with its own: #{!File.exists?(path)}"
+end
+
+def keep_second(path : String, own first : UnixListener | IoError)
+  second = UnixListener.bind(path)
+  drop_first(first)
+  puts "the replacement survives the first listener: #{File.exists?(path)} #{second.is_a?(UnixListener)}"
+end
+
+def drop_first(own first : UnixListener | IoError)
+end
+
+def pair_round_trip : String | IoError | Cancelled
+  pair = try UnixStream.pair
+  x, y = pair
+  r = scope do |s|
+    f = s.spawn(y) do |peer|
+      got = try peer.read_bytes(10)
+      try peer.write_bytes(got.reverse)
+      nil
+    end
+    sent = x.write_bytes([1_u8, 2_u8, 3_u8])
+    back = x.read_bytes(10)
+    _ = f.wait
+    back
+  end
+  got = try r
+  "pair: #{got}"
+end
+
+dir = File.tempname("rain-unix", nil)
+_ = Dir.mkdir(dir)
+path = File.join(dir.clone, "s.sock")
+
+result = conversations(path)
+case result
+in Nil then nil
+in IoError then puts "error: #{result.message}"
+in Cancelled then puts "cancelled"
+end
+puts "file gone after the listener drops: #{!File.exists?(path)}"
+
+# A server that's gone without deleting its file (as after a crash).
+fd = Net.listen_unix(path, -1)
+Net.close(fd)
+puts "stale file left: #{File.exists?(path)}"
+puts "connecting to it: #{show(UnixStream.connect(path))}"
+puts "binding over the stale file: #{bind_and_drop(path)}"
+puts "deleted again: #{!File.exists?(path)}"
+
+# A path holding a file of another kind is left alone.
+plain = File.join(dir.clone, "plain.txt")
+_ = File.write(plain, "keep me")
+puts "binding a plain file's path: #{bind_and_drop(plain)}"
+puts "the file is untouched: #{File.read(plain) == "keep me"}"
+_ = File.delete(plain)
+
+# A listener whose file was replaced doesn't delete the new one.
+replaced(path)
+
+back = pair_round_trip
+puts line(back)
+
+puts "missing: #{show(UnixStream.connect(File.join(dir.clone, "missing.sock")))}"
+long = "/tmp/" + "x" * 200 + ".sock"
+puts "too long: #{show_bind(UnixListener.bind(long))}"
+puts "empty: #{show(UnixStream.connect(""))}"
+_ = Dir.delete(dir)
+puts "folder removed: #{!Dir.exists?(dir)}"

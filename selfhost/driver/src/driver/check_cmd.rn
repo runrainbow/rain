@@ -1,0 +1,456 @@
+# crates/driver/src/main.rs, `rain check`'s half: `report`, `check`,
+# `check_quietly`, `check_with_cache`, `write_interfaces`,
+# `unloadable_note`, `report_checked`, `type_check_partial`, `borrowck`,
+# `analyze_cached`, `analyze_with`, and `timing`, `timing_note`.
+#
+# How the port differs:
+# - The port is a release build of the compiler (`cfg!(debug_assertions)`
+#   is false): the ownership check leaves out the standard library's
+#   functions unless `RAIN_CHECK_STD` is set, as `target/release/rain`
+#   does. The diagnostics are the same either way (the standard library
+#   is clean); only `RAIN_TIMINGS`'s counts differ from a debug Rust
+#   compiler's.
+# - Rust's `timed(name, || ...)` is `Os.clock_mono` before and
+#   `CheckCmd.timing` after.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./drop"
+require "./analyze"
+require "./caps"
+require "./doclint"
+require "./dump"
+require "./check_cache"
+require "./clone_lint"
+require "./iface"
+require "./index"
+
+# How `rain check` prints its diagnostics (Rust's `Format`).
+enum CheckFormat
+  Human
+  Json
+end
+
+# `rain check` and the analysis it shares with builds.
+module CheckCmd
+  # Prints diagnostics; the exit code for them.
+  def self.report(map : Diagnostics::SourceMap, diagnostics : Array(Diagnostics::Diagnostic), format : CheckFormat) : Int64
+    errors = Diagnostics::Render.count(diagnostics, Diagnostics::Severity::Error)
+    case format
+    in Json then print Diagnostics::Render.json(map, diagnostics)
+    in Human
+      STDERR.print(Diagnostics::Render.human(map, diagnostics))
+      if errors > 0
+        s = errors == 1 ? "" : "s"
+        STDERR.puts("error: #{errors} error#{s}; run `rain explain <code>` for details")
+      end
+    end
+    errors > 0 ? 1_i64 : 0_i64
+  end
+
+  # `rain check PATH`.
+  def self.check(path : String, format : CheckFormat) : Int64
+    t = Os.clock_mono
+    project = Drops.load_with_interfaces(path)
+    CheckCmd.timing("load", t)
+    CheckCmd.check_with_cache!(mut project, path)
+    # The doc-example lint, for a library drop that doesn't turn it off.
+    if !project.drops.empty? && DocLint.wanted(project.drops[0])
+      DocLint.missing_examples(project.map, project.drops[0].files).each { |d| project.diagnostics << d.clone }
+    end
+    Driver.mark_root_causes(mut project.diagnostics)
+    if format == CheckFormat::Human && Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) == 0
+      files = 0_i64
+      name = "?"
+      if !project.drops.empty?
+        files = project.drops[0].files.size
+        name = project.drops[0].name
+      end
+      s = files == 1 ? "" : "s"
+      deps = project.drops.size - 1
+      deps = 0_i64 if deps < 0
+      dep_text = ""
+      if deps == 1
+        dep_text = ", 1 dependency"
+      elsif deps > 1
+        dep_text = ", #{deps} dependencies"
+      end
+      STDERR.puts("checked drop `#{name}`: #{files} file#{s}#{dep_text}")
+    end
+    CheckCmd.report(project.map, project.diagnostics, format)
+  end
+
+  # `rain check` without printing: the errors as text if the program
+  # doesn't check.
+  def self.check_quietly(path : String) : String?
+    root = Drops.project_root(path)
+    project = Drops.load_with_interfaces(root)
+    CheckCmd.check_with_cache!(mut project, root)
+    Driver.mark_root_causes(mut project.diagnostics)
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      return Diagnostics::Render.human(project.map, project.diagnostics)
+    end
+    nil
+  end
+
+  # `rain check`'s analysis: like `analyze`, but leaving out the function
+  # bodies an earlier check found clean, and the ownership check of code
+  # whose result it kept, and remembering this check's clean ones
+  # (check_cache.rn). Reports the same diagnostics as a full check, and
+  # writes interface files for the dependencies.
+  def self.check_with_cache!(mut project : Project, path : String) : Nil
+    cache = CheckCache.open(path, project)
+    had_core = !project.core.nil?
+    attempt = 0
+    while true
+      return if !Analyze.checks?(project)
+      core = Analyze.take_core!(mut project)
+      stripped = Analyze.stripped_of(project, core)
+      input = Analyze.hir_input!(mut project, mut core)
+      t = Os.clock_mono
+      ck = Hir::Check.begin(input)
+      bc = cache.start!(ck.prog, input.map)
+      bc.stripped = stripped.clone
+      partial = Hir::Check.partial(mut ck, bc)
+      CheckCmd.timing("check", t)
+      again = 0
+      if attempt == 0 && !partial.state.prog.unloadable.empty?
+        # A body saved in an interface file didn't load into this
+        # program: check everything from source.
+        CheckCmd.unloadable_note(partial.state.prog)
+        again = 1
+      elsif attempt < 2 && !cache.inferred_unchanged(partial.state.prog)
+        # A return or block type inferred from a body changed, so bodies
+        # left out may now check differently: check everything.
+        again = 2
+      end
+      if again != 0
+        Analyze.give_back!(mut input, mut project, mut core)
+        if again == 1
+          project = Drops.load_from_source(path, tests: false)
+          cache.reopen!(project)
+          attempt = 1
+        else
+          project = Drops.load_with_interfaces(path)
+          cache.forget!
+          attempt = 2
+        end
+        next
+      end
+      partial.diagnostics.each { |d| project.diagnostics << d.clone }
+      CheckCmd.report_checked(partial.state.prog)
+      if !ENV["RAIN_TIMINGS"]?.nil?
+        total = 0
+        partial.state.prog.def_spans.each { |sp| total += 1 if !sp.nil? }
+        STDERR.puts("timing: cache reused #{CheckCache.reused(partial.state.prog)} of #{total} function bodies")
+      end
+      if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+        Analyze.ownership_despite_errors(project.diagnostics, partial.state.prog).each { |d| project.diagnostics << d.clone }
+        Analyze.give_back!(mut input, mut project, mut core)
+        project.core = core if had_core
+        return
+      end
+      CheckCmd.check_lowered!(mut project, mut cache, mut input, mut core, mut partial, stripped, had_core)
+      return
+    end
+  end
+
+  # The rest of `check_with_cache!` once the type check is clean:
+  # lowering for a check (checking bodies left out that instances need),
+  # the ownership and capability checks, saving the cache, and the
+  # interface files.
+  private def self.check_lowered!(mut project : Project, mut cache : CheckCache, mut input : Hir::Input, mut core : LoadedDrop, mut partial : Hir::Partial, stripped : Array(Hash(String, Array(UInt8))?), had_core : Bool) : Nil
+    t = Os.clock_mono
+    back = Hir::Program.new
+    mir = Mir::Lower.lower_for_check_keep(replace(mut partial.state.prog, Hir::Program.new), mut back)
+    partial.state.prog = back
+    t = CheckCmd.timing("lower", t)
+    # Generic code that what was checked reaches other than by calling it
+    # may have been left out: its instances need their bodies.
+    asked = [] of Int64
+    while CheckCmd.asks_more(mir.missing, mut asked)
+      CheckCmd.timing_note("checking #{mir.missing.size} left-out bodies that instances need")
+      more = partial.check_more!(input, mir.missing, stripped)
+      more.each { |d| project.diagnostics << d.clone }
+      if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+        Analyze.give_back!(mut input, mut project, mut core)
+        project.core = replace(mut core, LoadedDrop.new(name: "", namespace: "")) if had_core
+        return
+      end
+      t = Os.clock_mono
+      back2 = Hir::Program.new
+      mir = Mir::Lower.lower_for_check_keep(replace(mut partial.state.prog, Hir::Program.new), mut back2)
+      partial.state.prog = back2
+      t = CheckCmd.timing("lower", t)
+    end
+    program = replace(mut partial.state.prog, Hir::Program.new)
+    t = Os.clock_mono
+    checked = CheckCmd.borrowck(project, input.map, mut program, mir)
+    t = CheckCmd.timing("borrowck", t)
+    found_in = CacheClosures.found_in(program, mir, checked)
+    diags = [] of Diagnostics::Diagnostic
+    checked.each { |x| diags << x[1].clone }
+    mir.diags.each { |d| diags << d.clone }
+    projects = Analyze.listing_projects(project)
+    per_fn = Caps.per_function_cached(projects, mir, cache.summaries(program, mir))
+    used = Caps.by_drop_extra(projects, mir, per_fn, cache.skipped_uses(program))
+    Caps.check_with(projects, used).each { |d| diags << d.clone }
+    Caps.contract_uses(projects, mir, per_fn).each { |d| diags << d.clone }
+    CheckCmd.timing("capabilities", t)
+    Driver.sort_by_span(diags).each { |d| project.diagnostics << d.clone }
+    t = Os.clock_mono
+    saved = cache.save(input.map, program, mir, per_fn, project.diagnostics, found_in)
+    CheckCmd.timing("cache", t)
+    Analyze.give_back!(mut input, mut project, mut core)
+    project.core = replace(mut core, LoadedDrop.new(name: "", namespace: "")) if had_core
+    CheckCmd.write_interfaces(project, program, saved)
+    t = Os.clock_mono
+    DefIndex.update(project, program, saved, cache.print)
+    CheckCmd.timing("index update", t)
+  end
+
+  # Whether lowering asked for left-out bodies not asked for before
+  # (Rust's `!missing.is_empty() && missing.iter().any(|f| asked.insert(*f))`).
+  private def self.asks_more(missing : Array(Hir::FuncId), mut asked : Array(Int64)) : Bool
+    fresh = false
+    missing.each do |f|
+      if !asked.includes?(f.index)
+        asked << f.index
+        fresh = true
+      end
+    end
+    fresh
+  end
+
+  # Writes interface files for the drops read from source whose check was
+  # clean, unless `RAIN_INTERFACES=0`.
+  def self.write_interfaces(project : Project, program : Hir::Program, saved : CacheSaved) : Nil
+    return if !Iface.enabled || project.core.nil?
+    t = Os.clock_mono
+    Iface.write_all(project, program, saved.records, saved.bodies, project.diagnostics)
+    CheckCmd.timing("interfaces", t)
+  end
+
+  # With `RAIN_TIMINGS`, which saved bodies of interface files didn't
+  # load (the check starts again from source).
+  def self.unloadable_note(program : Hir::Program) : Nil
+    keys = [] of String
+    all = program.func_keys
+    program.unloadable.items.each { |f| keys << all[f.index] if keys.size < 3 }
+    CheckCmd.timing_note("#{program.unloadable.size} bodies of interface files didn't load (#{keys.join(", ")}); checking from source")
+  end
+
+  # With `RAIN_TIMINGS`, how many function bodies were checked, by drop.
+  def self.report_checked(program : Hir::Program) : Nil
+    return if ENV["RAIN_TIMINGS"]?.nil?
+    by_drop = [] of Int64
+    seen = [] of Bool
+    program.drops.size.times do
+      by_drop << 0_i64
+      seen << false
+    end
+    i = 0
+    while i < program.def_spans.size
+      if !program.def_spans[i].nil?
+        id = Hir::FuncId.new(i)
+        d = program.funcs[i].drop
+        seen[d] = true
+        code = false
+        case program.funcs[i].body
+        in Hir::FuncBody::Code then code = true
+        else
+          nil
+        end
+        by_drop[d] += 1 if code && !program.loaded.includes?(id) && !program.from_interface.includes?(id)
+      end
+      i += 1
+    end
+    parts = [] of String
+    d2 = 0
+    while d2 < program.drops.size
+      parts << "#{program.drops[d2]} #{by_drop[d2]}" if seen[d2]
+      d2 += 1
+    end
+    STDERR.puts("timing: bodies checked: #{parts.join(", ")}; from interface files: #{program.from_interface.size}")
+  end
+
+  # The ownership check, with the MIR function each diagnostic came from.
+  # It leaves out instances, stubs, code whose result the check cache
+  # kept (functions lowered from a body the cache says is unchanged), and
+  # (unless `RAIN_CHECK_STD`) the standard library's functions. `map` is
+  # the project's, which a check lends to its input meanwhile.
+  def self.borrowck(project : Project, map : Diagnostics::SourceMap, mut program : Hir::Program, mir : Mir::Program) : Array({Int64, Diagnostics::Diagnostic})
+    all = !ENV["RAIN_CHECK_STD"]?.nil?
+    std = [] of Bool
+    d = 0
+    while d < mir.drops.size
+      s = false
+      if !all
+        if mir.drops[d].core
+          s = true
+        elsif d < project.drops.size && project.drops[d].std && project.drops[d].name == mir.drops[d].name
+          s = true
+        end
+      end
+      std << s
+      d += 1
+    end
+    reused = [] of Bool
+    i = 0
+    while i < mir.funcs.size
+      r = false
+      if i < mir.origins.size
+        if o = mir.origins[i]
+          r = program.unchanged.includes?(o)
+        end
+      end
+      reused << r
+      i += 1
+    end
+    if !ENV["RAIN_TIMINGS"]?.nil?
+      n = 0
+      rn = 0
+      j = 0
+      while j < mir.funcs.size
+        wanted = !mir.funcs[j].instance && !mir.funcs[j].skipped && (mir.funcs[j].drop >= std.size || !std[mir.funcs[j].drop])
+        stub = false
+        if mir.funcs[j].skipped && mir.funcs[j].check_only && reused[j]
+          if o2 = mir.origins[j]
+            stub = !program.skipped.includes?(o2)
+          end
+        end
+        if wanted || stub
+          n += 1
+          rn += 1 if reused[j]
+        end
+        j += 1
+      end
+      STDERR.puts("timing: ownership reused #{rn} of #{n} functions")
+    end
+    checked = Mir::Borrowck.check_each(mir) { |i2, f| (f.drop >= std.size || !std[f.drop]) && !reused[i2] }
+    ran = [] of Bool
+    j2 = 0
+    while j2 < mir.funcs.size
+      ran << (!mir.funcs[j2].instance && !mir.funcs[j2].skipped && (mir.funcs[j2].drop >= std.size || !std[mir.funcs[j2].drop]) && !reused[j2])
+      j2 += 1
+    end
+    t = Os.clock_mono
+    lint = CloneLint.unneeded(project, map, mut program, mir, checked, ran)
+    CheckCmd.timing("clone lint", t)
+    lint.each { |x| checked << x.clone }
+    checked
+  end
+
+  # `analyze_both` for a build or a run: clean functions' bodies are
+  # loaded from `rain check`'s cache instead of checked, the ownership
+  # check reuses their results, and the cache is saved afterwards
+  # (Rust's `analyze_cached`). The checked program goes in `hir` and the
+  # MIR in `mir`; whether it all passed.
+  def self.analyze_cached!(mut project : Project, path : String, mut hir : Hir::Program, mut mir : Mir::Program) : Bool
+    cache = CheckCache.open(path, project)
+    cache.for_build = true
+    CheckCmd.analyze_with!(mut project, mut cache, mut hir, mut mir) do |source|
+      source ? Drops.load_from_source(path, tests: false) : Drops.load_with_interfaces(path)
+    end
+  end
+
+  # `analyze_cached!` with the cache to use, and how to load the project
+  # again if loaded bodies can't be trusted (the block gets true for every
+  # drop from source, when an interface file's body didn't load; false
+  # for a load with interface files, after an inferred type changed).
+  def self.analyze_with!(mut project : Project, mut cache : CheckCache, mut hir : Hir::Program, mut mir : Mir::Program, & : Bool -> Project) : Bool
+    attempt = 0
+    program = Hir::Program.new
+    while true
+      return false if !CheckCmd.type_check_cached!(mut project, mut cache, mut program)
+      if attempt == 0 && !program.unloadable.empty?
+        CheckCmd.unloadable_note(program)
+        project = yield(true)
+        cache.reopen!(project)
+        attempt = 1
+        next
+      end
+      if attempt < 2 && !cache.inferred_unchanged(program)
+        project = yield(false)
+        cache.forget!
+        attempt = 2
+        next
+      end
+      break
+    end
+    CheckCmd.report_checked(program)
+    if !ENV["RAIN_TIMINGS"]?.nil?
+      total = 0
+      program.def_spans.each { |sp| total += 1 if !sp.nil? }
+      STDERR.puts("timing: build loaded #{program.loaded.size} of #{total} function bodies")
+    end
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      Analyze.ownership_despite_errors(project.diagnostics, program).each { |d| project.diagnostics << d.clone }
+      return false
+    end
+    t = Os.clock_mono
+    back = Hir::Program.new
+    lowered = Mir::Lower.lower_keep(program, mut back)
+    program = back
+    t = CheckCmd.timing("lower", t)
+    checked = CheckCmd.borrowck(project, project.map, mut program, lowered)
+    t = CheckCmd.timing("borrowck", t)
+    found_in = CacheClosures.found_in(program, lowered, checked)
+    diags = [] of Diagnostics::Diagnostic
+    checked.each { |x| diags << x[1].clone }
+    lowered.diags.each { |d| diags << d.clone }
+    projects = Analyze.listing_projects(project)
+    per_fn = Caps.per_function(projects, lowered)
+    used = Caps.by_drop(projects, lowered, per_fn)
+    Caps.check_with(projects, used).each { |d| diags << d.clone }
+    Caps.contract_uses(projects, lowered, per_fn).each { |d| diags << d.clone }
+    CheckCmd.timing("capabilities", t)
+    ok = Diagnostics::Render.count(diags, Diagnostics::Severity::Error) == 0
+    Driver.sort_by_span(diags).each { |d| project.diagnostics << d.clone }
+    t = Os.clock_mono
+    saved = cache.save(project.map, program, lowered, per_fn, project.diagnostics, found_in)
+    CheckCmd.timing("cache", t)
+    CheckCmd.write_interfaces(project, program, saved)
+    hir = program
+    mir = lowered
+    ok
+  end
+
+  # Rust's `type_check` with a cache: the program in `out`; whether
+  # checking ran.
+  def self.type_check_cached!(mut project : Project, mut cache : CheckCache, mut out : Hir::Program) : Bool
+    return false if !Analyze.checks?(project)
+    had_core = !project.core.nil?
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    t = Os.clock_mono
+    ck = Hir::Check.begin(input)
+    bc = cache.start!(ck.prog, input.map)
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    CheckCmd.timing("check", t)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    project.core = core if had_core
+    out = replace(mut checked.program, Hir::Program.new)
+    true
+  end
+
+  # With `RAIN_TIMINGS`, prints how long phase `name` took since `start`
+  # (an `Os.clock_mono` reading) as Rust's `timing` does; the reading now.
+  def self.timing(name : String, start : Int64) : Int64
+    now = Os.clock_mono
+    if !ENV["RAIN_TIMINGS"]?.nil?
+      tenths = (now - start) // 100000
+      STDERR.puts("timing: #{name} #{tenths // 10}.#{tenths % 10}ms")
+    end
+    now
+  end
+
+  # With `RAIN_TIMINGS`, prints a note about the build to stderr.
+  def self.timing_note(note : String) : Nil
+    STDERR.puts("timing: #{note}") if !ENV["RAIN_TIMINGS"]?.nil?
+  end
+end

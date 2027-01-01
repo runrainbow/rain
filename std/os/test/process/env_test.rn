@@ -1,0 +1,133 @@
+require "./helpers"
+
+test "set, read, change and delete" do
+  assert(ENV["RAIN_X"]?.nil?)
+  assert(!ENV.has_key?("RAIN_X"))
+  assert(ENV.delete("RAIN_X").nil?)
+  ENV.set("RAIN_X", "one")
+  ENV.set("RAIN_X", "two=2")
+  assert_eq(ENV["RAIN_X"], "two=2")
+  assert_eq(ENV.fetch("RAIN_X", "d"), "two=2")
+  assert_eq(ENV.delete("RAIN_X"), "two=2")
+  assert_eq(ENV.fetch("RAIN_X", "d"), "d")
+end
+
+test "set to nothing is set" do
+  ENV.set("RAIN_X", "")
+  assert_eq(ENV["RAIN_X"]?, "")
+  assert_eq(ENV["RAIN_X"], "")
+  assert_eq(ENV.fetch("RAIN_X", "d"), "")
+  assert(ENV.has_key?("RAIN_X"))
+  assert_eq(ENV.to_h["RAIN_X"], "")
+  assert_eq(ENV.delete("RAIN_X"), "")
+  assert(ENV["RAIN_X"]?.nil?)
+end
+
+test "names that can't be set aren't" do
+  ENV.set("A", "x=y")
+  ["A=x", "A=", "=", "=A", "", "A\0", "A\0B", "\0"].each do |name|
+    assert(ENV[name]?.nil?)
+    assert_eq(ENV.fetch(name, "d"), "d")
+    assert(!ENV.has_key?(name))
+    assert(ENV.delete(name).nil?)
+    r = ->(n : String) { ENV.set(n, "v") }.call_catching(name)
+    assert(r.is_a?(Panic) && r.message == "environment variable names can't contain '=' or NUL")
+  end
+  assert_eq(ENV["A"], "x=y")
+  r = ->(v : String) { ENV.set("A", v) }.call_catching("v\0w")
+  assert(r.is_a?(Panic) && r.message == "environment variable values can't contain NUL")
+  assert_eq(ENV["A"], "x=y")
+  assert_eq(ENV.keys, ["A"])
+end
+
+test "a missing one panics, shown harmlessly" do
+  r = ->(n : String) { ENV[n] }.call_catching("X")
+  assert(r.is_a?(Panic) && r.message == "environment variable \"X\" isn't set")
+  r = ->(n : String) { ENV[n] }.call_catching("\u{1b}[2J")
+  assert(r.is_a?(Panic) && !r.message.includes?("\u{1b}"))
+end
+
+test "keys are sorted and to_h has them all" do
+  ["B", "A", "C", "a", "Ä"].each { |n| ENV.set(n, "v#{n}") }
+  assert_eq(ENV.keys, ["A", "B", "C", "a", "Ä"])
+  all = ENV.to_h
+  assert_eq(all.size, 5)
+  all.each { |n, v| assert_eq(v, "v#{n}") }
+end
+
+property "what's set is read back" do |name : String, value : String|
+  fits = !name.empty? && !name.includes?("=") && !name.includes?("\0") && !value.includes?("\0")
+  if fits
+    ENV.set(name, value)
+    ENV[name] == value && ENV.delete(name) == value && !ENV.has_key?(name)
+  else
+    r = ->(n : String, v : String) { ENV.set(n, v) }.call_catching(name, value)
+    r.is_a?(Panic)
+  end
+end
+
+# The value is never "", so a reader that sees "" saw one that wasn't set.
+test "a variable that comes and goes is never empty" do
+  done = Shared.new(Atomic(Bool).new(false))
+  wrong = scope(parallel: true) do |s|
+    s.spawn do
+      i = 0
+      while i < 60_000
+        ENV.set("RAIN_X", "here")
+        _ = ENV.delete("RAIN_X")
+        i += 1
+      end
+      done.borrow.set(true)
+    end
+    a = s.spawn { wrong_reads(done.borrow) }
+    b = s.spawn { wrong_reads(done.borrow) }
+    a.wait + b.wait
+  end
+  assert_eq(wrong, 0)
+end
+
+def wrong_reads(done : Atomic(Bool)) : Int64
+  wrong = 0
+  while !done.get
+    v = ENV["RAIN_X"]?
+    wrong += 1 if !v.nil? && v != "here"
+    wrong += 1 if ENV.fetch("RAIN_X", "none") == ""
+    h = ENV.to_h
+    h.each { |_, value| wrong += 1 if value != "here" }
+    old = ENV.delete("RAIN_X")
+    wrong += 1 if !old.nil? && old != "here"
+  end
+  wrong
+end
+
+test "variables change while programs start" do
+  scope(parallel: true) do |s|
+    s.spawn do
+      i = 0
+      while i < 20_000
+        ENV.set("RAIN_#{i % 50}", "x".rjust(i % 300))
+        _ = ENV.delete("RAIN_#{(i * 7) % 50}")
+        i += 1
+      end
+    end
+    i = 0
+    while i < 30
+      assert_eq(ran(Process.run("printf", ["%s", "ok"])).output, "ok")
+      p = started("sh", ["-c", "exit 0"])
+      assert(ended(p).success?)
+      i += 1
+    end
+  end
+end
+
+test "the real one, which children get" do
+  ENV.set("RAIN_X", "a test's own")
+  ENV.use_real
+  assert(ENV["RAIN_X"]?.nil?)
+  assert(ENV.has_key?("PATH"))
+  ENV.set("RAIN_X", "set here")
+  assert_eq(ran(Process.run("sh", ["-c", "echo $RAIN_X"])).output, "set here\n")
+  _ = ENV.delete("RAIN_X")
+  assert_eq(ran(Process.run("sh", ["-c", "echo ${RAIN_X-unset}"])).output, "unset\n")
+  assert(ARGV.size >= 0)
+end

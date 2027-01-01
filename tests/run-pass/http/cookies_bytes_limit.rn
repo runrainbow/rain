@@ -1,0 +1,83 @@
+# The HTTP server's cookies (each its own set-cookie header), byte bodies
+# (sent as they are, with their length), and its body limit (a 413 before
+# the body is read, then the connection closes), and a 304 with neither
+# a length nor a body, on a connection that goes on.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# The reply's head lines, and its body's length in bytes.
+def ask(conn : TcpStream, request : String) : String | IoError | Cancelled
+  try conn.write(request)
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    reply << try conn.read(4096)
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  head = reply[0, head_end]
+  length = 0
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = reply[head_end + 4, reply.size - head_end - 4]
+  while body.bytesize < length
+    body << try conn.read(4096)
+  end
+  lines = head.split("\r\n").select { |l| !l.starts_with?("connection") }
+  lines.join(" / ") + " | " + body.bytesize.to_s + " bytes"
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  puts try ask(conn, "GET /cookies HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try ask(conn, "GET /bytes HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try ask(conn, "GET /cached HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try ask(conn, "GET /cookies HTTP/1.1\r\nHost: x\r\n\r\n")
+  big = try TcpStream.connect("127.0.0.1", port)
+  puts try ask(big, "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n")
+  rest = try big.read(100)
+  puts "after the 413: #{rest.empty? ? "closed" : "open"}"
+  Stop.new
+end
+
+server = Http::Server.new(max_body: 1000) do |req|
+  if req.path == "/cookies"
+    r = Http::Response.text("two cookies")
+    a = Http::Cookie.create("a", "1", path: "/")
+    r.cookies << a if a.is_a?(Http::Cookie)
+    b = Http::Cookie.create("b", "2", path: "/", http_only: true)
+    r.cookies << b if b.is_a?(Http::Cookie)
+    r
+  elsif req.path == "/cached"
+    Http::Response.text("this body is never sent", 304)
+  elsif req.path == "/bytes"
+    Http::Response.binary([0_u8, 1_u8, 80_u8, 78_u8, 71_u8, 10_u8], "image/png")
+  else
+    Http::Response.text("read #{req.body.bytesize}")
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

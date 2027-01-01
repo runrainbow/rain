@@ -1,0 +1,200 @@
+# URLs as an attacker would write them
+# to make two parsers disagree (SSRF and open-redirect bypasses), and the
+# CVEs for
+# URL parsers. Each case says what it guards against.
+
+require "uri"
+
+def parsed(text : String) : Uri
+  r = Uri.parse(text)
+  case r
+  in Uri then r
+  in Uri::ParseError then panic("#{text.inspect}: #{r.message}")
+  end
+end
+
+def refused(text : String) : Bool = Uri.parse(text).is_a?(Uri::ParseError)
+
+test "a backslash before the query is refused (browsers read it as /)" do
+  # Orange Tsai's `http://evil\@good`: good.example to an RFC parser,
+  # evil.example to a browser.
+  assert(refused("http://evil.example\\@good.example/"))
+  assert(refused("http://good.example\\evil.example/"))
+  # `/\evil.example` is `//evil.example` to a browser: an open redirect.
+  assert(refused("/\\evil.example"))
+  assert(refused("\\\\evil.example"))
+  assert(refused("http:\\\\evil.example"))
+  # In the query or fragment it's data.
+  assert_eq(parsed("/a?b=\\c#\\d").query.clone, "b=\\c")
+end
+
+test "control characters inside are refused; spaces and controls at the ends dropped" do
+  # A browser drops tabs and newlines: `java\nscript:` is `javascript:`.
+  assert(refused("java\nscript:alert(1)"))
+  assert(refused("jav\tascript:alert(1)"))
+  assert(refused("http://a.example/\r\nSet-Cookie: x=1"))
+  assert(refused("http://a.example/?q=\u{0}x"))
+  assert(refused("http://a.example/\u{7f}"))
+  u = parsed("  \tjavascript:alert(1)\n ")
+  assert_eq(u.scheme.clone, "javascript")
+  assert(!u.relative?)
+end
+
+test "user information ends at the last @ (CVE-2025-47912's class, H-67)" do
+  u = parsed("http://a@b@evil.example/")
+  assert_eq(u.host.clone, "evil.example")
+  assert_eq(u.user.clone, "a@b")
+  assert_eq(parsed("http://good.example@evil.example/").host.clone, "evil.example")
+  assert_eq(parsed("http://good.example%2F@evil.example/").host.clone, "evil.example")
+  assert_eq(parsed("http://evil.example#@good.example/").host.clone, "evil.example")
+  assert_eq(parsed("http://evil.example?@good.example/").host.clone, "evil.example")
+end
+
+test "hosts can't hold what no host may, once decoded" do
+  # `evil.example/.good.example` would pass a suffix check.
+  assert(refused("http://evil.example%2F.good.example/"))
+  assert(refused("http://evil.example%40good.example/"))
+  assert(refused("http://evil.example%3A80/"))
+  assert(refused("http://evil.example%00.good.example/"))
+  assert(refused("http://a%2525b/"))
+  assert(refused("http://a b/"))
+  assert(refused("http://a%20b/"))
+  assert(refused("http://a[b/"))
+  assert(refused("http://a]b/"))
+  assert(refused("http://a^b/"))
+  assert(refused("http://a|b/"))
+  assert(refused("http://a<b>/"))
+  # Bytes that aren't UTF-8 once decoded.
+  assert(refused("http://%FF.example/"))
+  # Decoded names that are fine.
+  assert_eq(parsed("http://%65vil.example/").host.clone, "evil.example")
+  assert_eq(parsed("http://b%C3%BCcher.example/").host.clone, "bücher.example")
+end
+
+test "ports are digits up to 65535 (CVE-2019-14809's class, H-67)" do
+  assert(refused("http://a.example:65536/"))
+  assert(refused("http://a.example:99999999999999999999999/"))
+  assert(refused("http://a.example:-1/"))
+  assert(refused("http://a.example:+80/"))
+  assert(refused("http://a.example:1_0/"))
+  assert(refused("http://a.example:80x/"))
+  assert(refused("http://a.example:8 0/"))
+  assert_eq(parsed("http://a.example:65535/").port, 65535)
+  assert_eq(parsed("http://a.example:0080/").port, 80)
+  assert_eq(parsed("http://a.example:/").port, nil)
+end
+
+test "brackets hold an IPv6 address and nothing else (CVE-2025-47912, H-67)" do
+  assert(refused("http://[not-ipv6]/"))
+  assert(refused("http://[evil.example]/"))
+  assert(refused("http://[127.0.0.1]/"))
+  assert(refused("http://[::1]evil.example/"))
+  assert(refused("http://[::1]:80x/"))
+  assert(refused("http://[::1/"))
+  assert(refused("http://[::1%25]/"))
+  assert(refused("http://[::1%25a/b]/"))
+  assert(refused("http://[v1.fe]/"))
+  assert(refused("http://[0127.0.0.1::]/"))
+  assert_eq(parsed("http://[::ffff:127.0.0.1]/").hostname, "::ffff:127.0.0.1")
+  assert_eq(parsed("http://[fe80::1%25en0]/").hostname, "fe80::1%en0")
+end
+
+test "numeric hosts stay names: filter addresses after resolving (H-68)" do
+  # A resolver reads every one of these as 127.0.0.1; `Uri` doesn't guess.
+  assert_eq(parsed("http://0x7f.1/").host.clone, "0x7f.1")
+  assert_eq(parsed("http://2130706433/").host.clone, "2130706433")
+  assert_eq(parsed("http://127.1/").host.clone, "127.1")
+  assert_eq(parsed("http://0177.0.0.1/").host.clone, "0177.0.0.1")
+  assert(IpAddress.parse("0x7f.1").nil?)
+end
+
+test "what a redirect check must look at" do
+  # Each has a host, so `u.host.nil?` refuses it as a local redirect.
+  assert_eq(parsed("//evil.example").host.clone, "evil.example")
+  assert_eq(parsed("///evil.example").host.clone, "")
+  assert_eq(parsed("http:evil.example").host.clone, nil)
+  assert_eq(parsed("http:evil.example").scheme.clone, "http")
+  local = parsed("/account?x=1")
+  assert(local.scheme.nil? && local.host.nil? && local.path.starts_with?("/"))
+end
+
+test "to_s escapes what would read back as another part" do
+  # A path holding `?` or `#` would become a query or fragment.
+  assert_eq(Uri.new(path: "/a?b#c").to_s, "/a%3Fb%23c")
+  assert_eq(parsed(Uri.new(path: "/a?b#c").to_s).path, "/a%3Fb%23c")
+  assert_eq(Uri.new(query: "a#b").to_s, "?a%23b")
+  # CRLF in a request target (CVE-2019-9741, H-10, H-13).
+  assert_eq(Uri.new(path: "/a\r\nHost: evil").request_target, "/a%0D%0AHost:%20evil")
+  assert_eq(Uri.new(path: "/", query: "a=\r\n").request_target, "/?a=%0D%0A")
+  assert_eq(Uri.new(fragment: "a b\n").to_s, "#a%20b%0A")
+  # `/\evil` set by a program prints so no browser reads it as `//evil`.
+  assert_eq(Uri.new(path: "/\\evil.example").to_s, "/%5Cevil.example")
+  # A relative path whose first segment has `:` isn't a scheme.
+  assert_eq(Uri.new(path: "javascript:alert(1)").to_s, "./javascript:alert(1)")
+  assert(parsed(Uri.new(path: "javascript:alert(1)").to_s).scheme.nil?)
+  # A path starting `//` without a host isn't an authority.
+  assert_eq(Uri.new(path: "//evil.example").to_s, "/.//evil.example")
+  assert(parsed(Uri.new(path: "//evil.example").to_s).host.nil?)
+  # A host set by a program is escaped: it can't add a path or user.
+  h = Uri.new(scheme: "http", host: "evil.example/x@good.example")
+  assert_eq(h.to_s, "http://evil.example%2Fx%40good.example")
+  assert(refused(h.to_s))
+  assert_eq(Uri.new(scheme: "http", host: "a]b").to_s, "http://a%5Db")
+  # User information is form-encoded.
+  assert_eq(Uri.new(scheme: "http", host: "good.example", user: "evil.example/@").to_s, "http://evil.example%2F%40@good.example")
+end
+
+test "%2e counts as a dot when removing dot segments" do
+  assert_eq(Uri.new(path: "/static/%2e%2e/secret").normalize.path, "/secret")
+  assert_eq(Uri.new(path: "/static/.%2E/secret").normalize.path, "/secret")
+  assert_eq(Uri.new(path: "/static/%2E./secret").normalize.path, "/secret")
+  assert_eq(Uri.new(path: "/a/%2e/b").normalize.path, "/a/b")
+  assert_eq(Uri.new(path: "/a/%2e%2e%2e/b").normalize.path, "/a/%2e%2e%2e/b")
+  assert_eq(Uri.new(path: "/a/%2f../b").normalize.path, "/a/%2f../b")
+  base = parsed("http://a.example/static/")
+  assert_eq(base.resolve(parsed("%2e%2e/%2e%2e/%2E%2E/etc/passwd")).path.clone, "/etc/passwd")
+end
+
+test "removing dot segments takes linear time (CVE-2026-56860, H-23)" do
+  path = "a/" * 50_000 + "../" * 50_000 + "b"
+  # RFC 3986 §5.2.4 keeps the `/` before `b`.
+  assert_eq(Uri.remove_dot_segments(path), "/b")
+  assert_eq(Uri.new(path: "/" + "../" * 100_000 + "x").normalize.path, "/x")
+end
+
+test "query fields split at & only (CVE-2021-23336), and at most MAX_FIELDS (CVE-2025-61726, H-19)" do
+  p = Uri::Params.parse("a=1;admin=true")
+  if p.is_a?(Uri::Params)
+    assert_eq(p["a"], "1;admin=true")
+    assert(!p.has_key?("admin"))
+  else
+    assert(false)
+  end
+  big = "a&" * 10_001
+  r = Uri::Params.parse(big)
+  assert(r.is_a?(Uri::TooManyFields))
+  assert(Uri::Params.parse("a&" * 10_000).is_a?(Uri::Params))
+  assert(Uri::Params.parse("a&b&c", max_fields: 2).is_a?(Uri::TooManyFields))
+  # 10,000 different names: one lookup each, not one scan each.
+  text = ""
+  i = 0
+  while i < 10_000
+    text << "&" if i > 0
+    text << "k#{i}=v"
+    i += 1
+  end
+  many = Uri::Params.parse(text)
+  if many.is_a?(Uri::Params)
+    assert_eq(many.size, 10_000)
+    assert_eq(many["k9999"], "v")
+  else
+    assert(false)
+  end
+end
+
+test "IDNA: xn-- labels must decode to a non-ASCII name (RUSTSEC-2024-0421, CVE-2026-39821, H-69)" do
+  assert(Uri::Punycode.to_ascii("xn--example-.com").is_a?(Uri::ParseError))
+  assert(Uri::Punycode.to_ascii("xn--.com").is_a?(Uri::ParseError))
+  r = Uri::Punycode.to_ascii("evil．com")
+  assert(r.is_a?(String) && r == "evil.com")
+end

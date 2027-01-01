@@ -1,0 +1,502 @@
+# Reads a string piece by piece: a lexer or a small parser asks for what
+# may come next, and the scanner moves past it when it's there. What to
+# look for is a `Regex` or a `String`, and positions count characters.
+#
+# In a regex, `^` and `\A` match at the start of the text, not at the
+# scanner's position.
+#
+# ```rain
+# require "string_scanner"
+#
+# s = StringScanner.new("width = 42")
+# s.scan!(/\w+/) # => "width"
+# s.skip!(/\s*=\s*/) # => 3
+# s.scan!(/[a-z]+/) # => nil
+# s.scan!(/\d+/) # => "42"
+# s.eos? # => true
+# ```
+struct StringScanner
+  # The whole text.
+  getter string : String
+  # Its characters, decoded once, by the first call that may move. Until
+  # then the scanner is at the start.
+  @chars : Array(Char) = []
+  # The byte each run of `RUN` characters starts at; empty if every
+  # character is one byte.
+  @run_starts : Array(Int64) = []
+  @offset : Int64 = 0
+  # The last match: the start and end of the whole and of each group (-1
+  # for one that took no part), and the numbers of the named ones.
+  @slots : Array(Int64)? = nil
+  @groups : Hash(String, Int64) = {}
+
+  # The position: how many characters are before it.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("été 1998")
+  # s.skip!("été")
+  # s.offset # => 3
+  # ```
+  def offset : Int64 = @offset
+
+  # Moves to `position`, or to the end if it's past that. The last match
+  # stays. Panics if it's negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("hello")
+  # s.offset = 3
+  # s.rest # => "lo"
+  # s.offset = 99
+  # s.offset # => 5
+  # ```
+  def offset=(position : Int64)
+    panic("the offset can't be negative (it's #{position})") if position < 0
+    decode!
+    @offset = position < @chars.size ? position : @chars.size
+  end
+
+  # The text `pattern` matches right here, moving past it; nil, and no
+  # move, if it doesn't match.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("3 apples")
+  # s.scan!(/[a-z]+/) # => nil
+  # s.scan!(/\d+/) # => "3"
+  # s.rest # => " apples"
+  # ```
+  def scan!(pattern : P) : String? forall P : Pattern
+    advance!(try match!(pattern, anchored: true))
+  end
+
+  # The text up to the end of the first match of `pattern` from here on,
+  # moving past it; nil, and no move, if there's none.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("key: value")
+  # s.scan_until!(": ") # => "key: "
+  # s[0] # => ": "
+  # s.rest # => "value"
+  # ```
+  def scan_until!(pattern : P) : String? forall P : Pattern
+    advance!(try match!(pattern, anchored: false))
+  end
+
+  # Like `scan!`, but gives how many characters it moved, and copies no
+  # text.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("   x")
+  # s.skip!(/ +/) # => 3
+  # s.skip!(/ +/) # => nil
+  # ```
+  def skip!(pattern : P) : Int64? forall P : Pattern
+    move_to!(try match!(pattern, anchored: true))
+  end
+
+  # Like `scan_until!`, but gives how many characters it moved, and copies
+  # no text.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("/* note */ x")
+  # s.skip_until!("*/") # => 10
+  # s.rest # => " x"
+  # ```
+  def skip_until!(pattern : P) : Int64? forall P : Pattern
+    move_to!(try match!(pattern, anchored: false))
+  end
+
+  # What `scan!` would give, without moving. It's still the last match.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab12")
+  # s.check!(/[a-z]+/) # => "ab"
+  # s.offset # => 0
+  # s[0] # => "ab"
+  # ```
+  def check!(pattern : P) : String? forall P : Pattern
+    text(@offset, try match!(pattern, anchored: true))
+  end
+
+  # What `scan_until!` would give, without moving. It's still the last
+  # match.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab12")
+  # s.check_until!(/\d/) # => "ab1"
+  # s.offset # => 0
+  # ```
+  def check_until!(pattern : P) : String? forall P : Pattern
+    text(@offset, try match!(pattern, anchored: false))
+  end
+
+  # The next `count` characters, moving past them; nil, and no move, if
+  # fewer are left. They count as a match. Panics if `count` is negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("naïve")
+  # s.scan_chars!(3) # => "naï"
+  # s.scan_chars!(3) # => nil
+  # s.rest # => "ve"
+  # ```
+  def scan_chars!(count : Int64) : String?
+    advance!(try match_chars!(count))
+  end
+
+  # Moves past the next `count` characters and gives `count`; nil, and no
+  # move, if fewer are left. They count as a match. Panics if `count` is
+  # negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("abc")
+  # s.skip_chars!(2) # => 2
+  # s.skip_chars!(2) # => nil
+  # ```
+  def skip_chars!(count : Int64) : Int64?
+    move_to!(try match_chars!(count))
+  end
+
+  # The next `count` characters, without moving; nil if fewer are left.
+  # They count as a match. Panics if `count` is negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("abc")
+  # s.check_chars!(2) # => "ab"
+  # s.check_chars!(4) # => nil
+  # s.offset # => 0
+  # ```
+  def check_chars!(count : Int64) : String?
+    text(@offset, try match_chars!(count))
+  end
+
+  # Moves `count` characters back. The last match stays. Panics if there
+  # aren't as many before the position, or `count` is negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("a-b")
+  # s.scan!(/\w-/) # => "a-"
+  # s.rewind!(1)
+  # s.rest # => "-b"
+  # ```
+  def rewind!(count : Int64)
+    panic("Index out of range") if count < 0 || count > @offset
+    @offset -= count
+  end
+
+  # Group `n` of the last match (0 is all of it). Panics if nothing
+  # matched, or the match has no such group or didn't use it.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("12:30")
+  # s.scan!(/(\d+):(\d+)/) # => "12:30"
+  # s[2] # => "30"
+  # ```
+  def [](n : Int64) : String
+    panic("the scanner has no last match") if @slots.nil?
+    self[n]? || panic("the scanner's last match has no group #{n}")
+  end
+
+  # Group `n` of the last match, or nil where `[]` would panic.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("12")
+  # s.scan!(/(\d+)(:\d+)?/) # => "12"
+  # s[1]? # => "12"
+  # s[2]? # => nil
+  # ```
+  def []?(n : Int64) : String?
+    slots = try @slots
+    return nil if n < 0 || n >= slots.size // 2 || slots[2 * n] < 0
+    text(slots[2 * n], slots[2 * n + 1])
+  end
+
+  # The last match's group called `name`; nil if nothing matched, or the
+  # match has no such group or didn't use it.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("12:30")
+  # s.scan!(/(?<hour>\d+):/) # => "12:"
+  # s.named("hour") # => "12"
+  # s.named("minute") # => nil
+  # ```
+  def named(name : String) : String?
+    self[try @groups[name]?]?
+  end
+
+  # Whether the last call that looked for something found it, and the
+  # scanner wasn't reset or terminated since.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.scan!("a") # => "a"
+  # s.matched? # => true
+  # s.scan!("a") # => nil
+  # s.matched? # => false
+  # ```
+  def matched? : Bool = !@slots.nil?
+
+  # Whether it's at the end of the text.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.eos? # => false
+  # s.scan!("ab") # => "ab"
+  # s.eos? # => true
+  # ```
+  def eos? : Bool = decoded? ? @offset == @chars.size : false
+
+  # The text from here on.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("one two")
+  # s.skip!("one")
+  # s.rest # => " two"
+  # ```
+  def rest : String = decoded? ? text(@offset, @chars.size) : @string.clone
+
+  # The next `count` characters, or as many as are left, without moving or
+  # touching the last match. Panics if `count` is negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("abc")
+  # s.peek(2) # => "ab"
+  # s.peek(9) # => "abc"
+  # ```
+  def peek(count : Int64) : String
+    StringScanner.check_count(count)
+    return @string[0, count] unless decoded?
+    left = @chars.size - @offset
+    text(@offset, count < left ? @offset + count : @chars.size)
+  end
+
+  # The `count` characters before the position, or as many as there are.
+  # Panics if `count` is negative.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("abc")
+  # s.terminate!
+  # s.peek_behind(2) # => "bc"
+  # ```
+  def peek_behind(count : Int64) : String
+    StringScanner.check_count(count)
+    text(count < @offset ? @offset - count : 0, @offset)
+  end
+
+  # The character after the position, or nil at the end.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.current_char # => 'a'
+  # s.terminate!
+  # s.current_char # => nil
+  # ```
+  def current_char : Char? = decoded? ? @chars[@offset]? : @string.first_char
+
+  # The character before the position, or nil at the start.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.previous_char # => nil
+  # s.skip!("a")
+  # s.previous_char # => 'a'
+  # ```
+  def previous_char : Char? = @chars[@offset - 1]?
+
+  # Whether a line starts here: at the start of the text, and after each
+  # `\n` that isn't its last character.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("a\nb")
+  # s.beginning_of_line? # => true
+  # s.skip!("a")
+  # s.beginning_of_line? # => false
+  # s.skip!("\n")
+  # s.beginning_of_line? # => true
+  # ```
+  def beginning_of_line? : Bool
+    return false if eos?
+    @offset == 0 || previous_char == '\n'
+  end
+
+  # Goes back to the start and forgets the last match.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.skip!("a")
+  # s.reset!
+  # s.offset # => 0
+  # s.matched? # => false
+  # ```
+  def reset!
+    @offset = 0
+    @slots = nil
+  end
+
+  # Goes to the end and forgets the last match.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("ab")
+  # s.terminate!
+  # s.eos? # => true
+  # ```
+  def terminate!
+    decode!
+    @offset = @chars.size
+    @slots = nil
+  end
+
+  # Where it is, for debugging: the offset and the size, and the text
+  # around the position, which `‣` marks. A `…` is for text left out, a
+  # quote for an end of the text.
+  #
+  # ```rain
+  # require "string_scanner"
+  #
+  # s = StringScanner.new("total = 12 + 3 # sum")
+  # s.skip_until!("= ")
+  # s.inspect # => "#<StringScanner 8/20 …al = ‣12 + …>"
+  # ```
+  def inspect : String
+    size = decoded? ? @chars.size : @string.size
+    head = @offset > INSPECTED ? "…" : "\""
+    tail = size - @offset > INSPECTED ? "…" : "\""
+    before = StringScanner.escape(peek_behind(INSPECTED))
+    after = StringScanner.escape(peek(INSPECTED))
+    "#<StringScanner #{@offset}/#{size} #{head}#{before}‣#{after}#{tail}>"
+  end
+
+  # `text` as in a literal, without the quotes around it.
+  private def self.escape(text : String) : String
+    literal = text.inspect
+    literal.byte_slice(1, literal.bytesize - 2)
+  end
+
+  private def self.check_count(count : Int64) : Nil
+    panic("the count can't be negative (it's #{count})") if count < 0
+  end
+
+  private def decoded? : Bool = !@chars.empty? || @string.empty?
+
+  private def decode! : Nil
+    return if decoded?
+    @chars = @string.chars
+    return if @chars.size == @string.bytesize
+    at = 0
+    @chars.each_with_index do |c, i|
+      @run_starts << at if i % RUN == 0
+      at += c.bytesize
+    end
+    @run_starts << at if @chars.size % RUN == 0
+  end
+
+  # The byte character `position` starts at (the size, for the end).
+  private def byte_of(position : Int64) : Int64
+    return position if @run_starts.empty?
+    at = @run_starts[position // RUN]
+    i = position - position % RUN
+    while i < position
+      at += @chars[i].bytesize
+      i += 1
+    end
+    at
+  end
+
+  # The characters from `from` up to `to`.
+  private def text(from : Int64, to : Int64) : String
+    start = byte_of(from)
+    @string.byte_slice(start, byte_of(to) - start)
+  end
+
+  # Makes the first match from here on, or the one right here if
+  # `anchored`, the last match, and gives its end.
+  private def match!(pattern : P, anchored : Bool) : Int64? forall P : Pattern
+    decode!
+    @slots = pattern.match_chars(@chars, @offset, anchored)
+    slots = try @slots
+    # A match without groups needs no numbers for them; those of an earlier
+    # one do no harm, since they're past its slots.
+    @groups = pattern.group_numbers if slots.size > 2
+    slots[1]
+  end
+
+  # Makes the next `count` characters the last match, and gives its end.
+  private def match_chars!(count : Int64) : Int64?
+    StringScanner.check_count(count)
+    decode!
+    @slots = nil
+    return nil if count > @chars.size - @offset
+    @slots = [@offset, @offset + count]
+    @offset + count
+  end
+
+  # Moves on to `position`, and gives the characters passed.
+  private def advance!(position : Int64) : String
+    from = @offset
+    @offset = position
+    text(from, position)
+  end
+
+  # Moves on to `position`, and gives how many characters that was.
+  private def move_to!(position : Int64) : Int64
+    from = @offset
+    @offset = position
+    position - from
+  end
+end
+
+# How many characters share one entry in `@run_starts`: few enough that
+# walking the rest costs little, enough that the entries take little room
+# beside the characters.
+private RUN = 32
+
+# How many characters `inspect` shows on each side.
+private INSPECTED = 5

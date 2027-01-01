@@ -1,0 +1,180 @@
+# postcard.rn's encoder and decoder, against bytes the Rust `postcard`
+# crate writes, and span_codec.rs's `spans_round_trip_in_each_mode`
+# (crates/diagnostics/src/span_codec.rs), which writes spans with
+# postcard and so is here rather than in the diagnostics drop.
+
+require "diagnostics"
+require "syntax"
+
+private def pc_writer : Hir::PostcardWriter = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+
+private def pc_reader(bytes : Array(UInt8)) : Hir::PostcardReader = Hir::PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.unset)
+
+test "varints are LEB128, signed ones zigzagged" do
+  w = pc_writer
+  w.varint!(0_u64)
+  w.varint!(127_u64)
+  w.varint!(128_u64)
+  w.varint!(18446744073709551615_u64)
+  w.i64!(0)
+  w.i64!(-1)
+  w.i64!(63)
+  w.i64!(-9223372036854775807 - 1)
+  w.i64!(9223372036854775807)
+  assert_eq(w.bytes, [0_u8, 127_u8, 128_u8, 1_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 1_u8, 0_u8, 1_u8, 126_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 1_u8, 254_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 1_u8])
+  r = pc_reader(w.bytes)
+  assert_eq(r.u64!, 0_u64)
+  assert_eq(r.u64!, 127_u64)
+  assert_eq(r.u64!, 128_u64)
+  assert_eq(r.u64!, 18446744073709551615_u64)
+  assert_eq(r.i64!, 0)
+  assert_eq(r.i64!, -1)
+  assert_eq(r.i64!, 63)
+  assert_eq(r.i64!, -9223372036854775807 - 1)
+  assert_eq(r.i64!, 9223372036854775807)
+  assert r.byte!.is_a?(Hir::PostcardError)
+end
+
+test "a varint too long for its type is an error" do
+  # A u32's fifth byte holds 4 bits.
+  assert pc_reader([255_u8, 255_u8, 255_u8, 255_u8, 15_u8]).u32! == 4294967295
+  assert pc_reader([255_u8, 255_u8, 255_u8, 255_u8, 16_u8]).u32!.is_a?(Hir::PostcardError)
+  assert pc_reader([128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 0_u8]).u32!.is_a?(Hir::PostcardError)
+  # Overlong forms are accepted, as postcard does.
+  assert pc_reader([128_u8, 0_u8]).u32! == 0
+  # Input that ends inside one.
+  assert pc_reader([128_u8]).u32!.is_a?(Hir::PostcardError)
+end
+
+test "i128s round trip across the range the port holds" do
+  values = [Hir::I128.from_i64(0), Hir::I128.from_i64(-1), Hir::I128.from_i64(1), Hir::I128.from_i64(-9223372036854775807 - 1), Hir::I128.from_u64(18446744073709551615_u64), Hir::I128.new(negative: true, magnitude: 18446744073709551615_u64), Hir::I128.from_u64(9223372036854775808_u64)]
+  w = pc_writer
+  values.each { |v| w.i128!(v) }
+  r = pc_reader(w.bytes)
+  values.each do |v|
+    back = r.i128!
+    if back.is_a?(Hir::I128)
+      assert_eq(back.to_s, v.to_s)
+    else
+      assert false
+    end
+  end
+  # 2^64 doesn't fit: zigzag 2^65 is 0x80.. x9 then 4.
+  assert pc_reader([128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 128_u8, 4_u8]).i128!.is_a?(Hir::PostcardError)
+end
+
+test "strings, chars, bools, options, floats" do
+  w = pc_writer
+  w.str!("héllo")
+  w.char!('é')
+  w.bool!(v: true)
+  w.some!
+  w.none!
+  w.f64!(1.5)
+  assert_eq(w.bytes, [6_u8, 104_u8, 195_u8, 169_u8, 108_u8, 108_u8, 111_u8, 2_u8, 195_u8, 169_u8, 1_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 248_u8, 63_u8])
+  r = pc_reader(w.bytes)
+  assert_eq(r.str!, "héllo")
+  assert_eq(r.char!, 'é')
+  assert_eq(r.bool!, true)
+  assert_eq(r.option!, true)
+  assert_eq(r.option!, false)
+  assert_eq(r.f64!, 1.5)
+  # Not 0 or 1; not UTF-8; a char of 5 bytes.
+  assert pc_reader([2_u8]).bool!.is_a?(Hir::PostcardError)
+  assert pc_reader([2_u8]).option!.is_a?(Hir::PostcardError)
+  assert pc_reader([1_u8, 255_u8]).str!.is_a?(Hir::PostcardError)
+  assert pc_reader([5_u8, 97_u8, 97_u8, 97_u8, 97_u8, 97_u8]).char!.is_a?(Hir::PostcardError)
+  assert pc_reader([0_u8]).char!.is_a?(Hir::PostcardError)
+  # A length past the end.
+  assert pc_reader([9_u8, 97_u8]).str!.is_a?(Hir::PostcardError)
+end
+
+# span_codec.rs's `spans_round_trip_in_each_mode`.
+test "spans round trip in each mode" do
+  def_span = Diagnostics::Span.new(file: 3, start: 10, finish: 50)
+  s = Diagnostics::Span.new(file: 3, start: 12, finish: 20)
+  w = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.saving(def_span))
+  w.span!(s)
+  assert !w.spans.outside
+  moved = Diagnostics::Span.new(file: 4, start: 100, finish: 140)
+  back = Hir::PostcardReader.new(bytes: w.bytes.clone, spans: Diagnostics::SpanCodec.loading(moved)).span!
+  assert back == Diagnostics::Span.new(file: 4, start: 102, finish: 110)
+  # Outside the definition: the save fails.
+  out = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.saving(def_span))
+  out.span!(Diagnostics::Span.new(file: 3, start: 5, finish: 6))
+  assert out.spans.outside
+  # A file's offsets, placed in another id and checked against text.
+  f = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.in_file(3, nil))
+  f.span!(s)
+  assert !f.spans.outside
+  text = "x" * 30
+  back2 = Hir::PostcardReader.new(bytes: f.bytes.clone, spans: Diagnostics::SpanCodec.in_file(9, text)).span!
+  assert back2 == Diagnostics::Span.new(file: 9, start: 12, finish: 20)
+  short = "x" * 15
+  assert Hir::PostcardReader.new(bytes: f.bytes.clone, spans: Diagnostics::SpanCodec.in_file(9, short)).span!.is_a?(Hir::PostcardError)
+  # A span past its definition fails to load.
+  small = Diagnostics::Span.new(file: 4, start: 0, finish: 5)
+  assert Hir::PostcardReader.new(bytes: f.bytes.clone, spans: Diagnostics::SpanCodec.loading(small)).span!.is_a?(Hir::PostcardError)
+  # Hashing ignores positions.
+  h1 = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing)
+  h1.span!(s)
+  h2 = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing)
+  h2.span!(Diagnostics::Span.new(file: 1, start: 1, finish: 2))
+  assert_eq(h1.bytes, h2.bytes)
+  # Reversed offsets.
+  assert Hir::PostcardReader.new(bytes: [5_u8, 2_u8], spans: Diagnostics::SpanCodec.unset).span!.is_a?(Hir::PostcardError)
+end
+
+# A file whose one statement is `(((...)))` nested `depth` times around
+# `1`, written by hand (the parser has a nesting limit of its own): one
+# level of nesting for each parenthesis, and one for the `1`.
+private def pc_nested(depth : Int64) : Array(UInt8)
+  out = [1_u8]
+  depth.times { out << 41_u8 }
+  [2_u8, 1_u8, 49_u8, 0_u8, 1_u8].each { |b| out << b }
+  depth.times do
+    out << 0_u8
+    out << 1_u8
+  end
+  out << 0_u8
+  out
+end
+
+test "trees nested past the limit fail to load" do
+  bytes = pc_nested(12)
+  near = Diagnostics::SpanCodec.new(mode: Diagnostics::SpanMode::InFile(0, nil), depth: Diagnostics::SpanCodec::MAX_DEPTH - 13)
+  assert Hir::PostcardReader.new(bytes: bytes.clone, spans: near).ast_file!.is_a?(Syntax::AstFile)
+  over = Diagnostics::SpanCodec.new(mode: Diagnostics::SpanMode::InFile(0, nil), depth: Diagnostics::SpanCodec::MAX_DEPTH - 12)
+  assert Hir::PostcardReader.new(bytes: bytes, spans: over).ast_file!.is_a?(Hir::PostcardError)
+end
+
+# The same as `pc_nested` with calls on a receiver, `1.a.a...a`: the
+# deepest the decoder's calls get per level of a tree.
+private def pc_nested_calls(depth : Int64) : Array(UInt8)
+  out = [1_u8]
+  depth.times do
+    out << 19_u8
+    out << 1_u8
+  end
+  [2_u8, 1_u8, 49_u8, 0_u8, 1_u8].each { |b| out << b }
+  depth.times do
+    [1_u8, 97_u8, 0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8].each { |b| out << b }
+  end
+  out << 0_u8
+  out
+end
+
+test "a tree as deep as the limit loads without overflowing the stack" do
+  limit = Diagnostics::SpanCodec::MAX_DEPTH
+  [pc_nested(limit - 1), pc_nested_calls(limit - 1)].each do |bytes|
+    r = Hir::PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.in_file(0, nil))
+    assert r.ast_file!.is_a?(Syntax::AstFile)
+  end
+  [pc_nested(limit), pc_nested_calls(limit)].each do |bytes|
+    r = Hir::PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.in_file(0, nil))
+    assert r.ast_file!.is_a?(Hir::PostcardError)
+  end
+  # Far past it, as a crafted file might be: still an error, not a crash.
+  r = Hir::PostcardReader.new(bytes: pc_nested_calls(Diagnostics::SpanCodec::RUST_MAX_DEPTH), spans: Diagnostics::SpanCodec.in_file(0, nil))
+  assert r.ast_file!.is_a?(Hir::PostcardError)
+end

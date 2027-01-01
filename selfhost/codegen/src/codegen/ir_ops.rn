@@ -1,0 +1,666 @@
+# crates/codegen_llvm/src/ir.rs, part 6 of 7 (see ir.rn's header): Rust
+# lines 4990-5695, `FnGen`'s `call_catching`, the `Atomic` and `Shared`
+# operations, the array helpers (`array_len`, `reserve_one`, `in_range`,
+# `index_len`, `index_ptr`, `static_elem_ptr`, `elem_ptr`, `elem_field`,
+# `wrap_into`, `store_nil`) and `array_op`.
+#
+# As in the other parts, `FnGen` methods that take Rust's `m` take the
+# program `p` and the function `f`; Rust's `p` (an array's pointer) is
+# `ap`, and a pattern's `Box(Ty)` is read through `.value`.
+
+require "diagnostics"
+require "mir"
+require "./ir"
+
+struct Gen
+  # A call through interface `d`'s first slot that catches a panic
+  # (`Callee::DynCatch`): the result, or the panic as struct `panic`,
+  # wrapped into the union `ty` at `place`.
+  def call_catching!(p : Mir::Program, f : Mir::Function, place : Mir::Place, ty : Mir::Ty, d : Int64, panic : Int64, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    set_site!(p, f, span)
+    fail_if!("%toodeep", "@rain_fail_depth(i32 0)")
+    s = p.dyns[d].slots[0].clone
+    abi = slot_abi(p, s)
+    ret = ty(p, s.ret)
+    vlty = vtable_ty(p, d)
+    recv = pointer!(p, f, args[0])
+    dp = fresh!
+    data = fresh!
+    vp = fresh!
+    vt = fresh!
+    fp = fresh!
+    fv = fresh!
+    line!("#{dp} = getelementptr inbounds { ptr, ptr }, ptr #{recv}, i32 0, i32 0")
+    line!("#{data} = load ptr, ptr #{dp}")
+    line!("#{vp} = getelementptr inbounds { ptr, ptr }, ptr #{recv}, i32 0, i32 1")
+    line!("#{vt} = load ptr, ptr #{vp}")
+    line!("#{fp} = getelementptr inbounds #{vlty}, ptr #{vt}, i32 0, i32 3, i64 0")
+    line!("#{fv} = load ptr, ptr #{fp}")
+    vals = ["i64 %depth1", "ptr %stack", "ptr #{data}"]
+    i = 1
+    while i < args.size
+      case abi[i]
+      in Abi::Pointer
+        rp = read_pointer!(p, f, args[i], args)
+        vals << "ptr #{rp}"
+      in Abi::Value
+        tv = value!(p, f, args[i])
+        vals << "#{tv[0]} #{tv[1]}"
+      in Abi::Owned
+        # Interface slots take values or pointers.
+      end
+      i += 1
+    end
+    store_site!
+    dest = addr!(p, f, place)
+    rt = temp_slot!(ret)
+    r = fresh!
+    if !@unwind
+      line!("#{r} = call #{ret} #{fv}(#{vals.join(", ")})")
+      line!("store #{ret} #{r}, ptr #{rt}")
+      wrap_into!(p, f, dest, ty, s.ret, rt)
+      return
+    end
+    @catches = true
+    c = temp_slot!("[8 x i64]")
+    line!("call void @rain_catch_enter(ptr #{c})")
+    ok = label!("caught.ok")
+    pad = label!("caught.pad")
+    done = label!("caught.done")
+    line!("#{r} = invoke #{ret} #{fv}(#{vals.join(", ")}) to label %#{ok} unwind label %#{pad}")
+    start_block!(ok)
+    line!("call void @rain_catch_leave(ptr #{c})")
+    line!("store #{ret} #{r}, ptr #{rt}")
+    wrap_into!(p, f, dest, ty, s.ret, rt)
+    line!("br label %#{done}")
+    start_block!(pad)
+    lp = fresh!
+    x = fresh!
+    line!("#{lp} = landingpad { ptr, i32 } catch ptr null")
+    line!("#{x} = extractvalue { ptr, i32 } #{lp}, 0")
+    pty = Mir::Ty::Struct(panic)
+    pv = temp_slot!(ty(p, pty))
+    line!("call void @rain_catch_panic(ptr #{x}, ptr #{c}, ptr #{pv})")
+    wrap_into!(p, f, dest, ty, pty, pv)
+    line!("br label %#{done}")
+    start_block!(done)
+  end
+
+  # An `Atomic(T)` operation (`Callee::Atomic`).
+  def atomic_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, op : String, args : Array(Mir::Operand)) : Nil
+    aty = op == "new" ? place_ty(p, f, place) : operand_ty(p, f, args[0])
+    inner = Mir::Ty::Guard
+    case aty
+    in Mir::Ty::Atomic(e) then inner = e.value.clone
+    else
+    end
+    # A `Bool` is stored as a byte.
+    is_bool = inner == Mir::Ty::Prim(Mir::Prim::Bool)
+    st = is_bool ? "i8" : ty(p, inner)
+    align = is_bool ? 1_u64 : size_align(p, inner)[1]
+    vlty = ty(p, inner)
+    if op == "new"
+      nv = value!(p, f, args[0])
+      ns = widen_atomic!(is_bool, nv[1])
+      na = addr!(p, f, place)
+      line!("store #{st} #{ns}, ptr #{na}")
+      return
+    end
+    ap = pointer!(p, f, args[0])
+    result : String? = nil
+    if op == "get"
+      v = fresh!
+      line!("#{v} = load atomic #{st}, ptr #{ap} seq_cst, align #{align}")
+      result = narrow_atomic!(is_bool, v)
+    elsif op == "set"
+      sv = value!(p, f, args[1])
+      s = widen_atomic!(is_bool, sv[1])
+      line!("store atomic #{st} #{s}, ptr #{ap} seq_cst, align #{align}")
+    elsif op == "add" || op == "sub" || op == "swap"
+      rv = value!(p, f, args[1])
+      rs = widen_atomic!(is_bool, rv[1])
+      rmw = "xchg"
+      if op == "add"
+        rmw = "add"
+      elsif op == "sub"
+        rmw = "sub"
+      end
+      old = fresh!
+      line!("#{old} = atomicrmw #{rmw} ptr #{ap}, #{st} #{rs} seq_cst")
+      result = narrow_atomic!(is_bool, old)
+    elsif op == "compare_and_set"
+      ev = value!(p, f, args[1])
+      nw = value!(p, f, args[2])
+      e = widen_atomic!(is_bool, ev[1])
+      n = widen_atomic!(is_bool, nw[1])
+      pair = fresh!
+      okv = fresh!
+      line!("#{pair} = cmpxchg ptr #{ap}, #{st} #{e}, #{st} #{n} seq_cst seq_cst")
+      line!("#{okv} = extractvalue { #{st}, i1 } #{pair}, 1")
+      ca = addr!(p, f, place)
+      line!("store i1 #{okv}, ptr #{ca}")
+      return
+    end
+    a = addr!(p, f, place)
+    if res = result
+      line!("store #{vlty} #{res}, ptr #{a}")
+    else
+      line!("store {} zeroinitializer, ptr #{a}")
+    end
+  end
+
+  # An atomic's value as stored (a `Bool` widened to a byte).
+  def widen_atomic!(is_bool : Bool, v : String) : String
+    return v.clone if !is_bool
+    z = fresh!
+    line!("#{z} = zext i1 #{v} to i8")
+    z
+  end
+
+  def narrow_atomic!(is_bool : Bool, v : String) : String
+    return v.clone if !is_bool
+    t = fresh!
+    line!("#{t} = trunc i8 #{v} to i1")
+    t
+  end
+
+  # ----- shared values -----
+
+  # A `Shared(T)` or `Weak(T)` operation (`Callee::Shared`).
+  def shared_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, op : String, arg : Mir::Operand) : Nil
+    if op == "new"
+      t = Mir::Ty::Guard
+      case place_ty(p, f, place)
+      in Mir::Ty::Shared(e) then t = e.value.clone
+      else
+      end
+      sb = shared_block(p, t)
+      block = sb[0]
+      size = sb[1]
+      vv = value!(p, f, arg)
+      vlty = vv[0]
+      v = vv[1]
+      b = fresh!
+      line!("#{b} = call ptr @rain_box_alloc(i64 #{size})")
+      [{0, 1}, {1, 1}, {2, 0}].each do |fi|
+        fld = fresh!
+        line!("#{fld} = getelementptr inbounds #{block}, ptr #{b}, i32 0, i32 #{fi[0]}")
+        line!("store i64 #{fi[1]}, ptr #{fld}")
+      end
+      vp = fresh!
+      line!("#{vp} = getelementptr inbounds #{block}, ptr #{b}, i32 0, i32 3")
+      if vlty != "{}"
+        line!("store #{vlty} #{v}, ptr #{vp}")
+      end
+      na = addr!(p, f, place)
+      line!("store ptr #{b}, ptr #{na}")
+      return
+    end
+    h = value!(p, f, arg)[1]
+    if op == "poisoned?"
+      # Poisoning (SPEC §9): a bit of the block's borrow flag.
+      r = fresh!
+      pb = fresh!
+      line!("#{r} = call i32 @rain_shared_poisoned(ptr #{h})")
+      line!("#{pb} = icmp ne i32 #{r}, 0")
+      a = addr!(p, f, place)
+      line!("store i1 #{pb}, ptr #{a}")
+    elsif op == "clear_poison"
+      line!("call void @rain_shared_clear_poison(ptr #{h})")
+      a = addr!(p, f, place)
+      line!("store {} zeroinitializer, ptr #{a}")
+    elsif op == "share" || op == "weak"
+      field = op == "share" ? 0 : 1
+      fp = fresh!
+      line!("#{fp} = getelementptr inbounds { i64, i64, i64 }, ptr #{h}, i32 0, i32 #{field}")
+      old = fresh!
+      line!("#{old} = atomicrmw add ptr #{fp}, i64 1 seq_cst")
+      a = addr!(p, f, place)
+      line!("store ptr #{h}, ptr #{a}")
+    elsif op == "upgrade"
+      # `Shared(T)?`: the handle if a strong one is left, else nil.
+      dest = place_ty(p, f, place)
+      some = 0_i64
+      none = 1_i64
+      case dest
+      in Mir::Ty::Union(ms)
+        if k = ms.index { |x| Gen.is_shared(x) }
+          some = k
+        end
+        if k = ms.index { |x| x == Mir::Ty::Prim(Mir::Prim::Nil) }
+          none = k
+        end
+      else
+      end
+      ulty = ty(p, dest)
+      fp = fresh!
+      line!("#{fp} = getelementptr inbounds { i64, i64, i64 }, ptr #{h}, i32 0, i32 0")
+      strong = fresh!
+      line!("#{strong} = load atomic i64, ptr #{fp} seq_cst, align 8")
+      alive = fresh!
+      line!("#{alive} = icmp sgt i64 #{strong}, 0")
+      yes = label!("alive")
+      no = label!("gone")
+      join = label!("upgraded")
+      line!("br i1 #{alive}, label %#{yes}, label %#{no}")
+      a = addr!(p, f, place)
+      start_block!(yes)
+      old = fresh!
+      line!("#{old} = atomicrmw add ptr #{fp}, i64 1 seq_cst")
+      tp = fresh!
+      pp = fresh!
+      line!("#{tp} = getelementptr inbounds #{ulty}, ptr #{a}, i32 0, i32 0")
+      line!("store i32 #{some}, ptr #{tp}")
+      line!("#{pp} = getelementptr inbounds #{ulty}, ptr #{a}, i32 0, i32 1")
+      line!("store ptr #{h}, ptr #{pp}")
+      line!("br label %#{join}")
+      start_block!(no)
+      tp2 = fresh!
+      line!("#{tp2} = getelementptr inbounds #{ulty}, ptr #{a}, i32 0, i32 0")
+      line!("store i32 #{none}, ptr #{tp2}")
+      line!("br label %#{join}")
+      start_block!(join)
+    end
+  end
+
+  # Whether a type is a `Shared(T)`.
+  def self.is_shared(t : Mir::Ty) : Bool
+    case t
+    in Mir::Ty::Shared(_) then return true
+    else
+    end
+    false
+  end
+
+  # ----- arrays -----
+
+  # The length of the array (or string) at `ap`.
+  def array_len!(ap : String) : String
+    lp = fresh!
+    len = fresh!
+    line!("#{lp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 1")
+    line!("#{len} = load i64, ptr #{lp}#{Ir::HEADER}")
+    len
+  end
+
+  # Makes room for one more element. The runtime is called only when the
+  # array is full, so a push in a loop stays a load, a compare and a
+  # store.
+  def reserve_one!(ap : String, size : UInt64) : Nil
+    len = array_len!(ap)
+    cp = fresh!
+    cap = fresh!
+    full = fresh!
+    line!("#{cp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 2")
+    line!("#{cap} = load i64, ptr #{cp}#{Ir::HEADER}")
+    line!("#{full} = icmp eq i64 #{len}, #{cap}")
+    rare = fresh!
+    line!("#{rare} = call i1 @llvm.expect.i1(i1 #{full}, i1 false)")
+    grow = label!("grow")
+    done = label!("grown")
+    line!("br i1 #{rare}, label %#{grow}, label %#{done}")
+    start_block!(grow)
+    line!("call void @rain_array_reserve(ptr #{ap}, i64 #{size}, i64 1)")
+    line!("br label %#{done}")
+    start_block!(done)
+  end
+
+  # Whether `0 <= i < len` (`<=` with `end_ok`).
+  def in_range!(i : String, len : String, end_ok : Bool) : String
+    lo = fresh!
+    hi = fresh!
+    ok = fresh!
+    line!("#{lo} = icmp sge i64 #{i}, 0")
+    pred = end_ok ? "sle" : "slt"
+    line!("#{hi} = icmp #{pred} i64 #{i}, #{len}")
+    line!("#{ok} = and i1 #{lo}, #{hi}")
+    ok
+  end
+
+  # How many elements the array at `ap` (of type `aty`) holds: an
+  # `Array`'s length, or a `StaticArray`'s `N`.
+  def index_len!(ap : String, aty : Mir::Ty) : String
+    case aty
+    in Mir::Ty::StaticArray(_, n)
+      if k = n
+        return k.to_s
+      end
+      return "0"
+    else
+    end
+    array_len!(ap)
+  end
+
+  # The address of element `i` of the array at `ap` (of type `aty`).
+  def index_ptr!(p : Mir::Program, f : Mir::Function, ap : String, aty : Mir::Ty, i : String) : String
+    case aty
+    in Mir::Ty::StaticArray(_, _)
+      return static_elem_ptr!(p, f, ap, aty, i)
+    in Mir::Ty::Array(e)
+      return elem_ptr!(p, f, ap, e.value, i)
+    else
+    end
+    ""
+  end
+
+  # The address of element `i` of the `StaticArray` at `ap`.
+  def static_elem_ptr!(p : Mir::Program, f : Mir::Function, ap : String, aty : Mir::Ty, i : String) : String
+    lty = ty(p, aty)
+    ep = fresh!
+    line!("#{ep} = getelementptr inbounds #{lty}, ptr #{ap}, i64 0, i64 #{i}")
+    ep
+  end
+
+  # The address of element `i` of the `Array` at `ap`.
+  def elem_ptr!(p : Mir::Program, f : Mir::Function, ap : String, elem : Mir::Ty, i : String) : String
+    elty = ty(p, elem)
+    bp = fresh!
+    buf = fresh!
+    ep = fresh!
+    line!("#{bp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 0")
+    line!("#{buf} = load ptr, ptr #{bp}#{Ir::HEADER}")
+    line!("#{ep} = getelementptr inbounds #{elty}, ptr #{buf}, i64 #{i}")
+    ep
+  end
+
+  # The address of field `field` of the struct at `ep` (of type `elem`,
+  # not a class), or `ep` itself without one.
+  def elem_field!(p : Mir::Program, f : Mir::Function, elem : Mir::Ty, ep : String, field : Int64?) : String
+    if fi = field
+      lty = ty(p, elem)
+      v = fresh!
+      line!("#{v} = getelementptr inbounds #{lty}, ptr #{ep}, i32 0, i32 #{fi}")
+      return v
+    end
+    ep.clone
+  end
+
+  # Stores the value at `src` (of type `elem`) into union `dest` of type
+  # `dty` as the member of that type; a union value is re-tagged by its
+  # member types.
+  def wrap_into!(p : Mir::Program, f : Mir::Function, dest : String, dty : Mir::Ty, elem : Mir::Ty, src : String) : Nil
+    dlty = ty(p, dty)
+    ms = [] of Mir::Ty
+    case dty
+    in Mir::Ty::Union(xs) then ms = xs.clone
+    else
+      # `T?` with `T` a `Nil` is `Nil`, which has nothing to store.
+      return
+    end
+    tp = fresh!
+    line!("#{tp} = getelementptr inbounds #{dlty}, ptr #{dest}, i32 0, i32 0")
+    pp = fresh!
+    line!("#{pp} = getelementptr inbounds #{dlty}, ptr #{dest}, i32 0, i32 1")
+    # A whole member of the result (an enum inside `E?`) is stored as it
+    # is; only a union element that isn't one is re-tagged.
+    ems = [] of Mir::Ty
+    retag = false
+    case elem
+    in Mir::Ty::Union(xs)
+      if !ms.includes?(elem)
+        ems = xs.clone
+        retag = true
+      end
+    else
+    end
+    if retag
+      elty = ty(p, elem)
+      stp = fresh!
+      stag = fresh!
+      line!("#{stp} = getelementptr inbounds #{elty}, ptr #{src}, i32 0, i32 0")
+      line!("#{stag} = load i32, ptr #{stp}")
+      tag = "0"
+      k = 0
+      while k < ems.size
+        j = 0_i64
+        if at = ms.index(ems[k])
+          j = at
+        end
+        is = fresh!
+        sel = fresh!
+        line!("#{is} = icmp eq i32 #{stag}, #{k}")
+        line!("#{sel} = select i1 #{is}, i32 #{j}, i32 #{tag}")
+        tag = sel
+        k += 1
+      end
+      line!("store i32 #{tag}, ptr #{tp}")
+      words = payload_words(p, elem)
+      spp = fresh!
+      pv = fresh!
+      line!("#{spp} = getelementptr inbounds #{elty}, ptr #{src}, i32 0, i32 1")
+      line!("#{pv} = load [#{words} x i64], ptr #{spp}")
+      line!("store [#{words} x i64] #{pv}, ptr #{pp}")
+      return
+    end
+    j = 0_i64
+    if at = ms.index(elem)
+      j = at
+    end
+    line!("store i32 #{j}, ptr #{tp}")
+    elty = ty(p, elem)
+    if elty != "{}"
+      v = fresh!
+      line!("#{v} = load #{elty}, ptr #{src}")
+      line!("store #{elty} #{v}, ptr #{pp}")
+    end
+  end
+
+  # Stores nil into a nilable union.
+  def store_nil!(p : Mir::Program, f : Mir::Function, dest : String, dty : Mir::Ty) : Nil
+    dlty = ty(p, dty)
+    j = 0_i64
+    case dty
+    in Mir::Ty::Union(ms)
+      if at = ms.index { |x| x == Mir::Ty::Prim(Mir::Prim::Nil) }
+        j = at
+      end
+    else
+      # A plain `Nil` has nothing to store.
+      return
+    end
+    tp = fresh!
+    line!("#{tp} = getelementptr inbounds #{dlty}, ptr #{dest}, i32 0, i32 0")
+    line!("store i32 #{j}, ptr #{tp}")
+  end
+
+  # An `Array(T)` operation (`Callee::Array`).
+  def array_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, op : String, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    elem = Mir::Ty::Guard
+    case operand_ty(p, f, args[0])
+    in Mir::Ty::Array(e) then elem = e.value.clone
+    else
+    end
+    elty = ty(p, elem)
+    size = size_align(p, elem)[0]
+    ap = pointer!(p, f, args[0])
+    dty = place_ty(p, f, place)
+    if op == "size"
+      len = array_len!(ap)
+      d = addr!(p, f, place)
+      line!("store i64 #{len}, ptr #{d}")
+    elsif op == "push!"
+      vv = value!(p, f, args[1])
+      reserve_one!(ap, size)
+      len = array_len!(ap)
+      ep = elem_ptr!(p, f, ap, elem, len)
+      if vv[0] != "{}"
+        tag = Ir.element_tag(elem)
+        line!("store #{vv[0]} #{vv[1]}, ptr #{ep}#{tag}")
+      end
+      n = fresh!
+      lp = fresh!
+      line!("#{n} = add i64 #{len}, 1")
+      line!("#{lp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 1")
+      line!("store i64 #{n}, ptr #{lp}#{Ir::HEADER}")
+    elsif op == "[]="
+      set_site!(p, f, span)
+      i = value!(p, f, args[1])[1]
+      vv = value!(p, f, args[2])
+      if !proven(Mir::Proven::IN_BOUNDS)
+        len = array_len!(ap)
+        ok = in_range!(i, len, end_ok: false)
+        bad = fresh!
+        line!("#{bad} = xor i1 #{ok}, true")
+        fail_if!(bad, "@rain_fail_index(i64 #{i}, i64 #{len})")
+      end
+      ep = elem_ptr!(p, f, ap, elem, i)
+      if p.needs_drop(elem)
+        h = drop_helper!(p, elem)
+        publish_depth!(p, f, elem)
+        line!("call void #{h}(ptr #{ep})")
+      end
+      if vv[0] != "{}"
+        tag = Ir.element_tag(elem)
+        line!("store #{vv[0]} #{vv[1]}, ptr #{ep}#{tag}")
+      end
+    elsif op == "insert!"
+      set_site!(p, f, span)
+      i = value!(p, f, args[1])[1]
+      vv = value!(p, f, args[2])
+      len = array_len!(ap)
+      ok = in_range!(i, len, end_ok: true)
+      bad = fresh!
+      line!("#{bad} = xor i1 #{ok}, true")
+      fail_if!(bad, "@rain_fail_index(i64 #{i}, i64 #{len})")
+      line!("call void @rain_array_reserve(ptr #{ap}, i64 #{size}, i64 1)")
+      line!("call void @rain_array_open_gap(ptr #{ap}, i64 #{size}, i64 #{i})")
+      ep = elem_ptr!(p, f, ap, elem, i)
+      if vv[0] != "{}"
+        line!("store #{vv[0]} #{vv[1]}, ptr #{ep}")
+      end
+    elsif op == "swap!"
+      set_site!(p, f, span)
+      i = value!(p, f, args[1])[1]
+      j = value!(p, f, args[2])[1]
+      len = array_len!(ap)
+      [i, j].each do |k|
+        ok = in_range!(k, len, end_ok: false)
+        bad = fresh!
+        line!("#{bad} = xor i1 #{ok}, true")
+        fail_if!(bad, "@rain_fail_index(i64 #{k}, i64 #{len})")
+      end
+      if elty != "{}"
+        ei = elem_ptr!(p, f, ap, elem, i)
+        ej = elem_ptr!(p, f, ap, elem, j)
+        a = fresh!
+        b = fresh!
+        tag = Ir.element_tag(elem)
+        line!("#{a} = load #{elty}, ptr #{ei}#{tag}")
+        line!("#{b} = load #{elty}, ptr #{ej}#{tag}")
+        line!("store #{elty} #{b}, ptr #{ei}#{tag}")
+        line!("store #{elty} #{a}, ptr #{ej}#{tag}")
+      end
+      d = addr!(p, f, place)
+      line!("store {} zeroinitializer, ptr #{d}")
+    elsif op == "delete_at!"
+      set_site!(p, f, span)
+      i = value!(p, f, args[1])[1]
+      len = array_len!(ap)
+      ok = in_range!(i, len, end_ok: false)
+      bad = fresh!
+      line!("#{bad} = xor i1 #{ok}, true")
+      fail_if!(bad, "@rain_fail_index(i64 #{i}, i64 #{len})")
+      ep = elem_ptr!(p, f, ap, elem, i)
+      d = addr!(p, f, place)
+      if elty != "{}"
+        v = fresh!
+        line!("#{v} = load #{elty}, ptr #{ep}")
+        line!("store #{elty} #{v}, ptr #{d}")
+      end
+      line!("call void @rain_array_close_gap(ptr #{ap}, i64 #{size}, i64 #{i})")
+    elsif op == "pop!"
+      len = array_len!(ap)
+      some = fresh!
+      line!("#{some} = icmp sgt i64 #{len}, 0")
+      d = addr!(p, f, place)
+      yes = label!("pop")
+      no = label!("empty")
+      join = label!("join")
+      line!("br i1 #{some}, label %#{yes}, label %#{no}")
+      start_block!(yes)
+      last = fresh!
+      line!("#{last} = sub i64 #{len}, 1")
+      ep = elem_ptr!(p, f, ap, elem, last)
+      wrap_into!(p, f, d, dty, elem, ep)
+      lp = fresh!
+      line!("#{lp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 1")
+      line!("store i64 #{last}, ptr #{lp}")
+      line!("br label %#{join}")
+      start_block!(no)
+      store_nil!(p, f, d, dty)
+      line!("br label %#{join}")
+      start_block!(join)
+    elsif op == "clear!"
+      set_site!(p, f, span)
+      if p.needs_drop(elem)
+        h = drop_helper!(p, elem)
+        publish_depth!(p, f, elem)
+        i = temp_slot!("i64")
+        line!("store i64 0, ptr #{i}")
+        head = label!("head")
+        body = label!("body")
+        done = label!("done")
+        line!("br label %#{head}")
+        start_block!(head)
+        iv = fresh!
+        line!("#{iv} = load i64, ptr #{i}")
+        len = array_len!(ap)
+        more = fresh!
+        line!("#{more} = icmp slt i64 #{iv}, #{len}")
+        line!("br i1 #{more}, label %#{body}, label %#{done}")
+        start_block!(body)
+        ep = elem_ptr!(p, f, ap, elem, iv)
+        line!("call void #{h}(ptr #{ep})")
+        nx = fresh!
+        line!("#{nx} = add i64 #{iv}, 1")
+        line!("store i64 #{nx}, ptr #{i}")
+        line!("br label %#{head}")
+        start_block!(done)
+      end
+      lp = fresh!
+      line!("#{lp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 1")
+      line!("store i64 0, ptr #{lp}")
+    elsif op == "resize!"
+      # Copy elements only (E0314): new slots get the value's bytes.
+      set_site!(p, f, span)
+      n = value!(p, f, args[1])[1]
+      len = array_len!(ap)
+      neg = fresh!
+      line!("#{neg} = icmp slt i64 #{n}, 0")
+      fail_if!(neg, "@rain_fail_index(i64 #{n}, i64 #{len})")
+      vv = value!(p, f, args[2])
+      slot = temp_slot!(elty)
+      if vv[0] != "{}"
+        line!("store #{vv[0]} #{vv[1]}, ptr #{slot}")
+      end
+      line!("call void @rain_array_resize(ptr #{ap}, i64 #{size}, i64 #{n}, ptr #{slot})")
+    elsif op == "concat!"
+      vv = value!(p, f, args[1])
+      slot = temp_slot!(vv[0])
+      line!("store #{vv[0]} #{vv[1]}, ptr #{slot}")
+      line!("call void @rain_array_concat(ptr #{ap}, i64 #{size}, ptr #{slot})")
+    elsif op == "append_copies!"
+      # Copy elements only, and a range the caller checked.
+      from = pointer!(p, f, args[1])
+      start = value!(p, f, args[2])[1]
+      n = value!(p, f, args[3])[1]
+      ep = elem_ptr!(p, f, from, elem, start)
+      line!("call void @rain_array_append(ptr #{ap}, i64 #{size}, ptr #{ep}, i64 #{n})")
+    elsif op == "wipe!"
+      # Numbers, `Bool` or `Char` only (E0315). Volatile, so it stays when
+      # the array is freed right after (a dead store otherwise, which LLVM
+      # removes); the whole buffer, the room past `len` included.
+      bp = fresh!
+      buf = fresh!
+      cp = fresh!
+      cap = fresh!
+      n = fresh!
+      line!("#{bp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 0")
+      line!("#{buf} = load ptr, ptr #{bp}#{Ir::HEADER}")
+      line!("#{cp} = getelementptr inbounds #{Ir::STR}, ptr #{ap}, i32 0, i32 2")
+      line!("#{cap} = load i64, ptr #{cp}#{Ir::HEADER}")
+      line!("#{n} = mul i64 #{cap}, #{size}")
+      line!("call void @llvm.memset.p0.i64(ptr #{buf}, i8 0, i64 #{n}, i1 true)")
+    end
+  end
+end

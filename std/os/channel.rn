@@ -1,0 +1,339 @@
+require "./fiber"
+require "../alloc/array"
+require "../alloc/shared"
+
+# What `send` and `receive` return once a channel is closed.
+#
+# ```rain
+# ch = Channel(Int64).new(capacity: 1)
+# ch.close
+# ch.receive.is_a?(Closed) # => true
+# ```
+struct Closed
+  include Error
+
+  # What went wrong.
+  #
+  # ```rain
+  # Closed.new.message # => "channel closed"
+  # ```
+  def message : String = "channel closed"
+end
+
+# Mutual exclusion between fibers on several threads, for short sections
+# that don't block (which is why `acquire` waits without switching fibers).
+# Changed through a read-only borrow, so it works through a `Shared`. Dev
+# and sanitizer builds panic (R0110) when a fiber blocks while holding one,
+# or `acquire`s one its thread already holds; release builds would abort
+# or hang there.
+#
+# ```rain
+# l = Lock.new
+# l.acquire
+# l.release
+# ```
+@[Primitive]
+struct Lock
+  # A lock that isn't held.
+  #
+  # ```rain
+  # l = Lock.new
+  # l.acquire
+  # l.release
+  # ```
+  @[Intrinsic]
+  def self.new : Lock
+  end
+
+  # Takes the lock, waiting while another thread holds it.
+  #
+  # ```rain
+  # l = Lock.new
+  # l.acquire
+  # l.release
+  # ```
+  @[Intrinsic]
+  def acquire
+  end
+
+  # Gives the lock back.
+  #
+  # ```rain
+  # l = Lock.new
+  # l.acquire
+  # l.release
+  # ```
+  @[Intrinsic]
+  def release
+  end
+
+  # Whether a fiber panicked while holding the lock (SPEC §9): the panic
+  # released it, and `acquire` panics (R0114) until `clear_poison`, since
+  # what it guards may be half-changed.
+  #
+  # ```rain
+  # l = Lock.new
+  # l.poisoned? # => false
+  # ```
+  @[Intrinsic]
+  def poisoned? : Bool
+  end
+
+  # Takes back the poison a panic left (`poisoned?`), once what the lock
+  # guards has been checked or repaired, so `acquire` works again.
+  #
+  # ```rain
+  # l = Lock.new
+  # l.clear_poison
+  # l.poisoned? # => false
+  # ```
+  @[Intrinsic]
+  def clear_poison
+  end
+end
+
+# A channel's insides, shared by its handles (see `Channel`).
+private struct ChannelState(T)
+  # Buffered values, oldest first.
+  property buffer : Array(T) = [] of T
+  property closed : Bool = false
+  # Parked fibers, in the order they parked: receivers waiting for a value,
+  # senders waiting for room or for a receiver to take their offer.
+  property receivers : Array(Int64) = [] of Int64
+  property senders : Array(Int64) = [] of Int64
+  # An unbuffered channel's values waiting to be taken, and their senders.
+  property offers : Array(T) = [] of T
+  property offer_ids : Array(Int64) = [] of Int64
+end
+
+# Message passing between fibers (SPEC §9). `Channel(T).new` is unbuffered:
+# `send` waits for a receiver. `Channel(T).new(capacity: 8)` buffers up to
+# 8 values. A channel is a handle, like `Shared`: `ch.share` makes another
+# to the same channel, and `send`, `receive` and `close` work through a
+# read-only borrow, so several fibers can use one channel.
+#
+#     ch = Channel(Int64).new
+#     scope do |s|
+#       s.spawn { ch.send(42) }
+#       ch.receive  # 42
+#     end
+#
+# ```rain
+# ch = Channel(Int64).new(capacity: 1)
+# _ = ch.send(5)
+# ch.receive # => 5
+# ```
+struct Channel(T)
+  # How many values it buffers (0: unbuffered).
+  getter capacity : Int64 = 0
+  @state : Shared(ChannelState(T)) = Shared.new(ChannelState(T).new)
+  # Held while the state is read or changed, by fibers on any thread.
+  @lock : Shared(Lock) = Shared.new(Lock.new)
+
+  # Another handle to the same channel.
+  #
+  # ```rain
+  # ch = Channel(Int64).new(capacity: 1)
+  # other = ch.share
+  # _ = other.send(1)
+  # ch.receive # => 1
+  # ```
+  def share : Channel(T) = Channel(T).new(@capacity, @state.share, @lock.share)
+
+  # Sends a value: waits for room (or, unbuffered, for a receiver to take
+  # it). A closed channel, or a cancelled fiber, drops the value.
+  #
+  # ```rain
+  # ch = Channel(String).new(capacity: 1)
+  # ch.send("hi").nil? # => true
+  # ```
+  def send(own value : T) : Nil | Closed | Cancelled
+    return Cancelled.new if Scheduler.cancelled?
+    if @capacity > 0
+      send_buffered(value)
+    else
+      send_unbuffered(value)
+    end
+  end
+
+  # The next value, waiting for one if there's none yet. A closed channel
+  # gives its buffered values first, then `Closed`.
+  #
+  # ```rain
+  # ch = Channel(String).new(capacity: 1)
+  # _ = ch.send("hi")
+  # ch.receive # => "hi"
+  # ```
+  def receive : T | Closed | Cancelled
+    return Cancelled.new if Scheduler.cancelled?
+    me = Scheduler.current
+    while true
+      acquire
+      if @state.borrow.offers.size > 0
+        value = @state.borrow_mut.offers.delete_at!(0)
+        sender = @state.borrow_mut.offer_ids.delete_at!(0)
+        release
+        Scheduler.unpark(sender)
+        return value
+      end
+      if @state.borrow.buffer.size > 0
+        value = @state.borrow_mut.buffer.delete_at!(0)
+        wake_first(false)
+        release
+        return value
+      end
+      if @state.borrow.closed
+        release
+        return Closed.new
+      end
+      @state.borrow_mut.receivers.push!(me)
+      release
+      cancelled = Scheduler.park
+      acquire
+      forget(true, me)
+      release
+      return Cancelled.new if cancelled
+    end
+    Closed.new
+  end
+
+  # Closes the channel: waiting senders get `Closed`, and receivers get
+  # what's buffered, then `Closed`.
+  #
+  # ```rain
+  # ch = Channel(Int64).new(capacity: 1)
+  # ch.close
+  # ch.send(1).is_a?(Closed) # => true
+  # ```
+  def close
+    acquire
+    @state.borrow_mut.closed = true
+    while @state.borrow.receivers.size > 0
+      wake_first(true)
+    end
+    while @state.borrow.senders.size > 0
+      wake_first(false)
+    end
+    i = 0
+    while i < @state.borrow.offer_ids.size
+      Scheduler.unpark(@state.borrow.offer_ids[i])
+      i += 1
+    end
+    release
+  end
+
+  private def acquire
+    @lock.borrow.acquire
+  end
+
+  private def release
+    @lock.borrow.release
+  end
+
+  private def send_buffered(own value : T) : Nil | Closed | Cancelled
+    me = Scheduler.current
+    while true
+      acquire
+      if @state.borrow.closed
+        release
+        return Closed.new
+      end
+      if @state.borrow.buffer.size < @capacity
+        @state.borrow_mut.buffer.push!(value)
+        wake_first(true)
+        release
+        return nil
+      end
+      @state.borrow_mut.senders.push!(me)
+      release
+      cancelled = Scheduler.park
+      acquire
+      forget(false, me)
+      release
+      return Cancelled.new if cancelled
+    end
+    nil
+  end
+
+  private def send_unbuffered(own value : T) : Nil | Closed | Cancelled
+    me = Scheduler.current
+    acquire
+    if @state.borrow.closed
+      release
+      return Closed.new
+    end
+    @state.borrow_mut.offers.push!(value)
+    @state.borrow_mut.offer_ids.push!(me)
+    wake_first(true)
+    release
+    while true
+      cancelled = Scheduler.park
+      acquire
+      i = offer_index(me)
+      if i < 0
+        release
+        return nil
+      end
+      closed = @state.borrow.closed
+      if cancelled || closed
+        @state.borrow_mut.offers.delete_at!(i)
+        @state.borrow_mut.offer_ids.delete_at!(i)
+        release
+        return Cancelled.new if cancelled
+        return Closed.new
+      end
+      release
+    end
+    nil
+  end
+
+  # Wakes the first parked receiver (or sender). Holding the lock.
+  private def wake_first(receiver : Bool)
+    if receiver
+      if @state.borrow.receivers.size > 0
+        Scheduler.unpark(@state.borrow_mut.receivers.delete_at!(0))
+      end
+    elsif @state.borrow.senders.size > 0
+      Scheduler.unpark(@state.borrow_mut.senders.delete_at!(0))
+    end
+    nil
+  end
+
+  # Takes a fiber off the receivers (or senders) if it's still there.
+  # Holding the lock.
+  private def forget(receiver : Bool, fiber : Int64)
+    i = 0
+    while true
+      n = if receiver
+            @state.borrow.receivers.size
+          else
+            @state.borrow.senders.size
+          end
+      return if i >= n
+      found = if receiver
+                @state.borrow.receivers[i] == fiber
+              else
+                @state.borrow.senders[i] == fiber
+              end
+      if found
+        if receiver
+          @state.borrow_mut.receivers.delete_at!(i)
+        else
+          @state.borrow_mut.senders.delete_at!(i)
+        end
+        return
+      end
+      i += 1
+    end
+  end
+
+  # Holding the lock.
+  private def offer_index(fiber : Int64) : Int64
+    i = 0
+    while i < @state.borrow.offer_ids.size
+      return i if @state.borrow.offer_ids[i] == fiber
+      i += 1
+    end
+    -1
+  end
+end

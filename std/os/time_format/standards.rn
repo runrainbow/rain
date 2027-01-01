@@ -1,0 +1,143 @@
+require "./found"
+require "./parser"
+require "./reader"
+
+# Reading the fixed forms of RFC 3339, ISO 8601 and RFC 5322. Unlike a
+# pattern's, their fields have a fixed number of digits and nothing may
+# follow them.
+
+private def read_rfc3339!(mut found : TimeFound, text : String) : Time::ParseError?
+  reader = TimeReader.new
+  found.year = reader.number!(text, 4, 4, FOUR_DIGITS)
+  reader.expect!(text, '-')
+  month_and_day!(mut reader, mut found, text, extended: true)
+  if !(reader.accept!(text, 'T') || reader.accept!(text, 't') || reader.accept!(text, ' '))
+    reader.fail!("a T or a space")
+  end
+  clock!(mut reader, mut found, text, extended: true)
+  found.nanosecond = reader.fraction!(text, Int64::MAX) if reader.accept!(text, '.')
+  start = reader.at
+  found.zone = offset_or_z!(mut reader, text)
+  size = reader.at - start
+  reader.fail_at!(start, "Z or an offset such as +01:00") if size != 1 && size != 6
+  reader.finish!(text)
+  reader.failed? ? reader.error(text) : nil
+end
+
+# The basic form has no separators and the extended one all of them; the
+# first tells which it is. ISO 8601 leaves the fraction's mark open and an
+# offset's minutes out when they're 0.
+private def read_iso8601!(mut found : TimeFound, text : String) : Time::ParseError?
+  reader = TimeReader.new
+  found.year = reader.number!(text, 4, 4, FOUR_DIGITS)
+  extended = reader.accept!(text, '-')
+  month_and_day!(mut reader, mut found, text, extended: extended)
+  reader.expect!(text, 'T')
+  clock!(mut reader, mut found, text, extended: extended)
+  if reader.accept!(text, '.') || reader.accept!(text, ',')
+    found.nanosecond = reader.fraction!(text, Int64::MAX)
+  end
+  if reader.accept!(text, 'Z')
+    found.zone = TimeFoundZone::Utc
+  else
+    start = reader.at
+    found.zone = TimeFoundZone::Offset(reader.offset!(text))
+    size = reader.at - start
+    if size != 3 && size != (extended ? 6 : 5)
+      reader.fail_at!(start, extended ? "Z or an offset such as +01:00" : "Z or an offset such as +0100")
+    end
+  end
+  reader.finish!(text)
+  reader.failed? ? reader.error(text) : nil
+end
+
+private FOUR_DIGITS = "the four digits of a year"
+private TWO_DIGITS = "two digits"
+
+private def month_and_day!(mut reader : TimeReader, mut found : TimeFound, text : String, extended : Bool)
+  found.month = reader.number!(text, 2, 2, TWO_DIGITS)
+  reader.expect!(text, '-') if extended
+  found.day = reader.number!(text, 2, 2, TWO_DIGITS)
+end
+
+private def clock!(mut reader : TimeReader, mut found : TimeFound, text : String, extended : Bool)
+  found.hour = reader.number!(text, 2, 2, TWO_DIGITS)
+  reader.expect!(text, ':') if extended
+  found.minute = reader.number!(text, 2, 2, TWO_DIGITS)
+  reader.expect!(text, ':') if extended
+  found.second = reader.number!(text, 2, 2, TWO_DIGITS)
+end
+
+# RFC 5322's date with its obsolete forms: comments and folded lines
+# anywhere between the parts, short years and named zones.
+private def read_rfc2822!(mut found : TimeFound, text : String) : Time::ParseError?
+  reader = TimeReader.new
+  reader.folding!(text)
+  if reader.digit(text, 0) < 0
+    _ = reader.name!(text, Time::DAY_NAMES, long: false, what: "a day's name or number")
+    reader.folding!(text)
+    reader.expect!(text, ',')
+    reader.folding!(text)
+  end
+  found.day = reader.number!(text, 1, 2, "a day of the month")
+  reader.folding!(text)
+  found.month = reader.name!(text, Time::MONTH_NAMES, long: false, what: "a month's short name") + 1
+  reader.folding!(text)
+  found.year = mail_year!(mut reader, text)
+  reader.folding!(text)
+  found.hour = reader.number!(text, 2, 2, TWO_DIGITS)
+  reader.folding!(text)
+  reader.expect!(text, ':')
+  reader.folding!(text)
+  found.minute = reader.number!(text, 2, 2, TWO_DIGITS)
+  reader.folding!(text)
+  if reader.accept!(text, ':')
+    reader.folding!(text)
+    found.second = reader.number!(text, 2, 2, TWO_DIGITS)
+    reader.folding!(text)
+  end
+  found.zone = mail_zone!(mut reader, text)
+  reader.folding!(text)
+  reader.finish!(text)
+  reader.failed? ? reader.error(text) : nil
+end
+
+# A year of four digits or more, or one of the obsolete short ones: two
+# digits are 1950 to 2049, three count from 1900.
+private def mail_year!(mut reader : TimeReader, text : String) : Int64
+  start = reader.at
+  year = reader.number!(text, 2, Int64::MAX, "a year")
+  case reader.at - start
+  when 2 then year < 50 ? 2000 + year : 1900 + year
+  when 3 then 1900 + year
+  else
+    year
+  end
+end
+
+# The zone of a mail's date; UTC when there is none.
+private def mail_zone!(mut reader : TimeReader, text : String) : TimeFoundZone
+  return TimeFoundZone::Utc if reader.byte(text) < 0
+  start = reader.at
+  size = reader.zone_name_size(text)
+  if size == 0
+    offset = reader.offset!(text)
+    reader.fail_at!(start, "an offset such as +0100") if reader.at - start != 5
+    return TimeFoundZone::Offset(offset)
+  end
+  zone = mail_zone(text, start, size)
+  if zone.nil?
+    reader.fail_at!(start, "a time zone mail uses")
+    return TimeFoundZone::Missing
+  end
+  reader.skip!(size)
+  zone
+end
+
+# A named zone, or nil for an unknown one. The military letters are UTC: RFC
+# 822 gave their offsets the wrong sign, so nobody can tell what's meant. J
+# isn't one of them.
+private def mail_zone(text : String, from : Int64, size : Int64) : TimeFoundZone?
+  return known_zone(text, from, size) if size > 1
+  text.byte_at(from) | 32_u8 == 106_u8 ? nil : TimeFoundZone::Utc
+end

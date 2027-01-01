@@ -1,0 +1,362 @@
+require "./any"
+require "./builder/bytes"
+require "./builder/numbers"
+require "./builder/strings"
+require "./bytes"
+
+# Writes a YAML document a value at a time, in block style: what the
+# `to_yaml` that `@[Derive(Yaml)]` writes calls.
+#
+# ```rain
+# require "yaml"
+#
+# b = Yaml::Builder.new
+# b.start_object!
+# b.field!("id")
+# b.int!(7)
+# b.field!("tags")
+# b.start_array!
+# b.string!("new")
+# b.end_array!
+# b.end_object!
+# b.to_s # => "---\nid: 7\ntags:\n- new\n"
+# ```
+struct Builder
+  # The text is the first `@used` of these; the rest is room for more.
+  @bytes : Array(UInt8) = [MINUS, MINUS, MINUS]
+  @used : Int64 = 3
+  # The sequence or mapping that's being written, or the document.
+  @level : Level = Level.new
+  # Those it's in, the document first.
+  @outer : Array(Level) = [] of Level
+
+  # A builder that writes only the value, on one line.
+  private(drop) def self.on_one_line : Builder = Builder.new(bytes: [] of UInt8, used: 0, level: Level.new(flow: true))
+
+  # The document so far.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.int!(1)
+  # b.to_s # => "--- 1\n"
+  # ```
+  def to_s : String
+    text = String.from_bytes(@bytes, 0, @used)
+    # Nothing was written after the `---`.
+    text << "\n" if @used == 3 && !@level.flow
+    text
+  end
+
+  # Writes a null, which is nothing in a document.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.null!
+  # b.end_array!
+  # b.to_s # => "---\n-\n"
+  # ```
+  def null!
+    begin_value!
+    if !@level.flow
+      byte!(LINE_FEED)
+    elsif !@outer.empty?
+      copy!("null")
+    end
+  end
+
+  # Writes `true` or `false`.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.bool!(1 < 2)
+  # b.to_s # => "--- true\n"
+  # ```
+  def bool!(value : Bool)
+    begin_scalar!
+    if value
+      copy!("true")
+    else
+      copy!("false")
+    end
+    end_scalar!
+  end
+
+  # Writes an integer.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.int!(-42)
+  # b.to_s # => "--- -42\n"
+  # ```
+  def int!(value : Int64)
+    begin_scalar!
+    digits!(value)
+    end_scalar!
+  end
+
+  # Writes a float as `Float64#to_s` does, or `.inf`, `-.inf` or `.nan`.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.float!(2.0)
+  # b.to_s # => "--- 2.0\n"
+  # ```
+  def float!(value : Float64)
+    begin_scalar!
+    if value.nan?
+      copy!(".nan")
+    elsif value.infinite?
+      copy!(value > 0.0 ? ".inf" : "-.inf")
+    elsif !short_float!(value)
+      copy!(value.to_s)
+    end
+    end_scalar!
+  end
+
+  # Writes a string, in double quotes if it needs them: see
+  # `Yaml.dump`.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.string!("on time")
+  # b.string!("on")
+  # b.end_array!
+  # b.to_s # => "---\n- on time\n- \"on\"\n"
+  # ```
+  def string!(value : String)
+    begin_scalar!
+    text!(value)
+    end_scalar!
+  end
+
+  # Writes a time: only the date for a midnight in UTC, else to the
+  # nanosecond, and with its offset if it isn't in UTC.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.time!(Time.utc(2026, 12, 27))
+  # b.time!(Time.utc(2026, 12, 27, 9, 30, 0))
+  # b.end_array!
+  # b.to_s # => "---\n- 2026-12-27\n- 2026-12-27 09:30:00.000000000\n"
+  # ```
+  def time!(value : Time)
+    begin_scalar!
+    moment!(value)
+    end_scalar!
+  end
+
+  # Writes a whole tree.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_object!
+  # b.field!("a")
+  # b.value!(Yaml::Any::Array([Yaml::Any::Int(1)]))
+  # b.end_object!
+  # b.to_s # => "---\na:\n- 1\n"
+  # ```
+  def value!(own v : Any)
+    v.to_yaml(mut self)
+  end
+
+  # Begins a sequence: the values up to `end_array!` are its elements.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.int!(1)
+  # b.end_array!
+  # b.to_s # => "---\n- 1\n"
+  # ```
+  def start_array!
+    start!(array: true)
+  end
+
+  # Ends the sequence begun last. Panics if nothing is open.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.end_array!
+  # b.to_s # => "--- []\n"
+  # ```
+  def end_array!
+    end!(OPEN_BRACKET, CLOSE_BRACKET)
+  end
+
+  # Begins a mapping: up to `end_object!`, each member is a `field!` and a
+  # value.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_array!
+  # b.start_object!
+  # b.field!("a")
+  # b.int!(1)
+  # b.field!("b")
+  # b.int!(2)
+  # b.end_object!
+  # b.end_array!
+  # b.to_s # => "---\n- a: 1\n  b: 2\n"
+  # ```
+  def start_object!
+    start!(array: false)
+  end
+
+  # Ends the mapping begun last. Panics if nothing is open.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_object!
+  # b.end_object!
+  # b.to_s # => "--- {}\n"
+  # ```
+  def end_object!
+    end!(OPEN_BRACE, CLOSE_BRACE)
+  end
+
+  # Writes a member's name. Its value comes next.
+  #
+  # ```rain
+  # require "yaml"
+  #
+  # b = Yaml::Builder.new
+  # b.start_object!
+  # b.field!("null")
+  # b.null!
+  # b.end_object!
+  # b.to_s # => "---\n\"null\":\n"
+  # ```
+  def field!(name : String)
+    begin_entry!
+    from = @used
+    text!(name)
+    if @used - from > LONGEST_KEY
+      # Written again, after a `?`: many readers look no further than 1,024
+      # characters for the `:` of a key without one.
+      @used = from
+      copy!("? ")
+      text!(name)
+      if @level.flow
+        byte!(SPACE)
+      else
+        byte!(LINE_FEED)
+        spaces!(@level.column)
+      end
+    end
+    byte!(COLON)
+    byte!(SPACE) if @level.flow
+  end
+
+  # Writes what goes before the next value: in a sequence it's an entry,
+  # else the name or the `---` is there already.
+  private def begin_value! : Nil
+    if @level.array
+      begin_entry!
+      byte!(MINUS) unless @level.flow
+    end
+  end
+
+  private def begin_scalar! : Nil
+    begin_value!
+    byte!(SPACE) unless @level.flow
+  end
+
+  private def end_scalar! : Nil
+    byte!(LINE_FEED) unless @level.flow
+  end
+
+  # Goes to where the next entry of the collection begins.
+  private def begin_entry! : Nil
+    fresh = @level.fresh
+    @level.fresh = false
+    if @level.flow
+      copy!(", ") unless fresh
+    elsif fresh && @level.compact
+      byte!(SPACE)
+    else
+      byte!(LINE_FEED) if fresh
+      spaces!(@level.column)
+    end
+  end
+
+  # A collection isn't begun in the text until its first entry comes, since
+  # an empty one is written another way.
+  private def start!(array : Bool) : Nil
+    begin_value!
+    outer = @level
+    # Deep in a value it's on one line: a million small numbers, 510 levels
+    # deep, would else be a gigabyte of spaces.
+    flow = outer.flow || @outer.size >= MOST_BLOCK
+    if flow
+      byte!(SPACE) unless outer.flow
+      byte!(array ? OPEN_BRACKET : OPEN_BRACE)
+    end
+    # A sequence is as deep as the key it belongs to.
+    step = @outer.empty? || array && !outer.array ? 0 : 2
+    @level = Level.new(array: array, column: outer.column + step, compact: outer.array, fresh: true, flow: flow)
+    @outer << outer
+  end
+
+  private def end!(open : UInt8, close : UInt8) : Nil
+    ended = @level
+    outer = @outer.pop!
+    panic("no sequence or mapping to end") if outer.nil?
+    @level = outer
+    if ended.flow
+      byte!(close)
+      end_scalar!
+    elsif ended.fresh
+      byte!(SPACE)
+      byte!(open)
+      byte!(close)
+      byte!(LINE_FEED)
+    end
+  end
+end
+
+# A sequence or a mapping that's being written, or the document.
+private struct Level
+  getter array : Bool = false
+  # Where its entries begin.
+  getter column : Int64 = 0
+  # Whether its first entry is on the line of the `-` it belongs to.
+  getter compact : Bool = false
+  # Whether nothing is in it yet.
+  property fresh : Bool = false
+  # Whether it's in flow style, on one line.
+  getter flow : Bool = false
+end
+
+# From how many levels on collections are in flow style.
+private MOST_BLOCK = 32
+
+# The longest key, in bytes as it's written, that no `?` goes before.
+private LONGEST_KEY = 1000

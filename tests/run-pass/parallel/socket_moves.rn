@@ -1,0 +1,85 @@
+# A socket read on one thread, handed to a fiber on another (as a pooled
+# connection checked out elsewhere would be), then handed back: each wait
+# registers it with the waiting thread's poller, and the poller it left
+# lets it go.
+def read_line(c : TcpStream) : String | IoError | Cancelled
+  got = ""
+  while !got.includes?("\n")
+    got << try c.read(100)
+  end
+  got.strip
+end
+
+def first(server : TcpListener, there : Channel(TcpStream), back : Channel(TcpStream)) : String | IoError | Cancelled
+  conn = try server.accept
+  a = try read_line(conn)
+  try conn.write("ok 1\n")
+  _ = there.send(conn)
+  again = back.receive
+  case again
+  in TcpStream
+    c = try read_line(again)
+    try again.write("ok 3\n")
+    "first: #{a} #{c}"
+  in Closed then "closed?"
+  in Cancelled then again
+  end
+end
+
+def second(there : Channel(TcpStream), back : Channel(TcpStream)) : String | IoError | Cancelled
+  conn = there.receive
+  case conn
+  in TcpStream
+    b = try read_line(conn)
+    try conn.write("ok 2\n")
+    _ = back.send(conn)
+    "second: #{b}"
+  in Closed then "closed?"
+  in Cancelled then conn
+  end
+end
+
+def client(port : Int64) : String | IoError | Cancelled
+  c = try TcpStream.connect("127.0.0.1", port)
+  out = [] of String
+  ["one", "two", "three"].each do |w|
+    _ = sleep(5.milliseconds)
+    _ = c.write(w + "\n")
+    r = read_line(c)
+    case r
+    in String then out.push!(r)
+    in IoError then out.push!(r.message.clone)
+    in Cancelled then out.push!("cancelled")
+    end
+  end
+  "client: #{out.join(", ")}"
+end
+
+def show(x : String | IoError | Cancelled) : String
+  case x
+  in String then x.clone
+  in IoError then x.message.clone
+  in Cancelled then "cancelled"
+  end
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  there = Channel(TcpStream).new
+  back = Channel(TcpStream).new
+  r = scope(parallel: true, timeout: 10.seconds) do |s|
+    a = s.spawn { first(listener, there, back) }
+    b = s.spawn { second(there, back) }
+    c = s.spawn(port) { |p| client(p) }
+    [show(a.wait), show(b.wait), show(c.wait)]
+  end
+  case r
+  in Array(String) then r.each { |line| puts line }
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

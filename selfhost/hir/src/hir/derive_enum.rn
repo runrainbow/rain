@@ -1,0 +1,406 @@
+# crates/hir/src/derive_enum.rs: `@[Derive(Eq, Hash, Clone, Debug,
+# Compare)]` on an enum (SPEC §6, §11): each method is a `case` over the
+# variants, written as source and checked like a written method, so a
+# payload type without what a derive needs is reported at the derive. A
+# union payload (`Int64?`) is narrowed with another `case` before it's
+# compared, hashed, cloned or shown.
+#
+# Rust's `Field` and `Variant` are `EnumDeriveField` and
+# `EnumDeriveVariant`; a member of a union payload is an
+# `EnumDeriveMember`. The free functions are `DeriveEnum`'s class
+# methods.
+
+require "diagnostics"
+require "syntax"
+require "./program"
+require "./collect"
+
+# A member of a union payload: as source, whether it's copied, whether
+# it's `nil`.
+@[Derive(Clone)]
+struct EnumDeriveMember
+  # As source.
+  getter source : String
+  # Copied.
+  getter copy : Bool
+  # `Nil`.
+  getter is_nil : Bool
+end
+
+# A payload field: its type, whether it's copied, and its members when
+# it's a union that has to be narrowed first.
+@[Derive(Clone)]
+struct EnumDeriveField
+  # Its name.
+  getter name : String
+  # Copied.
+  getter copy : Bool
+  # Its type as source.
+  getter ty : String
+  # Its members, when it's a union.
+  getter members : Array(EnumDeriveMember)? = nil
+end
+
+# A variant and its payload.
+@[Derive(Clone)]
+struct EnumDeriveVariant
+  # Its name.
+  getter name : String
+  # Its payload.
+  getter fields : Array(EnumDeriveField)
+end
+
+# derive_enum.rs's free functions: each derive's source.
+#
+# ```rain
+# v = EnumDeriveVariant.new(name: "Empty", fields: [] of EnumDeriveField)
+# DeriveEnum.pattern(v, "a") # => "Empty"
+# ```
+module DeriveEnum
+  # `in Circle(a0, a1)` (or `in Empty`) binding the payload as `{p}0...`.
+  def self.pattern(v : EnumDeriveVariant, p : String) : String
+    return v.name.clone if v.fields.empty?
+    names = [] of String
+    i = 0
+    while i < v.fields.size
+      names << "#{p}#{i}"
+      i += 1
+    end
+    "#{v.name}(#{names.join(", ")})"
+  end
+
+  # Indents every line of `s` by `n` spaces.
+  def self.indent(s : String, n : Int64) : String
+    pad = " " * n
+    out = ""
+    s.lines.each do |l|
+      out << "#{pad}#{l}\n" if !l.empty?
+    end
+    out
+  end
+
+  # `def ==(other : Self) : Bool`: the same variant with equal payloads.
+  def self.eq(vs : Array(EnumDeriveVariant)) : String
+    s = "def ==(other : Self) : Bool\n  case self\n"
+    vs.each do |v|
+      inner = ""
+      i = 0
+      while i < v.fields.size
+        if ms = v.fields[i].members
+          inner << "case a#{i}\n"
+          ms.each do |m|
+            if m.is_nil
+              inner << "in Nil then return false unless b#{i}.nil?\n"
+            else
+              inner << "in #{m.source} then return false unless b#{i} == a#{i}\n"
+            end
+          end
+          inner << "end\n"
+        else
+          inner << "return false unless a#{i} == b#{i}\n"
+        end
+        i += 1
+      end
+      inner << "true\n"
+      s << "  in #{DeriveEnum.pattern(v, "a")}\n"
+      s << "    case other\n"
+      s << "    in #{DeriveEnum.pattern(v, "b")}\n"
+      s << DeriveEnum.indent(inner, 6)
+      s << "    else\n      false\n" if vs.size > 1
+      s << "    end\n"
+    end
+    s << "  end\nend\n\ndef !=(other : Self) : Bool = !(self == other)\n"
+    s
+  end
+
+  # `def hash(mut h : Hasher)`: the variant's index, then its payload.
+  def self.hash(vs : Array(EnumDeriveVariant)) : String
+    s = "def hash(mut h : Hasher)\n  case self\n"
+    k = 0
+    while k < vs.size
+      v = vs[k]
+      s << "  in #{DeriveEnum.pattern(v, "a")}\n"
+      s << "    h.add!(#{k})\n"
+      i = 0
+      while i < v.fields.size
+        if ms = v.fields[i].members
+          s << "    case a#{i}\n"
+          j = 0
+          while j < ms.size
+            s << "    in #{ms[j].source}\n"
+            s << "      h.add!(#{j})\n"
+            s << "      h.add!(a#{i})\n" if !ms[j].is_nil
+            j += 1
+          end
+          s << "    end\n"
+        else
+          s << "    h.add!(a#{i})\n"
+        end
+        i += 1
+      end
+      k += 1
+    end
+    s << "  end\nend\n"
+    s
+  end
+
+  # `def clone : Self`: the same variant with each payload copied or
+  # cloned.
+  def self.clone_of(enum_name : String, vs : Array(EnumDeriveVariant)) : String
+    s = "def clone : Self\n  case self\n"
+    vs.each do |v|
+      s << "  in #{DeriveEnum.pattern(v, "a")}\n"
+      args = [] of String
+      i = 0
+      while i < v.fields.size
+        f = v.fields[i]
+        if ms = f.members
+          s << "    c#{i} : #{f.ty} = case a#{i}\n"
+          ms.each do |m|
+            val = "a#{i}.clone"
+            if m.is_nil
+              val = "nil"
+            elsif m.copy
+              val = "a#{i}"
+            end
+            s << "    in #{m.source} then #{val}\n"
+          end
+          s << "    end\n"
+          args << "c#{i}"
+        else
+          args << (f.copy ? "a#{i}" : "a#{i}.clone")
+        end
+        i += 1
+      end
+      if args.empty?
+        s << "    #{enum_name}::#{v.name}\n"
+      else
+        s << "    #{enum_name}::#{v.name}(#{args.join(", ")})\n"
+      end
+    end
+    s << "  end\nend\n"
+    s
+  end
+
+  # `def inspect : String`: `Circle(r: 1.0)`, as a struct's derived
+  # `inspect` shows it, or the member's name for one without a payload.
+  def self.inspect_of(vs : Array(EnumDeriveVariant)) : String
+    s = "def inspect : String\n  case self\n"
+    vs.each do |v|
+      s << "  in #{DeriveEnum.pattern(v, "a")}\n"
+      parts = [] of String
+      i = 0
+      while i < v.fields.size
+        f = v.fields[i]
+        if ms = f.members
+          s << "    d#{i} = case a#{i}\n"
+          ms.each do |m|
+            if m.is_nil
+              s << "    in Nil then \"nil\"\n"
+            else
+              s << "    in #{m.source} then a#{i}.inspect\n"
+            end
+          end
+          s << "    end\n"
+          parts << "#{f.name}: \#{d#{i}}"
+        else
+          parts << "#{f.name}: \#{a#{i}.inspect}"
+        end
+        i += 1
+      end
+      if parts.empty?
+        s << "    \"#{v.name}\"\n"
+      else
+        s << "    \"#{v.name}(#{parts.join(", ")})\"\n"
+      end
+    end
+    s << "  end\nend\n"
+    s
+  end
+
+  # `def <=>(other : Self) : Int32`: variants in the order they're
+  # declared, then the payloads in order, as Rust's derived `Ord` does.
+  def self.compare(vs : Array(EnumDeriveVariant)) : String
+    s = "def <=>(other : Self) : Int32\n"
+    ["self", "other"].each do |side|
+      var = side == "self" ? "di" : "dj"
+      s << "  #{var} = case #{side}\n"
+      k = 0
+      while k < vs.size
+        s << "  in #{vs[k].name} then #{k}\n"
+        k += 1
+      end
+      s << "  end\n"
+    end
+    s << "  return di <=> dj if di != dj\n  case self\n"
+    vs.each do |v|
+      s << "  in #{DeriveEnum.pattern(v, "a")}\n"
+      if v.fields.empty?
+        s << "    0\n"
+        next
+      end
+      s << "    case other\n"
+      s << "    in #{DeriveEnum.pattern(v, "b")}\n"
+      n = v.fields.size
+      i = 0
+      while i < n
+        if i + 1 == n
+          s << "      a#{i} <=> b#{i}\n"
+        else
+          s << "      c#{i} = a#{i} <=> b#{i}\n"
+          s << "      return c#{i} if c#{i} != 0\n"
+        end
+        i += 1
+      end
+      s << "    else\n      0\n" if vs.size > 1
+      s << "    end\n"
+    end
+    s << "  end\nend\n"
+    s
+  end
+
+  # `h : Hasher`, mutable.
+  def self.hasher_param(h : TypeId) : Array(ParamDef) = [ParamDef.new(name: "h", ty: Ty::Named(h), mode: Syntax::Mode::Mut)]
+end
+
+struct Checker
+  # `@[Derive(...)]` on enum `t`: `names` are the derives listed.
+  def derive_enum!(t : TypeId, names : Array({String, Diagnostics::Span}), sc : CheckScope)
+    from = @prog.types[t.index].drop
+    me = self_type!(t)
+    enum_name = source_ty_name(me, from)
+    tn = @prog.types[t.index].name.clone
+    nil_ty = @prog.prim(Prim::Nil)
+    variants = [] of EnumDeriveVariant
+    @prog.types[t.index].variants.each do |vt|
+      vname = Collect.short_name(@prog.types[vt.index].name)
+      fields = [] of EnumDeriveField
+      @prog.types[vt.index].fields.clone.each do |f|
+        copy = copy_ty(f.ty)
+        members : Array(EnumDeriveMember)? = nil
+        if @prog.is_union(f.ty) && @prog.enum_of(f.ty).nil?
+          ms = [] of EnumDeriveMember
+          @prog.union_members(f.ty).each do |m|
+            ms << EnumDeriveMember.new(source: source_ty_name(m, from), copy: copy_ty(m), is_nil: m == nil_ty)
+          end
+          members = ms
+        end
+        fields << EnumDeriveField.new(name: f.name, copy: copy, ty: source_ty_name(f.ty, from), members: members)
+      end
+      variants << EnumDeriveVariant.new(name: vname, fields: fields)
+    end
+    plain = variants.all? { |v| v.fields.empty? }
+    wants = names.map { |n| n[0] }
+    bool_ty = @prog.prim(Prim::Bool)
+    string = @prog.prim(Prim::String)
+    int32 = @prog.prim(Prim::Int32)
+    eq_done = false
+    names.each do |nn|
+      n = nn[0]
+      span = nn[1]
+      text = ""
+      params = [] of ParamDef
+      ret = Ty::Error
+      iface : Ty? = nil
+      if (n == "Eq" || n == "Hash") && !eq_done && (n == "Eq" || !wants.includes?("Eq"))
+        # `Hash` brings `==` too, as on a struct.
+        eq_done = true
+        add_enum_methods!(t, DeriveEnum.eq(variants), [ParamDef.new(name: "other", ty: me, mode: Syntax::Mode::Borrow)], bool_ty, sc, span)
+        include_core!(t, "Equatable", nil, span)
+        next if n == "Eq"
+        h = core_type_named("Hasher")
+        next if h.nil?
+        text = DeriveEnum.hash(variants)
+        params = DeriveEnum.hasher_param(h)
+        ret = nil_ty
+        if hs = core_type_named("Hashable")
+          iface = Ty::Named(hs)
+        end
+      elsif n == "Eq"
+        next
+      elsif n == "Hash"
+        h = core_type_named("Hasher")
+        next if h.nil?
+        text = DeriveEnum.hash(variants)
+        params = DeriveEnum.hasher_param(h)
+        ret = nil_ty
+        if hs = core_type_named("Hashable")
+          iface = Ty::Named(hs)
+        end
+      elsif n == "Clone"
+        text = DeriveEnum.clone_of(enum_name, variants)
+        ret = me
+        if c = core_type_named("Clone")
+          iface = Ty::Named(c)
+        end
+      elsif n == "Debug" && plain
+        # An enum without data already shows its member's name.
+        next
+      elsif n == "Debug"
+        text = DeriveEnum.inspect_of(variants)
+        ret = string
+        if c = core_type_named("Inspectable")
+          iface = Ty::Named(c)
+        end
+      elsif n == "Compare"
+        if c = core_type_named("Comparable")
+          iface = @prog.app!(c, [me])
+        end
+        text = DeriveEnum.compare(variants)
+        params = [ParamDef.new(name: "other", ty: me, mode: Syntax::Mode::Borrow)]
+        ret = int32
+      elsif n == "Json" || n == "Yaml"
+        help = "convert the enum by hand, for example with a `case` over its variants"
+        if plain
+          help = "an enum without data converts to an underscored string without a derive; remove `#{n}`"
+        end
+        err_help!("E0418", "`@[Derive(#{n})]` on the enum #{tn} isn't supported yet", span, help)
+        next
+      else
+        err_help!("E0418", "there's no `#{n}` derive", span, "derives on enums are `Eq`, `Hash`, `Debug`, `Clone` and `Compare`")
+        next
+      end
+      add_enum_methods!(t, text, params, ret, sc, span)
+      if i = iface
+        include_core!(t, "", i, span)
+      end
+    end
+  end
+
+  # Parses generated `text` and adds each method in it to `t`: the first
+  # takes `params` and returns `ret`; a one-line `!=` after `==` takes
+  # the same.
+  private def add_enum_methods!(t : TypeId, text : String, params : Array(ParamDef), ret : Ty, sc : CheckScope, span : Diagnostics::Span) : Nil
+    parsed = Syntax::Parser.parse_at(text, span)
+    if !parsed.errors.empty?
+      err_at!("E0418", "an enum derive generated invalid code: #{parsed.errors[0].message}", span)
+      return
+    end
+    before = @prog.derived.size
+    parsed.file.items.each do |item|
+      case item.kind
+      in DefItem(d) then add_derived!(t, d.value.clone, params.clone, ret, sc, span)
+      else
+        nil
+      end
+    end
+    Collect.truncate(mut @prog.derived, before)
+    @prog.derived << {t, text.clone}
+  end
+
+  # Makes `t` include the core interface `name`, or `iface` when given.
+  private def include_core!(t : TypeId, name : String, iface : Ty?, span : Diagnostics::Span) : Nil
+    found = iface
+    if found.nil?
+      if c = core_type_named(name)
+        found = Ty::Named(c)
+      end
+    end
+    if i = found
+      if !@prog.types[t.index].includes.includes?(i)
+        @prog.types[t.index].includes << i
+        @include_spans << {t, i, span}
+      end
+    end
+  end
+end

@@ -1,0 +1,181 @@
+require "../any"
+require "../bytes"
+require "../reader"
+require "./block"
+require "./members"
+require "./places"
+require "./properties"
+require "./scalars"
+require "./anchors"
+
+private struct Reader
+  # Reads the flow collection that begins with `b` at `@at`, in a block
+  # collection at column `parent`.
+  private(drop) def flow!(b : UInt8, parent : Int64) : Any
+    @in_flow = true
+    # The specification asks for one space more, but many put the closing
+    # bracket right under the key it belongs to.
+    @flow_indent = parent < 0 ? 0 : parent
+    value = b == OPEN_BRACKET ? flow_sequence! : flow_mapping!
+    @in_flow = false
+    value
+  end
+
+  # `next!`, but it stops at a line that isn't indented enough.
+  private def flow_next! : UInt8
+    b = next!
+    if b != 0 && @broke && indent < @flow_indent
+      stop!("bad indentation of a flow collection", @at)
+      return 0_u8
+    end
+    b
+  end
+
+  # Whether `b`, at `@at`, is an indicator rather than the beginning of a
+  # plain scalar.
+  private def flow_indicator?(b : UInt8, wanted : UInt8) : Bool = b == wanted && ends_key?(@at &+ 1)
+
+  private def flow_sequence! : Any
+    items = [] of Any
+    if enter!(@at)
+      took!(@at &+ 1)
+      while true
+        b = flow_next!
+        if b != CLOSE_BRACKET
+          if b == 0 || b == COMMA
+            stop!(NO_ELEMENT_END, @at)
+            break
+          end
+          items << flow_element!(b)
+          b = flow_next!
+        end
+        break unless goes_on!(b, CLOSE_BRACKET, NO_ELEMENT_END)
+      end
+    end
+    leave!
+    Any::Array(items)
+  end
+
+  private def flow_mapping! : Any
+    members = Mapping.new
+    if enter!(@at)
+      took!(@at &+ 1)
+      while true
+        b = flow_next!
+        if b != CLOSE_BRACE
+          if b == 0 || b == COMMA
+            stop!(NO_MEMBER_END, @at)
+            break
+          end
+          flow_member!(mut members, b)
+          b = flow_next!
+        end
+        break unless goes_on!(b, CLOSE_BRACE, NO_MEMBER_END)
+      end
+    end
+    leave!
+    members.into_any
+  end
+
+  # After an element: goes past the comma, or past the bracket that ends the
+  # collection. Whether it was the comma.
+  private def goes_on!(b : UInt8, bracket : UInt8, wrong : String) : Bool
+    if b != COMMA && b != bracket
+      stop!(wrong, @at)
+      return false
+    end
+    took!(@at &+ 1)
+    b == COMMA
+  end
+
+  # Reads an element of a sequence: a value, or a key and a value, which are
+  # a mapping of their own.
+  private def flow_element!(b : UInt8) : Any
+    members = Mapping.new
+    if flow_indicator?(b, QUESTION) || flow_indicator?(b, COLON)
+      if enter!(@at)
+        flow_member!(mut members, b)
+      end
+      leave!
+      return members.into_any
+    end
+
+    start = @at
+    line = @line
+    properties = properties!
+    first = properties.any? ? flow_next! : b
+    if first == OPEN_BRACKET || first == OPEN_BRACE
+      value = first == OPEN_BRACKET ? flow_sequence! : flow_mapping!
+      value = collection!(value, properties)
+      stop!(NO_KEY, start) if flow_colon!(quoted: true)
+      return value
+    end
+    scalar = flow_scalar!(first)
+    return scalar_value!(scalar, properties) unless flow_colon!(quoted_scalar?(scalar))
+    # Such a key has to be on one line with its colon.
+    stop!(NO_MAPPING, @at &- 1) if @line != line
+    if enter!(start)
+      flow_rest!(mut members, scalar_key!(scalar, properties))
+    end
+    leave!
+    members.into_any
+  end
+
+  # Reads a member of a mapping.
+  private def flow_member!(mut members : Mapping, b : UInt8) : Nil
+    start = b
+    if flow_indicator?(b, QUESTION)
+      took!(@at &+ 1)
+      start = flow_next!
+    end
+    properties = properties!
+    start = flow_next! if properties.any?
+    if start == OPEN_BRACKET || start == OPEN_BRACE
+      stop!(NO_KEY, @at)
+      return
+    end
+    scalar = flow_scalar!(start)
+    key = scalar_key!(scalar, properties)
+    if flow_colon!(quoted_scalar?(scalar))
+      flow_rest!(mut members, key)
+    else
+      add!(mut members, key, Any::Null, @merge)
+    end
+  end
+
+  # Adds the member with the value that's next, after the colon.
+  private def flow_rest!(mut members : Mapping, own key : String) : Nil
+    merge = @merge
+    add!(mut members, key, flow_value!(flow_next!), merge)
+  end
+
+  # Reads a value that can't be a key.
+  private def flow_value!(b : UInt8) : Any
+    properties = properties!
+    first = properties.any? ? flow_next! : b
+    if first == OPEN_BRACKET || first == OPEN_BRACE
+      value = first == OPEN_BRACKET ? flow_sequence! : flow_mapping!
+      return collection!(value, properties)
+    end
+    scalar_value!(flow_scalar!(first), properties)
+  end
+
+  # Reads the scalar that begins with `b`; there may be nothing.
+  private def flow_scalar!(b : UInt8) : Scalar
+    return empty_scalar if b == 0 || flow_mark?(b) || flow_indicator?(b, COLON)
+    scalar!(b, 0, key: false)
+  end
+
+  # Goes past the colon after a key. False if there's none. After quotes
+  # the value may come right after it, as in JSON.
+  private def flow_colon!(quoted : Bool) : Bool
+    return false if flow_next! != COLON || !quoted && !ends_key?(@at &+ 1)
+    took!(@at &+ 1)
+    true
+  end
+end
+
+private def quoted_scalar?(scalar : Scalar) : Bool = !scalar.plain && !scalar.alias
+
+private NO_ELEMENT_END = "did not find expected ',' or ']'"
+private NO_MEMBER_END = "did not find expected ',' or '}'"

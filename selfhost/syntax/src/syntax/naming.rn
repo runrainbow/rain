@@ -1,0 +1,311 @@
+# Naming conventions (SPEC §3), checked on declarations only, so each wrong
+# name is reported once where it is introduced (crates/syntax/src/naming.rs).
+#
+# - `snake_case`: methods (plus an optional `?`, `!` or `=`), locals,
+#   parameters, block parameters, fields, pattern bindings.
+# - `CamelCase`: structs, classes, modules, enums, enum members, aliases,
+#   `lib` blocks and generic parameters. Each word is one capital letter
+#   followed by lowercase letters and digits, so acronyms are one word.
+# - `SCREAMING_CASE`: constants.
+#
+# C names in `lib` blocks are exempt.
+#
+# Names differ from the Rust ones: `is_snake_case` is `snake_case?` (and so
+# on), `BUILTIN_EXCEPTIONS` is `builtin_exceptions`, and the checker's
+# methods end in `!` since they change it.
+
+require "diagnostics"
+require "./ast"
+require "./children"
+
+# The naming checks.
+#
+# ```rain
+# Naming.snake_case?("add_line") # => true
+# Naming.camel_case?("HTTPServer") # => false
+# Naming.to_camel_case("HTTPServer") # => "HttpServer"
+# ```
+module Naming
+  # Built-in type names outside the CamelCase rule (SPEC §3).
+  def self.builtin_exceptions : Array(String) = ["UInt8", "UInt16", "UInt32", "UInt64", "UInt128"]
+
+  # `[a-z][a-z0-9]*(_[a-z0-9]+)*`, optionally with one leading `_`, or `_`.
+  def self.snake_case?(name : String) : Bool
+    return true if name == "_"
+    body = name.starts_with?("_") ? name.byte_slice(1) : name.clone
+    return false if body.empty?
+    first = body.byte_at(0)
+    first >= 0x61_u8 && first <= 0x7A_u8 && Naming.parts?(body, upper: false)
+  end
+
+  # One capital letter per word, no underscores, no two capitals in a row.
+  def self.camel_case?(name : String) : Bool
+    n = name.bytesize
+    return false if n == 0
+    return false if !Naming.upper?(name.byte_at(0))
+    i = 0_i64
+    while i < n
+      b = name.byte_at(i)
+      return false if !(Naming.upper?(b) || Naming.lower?(b) || Naming.digit?(b))
+      return false if i > 0 && Naming.upper?(b) && Naming.upper?(name.byte_at(i - 1))
+      i += 1
+    end
+    true
+  end
+
+  # `[A-Z][A-Z0-9]*(_[A-Z0-9]+)*`.
+  def self.screaming_case?(name : String) : Bool
+    return false if name.empty?
+    Naming.upper?(name.byte_at(0)) && Naming.parts?(name, upper: true)
+  end
+
+  # Whether every `_`-separated part of `s` is non-empty and made of
+  # lowercase letters (uppercase where `upper`) and digits: Rust's
+  # `s.split('_').all(...)`.
+  private def self.parts?(s : String, upper : Bool) : Bool
+    n = s.bytesize
+    return false if n == 0
+    i = 0_i64
+    prev_underscore = true
+    while i < n
+      b = s.byte_at(i)
+      if b == 0x5F_u8
+        return false if prev_underscore
+        prev_underscore = true
+      else
+        ok = Naming.digit?(b) || (upper ? Naming.upper?(b) : Naming.lower?(b))
+        return false if !ok
+        prev_underscore = false
+      end
+      i += 1
+    end
+    !prev_underscore
+  end
+
+  private def self.upper?(b : UInt8) : Bool = b >= 0x41_u8 && b <= 0x5A_u8
+
+  private def self.lower?(b : UInt8) : Bool = b >= 0x61_u8 && b <= 0x7A_u8
+
+  private def self.digit?(b : UInt8) : Bool = b >= 0x30_u8 && b <= 0x39_u8
+
+  # Splits a name into lowercase words: `HTTPServer` → `http`, `server`;
+  # `parse_result` → `parse`, `result`; `wordCount2` → `word`, `count2`.
+  def self.words(name : String) : Array(String)
+    chars = name.chars
+    words = [] of String
+    cur = ""
+    i = 0_i64
+    while i < chars.size
+      c = chars[i]
+      if !c.ascii_alphanumeric?
+        if !cur.empty?
+          words << cur
+          cur = ""
+        end
+        i += 1
+        next
+      end
+      if c.ascii_uppercase? && !cur.empty?
+        prev = chars[i - 1]
+        next_lower = i + 1 < chars.size && chars[i + 1].ascii_lowercase?
+        if prev.ascii_lowercase? || prev.ascii_number? || (prev.ascii_uppercase? && next_lower)
+          words << cur
+          cur = ""
+        end
+      end
+      cur << c.downcase.to_s
+      i += 1
+    end
+    words << cur if !cur.empty?
+    words
+  end
+
+  # `wordCount` → `word_count`; keeps one leading `_`.
+  def self.to_snake_case(name : String) : String
+    lead = name.starts_with?("_") ? "_" : ""
+    "#{lead}#{Naming.words(name).join("_")}"
+  end
+
+  # `parse_result` → `ParseResult`, `HTTPServer` → `HttpServer`.
+  def self.to_camel_case(name : String) : String
+    out = ""
+    Naming.words(name).each do |w|
+      if !w.empty?
+        out << w.byte_slice(0, 1).upcase
+        out << w.byte_slice(1)
+      end
+    end
+    out
+  end
+
+  # `MaxSize` → `MAX_SIZE`.
+  def self.to_screaming_case(name : String) : String = Naming.words(name).map { |w| w.upcase }.join("_")
+
+  # Checks every declaration in a file.
+  #
+  # ```rain
+  # Naming.check(AstFile.new(items: [] of Expr, comments: [] of Comment)).size # => 0
+  # ```
+  def self.check(f : AstFile) : Array(Diagnostics::Diagnostic)
+    c = Checker.new
+    f.items.each { |item| c.expr!(item, decl_level: true) }
+    c.out.clone
+  end
+
+  # Collects the diagnostics of one file.
+  @[Derive(Clone)]
+  struct Checker
+    # The diagnostics so far.
+    getter out : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+
+    private def snake!(name : String, span : Diagnostics::Span, what : String) : Nil
+      base = name.clone
+      suffix = ""
+      if what == "method" && name.bytesize > 0
+        last = name.byte_at(name.bytesize - 1)
+        if last == 0x3F_u8 || last == 0x21_u8 || last == 0x3D_u8
+          base = name.byte_slice(0, name.bytesize - 1)
+          suffix = name.byte_slice(name.bytesize - 1)
+        end
+      end
+      return if Naming.snake_case?(base)
+      fixed = "#{Naming.to_snake_case(base)}#{suffix}"
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0201, "#{what} name `#{name}` isn't snake_case", span)
+      d.label = "use lowercase letters, digits and single underscores"
+      if Naming.snake_case?(fixed.rstrip("?!="))
+        d.fix!("rename to `#{fixed}`", span, fixed, Diagnostics::Applicability::Suggestion)
+        d.note!("uses of the name need the same rename")
+      end
+      @out << d
+    end
+
+    private def camel!(name : String, span : Diagnostics::Span, what : String) : Nil
+      return if Naming.camel_case?(name) || Naming.builtin_exceptions.includes?(name)
+      fixed = Naming.to_camel_case(name)
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0202, "#{what} name `#{name}` isn't CamelCase", span)
+      d.label = "capitalize each word and nothing else; acronyms count as one word"
+      if Naming.camel_case?(fixed)
+        d.fix!("rename to `#{fixed}`", span, fixed, Diagnostics::Applicability::Suggestion)
+        d.note!("uses of the name need the same rename")
+      end
+      @out << d
+    end
+
+    private def screaming!(name : String, span : Diagnostics::Span) : Nil
+      return if Naming.screaming_case?(name)
+      fixed = Naming.to_screaming_case(name)
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0203, "constant `#{name}` isn't SCREAMING_CASE", span)
+      d.label = "constants use capital letters, digits and underscores"
+      if Naming.screaming_case?(fixed)
+        d.fix!("rename to `#{fixed}`", span, fixed, Diagnostics::Applicability::Suggestion)
+        d.note!("uses of the name need the same rename")
+      end
+      @out << d
+    end
+
+    private def params!(params : Array(Param)) : Nil
+      params.each { |p| snake!(p.name.text, p.name.span, "parameter") }
+    end
+
+    private def type_params!(params : Array(TypeParam)) : Nil
+      params.each { |tp| camel!(tp.name.text, tp.name.span, "type parameter") }
+    end
+
+    private def pattern!(p : AstPattern) : Nil
+      case p.kind
+      in Bind(n) then snake!(n.text, n.span, "variable")
+      in Destructure(_, fields)
+        fields.each { |f| pattern!(f.pattern) }
+      in TuplePat(ps)
+        ps.each { |f| pattern!(f) }
+      else
+        nil
+      end
+    end
+
+    # `decl_level`: a top-level or type-body position, where `Foo = 1` is a
+    # constant.
+    def expr!(e : Expr, decl_level : Bool) : Nil
+      case e.kind
+      in DefItem(d) then def_item!(d.value)
+      in TypeItem(t)
+        camel!(t.value.name.text, t.value.name.span, t.value.keyword.text)
+        type_params!(t.value.params)
+      in EnumItem(en) then camel!(en.value.name.text, en.value.name.span, "enum")
+      in MemberItem(m)
+        camel!(m.value.name.text, m.value.name.span, "enum member")
+        if f = m.value.fields
+          params!(f)
+        end
+      in Alias(name, _, _) then camel!(name.text, name.span, "alias")
+      in Lib(_, name, funs, _)
+        camel!(name.text, name.span, "lib")
+        # A renamed C function's Rain name follows Rain's rules; one that
+        # isn't renamed keeps its C name as it is.
+        funs.each do |f|
+          snake!(f.name.text, f.name.span, "C function") if !f.c_name.nil?
+        end
+      in FieldDecl(f) then snake!(f.value.name.text, f.value.name.span, "field")
+      in Assign(target, _) then assign_target!(target.value, decl_level)
+      in OpAssign(target, _, _) then assign_target!(target.value, decl_level)
+      in LocalDecl(name, _, _) then snake!(name.text, name.span, "variable")
+      in MultiAssign(targets, _)
+        targets.each do |t|
+          case t.kind
+          in Ident(n) then snake!(n, t.span, "variable")
+          else
+            nil
+          end
+        end
+      in Call(_, _, _, _, block, _)
+        if b = block
+          b.value.params.each { |p| snake!(p.name.text, p.name.span, "block parameter") }
+        end
+      in ProcLit(params, _, _, _) then params!(params)
+      in CaseIn(_, arms, _)
+        arms.each do |a|
+          a.patterns.each { |p| pattern!(p) }
+        end
+      else
+        nil
+      end
+      # `private NAME = value` is a constant where it stands.
+      child_decl_level = false
+      case e.kind
+      in TypeItem, EnumItem then child_decl_level = true
+      in PrivateConst then child_decl_level = decl_level
+      else
+        nil
+      end
+      e.each_child { |c| expr!(c, decl_level: child_decl_level) }
+    end
+
+    private def def_item!(d : Def) : Nil
+      first = d.name.text.first_char
+      is_operator = true
+      if c = first
+        is_operator = !(c.ascii_letter? || c == '_')
+      end
+      snake!(d.name.text, d.name.span, "method") if !is_operator
+      params!(d.params)
+      if b = d.block_param
+        if n = b.name
+          snake!(n.text, n.span, "parameter")
+        end
+      end
+      type_params!(d.forall_params)
+    end
+
+    private def assign_target!(target : Expr, decl_level : Bool) : Nil
+      case target.kind
+      in Ident(n) then snake!(n, target.span, "variable")
+      in PathExpr(p)
+        if decl_level && p.names.size == 1
+          screaming!(p.names[0].text, p.names[0].span)
+        end
+      else
+        nil
+      end
+    end
+  end
+end

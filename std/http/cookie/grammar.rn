@@ -1,0 +1,231 @@
+# Reading a header by position. Every part is found and checked where it
+# stands in the header, and copied out once, when it's known to be kept.
+#
+# It's all in one file because Rain compiles a function into its callers
+# only within a file, and these are called for each byte.
+require "./attribute"
+require "./cookie"
+
+# The bytes these headers are made of.
+private TAB = 9_u8
+private SPACE = 32_u8
+private QUOTE = 34_u8
+private COMMA = 44_u8
+private DASH = 45_u8
+private DOT = 46_u8
+private SEMICOLON = 59_u8
+private EQUALS = 61_u8
+private BACKSLASH = 92_u8
+private UNDERSCORE = 95_u8
+
+private def digit?(b : UInt8) : Bool = b &- 48_u8 < 10_u8
+
+# Setting bit 5 makes an ASCII capital small, and makes no other byte a
+# letter.
+private def letter?(b : UInt8) : Bool = (b | 32_u8) &- 97_u8 < 26_u8
+
+# The byte at `i`, or 0, which no part of a cookie may hold, past the end.
+private def byte(text : String, i : Int64) : UInt8 = text.byte_at_or_nil(i) || 0_u8
+
+# Bytes `from` up to, not including, `to` of a text it's always used with.
+private struct Span
+  getter from : Int64
+  getter to : Int64
+
+  # All of `text`.
+  def self.all(text : String) : Span = new(from: 0, to: text.bytesize)
+
+  def size : Int64 = @to - @from
+
+  def empty? : Bool = @from >= @to
+
+  # Without the spaces and tabs at either end: only those two (RFC 9110's
+  # OWS). Unicode has other blanks, and taking them off as well would let
+  # a name that isn't `__Host-id` to a browser become `__Host-id` here.
+  def trim(text : String) : Span
+    from = @from
+    to = @to
+    while from < to && blank?(byte(text, from))
+      from += 1
+    end
+    while from < to && blank?(byte(text, to - 1))
+      to -= 1
+    end
+    Span.new(from: from, to: to)
+  end
+
+  # Without the double quotes around it, if it has both.
+  def unquote(text : String) : Span
+    return self if size < 2 || byte(text, @from) != QUOTE || byte(text, @to - 1) != QUOTE
+    Span.new(from: @from + 1, to: @to - 1)
+  end
+
+  # A copy of its bytes.
+  def of(text : String) : String = text.byte_slice(@from, size)
+
+  # Whether it's `word`, in any case of ASCII's letters only: Unicode's
+  # rules would make `ſecure` (U+017F) `Secure`.
+  def word?(text : String, word : String) : Bool
+    size == word.bytesize && text.bytes_at?(@from, word, ignore_case: true)
+  end
+
+  private def blank?(b : UInt8) : Bool = b == SPACE || b == TAB
+end
+
+# What stands between two `;` of a header, split at its first `=`.
+private struct Part
+  # All of it, not trimmed.
+  getter whole : Span
+  # Before the `=`, or all of it when there's none. Trimmed.
+  getter name : Span
+  # After the `=`, trimmed; nil when there's none.
+  getter value : Span?
+end
+
+# Goes over a header's parts. It looks for `;` and `=` in one pass, so a
+# header of many parts, or many without `=`, takes linear time.
+private struct Parts
+  @at : Int64 = 0
+
+  # The next part of `header`, or nil after the last.
+  def next!(header : String) : Part?
+    start = @at
+    stop = header.bytesize
+    return nil if start > stop
+    equals = -1
+    i = start
+    while i < stop
+      b = byte(header, i)
+      break if b == SEMICOLON
+      equals = i if b == EQUALS && equals < 0
+      i += 1
+    end
+    @at = i + 1
+    whole = Span.new(from: start, to: i)
+    return Part.new(whole: whole, name: whole.trim(header), value: nil) if equals < 0
+    name = Span.new(from: start, to: equals).trim(header)
+    Part.new(whole: whole, name: name, value: Span.new(from: equals + 1, to: i).trim(header))
+  end
+end
+
+# ----- the rules -----
+#
+# What each part of a cookie may hold, checked for a span of a text so that
+# the parsers can look before they copy. Each looks at every byte once.
+
+# A cookie's name: an RFC 9110 token, so never empty.
+private def name_in?(text : String, span : Span) : Bool
+  i = span.from
+  while i < span.to
+    return false unless token_byte?(byte(text, i))
+    i += 1
+  end
+  !span.empty?
+end
+
+private def token_byte?(b : UInt8) : Bool = letter?(b) || digit?(b) || token_mark?(b)
+
+private def token_mark?(b : UInt8) : Bool
+  case b
+  # ! # $ % & ' * + - . ^ _ ` | ~
+  when 33_u8, 35_u8, 36_u8, 37_u8, 38_u8, 39_u8, 42_u8, 43_u8, 45_u8, 46_u8, 94_u8, 95_u8, 96_u8, 124_u8, 126_u8 then true
+  else
+    false
+  end
+end
+
+# A cookie's value: RFC 6265's cookie-octets, and spaces, which browsers
+# send and take too.
+private def value_in?(text : String, span : Span) : Bool
+  i = span.from
+  while i < span.to
+    b = byte(text, i)
+    return false if !printable?(b) || b == QUOTE || b == COMMA || b == SEMICOLON || b == BACKSLASH
+    i += 1
+  end
+  true
+end
+
+# A path: RFC 6265's av-octets. A space at an end would be lost when the
+# line is read.
+private def path_in?(text : String, span : Span) : Bool
+  return false if span.empty? || span.trim(text).size < span.size
+  i = span.from
+  while i < span.to
+    b = byte(text, i)
+    return false if !printable?(b) || b == SEMICOLON
+    i += 1
+  end
+  true
+end
+
+# An extension holds what a path may, but isn't one of the attributes a
+# cookie has a field for: `extension: "Domain=example.com"` would give a
+# cookie a domain that neither `domain` nor the `__Host-` rules know of.
+private def extension?(text : String) : Bool
+  parts = Parts.new
+  part = parts.next!(text)
+  return false if part.nil? || !path_in?(text, Span.all(text))
+  Attribute.named(text, part.name) == Attribute::Other
+end
+
+# Printable ASCII, the space included.
+private def printable?(b : UInt8) : Bool = b &- 32_u8 < 95_u8
+
+# A domain: labels of letters, digits and inner hyphens, 1 to 63 bytes
+# each and 253 in all (RFC 952, RFC 1123 §2.1, RFC 1035 §2.3.4), after at
+# most one leading dot. RFC 1123 tells a host name from an address by its
+# last label, so one that ends in a number must be an IPv4 address.
+private def domain_in?(text : String, span : Span) : Bool
+  start = !span.empty? && byte(text, span.from) == DOT ? span.from + 1 : span.from
+  return false if start >= span.to || span.to - start > 253
+  label = start
+  numeric = true
+  i = start
+  while i < span.to
+    b = byte(text, i)
+    if b == DOT
+      return false unless label_ends?(text, label, i)
+      label = i + 1
+      numeric = true
+    elsif letter?(b) || b == DASH
+      numeric = false
+    elsif !digit?(b)
+      return false
+    end
+    i += 1
+  end
+  label_ends?(text, label, span.to) && (!numeric || address?(Span.new(from: start, to: span.to).of(text)))
+end
+
+# Whether the label from `from` to `to` has a fit length and no hyphen at
+# either end.
+private def label_ends?(text : String, from : Int64, to : Int64) : Bool
+  return false if to == from || to - from > 63
+  byte(text, from) != DASH && byte(text, to - 1) != DASH
+end
+
+# Whether digits and dots are an IPv4 address: four numbers up to 255. A
+# number with a zero before it is refused, since some would read it as
+# octal.
+private def address?(text : String) : Bool
+  numbers = text.split(".")
+  numbers.size == 4 && numbers.all? { |n| n.size <= 3 && (n.to_i64 || 256) <= 255 && (n.size == 1 || !n.starts_with?("0")) }
+end
+
+# The seconds of a `max-age`: digits, perhaps after a `-`. Below zero is
+# zero, and more than the limit is the limit, however many digits.
+private def max_age_in(text : String, span : Span) : Int64?
+  negative = byte(text, span.from) == DASH
+  digits = negative ? Span.new(from: span.from + 1, to: span.to) : span
+  return nil if digits.empty?
+  seconds = 0
+  i = digits.from
+  while i < digits.to
+    b = byte(text, i)
+    return nil unless digit?(b)
+    seconds = (seconds * 10 + (b &- 48_u8).to_i64).clamp(0, Cookie::MAX_AGE_LIMIT)
+    i += 1
+  end
+  negative ? 0 : seconds
+end

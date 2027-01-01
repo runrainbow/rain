@@ -1,0 +1,90 @@
+require "./helpers"
+
+def watching(signals : Array(Int64)) : Signal::Watcher
+  w = Signal.watch(signals)
+  w.is_a?(Signal::Watcher) ? w : panic(w.message)
+end
+
+def refusal(signals : Array(Int64)) : String
+  w = Signal.watch(signals)
+  w.is_a?(Signal::Watcher) ? "watching" : "#{w.kind}: #{w.message}"
+end
+
+test "only some signals can be watched" do
+  [0_i64, -1_i64, 9_i64, 11_i64, 13_i64, 17_i64, 19_i64, 20_i64, 64_i64, 4294967296_i64 + 15, Int64::MAX, Int64::MIN].each do |n|
+    assert(!Signal.catchable?(n))
+    assert_eq(refusal([Signal::TERM, n]), "InvalidInput: Signal #{n} can't be caught (only HUP, INT, QUIT, ALRM, TERM, USR1, USR2 and WINCH can)")
+  end
+  assert_eq(refusal([] of Int64), "InvalidInput: No signals to watch")
+  # Refused as a whole: TERM isn't left watched, and still ends a child
+  # that inherits what this program does with it.
+  s = ended(started("sh", ["-c", "kill -TERM $$"]))
+  assert_eq(s.exit_signal, Signal::TERM)
+end
+
+test "every catchable signal is caught" do
+  [Signal::HUP, Signal::INT, Signal::QUIT, Signal::ALRM, Signal::TERM, Signal::USR1, Signal::USR2, Signal::WINCH].each do |n|
+    assert(Signal.catchable?(n))
+    w = watching([n])
+    assert(w.check.nil?)
+    assert_eq(said(Process.signal(n, Process.pid)), "ok")
+    assert(w.wait == n)
+    assert(w.check.nil?)
+  end
+end
+
+test "a signal named again and again is watched once" do
+  many = [] of Int64
+  many.resize!(200_000, Signal::USR1)
+  w = watching(many)
+  assert_eq(w.signals, [Signal::USR1])
+  _ = Process.signal(Signal::USR1, Process.pid)
+  assert(w.wait == Signal::USR1)
+  assert(w.check.nil?)
+end
+
+test "a cancelled fiber leaves a signal for the next" do
+  w = watching([Signal::USR1])
+  heard = Shared.new([] of String)
+  _ = scope(timeout: 30.milliseconds) do |s|
+    s.spawn do
+      heard.borrow_mut << (w.wait.is_a?(Cancelled) ? "cancelled" : "signal")
+      _ = Process.signal(Signal::USR1, Process.pid)
+      heard.borrow_mut << (w.wait.is_a?(Cancelled) ? "cancelled" : "signal")
+      nil
+    end
+    nil
+  end
+  assert_eq(heard.borrow.join(", "), "cancelled, cancelled")
+  assert(w.wait == Signal::USR1)
+end
+
+test "too many watchers are an error, and dropped ones make room" do
+  round = 0
+  while round < 3
+    all = [] of Signal::Watcher
+    while all.size < 200
+      w = Signal.watch([Signal::USR2])
+      break if w.is_a?(IoError)
+      all << w if w.is_a?(Signal::Watcher)
+    end
+    assert(all.size >= 32 && all.size < 200)
+    round += 1
+  end
+end
+
+def watch_and_drop
+  w = watching([Signal::HUP])
+  _ = Process.signal(Signal::HUP, Process.pid)
+  assert(w.wait == Signal::HUP)
+end
+
+test "children get the default action, while watching and after" do
+  watch_and_drop
+  s = ended(started("sh", ["-c", "kill -HUP $$"]))
+  assert_eq(s.exit_signal, Signal::HUP)
+  w = watching([Signal::HUP])
+  s = ended(started("sh", ["-c", "kill -HUP $$"]))
+  assert_eq(s.exit_signal, Signal::HUP)
+  assert(w.check.nil?)
+end

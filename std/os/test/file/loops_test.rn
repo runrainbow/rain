@@ -1,0 +1,309 @@
+# `each_byte` and `each_char` borrow what's ahead, which nobody may notice:
+# not a block that uses the stream itself, not another thread, not who goes
+# on after the loop was left.
+require "./support"
+
+private enum Way
+  Bytes
+  Chars
+end
+
+# Runs the block with each byte or character as text: with the stream's own
+# loop, or if `plain` with one that borrows nothing, to compare with.
+private def over(io : I, way : Way, plain : Bool, & : String -> Nil) : Nil | IoError forall I : Io
+  if !plain
+    return way == Way::Bytes ? io.each_byte { |b| yield b.to_s } : io.each_char { |c| yield c.to_s }
+  end
+  while true
+    item = way == Way::Bytes ? shown(io.read_byte) : shown(io.read_char)
+    return nil if item == "end"
+    return IoError.other(item) if item.bytesize > 4
+    yield item
+  end
+  nil
+end
+
+# What a block does to the stream whose loop it's in, and what it saw.
+private def use(io : I, step : UInt8) : String forall I : Io
+  case step % 8_u8
+  when 0_u8 then shown(io.read_byte)
+  when 1_u8 then shown(io.read_char)
+  when 2_u8 then line(io.gets).inspect
+  when 3_u8 then bytes(io.read_bytes(step.to_i64 // 8)).inspect
+  when 4_u8 then io.unread(1).is_a?(Nil).to_s
+  when 5_u8 then io.print("Z\n").is_a?(Nil).to_s
+  when 6_u8 then io.skip(3).is_a?(Nil).to_s
+  else
+    io.each_byte { |b| break IoError.other(b.to_s) }.is_a?(Nil).to_s
+  end
+end
+
+private def use_file(file : File, step : UInt8) : String
+  n = step.to_i64 // 8
+  case step % 8_u8
+  when 0_u8 then number(file.pos).to_s
+  when 1_u8 then number(file.seek(n)).to_s
+  when 2_u8 then number(file.seek(-n, 2)).to_s
+  when 3_u8 then file.seek(n - 16, 1).is_a?(IoError).to_s
+  when 4_u8 then file.truncate(500 + n).is_a?(Nil).to_s
+  when 5_u8 then number(file.size).to_s
+  when 6_u8 then file.flock_shared.is_a?(Nil).to_s
+  else
+    n == 1 ? Os.fd_seek(file.fd, 0, 1).to_s : ""
+  end
+end
+
+private def use_memory(io : Io::Memory, step : UInt8) : String
+  n = step.to_i64 // 8
+  case step % 6_u8
+  when 0_u8 then io.pos.to_s
+  when 4_u8 then io.rewind.to_s
+  when 1_u8 then number(io.seek(n)).to_s
+  when 2_u8 then io.seek(n - 16, 1).is_a?(IoError).to_s
+  when 3_u8 then io.share.pos.to_s
+  else
+    io.clear if n == 1
+    io.size.to_s
+  end
+end
+
+private TEXT = "one two\nthrée 日本 🌧\n\n" * 40
+
+# How many turns are between two uses, for loans of all sizes to end at all
+# places.
+private def pause(steps : Array(UInt8)) : Int64 = [1, 2, 5, 18, 50][steps.size % 5]
+
+private def file_story(path : String, steps : Array(UInt8), way : Way, plain : Bool) : Array(String)
+  done(File.write(path, TEXT))
+  file = opened(path, "r+")
+  story = [] of String
+  turn = 0
+  r = over(file, way, plain) do |item|
+    story << item
+    turn += 1
+    break IoError.other("left") if turn > 300
+    if turn % pause(steps) == 0 && !steps.empty?
+      step = steps[turn // pause(steps) % steps.size]
+      story << (step >= 128_u8 ? use_file(file, step - 128_u8) : use(file, step))
+    end
+  end
+  story << (r.is_a?(IoError) ? r.message : "done")
+  story << "#{number(file.pos)} #{text(file.read)}"
+  story
+end
+
+private def memory_story(steps : Array(UInt8), way : Way, plain : Bool) : Array(String)
+  io = Io::Memory.from(TEXT)
+  story = [] of String
+  turn = 0
+  r = over(io, way, plain) do |item|
+    story << item
+    turn += 1
+    break IoError.other("left") if turn > 300
+    if turn % pause(steps) == 0 && !steps.empty?
+      step = steps[turn // pause(steps) % steps.size]
+      story << (step >= 128_u8 ? use_memory(io, step - 128_u8) : use(io, step))
+    end
+  end
+  story << (r.is_a?(IoError) ? r.message : "done")
+  story << "#{io.pos} #{text(io.read)}"
+  story
+end
+
+property "a block that uses the file finds it as if nothing were borrowed" do |steps : Array(UInt8), chars : Bool|
+  way = chars ? Way::Chars : Way::Bytes
+  assert_eq(file_story("/tmp/a", steps, way, plain: false), file_story("/tmp/b", steps, way, plain: true).map { |s| s.gsub_str("/tmp/b", "/tmp/a") })
+  true
+end
+
+property "a block that uses the memory, too" do |steps : Array(UInt8), chars : Bool|
+  way = chars ? Way::Chars : Way::Bytes
+  assert_eq(memory_story(steps, way, plain: false), memory_story(steps, way, plain: true))
+  true
+end
+
+private def nth_byte(io : I, n : Int64) : UInt8 forall I : Io
+  i = 0
+  _ = io.each_byte do |b|
+    i += 1
+    return b if i == n
+  end
+  0_u8
+end
+
+private def nth_char(io : I, n : Int64) : Char forall I : Io
+  i = 0
+  _ = io.each_char do |c|
+    i += 1
+    break nil if i == n
+    panic("missed it") if i > n
+  end
+  '.'
+end
+
+test "leaving a loop early loses nothing" do
+  dir = real_dir
+  path = File.join(dir, "early")
+  done(File.write(path, TEXT))
+  [1, 2, 16, 17, 18, 48, 50, 100, 600].each do |n|
+    f = opened(path)
+    m = Io::Memory.from(TEXT)
+    assert_eq(nth_byte(f, n), TEXT.byte_at(n - 1))
+    assert_eq(nth_byte(m, n), TEXT.byte_at(n - 1))
+    assert_eq(number(f.pos), n)
+    assert_eq(m.pos, n)
+    _ = f.rewind
+    _ = m.rewind
+    _ = nth_char(f, n)
+    _ = nth_char(m, n)
+    left = TEXT.chars.skip(n).join
+    assert_eq(text(f.read), left)
+    assert_eq(text(m.read), left)
+  end
+  delete_all(dir)
+end
+
+test "a loop goes on past what's read ahead at once" do
+  data = (0...300_000).to_a.map { |n| (n % 128).to_u8 }
+  done(File.write_bytes("/tmp/a", data))
+  got = [] of UInt8
+  done(opened("/tmp/a").each_byte { |b| got << b })
+  assert(got == data)
+  got = [] of UInt8
+  done(opened("/tmp/a").each_char { |c| got << c.ord.to_u8 })
+  assert(got == data)
+end
+
+test "a panic in the block loses nothing either" do
+  done(File.write("/tmp/a", TEXT))
+  file = opened("/tmp/a")
+  memory = Shared.new(Io::Memory.from(TEXT))
+  go = ->(m : Shared(Io::Memory), n : Int64) do
+    i = 0
+    m.borrow.each_byte do |_b|
+      i += 1
+      panic("enough") if i == n
+    end
+  end
+  assert(go.call_catching(memory.share, 37).is_a?(Panic))
+  assert_eq(memory.borrow.pos, 37)
+  shared = Shared.new(file)
+  read = ->(f : Shared(File), n : Int64) do
+    i = 0
+    f.borrow.each_byte do |_b|
+      i += 1
+      panic("enough") if i == n
+    end
+  end
+  assert(read.call_catching(shared.share, 37).is_a?(Panic))
+  assert_eq(number(shared.borrow.pos), 37)
+  assert_eq(text(shared.borrow.read), TEXT.byte_slice(37))
+end
+
+test "a program on the same descriptor goes on where the loop is" do
+  dir = real_dir
+  path = File.join(dir, "fd")
+  done(File.write(path, TEXT))
+  file = opened(path)
+  fd = -1
+  n = 0
+  done(file.each_byte do |_b|
+    n += 1
+    fd = file.fd if n == 40
+    assert_eq(Os.fd_seek(fd, 0, 1), n) if fd >= 0
+  end)
+  assert_eq(n, TEXT.bytesize)
+  delete_all(dir)
+end
+
+# As many characters as there are numbers, each only once.
+private NUMBERS = 60_000
+
+private def numbered : String
+  (0...NUMBERS).to_a.map { |n| (n + 0x10000).chr.to_s }.join
+end
+
+# One thread each for loops, single characters and pieces of four bytes: all
+# they got, sorted.
+private def torn_apart(io : I) : Array(Int64) forall I : Io
+  parts = (0...4).to_a.par_map do |k|
+    got = [] of Int64
+    if k < 2
+      done(io.each_char { |c| got << c.ord.to_i64 })
+    else
+      while true
+        c = io.read_char
+        break if c.nil?
+        got << (c.is_a?(Char) ? c.ord.to_i64 : -1)
+        break if c.is_a?(IoError)
+      end
+    end
+    # A thread never sees anything before what it saw.
+    assert(got.each_cons(2).all? { |pair| pair[0] < pair[1] })
+    got
+  end
+  all = [] of Int64
+  parts.each { |part| all.concat!(part.clone) }
+  all.sort
+end
+
+test "threads in loops and beside them get each character once" do
+  dir = real_dir
+  path = File.join(dir, "threads")
+  done(File.write(path, numbered))
+  all = (0...NUMBERS).to_a.map { |n| n.to_i64 + 0x10000 }
+  5.times do |_n|
+    assert(torn_apart(opened(path)) == all)
+    assert(torn_apart(Io::Memory.from(numbered)) == all)
+  end
+  delete_all(dir)
+end
+
+test "threads that go through bytes get each byte once" do
+  data = (0...200_000).to_a.map { |n| (n * n % 251).to_u8 }
+  5.times do |_n|
+    io = Io::Memory.from_bytes(data)
+    sums = (0...4).to_a.par_map do |k|
+      n = 0
+      sum = k * 0
+      done(io.each_byte do |b|
+        n += 1
+        sum += b.to_i64
+        # The position is always at or behind what this thread got.
+        assert(io.pos >= n) if n % 1000 == 0
+      end)
+      [n, sum]
+    end
+    assert_eq(sums.sum { |s| s[0] }, 200_000)
+    assert_eq(sums.sum { |s| s[1] }, data.sum { |b| b.to_i64 })
+  end
+end
+
+private def sink(path : String, depth : Int64) : Int64
+  file = File.open(path)
+  n = 0
+  if file.is_a?(File)
+    _ = file.gets
+    _ = file.each_byte { |b| n += b.to_i64 }
+  end
+  _ = File.open(path) { |f| f.flock_shared { sink_in(f, path, depth) } }
+  n
+end
+
+private def sink_in(file : File, path : String, depth : Int64) : Int64
+  _ = file.gets
+  _ = Dir.cd("/tmp") { sink(path, depth + 1) }
+  0
+end
+
+private def down(path : String, depth : Int64) : Int64
+  depth > 0 ? down(path, depth - 1) + 1 : sink(path, 0) + 1
+end
+
+test "calls nested too deep panic, and the program goes on" do
+  done(File.write("/tmp/a", TEXT))
+  go = ->(depth : Int64) { down("/tmp/a", depth) }
+  # The limit is met at every depth inside every call.
+  60.times { |n| assert(go.call_catching(9900 + n).is_a?(Panic)) }
+  assert_eq(text(File.read("/tmp/a")), TEXT)
+end

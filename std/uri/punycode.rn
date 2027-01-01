@@ -1,0 +1,219 @@
+require "./encoding"
+require "./parser"
+
+# Punycode (RFC 3492): names of any characters written in ASCII, as domain
+# names need. `bücher` is `bcher-kva`: its ASCII characters, then where in
+# order each other one goes, as numbers in a base of 36 digits.
+
+# The parameters RFC 3492 §5 gives for domain names.
+private BASE = 36
+private T_MIN = 1
+private T_MAX = 26
+private SKEW = 38
+private DAMP = 700
+private FIRST_BIAS = 72
+private FIRST_CODE = 128
+
+private LAST_CODE = 0x10FFFF
+
+# How far a position can move in text of `MAX_SIZE` characters: past every
+# code point, once for each place. What goes further is no text's, and
+# numbers this size leave room to add and multiply in an `Int64`.
+private FAR = 0x110000 * 4_097
+
+# The digit's threshold at place `k` (RFC 3492 §6.1): it's worth more the
+# higher `bias` is.
+private def threshold(k : Int64, bias : Int64) : Int64 = (k - bias).clamp(T_MIN, T_MAX)
+
+# The bias for the next number, after one of `delta` in text that now has
+# `size` characters (RFC 3492 §6.1).
+private def adapted(delta : Int64, size : Int64, first : Bool) : Int64
+  rest = first ? delta // DAMP : delta // 2
+  rest += rest // size
+  k = 0
+  while rest > (BASE - T_MIN) * T_MAX // 2
+    rest = rest // (BASE - T_MIN)
+    k += BASE
+  end
+  k + (BASE - T_MIN + 1) * rest // (rest + SKEW)
+end
+
+# What a digit is worth: `a` to `z` in either case, then `0` to `9`; nil
+# for anything else.
+private def digit_value(b : UInt8) : Int64?
+  case b
+  when 97_u8..122_u8 then b.to_i64 - 97
+  when 65_u8..90_u8 then b.to_i64 - 65
+  when 48_u8..57_u8 then b.to_i64 - 48 + 26
+  else
+    nil
+  end
+end
+
+private def digit_byte(value : Int64) : UInt8 = value < 26 ? value.to_u8 + 97_u8 : value.to_u8 + 22_u8
+
+private def bad_punycode(problem : String) : ParseError = ParseError.new("Invalid Punycode: " + problem)
+
+private def too_long : ParseError = bad_punycode("more than #{Punycode::MAX_SIZE} characters")
+
+# Names in Punycode, and whole host names (`to_ascii`).
+#
+# ```rain
+# require "uri"
+#
+# Uri::Punycode.encode("bücher") # => "bcher-kva"
+# Uri::Punycode.to_ascii("bücher.example") # => "xn--bcher-kva.example"
+# ```
+struct Punycode
+  # The most characters a call takes: coding takes time with the square of
+  # the text's size. A domain name has at most 253.
+  MAX_SIZE = 4_096
+
+  # `text` in Punycode, without a prefix; ASCII text as it is.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Punycode.encode("ü") # => "tda"
+  # Uri::Punycode.encode("abc") # => "abc"
+  # ```
+  def self.encode(text : String) : String | ParseError
+    return text.clone if text.ascii_only?
+    return too_long if text.size > MAX_SIZE
+    codes = text.chars.map { |c| c.ord.to_i64 }
+    out = codes.select { |c| c < FIRST_CODE }.map { |c| c.to_u8 }
+    plain = out.size
+    out << 45_u8 if plain > 0
+
+    done = plain
+    code = FIRST_CODE
+    delta = 0
+    bias = FIRST_BIAS
+    while done < codes.size
+      next_code = LAST_CODE
+      codes.each { |c| next_code = c if c >= code && c < next_code }
+      # At most `MAX_SIZE + 1` for each code point: under `FAR`.
+      delta += (next_code - code) * (done + 1)
+      code = next_code
+      codes.each do |c|
+        delta += 1 if c < code
+        if c == code
+          write_number(mut out, delta, bias)
+          bias = adapted(delta, done + 1, first: done == plain)
+          delta = 0
+          done += 1
+        end
+      end
+      delta += 1
+      code += 1
+    end
+    String.from_bytes(out)
+  end
+
+  private def self.write_number(mut out : Array(UInt8), n : Int64, bias : Int64) : Nil
+    rest = n
+    k = BASE
+    t = threshold(k, bias)
+    while rest >= t
+      out << digit_byte(t + (rest - t) % (BASE - t))
+      rest = (rest - t) // (BASE - t)
+      k += BASE
+      t = threshold(k, bias)
+    end
+    out << digit_byte(rest)
+  end
+
+  # The text Punycode stands for. Refused: anything but ASCII, a character
+  # that isn't a digit, a number cut short, and one that leads past the
+  # last code point or to half of a surrogate pair.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Punycode.decode("bcher-kva") # => "bücher"
+  # Uri::Punycode.decode("a-!").is_a?(Uri::ParseError) # => true
+  # ```
+  def self.decode(text : String) : String | ParseError
+    return bad_punycode("only ASCII can be decoded") unless text.ascii_only?
+    return too_long if text.bytesize > MAX_SIZE
+    codes = [] of Int64
+    # A `-` at the start separates nothing: it's a digit, and a bad one.
+    dash = text.byte_rindex("-") || 0
+    i = 0
+    while i < dash
+      codes << text.byte_at(i).to_i64
+      i += 1
+    end
+    i += 1 if dash > 0
+
+    code = FIRST_CODE
+    place = 0
+    bias = FIRST_BIAS
+    while i < text.bytesize
+      before = place
+      weight = 1
+      k = BASE
+      while true
+        return bad_punycode("it ends inside a number") if i >= text.bytesize
+        digit = digit_value(text.byte_at(i))
+        return bad_punycode("no digit at byte #{i}") if digit.nil?
+        i += 1
+        place += digit * weight
+        return bad_punycode("number too large at byte #{i - 1}") if place > FAR
+        t = threshold(k, bias)
+        break if digit < t
+        # A digit that goes on is at least 1, so `place` has reached
+        # `weight`, and this can't overflow either.
+        weight *= BASE - t
+        k += BASE
+      end
+      size = codes.size + 1
+      bias = adapted(place - before, size, first: before == 0)
+      code += place // size
+      place = place % size
+      return bad_punycode("U+#{code.to_s(16, 4, upcase: true)} isn't a character") if code > LAST_CODE || (code >= 0xD800 && code < 0xE000)
+      codes.insert!(place, code)
+      place += 1
+    end
+    codes.map { |c| c.to_i32.chr }.join
+  end
+
+  # A host name in ASCII, for DNS: each label (the parts between dots) that
+  # isn't ASCII is written in Punycode after `xn--`. The full stops of
+  # Chinese and Japanese text (`。`, `．`, `｡`) separate labels too, and
+  # come out as `.`.
+  #
+  # A label that starts with `xn--` already must decode to something that
+  # isn't ASCII: `xn--evil-` would be another spelling of `evil` to a
+  # program that decodes it (RUSTSEC-2024-0421). Nothing else is checked
+  # or changed: letter case stays, and so do characters domain names may
+  # not have.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri::Punycode.to_ascii("www.bücher。example") # => "www.xn--bcher-kva.example"
+  # Uri::Punycode.to_ascii("xn--evil-.example").is_a?(Uri::ParseError) # => true
+  # ```
+  def self.to_ascii(host : String) : String | ParseError
+    return too_long if host.size > MAX_SIZE
+    out = ""
+    dotted = host.gsub("。", ".").gsub("．", ".").gsub("｡", ".")
+    first = true
+    dotted.split(".").each do |label|
+      out << "." unless first
+      first = false
+      if label.bytes_at?(0, "xn--", ignore_case: true)
+        name = try Punycode.decode(label.byte_slice(4))
+        return bad_punycode("label #{excerpt(label).inspect} has no character that needs it") if name.ascii_only?
+        out << label
+      elsif label.ascii_only?
+        out << label
+      else
+        out << "xn--"
+        out << (try Punycode.encode(label))
+      end
+    end
+    out
+  end
+end

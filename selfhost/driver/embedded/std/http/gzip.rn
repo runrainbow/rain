@@ -1,0 +1,87 @@
+# Response compression for Http::Server handlers (std/compress's gzip).
+# A function to call from a handler, not a handler in a
+# chain: Rain's server takes one proc.
+
+require "compress"
+require "./http"
+
+# Content types worth compressing: text, JSON, JavaScript, XML and SVG.
+COMPRESSIBLE = ["text/", "application/json", "application/javascript", "application/xml", "image/svg+xml", "application/wasm"]
+
+# Below this many bytes gzip saves too little to bother.
+MIN_GZIP_SIZE = 860_i64
+
+# `resp`, gzipped when `req` accepts gzip (`accept-encoding`, a q-value
+# other than 0) and it's worth it: a status that has a body, no
+# `content-encoding` already, isn't a part (206), a compressible content type (text, JSON,
+# JavaScript, XML, SVG, WASM) and at least 860 bytes. A compressed
+# response has `content-encoding: gzip` and `vary: accept-encoding`, and
+# its body in `bytes`. Wrap a handler's answer in it:
+# `Http::Server.new { |req| Http.gzip(req, page(req)) }`.
+#
+# Don't gzip a response that holds a secret (a CSRF token, a session's
+# data) next to text a request chose: an attacker who can make a victim's
+# browser send requests and can see the responses' sizes learns the
+# secret a byte at a time from how well each guess compresses (BREACH).
+# Static assets and public pages are safe to gzip.
+#
+# ```rain
+# require "http"
+#
+# req = Http::Request.new(method: "GET", path: "/", version: "HTTP/1.1", headers: {"accept-encoding" => "gzip, br"}, body: "")
+# resp = Http.gzip(req, Http::Response.text("hello " * 200))
+# resp.headers.has_key?("content-encoding") # => true
+# resp.bytes.size < 1200 # => true
+# ```
+def gzip(req : Request, own resp : Response) : Response
+  return resp unless Http.accepts_gzip?(req)
+  return resp if resp.status == 204 || resp.status == 304 || resp.status < 200
+  return resp if resp.headers.has_key?("content-encoding")
+  # A part of a file: its range counts the bytes as they are.
+  return resp if resp.status == 206 || resp.headers.has_key?("content-range")
+  type = ""
+  if ct = resp.headers["content-type"]?
+    type = ct.clone
+  end
+  return resp unless COMPRESSIBLE.any? { |t| type.starts_with?(t) }
+  raw = resp.bytes.empty? ? resp.body.bytes : resp.bytes.clone
+  return resp if raw.size < MIN_GZIP_SIZE
+  out = resp
+  out.bytes = Compress::Gzip.compress(raw)
+  out.body = ""
+  out.headers["content-encoding"] = "gzip"
+  vary = "accept-encoding"
+  if v = out.headers["vary"]?
+    vary = "#{v}, accept-encoding"
+  end
+  out.headers["vary"] = vary
+  out
+end
+
+# Whether `req`'s `accept-encoding` allows gzip (or `*`) with a q-value
+# other than 0.
+#
+# ```rain
+# require "http"
+#
+# req = Http::Request.new(method: "GET", path: "/", version: "HTTP/1.1", headers: {"accept-encoding" => "deflate, gzip;q=0"}, body: "")
+# Http.accepts_gzip?(req) # => false
+# ```
+def accepts_gzip?(req : Request) : Bool
+  h = req.header("accept-encoding")
+  return false if h.nil?
+  any = false
+  h.split(",").each do |part|
+    pieces = part.split(";").map { |piece| piece.delete(' ').delete('\t').downcase }
+    q = 1.0
+    pieces.each do |piece|
+      if piece.starts_with?("q=")
+        q = piece.byte_slice(2).to_f64 || 0.0
+      end
+    end
+    # What it says of gzip itself counts before what it says of the rest.
+    return q > 0.0 if pieces[0] == "gzip" || pieces[0] == "x-gzip"
+    any = q > 0.0 if pieces[0] == "*"
+  end
+  any
+end

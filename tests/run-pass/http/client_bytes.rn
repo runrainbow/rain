@@ -1,0 +1,93 @@
+# `Http::Client` sends byte bodies (`bytes:`) as they are, with their
+# length: `post!`, `put!`, `patch!` and `exec!` on a kept connection, and
+# the one-off `Http::Client.post` and `Http::Client.exec`. Bytes that
+# aren't UTF-8 (255, 128) arrive unchanged. A body given both as text and
+# as bytes is a `ClientError`, before anything is sent.
+# timeout: 120
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} #{r.body}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# Reads one request from `conn`: its first line, content-length and body's
+# bytes, and answers with what came.
+def answer(conn : TcpStream) : Nil | IoError | Cancelled
+  head = [] of UInt8
+  while head.size < 4 || String.from_bytes(head[head.size - 4, 4]) != "\r\n\r\n"
+    got = try conn.read_bytes(1)
+    return nil if got.empty?
+    head.concat!(got)
+  end
+  lines = String.from_bytes(head).split("\r\n")
+  length = 0_i64
+  lines.each do |l|
+    if l.downcase.starts_with?("content-length: ")
+      length = l[16, l.size - 16].to_i64 || 0_i64
+    end
+  end
+  body = [] of UInt8
+  while body.size < length
+    got = try conn.read_bytes(length - body.size)
+    return nil if got.empty?
+    body.concat!(got)
+  end
+  text = "#{lines[0]}, content-length #{length}: #{body.map { |b| b.to_s }.join(" ")}"
+  try conn.write("HTTP/1.1 200 OK\r\ncontent-length: #{text.bytesize}\r\n\r\n#{text}")
+  nil
+end
+
+# Each connection answers the next count of requests.
+def serve(listener : TcpListener, counts : Array(Int64)) : Nil | IoError | Cancelled
+  counts.each do |n|
+    conn = try listener.accept
+    n.times { try answer(conn) }
+  end
+  nil
+end
+
+def run(port : Int64) : Stop
+  data = [0_u8, 255_u8, 10_u8, 13_u8, 128_u8]
+  c = Http::Client.new("127.0.0.1", port)
+  puts show(c.post!("/up", bytes: data))
+  puts show(c.put!("/up", bytes: [1_u8]))
+  puts show(c.patch!("/up", bytes: [] of UInt8))
+  puts show(c.exec!("DELETE", "/x", {"x-a" => "1"}, bytes: [7_u8, 8_u8]))
+  puts show(c.post!("/both", "text", bytes: data))
+  puts show(c.post!("/text", "still text"))
+  url = "http://127.0.0.1:#{port}/once"
+  puts show(Http::Client.post(url, bytes: data))
+  puts show(Http::Client.exec("PUT", url, {} of String => String, bytes: [42_u8]))
+  Stop.new
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+if listener.is_a?(TcpListener)
+  port = listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { serve(listener, [5_i64, 1_i64, 1_i64]) }
+    s.spawn(port) { |p| run(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  in Cancelled then puts "cancelled"
+  end
+end

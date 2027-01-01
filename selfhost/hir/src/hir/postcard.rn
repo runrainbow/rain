@@ -1,0 +1,488 @@
+# The `postcard` crate (1.1) with serde, as the Rust compiler uses them to
+# save checked bodies (codec.rs) and interface files (interface_file.rs):
+# what `postcard::to_allocvec` writes and `postcard::from_bytes` reads for
+# the types those files serialize.
+#
+# The format: unsigned integers (but `u8`) as LEB128 varints, signed ones
+# zigzagged first, `i128` as a zigzag varint too; a `u8` and a `bool` as
+# one byte; a `char` as its UTF-8 string; strings and byte arrays
+# length-prefixed; an `Option` as 0 or 1 then the value; sequences
+# length-prefixed; tuples and structs as their fields in order; enums as
+# the variant's index (a varint) then its fields; newtype structs as the
+# inner value; an `f64` as its 8 bytes, little-endian. A `usize` is a
+# `u64` (the Rust compiler runs on 64-bit machines).
+#
+# Rust derives `Serialize` and `Deserialize` for each type; Rain has no
+# derive for them, so each type's encoding is written out: the syntax
+# tree's in ast_codec.rn (crates/syntax/src/ast.rs), a checked body's in
+# codec.rn, the interface file's own in interface_file.rn. They write
+# through a `PostcardWriter` and read through a `PostcardReader`, which
+# carry the span mode (diagnostics' `SpanCodec`, Rust's thread-locals).
+#
+# Reading treats its input as untrusted and returns a `PostcardError`
+# rather than panicking: input that ends early, a varint too long for its
+# type, a `bool` or an `Option` tag that isn't 0 or 1, text that isn't
+# UTF-8, an enum index past the variants, a span that doesn't fit, a tree
+# nested past `SpanCodec::MAX_DEPTH`. As with `from_bytes`, bytes left
+# after the value are ignored. Overlong varints (`0x80 0x00` for 0) are
+# accepted, as postcard does.
+#
+# Where the port's value types are narrower than Rust's: an `i128` must
+# fit `I128` (an `Int64`'s minimum to a `UInt64`'s maximum, every literal
+# the checker makes), and a `usize` an `Int64`; reading one past those is
+# an error, where Rust would read it and then (for a body) fail its
+# checks, or keep a literal no checker made.
+
+require "diagnostics"
+require "./program"
+
+# Why bytes didn't read (Rust's `postcard::Error` and serde's custom
+# errors; only whether reading failed is ever looked at).
+#
+# ```rain
+# PostcardError.new(message: "input ended").message # => "input ended"
+# ```
+struct PostcardError
+  include Error
+
+  # What was wrong.
+  getter message : String
+end
+
+# Writes values as postcard does (`postcard::to_allocvec`).
+#
+# ```rain
+# w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+# w.varint!(300_u64)
+# w.str!("hi")
+# w.bytes # => [172, 2, 2, 104, 105]
+# ```
+struct PostcardWriter
+  # What's written so far.
+  getter bytes : Array(UInt8) = [] of UInt8
+  # What spans are written relative to.
+  property spans : Diagnostics::SpanCodec
+
+  # A `u8`: one byte.
+  def byte!(b : UInt8) : Nil
+    @bytes << b
+  end
+
+  # A `bool`: 0 or 1.
+  def bool!(v : Bool) : Nil
+    @bytes << (v ? 1_u8 : 0_u8)
+  end
+
+  # Several `bool`s, after how many.
+  def bools!(vs : Array(Bool)) : Nil
+    len!(vs.size)
+    vs.each { |v| bool!(v) }
+  end
+
+  # An unsigned integer as a LEB128 varint: seven bits a byte, low first,
+  # the high bit set on every byte but the last.
+  #
+  # ```rain
+  # w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+  # w.varint!(127_u64)
+  # w.varint!(128_u64)
+  # w.bytes # => [127, 128, 1]
+  # ```
+  def varint!(v : UInt64) : Nil
+    x = v
+    while x >= 0x80_u64
+      @bytes << ((x & 0x7f_u64) | 0x80_u64).to_u8
+      x = x >> 7_u64
+    end
+    @bytes << x.to_u8
+  end
+
+  # A `u32` (or any id Rust keeps as one).
+  def u32!(v : Int64) : Nil = varint!(v.to_u64)
+
+  # A `usize`: a `u64`.
+  def usize!(v : Int64) : Nil = varint!(v.to_u64)
+
+  # A sequence's length.
+  def len!(n : Int64) : Nil = varint!(n.to_u64)
+
+  # An enum variant's index (a `u32`).
+  def variant!(i : Int64) : Nil = varint!(i.to_u64)
+
+  # An `Option`'s `Some` tag (1); the value follows.
+  def some! : Nil = byte!(1_u8)
+
+  # An `Option`'s `None` tag (0).
+  def none! : Nil = byte!(0_u8)
+
+  # An `i64`, zigzagged: 0, -1, 1, -2, ... as 0, 1, 2, 3, ...
+  #
+  # ```rain
+  # w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+  # w.i64!(-1)
+  # w.i64!(1)
+  # w.i64!(-64)
+  # w.bytes # => [1, 2, 127]
+  # ```
+  def i64!(v : Int64) : Nil
+    if v >= 0
+      varint!(v.to_u64 << 1_u64)
+    else
+      varint!(((-(v + 1)).to_u64 << 1_u64) | 1_u64)
+    end
+  end
+
+  # An `i128`, zigzagged: up to 65 bits here, written seven at a time.
+  #
+  # ```rain
+  # w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+  # w.i128!(I128.from_u64(18446744073709551615_u64))
+  # w.bytes # => [254, 255, 255, 255, 255, 255, 255, 255, 255, 3]
+  # ```
+  def i128!(v : I128) : Nil
+    m = v.magnitude
+    hi = m >> 63_u64
+    lo = m << 1_u64
+    if v.negative
+      # 2m - 1, where m is at least 1.
+      if lo == 0_u64
+        hi -= 1_u64
+        lo = 18446744073709551615_u64
+      else
+        lo -= 1_u64
+      end
+    end
+    while hi != 0_u64 || lo >= 0x80_u64
+      @bytes << ((lo & 0x7f_u64) | 0x80_u64).to_u8
+      lo = (lo >> 7_u64) | (hi << 57_u64)
+      hi = hi >> 7_u64
+    end
+    @bytes << lo.to_u8
+  end
+
+  # An `f64`: its bits, little-endian.
+  def f64!(v : Float64) : Nil
+    bits = v.to_bits
+    8.times do |i|
+      @bytes << ((bits >> (i * 8).to_u64) & 0xff_u64).to_u8
+    end
+  end
+
+  # A `u64` as 8 bytes, little-endian (`u64::to_le_bytes`, not postcard).
+  def u64_le!(v : UInt64) : Nil
+    8.times do |i|
+      @bytes << ((v >> (i * 8).to_u64) & 0xff_u64).to_u8
+    end
+  end
+
+  # A `str` or `String`: its byte length, then its UTF-8.
+  def str!(s : String) : Nil
+    len!(s.bytesize)
+    i = 0
+    n = s.bytesize
+    while i < n
+      @bytes << s.byte_at(i)
+      i += 1
+    end
+  end
+
+  # A `char`: its UTF-8, as a string.
+  def char!(c : Char) : Nil = str!(c.to_s)
+
+  # A `Vec<u8>` (or `[u8]`): its length, then the bytes.
+  def byte_array!(b : Array(UInt8)) : Nil
+    len!(b.size)
+    b.each { |x| @bytes << x }
+  end
+
+  # Raw bytes, with no length (the parts of an interface file around its
+  # postcard sections).
+  def raw!(b : Array(UInt8)) : Nil
+    b.each { |x| @bytes << x }
+  end
+
+  # A `Span`, as the span mode saves it: two `u32`s (diagnostics'
+  # `SpanCodec#save!`).
+  def span!(s : Diagnostics::Span) : Nil
+    rel = @spans.save!(s)
+    u32!(rel[0])
+    u32!(rel[1])
+  end
+end
+
+# Reads values as postcard does (`postcard::from_bytes`); see the file's
+# header for what fails.
+#
+# ```rain
+# r = PostcardReader.new(bytes: [172_u8, 2_u8, 2_u8, 104_u8, 105_u8], spans: Diagnostics::SpanCodec.unset)
+# r.u32! # => 300
+# r.str! # => "hi"
+# r.u32!.is_a?(PostcardError) # => true
+# ```
+struct PostcardReader
+  # The input.
+  getter bytes : Array(UInt8)
+  # Where the next value starts.
+  property at : Int64 = 0
+  # Where spans are placed.
+  property spans : Diagnostics::SpanCodec
+
+  # Fails the read.
+  def self.error(message : String) : PostcardError = PostcardError.new(message: message.clone)
+
+  # A `u8`.
+  def byte! : UInt8 | PostcardError
+    return PostcardReader.error("the input ended") if @at >= @bytes.size
+    b = @bytes[@at]
+    @at += 1
+    b
+  end
+
+  # A `bool`: 0 or 1, else an error.
+  def bool! : Bool | PostcardError
+    b = try byte!
+    return false if b == 0_u8
+    return true if b == 1_u8
+    PostcardReader.error("a bool that isn't 0 or 1")
+  end
+
+  # Several `bool`s, after how many.
+  def bools! : Array(Bool) | PostcardError
+    n = try len!
+    out = [] of Bool
+    while out.size < n
+      out << (try bool!)
+    end
+    out
+  end
+
+  # An `Option`'s tag: whether a value follows.
+  def option! : Bool | PostcardError
+    b = try byte!
+    return false if b == 0_u8
+    return true if b == 1_u8
+    PostcardReader.error("an option tag that isn't 0 or 1")
+  end
+
+  # A varint of at most `max` bytes, the last at most `last_max`
+  # (postcard's `try_take_varint_u32` and `_u64`).
+  private def varint_of!(max : Int64, last_max : UInt64) : UInt64 | PostcardError
+    out = 0_u64
+    i = 0
+    while i < max
+      b = try byte!
+      carry = (b & 0x7f_u8).to_u64
+      out = out | (carry << (7 * i).to_u64)
+      if (b & 0x80_u8) == 0_u8
+        return PostcardReader.error("a varint too long for its type") if i == max - 1 && b.to_u64 > last_max
+        return out
+      end
+      i += 1
+    end
+    PostcardReader.error("a varint too long for its type")
+  end
+
+  # A `u32`.
+  def u32! : Int64 | PostcardError
+    v = try varint_of!(5, 0x0f_u64)
+    v.to_i64
+  end
+
+  # A `u64`.
+  def u64! : UInt64 | PostcardError = varint_of!(10, 0x01_u64)
+
+  # A `usize` (a `u64`), which must fit an `Int64` here.
+  def usize! : Int64 | PostcardError
+    v = try varint_of!(10, 0x01_u64)
+    return PostcardReader.error("a size past what the port holds") if v > 9223372036854775807_u64
+    v.to_i64
+  end
+
+  # A sequence's length.
+  def len! : Int64 | PostcardError = usize!
+
+  # An enum's variant index.
+  def variant! : Int64 | PostcardError = u32!
+
+  # An `i64`, zigzagged.
+  #
+  # ```rain
+  # r = PostcardReader.new(bytes: [1_u8, 2_u8, 127_u8], spans: Diagnostics::SpanCodec.unset)
+  # r.i64! # => -1
+  # r.i64! # => 1
+  # r.i64! # => -64
+  # ```
+  def i64! : Int64 | PostcardError
+    u = try varint_of!(10, 0x01_u64)
+    half = (u >> 1_u64).to_i64
+    (u & 1_u64) == 0_u64 ? half : -half - 1
+  end
+
+  # An `i128`, zigzagged (up to 19 bytes), which must fit `I128`.
+  #
+  # ```rain
+  # r = PostcardReader.new(bytes: [254_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 3_u8], spans: Diagnostics::SpanCodec.unset)
+  # r.i128!.is_a?(I128) # => true
+  # ```
+  def i128! : I128 | PostcardError
+    hi = 0_u64
+    lo = 0_u64
+    i = 0
+    while i < 19
+      b = try byte!
+      carry = (b & 0x7f_u8).to_u64
+      shift = 7 * i
+      if shift < 64
+        lo = lo | (carry << shift.to_u64)
+        hi = hi | (carry >> (64 - shift).to_u64) if shift > 57
+      else
+        hi = hi | (carry << (shift - 64).to_u64)
+      end
+      if (b & 0x80_u8) == 0_u8
+        return PostcardReader.error("a varint too long for its type") if i == 18 && b > 0x03_u8
+        return PostcardReader.zigzag128(hi, lo)
+      end
+      i += 1
+    end
+    PostcardReader.error("a varint too long for its type")
+  end
+
+  # The `I128` a zigzagged 128-bit value `hi:lo` stands for.
+  private def self.zigzag128(hi : UInt64, lo : UInt64) : I128 | PostcardError
+    return PostcardReader.error("an integer past what the port holds") if (hi >> 1_u64) != 0_u64
+    half = (lo >> 1_u64) | (hi << 63_u64)
+    return I128.from_u64(half) if (lo & 1_u64) == 0_u64
+    return PostcardReader.error("an integer past what the port holds") if half == 18446744073709551615_u64
+    I128.new(negative: true, magnitude: half + 1_u64)
+  end
+
+  # An `f64`: 8 bytes, little-endian.
+  def f64! : Float64 | PostcardError
+    bits = try u64_le!
+    Float64.from_bits(bits)
+  end
+
+  # A `u64` as 8 bytes, little-endian (`u64::from_le_bytes`).
+  def u64_le! : UInt64 | PostcardError
+    return PostcardReader.error("the input ended") if @at + 8 > @bytes.size
+    v = 0_u64
+    8.times do |i|
+      v = v | (@bytes[@at + i].to_u64 << (i * 8).to_u64)
+    end
+    @at += 8
+    v
+  end
+
+  # A `String`: a length, then that many bytes of UTF-8.
+  def str! : String | PostcardError
+    n = try usize!
+    return PostcardReader.error("the input ended") if n > @bytes.size - @at
+    return PostcardReader.error("text that isn't UTF-8") if !PostcardReader.utf8?(@bytes, @at, n)
+    s = String.from_bytes(@bytes, @at, n)
+    @at += n
+    s
+  end
+
+  # A `char`: a string of at most 4 bytes, whose first character it is.
+  def char! : Char | PostcardError
+    n = try usize!
+    return PostcardReader.error("a bad char") if n > 4
+    return PostcardReader.error("the input ended") if n > @bytes.size - @at
+    return PostcardReader.error("a bad char") if n == 0 || !PostcardReader.utf8?(@bytes, @at, n)
+    s = String.from_bytes(@bytes, @at, n)
+    @at += n
+    if c = s.char_at_byte(0)
+      return c
+    end
+    PostcardReader.error("a bad char")
+  end
+
+  # A `Vec<u8>`: a length, then the bytes.
+  def byte_array! : Array(UInt8) | PostcardError
+    n = try usize!
+    raw!(n)
+  end
+
+  # `n` bytes as they are.
+  def raw!(n : Int64) : Array(UInt8) | PostcardError
+    return PostcardReader.error("the input ended") if n > @bytes.size - @at
+    out = [] of UInt8
+    i = 0
+    while i < n
+      out << @bytes[@at + i]
+      i += 1
+    end
+    @at += n
+    out
+  end
+
+  # A `Span`: two `u32`s, placed by the span mode (diagnostics'
+  # `SpanCodec#load`).
+  def span! : Diagnostics::Span | PostcardError
+    a = try u32!
+    b = try u32!
+    if s = @spans.load(a, b)
+      return s
+    end
+    PostcardReader.error("a span that doesn't fit")
+  end
+
+  # Enters one level of a recursive tree (Rust's `span_codec::nest`);
+  # `unnest!` leaves it.
+  def nest! : Nil | PostcardError
+    return PostcardReader.error("a tree nested too deeply") if !@spans.nest!
+    nil
+  end
+
+  # Leaves a level `nest!` entered.
+  def unnest! : Nil
+    @spans.unnest!
+  end
+
+  # Whether `n` bytes of `b` from `start` are UTF-8 as Rust's
+  # `str::from_utf8` takes it: no overlong forms, no surrogates, nothing
+  # past U+10FFFF.
+  #
+  # ```rain
+  # PostcardReader.utf8?("é".bytes, 0, 2) # => true
+  # PostcardReader.utf8?([0xc0_u8, 0x80_u8], 0, 2) # => false
+  # PostcardReader.utf8?([0xed_u8, 0xa0_u8, 0x80_u8], 0, 3) # => false
+  # ```
+  def self.utf8?(b : Array(UInt8), start : Int64, n : Int64) : Bool
+    i = start
+    stop = start + n
+    while i < stop
+      c = b[i]
+      if c < 0x80_u8
+        i += 1
+        next
+      end
+      width = 0
+      lo = 0x80_u8
+      hi = 0xbf_u8
+      if c >= 0xc2_u8 && c <= 0xdf_u8
+        width = 2
+      elsif c >= 0xe0_u8 && c <= 0xef_u8
+        width = 3
+        lo = 0xa0_u8 if c == 0xe0_u8
+        hi = 0x9f_u8 if c == 0xed_u8
+      elsif c >= 0xf0_u8 && c <= 0xf4_u8
+        width = 4
+        lo = 0x90_u8 if c == 0xf0_u8
+        hi = 0x8f_u8 if c == 0xf4_u8
+      else
+        return false
+      end
+      return false if i + width > stop
+      second = b[i + 1]
+      return false if second < lo || second > hi
+      k = 2
+      while k < width
+        return false if (b[i + k] & 0xc0_u8) != 0x80_u8
+        k += 1
+      end
+      i += width
+    end
+    true
+  end
+end

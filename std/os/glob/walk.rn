@@ -1,0 +1,291 @@
+require "../path/front"
+require "./simple"
+
+private DOT_BYTE = 46_u8
+
+# How a part of a pattern finds names in a folder.
+private enum GlobKind
+  # It's one name, which is looked up.
+  Name
+  # Names are held against it.
+  Wild
+  # `**/`: the folder, and every one below it.
+  Folders
+end
+
+# One part of a pattern, as a place in the tree of all the patterns braces
+# spell out to: patterns that start with the same parts share those.
+private struct GlobStep
+  getter kind : GlobKind
+  # The name, or the pattern for one.
+  getter text : String
+  # The separators after it, as written; empty for a pattern's last part.
+  getter separators : String
+  # Whether a pattern ends here.
+  property last : Bool
+  # The steps that may follow.
+  getter following : Array(Int64)
+
+  def add!(following : Int64)
+    @following << following
+  end
+
+  # Whether it takes names that start with `.`.
+  def dotted? : Bool
+    first = @text.byte_at_or_nil(0)
+    first == DOT_BYTE || (first == BACKSLASH && @text.byte_at_or_nil(1) == DOT_BYTE)
+  end
+end
+
+private struct GlobSteps
+  # The first one stands for the start: it has no text.
+  getter list : Array(GlobStep)
+
+  def self.of(patterns : Array(String), windows : Bool) : GlobSteps
+    list = [GlobStep.new(kind: GlobKind::Name, text: "", separators: "", last: false, following: [] of Int64)]
+    # The number of each step by the one before it and its text.
+    known = {} of String => Int64
+    patterns.each { |pattern| add!(mut list, mut known, pattern, windows) if !pattern.empty? }
+    GlobSteps.new(list: list)
+  end
+
+  private def self.add!(mut list : Array(GlobStep), mut known : Hash(String, Int64), pattern : String, windows : Bool) : Nil
+    step = 0
+    i = 0
+    while i < pattern.bytesize
+      stop = part_stop(pattern, i, windows)
+      text = pattern.byte_slice(i, stop - i)
+      separators = ""
+      i = stop
+      while i < pattern.bytesize && (apart = separator_width(pattern, i, windows)) > 0
+        separators << "/"
+        i += apart
+        # Another one after a `**/` is there for the folder without a name
+        # that it also is in `match?`.
+        break if text == "**"
+      end
+      key = "#{step} #{separators}#{text}"
+      following = known[key]?
+      if following.nil?
+        following = list.size
+        known[key] = following
+        list << step_for(text, separators, windows)
+        list[step].add!(following)
+      end
+      step = following
+    end
+    list[step].last = true
+  end
+
+  # Where the part at `i` ends: before its separator, and before a `\` in
+  # front of that.
+  private def self.part_stop(pattern : String, own i : Int64, windows : Bool) : Int64
+    while i < pattern.bytesize && separator_width(pattern, i, windows) == 0
+      i += pattern.byte_at(i) == BACKSLASH ? 2 : 1
+    end
+    i < pattern.bytesize ? i : pattern.bytesize
+  end
+
+  private def self.step_for(own text : String, own separators : String, windows : Bool) : GlobStep
+    kind = GlobKind::Wild
+    if text == "**" && !separators.empty?
+      kind = GlobKind::Folders
+    elsif name = only_name(text, windows)
+      kind = GlobKind::Name
+      text = name
+    end
+    GlobStep.new(kind: kind, text: text, separators: separators, last: false, following: [] of Int64)
+  end
+
+  # The one name a part fits, or nil if it has a wildcard.
+  private def self.only_name(text : String, windows : Bool) : String?
+    name = [] of UInt8
+    size = text.bytesize
+    # Without a `]` for one `[` there's none for the next.
+    sets = true
+    i = 0
+    while i < size
+      b = text.byte_at(i)
+      return nil if b == STAR || b == OPTIONAL
+      if b == SET_OPEN && sets
+        return nil if set_stop(text, i, windows) > 0
+        sets = false
+      end
+      if b == BACKSLASH && !windows && i + 1 < size
+        i += 1
+        b = text.byte_at(i)
+      end
+      name << b
+      i += 1
+    end
+    String.from_bytes(name)
+  end
+end
+
+# A folder to look in, as its path with the separators after it (empty for
+# the working directory), and the steps that brought us there.
+private struct GlobVisit
+  getter folder : String
+  getter steps : Array(Int64)
+  # Its device and inode, or both 0 if nobody asked yet.
+  getter device : Int64 = 0
+  getter inode : Int64 = 0
+end
+
+# Looks for what fits. Each folder is listed once, for all the steps that
+# lead to it.
+private struct GlobWalk
+  @steps : GlobSteps
+  @hidden : Bool
+  @follow : Bool
+  @windows : Bool
+  @found : Array(String) = [] of String
+  @waiting : Array(GlobVisit) = [] of GlobVisit
+  # Links to folders, and names a listed folder doesn't have in that form,
+  # which wait until everything else is done: a folder found under its own
+  # name and in another way is taken by its name.
+  @links : Array(GlobVisit) = [] of GlobVisit
+  # The folders each `**/` has been in: the step, the device and the inode.
+  @entered : Set({Int64, Int64, Int64}) = Set({Int64, Int64, Int64}).new
+
+  def run!
+    @waiting << GlobVisit.new(folder: "", steps: [0])
+    while visit = @waiting.pop! || @links.pop!
+      visit!(visit)
+    end
+  end
+
+  # What fits, each once.
+  def into_found : Array(String)
+    @found.sort!
+    kept = [] of String
+    @found.each { |path| kept << path if kept.empty? || kept[kept.size - 1] != path }
+    kept
+  end
+
+  private def visit!(visit : GlobVisit) : Nil
+    names = [] of Int64
+    wild = [] of Int64
+    folders = [] of Int64
+    device = visit.device
+    inode = visit.inode
+    ends = false
+    # `**/` may stand for no folder, so what follows it is looked for here
+    # too.
+    here = visit.steps.clone
+    while number = here.pop!
+      step = @steps.list[number]
+      if step.kind == GlobKind::Folders
+        if device == 0 && inode == 0
+          info = Os.file_info(folder_name(visit.folder), follow: true)
+          return if info.empty? || info[0] != 2
+          device = info[5]
+          inode = info[6]
+        end
+        place = {number, device, inode}
+        next if @entered.includes?(place)
+        @entered << place
+        folders << number
+      end
+      ends = true if step.last
+      step.following.each do |n|
+        case @steps.list[n].kind
+        when GlobKind::Name
+          # A relative pattern doesn't lead to the root: `**//a`.
+          names << n if number == 0 || !visit.folder.empty? || !@steps.list[n].text.empty?
+        when GlobKind::Wild then wild << n
+        when GlobKind::Folders then here << n
+        end
+      end
+    end
+    if ends && !visit.folder.empty? && (inode != 0 || kind_of(visit.folder, follow: true) == 2)
+      @found << visit.folder
+    end
+    list!(visit.folder, mut names, wild, folders) if !wild.empty? || !folders.empty?
+    listed = !wild.empty? || !folders.empty?
+    names.each { |n| look_up!(visit.folder, n, listed) }
+  end
+
+  private def folder_name(folder : String) : String = folder.empty? ? "." : folder.clone
+
+  private def kind_of(path : String, follow : Bool) : Int64
+    info = Os.file_info(path, follow: follow)
+    info.empty? ? -1 : info[0]
+  end
+
+  # Holds each name in the folder against the steps, and takes those it has
+  # out of `names`.
+  private def list!(folder : String, mut names : Array(Int64), wild : Array(Int64), folders : Array(Int64)) : Nil
+    Os.list_dir(folder_name(folder)).each do |name|
+      shown = @hidden || name.byte_at_or_nil(0) != DOT_BYTE
+      fitting = shown ? folders.clone : [] of Int64
+      wild.each do |n|
+        step = @steps.list[n]
+        fitting << n if (shown || step.dotted?) && simple_fits?(step.text, name, @windows)
+      end
+      i = 0
+      while i < names.size
+        if @steps.list[names[i]].text == name
+          fitting << names[i]
+          _ = names.delete_at!(i)
+        else
+          i += 1
+        end
+      end
+      take!(folder + name, name, fitting, folders.size) if !fitting.empty?
+    end
+  end
+
+  # A name in a folder, with the steps it fits; the first `inside` of them are
+  # the `**/` that the folder is in.
+  private def take!(path : String, name : String, own fitting : Array(Int64), inside : Int64) : Nil
+    onward = fitting.select { |n| !@steps.list[n].separators.empty? }
+    if onward.size < fitting.size && (!name.includes?("\u{fffd}") || kind_of(path, follow: false) >= 0)
+      # (That character may stand for bytes that aren't UTF-8, and then the
+      # path names nothing, or another file.)
+      @found << path.clone
+    end
+    return if onward.empty?
+    device = 0
+    inode = 0
+    linked = false
+    if inside > 0 || onward.any? { |n| before_folders?(n) }
+      info = Os.file_info(path, follow: false)
+      if !info.empty? && info[0] == 3
+        linked = true
+        onward = onward.skip(inside) if !@follow
+        return if onward.empty?
+        info = Os.file_info(path, follow: true)
+      end
+      return if info.empty? || info[0] != 2
+      device = info[5]
+      inode = info[6]
+    end
+    while !onward.empty?
+      separators = @steps.list[onward[0]].separators
+      alike = onward.select { |n| @steps.list[n].separators == separators }
+      onward = onward.reject { |n| @steps.list[n].separators == separators }
+      visit = GlobVisit.new(folder: path + separators, steps: alike, device: device, inode: inode)
+      linked ? (@links << visit) : (@waiting << visit)
+    end
+  end
+
+  # Whether a `**/` comes next.
+  private def before_folders?(number : Int64) : Bool
+    @steps.list[number].following.any? { |n| @steps.list[n].kind == GlobKind::Folders }
+  end
+
+  # Looks for one name in a folder, which needn't be readable. If the folder
+  # was `listed` and hasn't it, the name may still be another way to write one
+  # it has (`a` for `A` on a Mac), and that one goes first.
+  private def look_up!(folder : String, number : Int64, listed : Bool) : Nil
+    step = @steps.list[number]
+    path = folder + step.text
+    if !step.separators.empty?
+      visit = GlobVisit.new(folder: path + step.separators, steps: [number])
+      listed ? (@links << visit) : (@waiting << visit)
+    elsif kind_of(path, follow: false) >= 0
+      @found << path
+    end
+  end
+end

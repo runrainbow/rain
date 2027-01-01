@@ -1,0 +1,296 @@
+require "./diagnostic"
+require "./source"
+# Human and JSON rendering (crates/diagnostics/src/render.rs). The JSON
+# is byte for byte what the Rust compiler's serde_json writes.
+
+# Renders diagnostics for people or as JSON.
+#
+# ```rain
+# map = SourceMap.new
+# id = map.add!("a.rn", "puts(1\n")
+# d = Diagnostic.at(Codes::E0106, "unclosed `(`", Span.new(file: id, start: 4, finish: 5))
+# Render.count([d.clone], Severity::Error) # => 1
+# Render.json(map, [] of Diagnostic) # => "{\"version\":1,\"diagnostics\":[],\"summary\":{\"errors\":0,\"warnings\":0,\"panics\":0}}\n"
+# ```
+module Render
+  # The JSON format's version (docs/diagnostics.md).
+  JSON_VERSION = 1
+
+  # A line longer than this many bytes is shown as a window around the
+  # span.
+  LONG_LINE = 200
+
+  # How many bytes of a long line the window shows on each side.
+  CONTEXT = 60
+
+  # How many of `diagnostics` have this severity.
+  def self.count(diagnostics : Array(Diagnostic), severity : Severity) : Int64
+    n = 0
+    diagnostics.each { |d| n += 1 if d.severity == severity }
+    n
+  end
+
+  # Renders diagnostics for a terminal, in the order given.
+  #
+  # ```rain
+  # map = SourceMap.new
+  # id = map.add!("a.rn", "x = (1\n")
+  # d = Diagnostic.at(Codes::E0106, "unclosed `(`", Span.new(file: id, start: 4, finish: 5))
+  # d.label = "opened here"
+  # Render.human(map, [d]) # => "error[E0106]: unclosed `(`\n --> a.rn:1:5\n  |\n1 | x = (1\n  |     ^ opened here\n\n"
+  # ```
+  def self.human(map : SourceMap, diagnostics : Array(Diagnostic)) : String
+    out = ""
+    diagnostics.each do |d|
+      Render.one(mut out, map, d)
+      out << "\n"
+    end
+    Render.visible(out)
+  end
+
+  # Whether `c` is a control character shown as a symbol: Unicode's `Cc`
+  # (U+0000 to U+001F and U+007F to U+009F) but newline and tab.
+  private def self.hidden?(c : Char) : Bool
+    o = c.ord
+    o != 10 && o != 9 && (o < 0x20 || (o >= 0x7F && o <= 0x9F))
+  end
+
+  # `text` with every control character but newline and tab shown as one
+  # character (U+2400's pictures, U+FFFD for C1), so carets stay under
+  # their columns and a terminal never runs an escape from the source.
+  #
+  # ```rain
+  # Render.visible("a\u{1b}b") == "a\u{241b}b" # => true
+  # Render.visible("a\u{7f}") == "a\u{2421}" # => true
+  # ```
+  def self.visible(text : String) : String
+    any = false
+    text.each_char { |c| any = true if Render.hidden?(c) }
+    return text.clone if !any
+    out = ""
+    text.each_char do |c|
+      if !Render.hidden?(c)
+        out << c.to_s
+      elsif c.ord == 0x7F
+        out << '\u{2421}'.to_s
+      elsif c.ord < 0x20
+        out << (0x2400 + c.ord).chr.to_s
+      else
+        out << '\u{fffd}'.to_s
+      end
+    end
+    out
+  end
+
+  private def self.one(mut out : String, map : SourceMap, d : Diagnostic) : Nil
+    out << "#{d.severity.name}[#{d.code}]: #{d.message}\n"
+    width = 1
+    if span = d.span
+      width = Render.digits(map.line_col(span.file, span.start).line)
+    end
+    d.secondary.each do |l|
+      w = Render.digits(map.line_col(l.span.file, l.span.start).line)
+      width = w if w > width
+    end
+    pad = " " * width
+    if span = d.span
+      out << "#{pad}--> #{Render.location(map, span)}\n"
+      Render.snippet(mut out, map, span, "^", d.label, width)
+    end
+    d.secondary.each do |l|
+      out << "#{pad}::: #{Render.location(map, l.span)}\n"
+      Render.snippet(mut out, map, l.span, "-", l.message, width)
+    end
+    d.notes.each do |note|
+      out << "#{pad} = note: #{Render.indent(note, pad, " = note: ")}\n"
+    end
+    if help = d.help
+      out << "#{pad} = help: #{Render.indent(help, pad, " = help: ")}\n"
+    end
+    if fix = d.fix
+      how = ""
+      if fix.applicability == Applicability::Auto
+        how = " (rain fix applies this)"
+      elsif d.copies_fix
+        how = " (rain fix --copies applies this)"
+      end
+      out << "#{pad} = fix: #{fix.message}#{how}\n"
+    end
+  end
+
+  # A note or help of several lines lines up under its first line's text.
+  private def self.indent(text : String, pad : String, head : String) : String = text.gsub("\n", "\n#{pad}#{" " * head.size}")
+
+  private def self.digits(n : Int64) : Int64 = n.to_s.size
+
+  private def self.location(map : SourceMap, span : Span) : String
+    lc = map.line_col(span.file, span.start)
+    "#{map.name(span.file)}:#{lc.line}:#{lc.col}"
+  end
+
+  # Whether byte `i` of `text` starts a character (or is its end).
+  private def self.boundary?(text : String, i : Int64) : Bool = i >= text.bytesize || (text.byte_at(i) & 0xC0_u8) != 0x80_u8
+
+  private def self.snippet(mut out : String, map : SourceMap, span : Span, mark : String, label : String?, width : Int64) : Nil
+    file = map.file(span.file)
+    start = file.line_col(span.start)
+    finish = file.line_col(span.finish)
+    text = file.line_text(start.line)
+    line_start = file.line_start(start.line)
+    # The span's bytes within the line; a span of several lines is
+    # underlined to the end of its first line.
+    from = span.start - line_start
+    from = 0 if from < 0
+    from = text.bytesize if from > text.bytesize
+    upto = text.bytesize
+    if finish.line == start.line
+      upto = span.finish - line_start
+      upto = 0 if upto < 0
+      upto = text.bytesize if upto > text.bytesize
+    end
+    upto = from if upto < from
+    shown = text
+    mark_from = from
+    mark_upto = upto
+    if text.bytesize > LONG_LINE
+      lo = from - CONTEXT
+      lo = 0 if lo < 0
+      while !Render.boundary?(text, lo)
+        lo -= 1
+      end
+      hi = upto < from + CONTEXT ? upto : from + CONTEXT
+      hi += CONTEXT
+      hi = text.bytesize if hi > text.bytesize
+      while !Render.boundary?(text, hi)
+        hi += 1
+      end
+      before = lo > 0 ? "…" : ""
+      after = hi < text.bytesize ? "…" : ""
+      shown = "#{before}#{text.byte_slice(lo, hi - lo)}#{after}"
+      shift = before.bytesize
+      mark_from = from - lo + shift
+      mark_upto = (upto < hi ? upto : hi) - lo + shift
+    end
+    col = SourceFile.chars_between(shown, 0, mark_from)
+    marks = SourceFile.chars_between(shown, mark_from, mark_upto)
+    marks = 1 if marks < 1
+    pad = " " * width
+    out << "#{pad} |\n"
+    out << "#{start.line.to_s.rjust(width)} | #{shown}\n"
+    out << "#{pad} | #{" " * col}#{mark * marks}"
+    if l = label
+      out << " #{l}\n"
+    else
+      out << "\n"
+    end
+  end
+
+  # Renders diagnostics as one line of JSON and a newline.
+  def self.json(map : SourceMap, diagnostics : Array(Diagnostic)) : String
+    out = "{\"version\":#{JSON_VERSION},\"diagnostics\":["
+    diagnostics.each_with_index do |d, i|
+      out << "," if i > 0
+      Render.json_diagnostic(mut out, map, d)
+    end
+    errors = Render.count(diagnostics, Severity::Error)
+    warnings = Render.count(diagnostics, Severity::Warning)
+    panics = Render.count(diagnostics, Severity::Panic)
+    out << "],\"summary\":{\"errors\":#{errors},\"warnings\":#{warnings},\"panics\":#{panics}}}\n"
+    out
+  end
+
+  # A JSON string literal as serde_json writes it: `"` and `\` escaped,
+  # `\b \f \n \r \t` for those controls, `\u00XX` for the other C0
+  # controls, everything else as it is.
+  #
+  # ```rain
+  # Render.json_string("a\"b\n\u{1}") # => "\"a\\\"b\\n\\u0001\""
+  # ```
+  def self.json_string(text : String) : String
+    out = "\""
+    start = 0
+    i = 0
+    n = text.bytesize
+    while i < n
+      b = text.byte_at(i)
+      escape = ""
+      if b == 34_u8
+        escape = "\\\""
+      elsif b == 92_u8
+        escape = "\\\\"
+      elsif b == 10_u8
+        escape = "\\n"
+      elsif b == 13_u8
+        escape = "\\r"
+      elsif b == 9_u8
+        escape = "\\t"
+      elsif b == 8_u8
+        escape = "\\b"
+      elsif b == 12_u8
+        escape = "\\f"
+      elsif b < 32_u8
+        hex = b.to_i64.to_s(16)
+        escape = "\\u00#{hex.rjust(2, '0')}"
+      end
+      if !escape.empty?
+        out << text.byte_slice(start, i - start)
+        out << escape
+        start = i + 1
+      end
+      i += 1
+    end
+    out << text.byte_slice(start, n - start)
+    out << "\""
+    out
+  end
+
+  private def self.json_opt(text : String?) : String
+    if t = text
+      Render.json_string(t)
+    else
+      "null"
+    end
+  end
+
+  private def self.json_span(mut out : String, map : SourceMap, span : Span) : Nil
+    s = map.line_col(span.file, span.start)
+    e = map.line_col(span.file, span.finish)
+    out << "{\"file\":#{Render.json_string(map.name(span.file))},\"start\":#{span.start},\"end\":#{span.finish},"
+    out << "\"line\":#{s.line},\"col\":#{s.col},\"end_line\":#{e.line},\"end_col\":#{e.col}}"
+  end
+
+  private def self.json_diagnostic(mut out : String, map : SourceMap, d : Diagnostic) : Nil
+    out << "{\"code\":#{Render.json_string(d.code)},\"severity\":\"#{d.severity.name}\",\"message\":#{Render.json_string(d.message)},\"span\":"
+    if span = d.span
+      Render.json_span(mut out, map, span)
+    else
+      out << "null"
+    end
+    out << ",\"label\":#{Render.json_opt(d.label)},\"secondary\":["
+    d.secondary.each_with_index do |l, i|
+      out << "," if i > 0
+      out << "{\"span\":"
+      Render.json_span(mut out, map, l.span)
+      out << ",\"message\":#{Render.json_string(l.message)}}"
+    end
+    out << "],\"notes\":["
+    d.notes.each_with_index do |note, i|
+      out << "," if i > 0
+      out << Render.json_string(note)
+    end
+    out << "],\"help\":#{Render.json_opt(d.help)},\"fix\":"
+    if fix = d.fix
+      out << "{\"message\":#{Render.json_string(fix.message)},\"applicability\":\"#{fix.applicability.name}\",\"edits\":["
+      fix.edits.each_with_index do |e, i|
+        out << "," if i > 0
+        out << "{\"span\":"
+        Render.json_span(mut out, map, e.span)
+        out << ",\"replacement\":#{Render.json_string(e.replacement)}}"
+      end
+      out << "]}"
+    else
+      out << "null"
+    end
+    out << ",\"root_cause\":#{d.root_cause}}"
+  end
+end

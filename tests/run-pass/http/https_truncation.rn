@@ -1,0 +1,128 @@
+# timeout: 120
+# TLS truncation: a peer, or anyone on the path, that
+# ends TCP without TLS's close message must not make a cut-short body look
+# complete. `Http::Client` gets an `IoError` of kind `EndOfFile` for a body
+# read until the connection ends, and for a `content-length` one; a server
+# that ends properly (dropping its `Tls::Socket` sends the close message)
+# gives the whole body; a kept connection the server ended without the
+# close message is still replaced once; and `Http::Server` over TLS gets on
+# with clients (browsers) that leave without it.
+require "http"
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+# shutdown(2): a TCP end (FIN) with no TLS close message before it.
+lib LibSock
+  fun shutdown(fd : Int32, how : Int32) : Int32
+end
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def fin(tls : Tls::Socket)
+  unsafe do
+    LibSock.shutdown(tls.tcp.fd.to_i32, 1)
+  end
+end
+
+# Answers one connection with `answer`; when `cut`, it ends without the
+# close message. Dropping the socket at the end sends it otherwise.
+def serve_one(listener : TcpListener, ctx : Tls::Context, answer : String, cut : Bool) : Nil | Tls::TlsError | IoError | Cancelled
+  tcp = try listener.accept
+  tls = try Tls::Socket.server(tcp, ctx)
+  _ = try tls.read!(16384)
+  try tls.write!(answer)
+  if cut
+    fin(tls)
+    # Hold the socket until the client is done with it.
+    _ = tls.read!(16384)
+  end
+  nil
+end
+
+def raw_server(listener : TcpListener, ctx : Tls::Context, answers : Array(String), cut : Array(Int64)) : Nil | Tls::TlsError | IoError | Cancelled
+  i = 0
+  while i < answers.size
+    try serve_one(listener, ctx, answers[i], cut.includes?(i))
+    i += 1
+  end
+  nil
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} #{r.body.inspect}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO #{r.kind}: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def client_context : Tls::Context | Tls::TlsError | IoError
+  ctx = try Tls::Context.client
+  try ctx.ca_certificates!(FIXTURES + "ca.pem")
+  ctx
+end
+
+def clients(port : Int64, http_port : Int64) : Stop | Tls::TlsError | IoError | Cancelled
+  ctx = try client_context
+  # 0: until-close body, cut short.
+  puts "cut, until close: #{show(Http::Client.new("localhost", port, tls: ctx.share).get!("/"))}"
+  # 1: content-length body, cut short.
+  puts "cut, with length: #{show(Http::Client.new("localhost", port, tls: ctx.share).get!("/"))}"
+  # 2: until-close body, ended with the close message.
+  puts "whole, until close: #{show(Http::Client.new("localhost", port, tls: ctx.share).get!("/"))}"
+  # 3 and 4: a kept connection the server ends without the close message,
+  # then the reconnect.
+  kept = Http::Client.new("localhost", port, tls: ctx.share)
+  puts "kept, first: #{show(kept.get!("/"))}"
+  puts "kept, second: #{show(kept.get!("/"))}"
+
+  # Http::Server over TLS: a client that leaves without the close message.
+  tcp = try TcpStream.connect("127.0.0.1", http_port)
+  tls = try Tls::Socket.client(tcp, ctx.share, "localhost")
+  try tls.write!("GET /hi HTTP/1.1\r\nhost: localhost\r\n\r\n")
+  answer = try tls.read!(16384)
+  puts "raw client: #{answer.split("\r\n")[0]}"
+  fin(tls)
+  ended = tls.read!(16384)
+  puts "the server closed it: #{ended.is_a?(IoError) || (ended.is_a?(String) && ended.empty?)}"
+  puts "server still answers: #{show(Http::Client.new("localhost", http_port, tls: ctx.share).get!("/hi"))}"
+  Stop.new
+end
+
+ctx = Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+listener = TcpListener.bind("127.0.0.1", 0)
+http_listener = TcpListener.bind("127.0.0.1", 0)
+if ctx.is_a?(Tls::Context) && listener.is_a?(TcpListener) && http_listener.is_a?(TcpListener)
+  port = listener.port
+  http_port = http_listener.port
+  answers = [
+    "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"balance\": 100",
+    "HTTP/1.1 200 OK\r\ncontent-length: 17\r\n\r\n{\"balance\": 100",
+    "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"balance\": 1000}",
+    "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfirst",
+    "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond",
+  ]
+  server = Http::Server.new { |req| Http::Response.text("hi over TLS") }
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { raw_server(listener, ctx.share, answers, [0_i64, 1_i64, 3_i64]) }
+    s.spawn { server.serve(http_listener, tls: ctx.share) }
+    s.spawn { clients(port, http_port) }
+    nil
+  end
+  case r
+  in Stop then puts "done"
+  in Nil then puts "ended early"
+  in Tls::TlsError then puts r.message
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

@@ -1,0 +1,202 @@
+# crates/mir/src/layout.rs: sizes, alignments and field offsets of the
+# values generated code keeps, as LLVM lays out their types. Lowering's
+# check for value types over 2 GiB (E0516) uses them, as the backend
+# will. Sizes are `UInt64`s (Rust's `u64`) and saturate at the largest
+# rather than wrap. Rust's `u32` struct indices are `Int64`s; `seen` is a
+# `Hir::SortedSet(Int64)`.
+
+require "diagnostics"
+require "hir"
+require "./lib"
+
+# layout.rs's functions.
+module Layout
+  # The largest a value type may be, in bytes (E0516): 2 GiB.
+  MAX_VALUE_SIZE = 2147483648_u64
+
+  # The largest `UInt64` (Rust's `u64::MAX`).
+  U64_MAX = 18446744073709551615_u64
+
+  # The first value type over `MAX_VALUE_SIZE` that `t` is or holds
+  # (inline, or as the element of an `Array` or `Shared`), and its size
+  # on a 64-bit target: the innermost one. Structs already in `seen`
+  # aren't looked into again.
+  #
+  # ```rain
+  # seen = Hir::SortedSet(Int64).new
+  # Layout.too_big(Program.new, (Ty::Prim(Prim::Int64)), mut seen).nil? # => true
+  # ```
+  def self.too_big(p : Program, t : Ty, mut seen : Hir::SortedSet(Int64)) : {Ty, UInt64}?
+    inner : {Ty, UInt64}? = nil
+    case t
+    in Ty::StaticArray(e, n)
+      return nil if n.nil?
+      inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Param then return nil
+    in Ty::Array(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Shared(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Weak(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Atomic(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Fiber(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Ptr(e) then inner = Layout.too_big(p, e.value, mut seen)
+    in Ty::Union(ms)
+      ms.each do |m|
+        if x = Layout.too_big(p, m, mut seen)
+          return x
+        end
+      end
+    in Ty::Struct(s)
+      return nil if !seen.add!(s)
+      p.structs[s].fields.each do |f|
+        if x = Layout.too_big(p, f[1], mut seen)
+          return x
+        end
+      end
+    else
+    end
+    return inner if !inner.nil?
+    inline = false
+    case t
+    in Ty::StaticArray, Ty::Union then inline = true
+    in Ty::Struct(s) then inline = !p.structs[s].heap
+    else
+    end
+    return nil if !inline
+    size = Layout.size_align(p, t, 8_u64)[0]
+    return nil if size <= MAX_VALUE_SIZE
+    {Program.same(t), size}
+  end
+
+  # A size in bytes for messages: `4,294,967,296 bytes`, or "more bytes
+  # than a 64-bit size can count" when it saturated.
+  #
+  # ```rain
+  # Layout.show_bytes(4294967296_u64) # => "4,294,967,296 bytes"
+  # ```
+  def self.show_bytes(n : UInt64) : String
+    return "more bytes than a 64-bit size can count" if n == U64_MAX
+    digits = n.to_s
+    out = ""
+    i = 0
+    digits.each_char do |c|
+      out << "," if i > 0 && (digits.bytesize - i) % 3 == 0
+      out << c.to_s
+      i += 1
+    end
+    "#{out} bytes"
+  end
+
+  # Size and alignment of a type's LLVM layout, in bytes, for pointers of
+  # `ptr` bytes.
+  def self.size_align(p : Program, t : Ty, ptr : UInt64) : {UInt64, UInt64}
+    case t
+    in Ty::Prim(pr)
+      case pr
+      in Prim::Int32, Prim::Char, Prim::UInt32, Prim::Float32 then {4_u64, 4_u64}
+      in Prim::Int64, Prim::Float64, Prim::UInt64 then {8_u64, 8_u64}
+      in Prim::Int8, Prim::UInt8 then {1_u64, 1_u64}
+      in Prim::Int16, Prim::UInt16 then {2_u64, 2_u64}
+      in Prim::Bool then {1_u64, 1_u64}
+      in Prim::Nil then {0_u64, 1_u64}
+      in Prim::String then {24_u64, 8_u64}
+      end
+    in Ty::Struct(s)
+      return {ptr, ptr} if p.structs[s].heap
+      Layout.body_size_align(p, s, ptr)
+    in Ty::Union then {Layout.payload_words(p, t, ptr).saturating_mul(8_u64).saturating_add(8_u64), 8_u64}
+    in Ty::Array then {24_u64, 8_u64}
+    in Ty::Dyn then {ptr.saturating_mul(2_u64), ptr}
+    in Ty::Shared, Ty::Weak, Ty::Guard, Ty::Arena then {ptr, ptr}
+    in Ty::Fiber, Ty::Scope, Ty::Lock, Ty::Ptr then {ptr, ptr}
+    in Ty::Atomic(e)
+      return {1_u64, 1_u64} if e.value == Ty::Prim(Prim::Bool)
+      Layout.size_align(p, e.value, ptr)
+    in Ty::StaticArray(e, n)
+      sa = Layout.size_align(p, e.value, ptr)
+      count = 0_u64
+      if k = n
+        count = k.to_u64
+      else
+        panic("a known size")
+      end
+      {sa[0].saturating_mul(count), sa[1]}
+    in Ty::Param then panic("check-only code isn't compiled")
+    end
+  end
+
+  # How many 8-byte words a union's payload needs for its largest member.
+  def self.payload_words(p : Program, t : Ty, ptr : UInt64) : UInt64
+    most = 0_u64
+    case t
+    in Ty::Union(ms)
+      ms.each do |m|
+        w = Layout.div_ceil(Layout.size_align(p, m, ptr)[0], 8_u64)
+        most = w if w > most
+      end
+    else
+    end
+    most
+  end
+
+  # Rust's `u64::div_ceil`.
+  def self.div_ceil(a : UInt64, b : UInt64) : UInt64
+    q = a // b
+    q += 1_u64 if a % b != 0_u64
+    q
+  end
+
+  # The parts of a struct's body: its fields, plus the "alive" byte of a
+  # value type with `finalize`.
+  private def self.body_parts(p : Program, s : Int64, ptr : UInt64) : Array({UInt64, UInt64})
+    parts = [] of {UInt64, UInt64}
+    p.structs[s].fields.each { |f| parts << Layout.size_align(p, f[1], ptr) }
+    parts << {1_u64, 1_u64} if !p.structs[s].finalizer.nil? && !p.structs[s].heap
+    parts
+  end
+
+  # Size and alignment of a struct's body.
+  def self.body_size_align(p : Program, s : Int64, ptr : UInt64) : {UInt64, UInt64}
+    size = 0_u64
+    align = 1_u64
+    Layout.body_parts(p, s, ptr).each do |part|
+      size = Layout.round_up(size, part[1]).saturating_add(part[0])
+      align = part[1] if part[1] > align
+    end
+    {Layout.round_up(size, align), align}
+  end
+
+  # The offset of each of a struct's fields in its body.
+  def self.field_offsets(p : Program, s : Int64, ptr : UInt64) : Array(UInt64)
+    n = p.structs[s].fields.size
+    out = [] of UInt64
+    at = 0_u64
+    i = 0
+    Layout.body_parts(p, s, ptr).each do |part|
+      if i < n
+        at = Layout.round_up(at, part[1])
+        out << at
+        at = at.saturating_add(part[0])
+      end
+      i += 1
+    end
+    out
+  end
+
+  # Where a `Shared(t)` value is in its control block.
+  def self.shared_value_offset(p : Program, t : Ty, ptr : UInt64) : UInt64
+    a = Layout.size_align(p, t, ptr)[1]
+    a = 8_u64 if a < 8_u64
+    Layout.round_up(24_u64, a)
+  end
+
+  # `x` rounded up to a multiple of `a`, saturating.
+  private def self.round_up(x : UInt64, a : UInt64) : UInt64
+    m = a < 1_u64 ? 1_u64 : a
+    r = x % m
+    return x if r == 0_u64
+    if y = x.checked_add(m - r)
+      return y
+    end
+    U64_MAX
+  end
+end

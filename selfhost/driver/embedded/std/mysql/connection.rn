@@ -1,0 +1,845 @@
+require "./errors"
+require "./options"
+require "./bytes"
+require "./wire"
+require "./columns"
+require "./value"
+require "./rows"
+require "./login"
+
+# The commands' first bytes.
+private COMMAND_QUIT = 0x01_u8
+private COMMAND_QUERY = 0x03_u8
+private COMMAND_PING = 0x0E_u8
+private COMMAND_PREPARE = 0x16_u8
+private COMMAND_EXECUTE = 0x17_u8
+private COMMAND_CLOSE_STATEMENT = 0x19_u8
+
+# Bits of the status the server sends with each outcome.
+private STATUS_IN_TRANSACTION = 1
+private STATUS_MORE_RESULTS = 8
+
+# The most columns a result may say it has: what the protocol's two-byte
+# counts hold. MySQL itself stops at 4096.
+private MAX_COLUMNS = 65_535
+
+# A statement the server has prepared, for running many times. It works
+# only on the connection that made it, until it's closed there.
+#
+# ```rain
+# require "mysql"
+#
+# c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Mysql::Connection)
+#   s = c.prepare!("select ? + ?")
+#   if s.is_a?(Mysql::Statement)
+#     s.param_count # => 2
+#   end
+# end
+# ```
+struct Statement
+  private(drop) new
+
+  # The server's number for it.
+  getter id : Int64
+  # How many `?` it has.
+  getter param_count : Int64
+  # How many columns its result has; 0 when it gives no rows.
+  getter column_count : Int64
+  # The connection that made it.
+  @owner : UInt64
+
+  private(drop) def owner : UInt64 = @owner
+end
+
+# What a statement gave: its columns when it gives rows, which
+# `Connection#next_row!` then reads, and else what it changed.
+#
+# ```rain
+# require "mysql"
+#
+# c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Mysql::Connection)
+#   r = c.exec!("delete from visits where day < ?", ["2026-01-01"] of Mysql::Value)
+#   if r.is_a?(Mysql::Result)
+#     r.affected_rows
+#   end
+# end
+# ```
+struct Result
+  private(drop) new
+
+  @heading : Shared(Heading)
+  # How many rows were changed, added or deleted.
+  getter affected_rows : Int64
+  # The first number AUTO_INCREMENT gave a row; 0 when it gave none.
+  getter last_insert_id : UInt64
+  # How many warnings there are (`show warnings` lists them).
+  getter warnings : Int64
+  # What the server says about it in words, for some statements.
+  getter info : String
+
+  # The columns, in order; none when the statement gives no rows.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select 1 as one, 2 as two")
+  #   if r.is_a?(Mysql::Result)
+  #     r.columns.map { |column| column.name } # => ["one", "two"]
+  #   end
+  # end
+  # ```
+  def columns : Array(Column) = @heading.borrow.columns.clone
+
+  # Whether the statement gives rows, if only none this time.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select 1")
+  #   if r.is_a?(Mysql::Result)
+  #     r.rows? # => true
+  #   end
+  # end
+  # ```
+  def rows? : Bool = !@heading.borrow.columns.empty?
+
+  # The number of the first column named `name`; nil when there's none.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select 1 as one, 2 as two")
+  #   if r.is_a?(Mysql::Result)
+  #     r.column_index("two") # => 1
+  #   end
+  # end
+  # ```
+  def column_index(name : String) : Int64? = @heading.borrow.index(name)
+end
+
+# What ended a result, or a statement without one.
+private struct Outcome
+  getter affected_rows : Int64
+  getter last_insert_id : UInt64
+  getter status : Int64
+  getter warnings : Int64
+  getter info : String
+end
+
+# A connection to a MySQL server, logged in. One fiber uses it at a time;
+# dropping it closes it.
+#
+# An error the server sends for a statement leaves the connection as it
+# was, and so do `Usage` and `Value` errors. After a timeout, a cancelled
+# fiber, a broken socket or bytes that make no sense, nobody can know
+# where in the conversation the two sides are, so the connection is closed
+# (`usable?` is false) and later calls give a `Usage` error.
+#
+# ```rain
+# require "mysql"
+#
+# c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Mysql::Connection)
+#   _ = c.exec!("insert into people (name, age) values (?, ?)", ["Ada", 36] of Mysql::Value)
+#   rows = c.query_all!("select name from people where age > ?", [30] of Mysql::Value)
+#   if rows.is_a?(Array(Mysql::Row))
+#     rows.map { |row| row.string("name") }.size
+#   end
+#   c.close!
+# end
+# ```
+struct Connection
+  private new
+
+  # The server's version as it gives it, such as "8.4.3".
+  getter server_version : String
+  # The server's number for the connection, which `show processlist` and
+  # `kill` use.
+  getter connection_id : Int64
+  # The login method used, such as "caching_sha2_password".
+  getter auth_plugin : String
+  # Whether the connection is over a Unix socket.
+  @unix : Bool
+  @wire : Wire
+  # Whether an OK message ends rows and column lists don't end with an EOF
+  # message, as since 5.7.5.
+  @ends_with_ok : Bool
+  @status : Int64
+  # A random number that says which statements are this connection's.
+  @identity : UInt64
+  # Statements to close when the next command is sent, which saves a
+  # message of its own.
+  @to_close : Array(Int64) = [] of Int64
+
+  # The result being read: whether rows may still come from the server,
+  # and those that have come and weren't given out yet.
+  @reading : Bool = false
+  @binary : Bool = false
+  @heading : Shared(Heading)
+  @no_columns : Shared(Heading)
+  @batch : Shared(Batch)? = nil
+  @next_cell : Int64 = 0
+  @cell_count : Int64 = 0
+
+  private(drop) def self.open(own options : Options) : Connection | MysqlError | Cancelled
+    limit = options.max_packet > 1_073_741_824 ? 1_073_741_824 : options.max_packet
+    unix = options.unix?
+    wire = Wire.new(try dial(options), options.io_timeout, limit)
+    login = Login.new(options: options)
+    session = try login.run!(mut wire)
+    nothing = Shared.new(Heading.of([] of Column))
+    Connection.new(
+      server_version: session.version,
+      connection_id: session.id,
+      auth_plugin: session.plugin,
+      unix: unix,
+      wire: wire,
+      ends_with_ok: session.capabilities & CAN_END_WITH_OK != 0,
+      status: session.status,
+      identity: little(Random.secure_bytes(8), 0, 8),
+      heading: nothing.share,
+      no_columns: nothing,
+    )
+  end
+
+  # ----- what the connection is -----
+
+  # Whether it's encrypted with TLS.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.tls? # => false
+  # end
+  # ```
+  def tls? : Bool = @wire.tls?
+
+  # The TLS cipher in use, by OpenSSL's name for it; "" without TLS.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.cipher # => ""
+  # end
+  # ```
+  def cipher : String = @wire.cipher
+
+  # Whether it's over a Unix socket.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.unix? # => true
+  # end
+  # ```
+  def unix? : Bool = @unix
+
+  # Whether it can still be used: false once it's closed or has failed.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.usable? # => true
+  # end
+  # ```
+  def usable? : Bool = @wire.open?
+
+  # Whether a transaction is open, as the server last said.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.in_transaction? # => false
+  # end
+  # ```
+  def in_transaction? : Bool = @status & STATUS_IN_TRANSACTION != 0
+
+  # Whether the last statement's rows haven't all been read. Its end
+  # counts as read once `next_row!` has given nil.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.rows_pending? # => false
+  # end
+  # ```
+  def rows_pending? : Bool = @reading && usable?
+
+  # ----- statements -----
+
+  # Runs a statement and gives its columns, or what it changed. The rows
+  # stay with the server until `next_row!` asks for them; starting another
+  # statement drops those that are left.
+  #
+  # Each `?` in `sql` stands for the next of `params`. They're sent apart
+  # from the statement, which is prepared for it, so a value is never read
+  # as SQL. A statement that gives several results (a CALL) keeps the
+  # first.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select name from people where age > ?", [30] of Mysql::Value)
+  # end
+  # ```
+  def query!(sql : String, params : Array(Value) = [] of Value) : Result | MysqlError | Cancelled
+    if !params.empty?
+      statement = try prepare!(sql)
+      result = execute!(statement, params)
+      # The rows, if any, come before the server reads this.
+      @to_close << statement.id
+      return result
+    end
+    try begin_command!(sql.bytesize + 1, COMMAND_QUERY)
+    try @wire.put_text!(sql)
+    try send_command!
+    read_result!(binary: false)
+  end
+
+  # Runs a statement for what it does, dropping any rows it gives.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.exec!("insert into people (name) values (?)", ["Ada"] of Mysql::Value)
+  #   if r.is_a?(Mysql::Result)
+  #     r.last_insert_id
+  #   end
+  # end
+  # ```
+  def exec!(sql : String, params : Array(Value) = [] of Value) : Result | MysqlError | Cancelled
+    result = try query!(sql, params)
+    try discard_rows!
+    result
+  end
+
+  # Runs a statement and gives all its rows at once. When they'd take more
+  # than about `max_bytes` of memory, that's a `TooLarge` error; the
+  # connection still works, and the next statement drops the rows left.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   rows = c.query_all!("select id, name from people")
+  #   if rows.is_a?(Array(Mysql::Row))
+  #     rows.size
+  #   end
+  # end
+  # ```
+  def query_all!(sql : String, params : Array(Value) = [] of Value, max_bytes : Int64 = 67_108_864) : Array(Row) | MysqlError | Cancelled
+    try query!(sql, params)
+    rows = [] of Row
+    used = 0
+    while row = try next_row!
+      used += row.cost
+      if used > max_bytes
+        return MysqlError.of(MysqlError::Kind::TooLarge, "the rows take more than max_bytes (#{max_bytes} bytes): read them one at a time with next_row!")
+      end
+      rows << row
+    end
+    rows
+  end
+
+  # The next row of the last statement; nil after the last one. Rows are
+  # read as they're asked for, so a long result takes little memory.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 1 union select 2")
+  #   while row = c.next_row!
+  #     break if !row.is_a?(Mysql::Row)
+  #     puts row.int64(0)
+  #   end
+  # end
+  # ```
+  def next_row! : Row | Nil | MysqlError | Cancelled
+    while true
+      if @next_cell < @cell_count
+        if batch = @batch
+          row = Row.new(batch.share, @next_cell)
+          @next_cell += @heading.borrow.columns.size
+          return row
+        end
+      end
+      if !@reading
+        return usable? ? nil : closed_error
+      end
+      try fetch_rows!(keep: true)
+    end
+    nil
+  end
+
+  # Reads and drops the rows the last statement has left.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 1 union select 2")
+  #   _ = c.discard_rows!
+  #   c.rows_pending? # => false
+  # end
+  # ```
+  def discard_rows! : Nil | MysqlError | Cancelled
+    return closed_error if !usable?
+    drop_batch!
+    while @reading
+      try fetch_rows!(keep: false)
+    end
+    nil
+  end
+
+  # Prepares a statement for running many times with `execute!`. The
+  # server keeps it until `close_statement!` or the connection's end.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   s = c.prepare!("select name from people where id = ?")
+  #   if s.is_a?(Mysql::Statement)
+  #     _ = c.execute!(s, [7] of Mysql::Value)
+  #   end
+  # end
+  # ```
+  def prepare!(sql : String) : Statement | MysqlError | Cancelled
+    try begin_command!(sql.bytesize + 1, COMMAND_PREPARE)
+    try @wire.put_text!(sql)
+    try send_command!
+    try @wire.receive!
+    return message_error! if @wire.first == 255
+    return garbled!("the answer to preparing a statement") if @wire.first != 0
+    walk = @wire.scan(1)
+    id = walk.int!(@wire.data, 4)
+    columns = walk.int!(@wire.data, 2)
+    params = walk.int!(@wire.data, 2)
+    return garbled!("the answer to preparing a statement") if walk.failed
+    # What the server knows about the parameters says nothing useful, and
+    # the columns come again with each result.
+    try skip_columns!(params)
+    try skip_columns!(columns)
+    Statement.new(id, params, columns, @identity)
+  end
+
+  # Runs a prepared statement, with a value for each of its `?`, and gives
+  # what `query!` gives.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   s = c.prepare!("insert into people (name, age) values (?, ?)")
+  #   if s.is_a?(Mysql::Statement)
+  #     _ = c.execute!(s, ["Ada", 36] of Mysql::Value)
+  #     _ = c.execute!(s, ["Alan", nil] of Mysql::Value)
+  #   end
+  # end
+  # ```
+  def execute!(stmt : Statement, params : Array(Value) = [] of Value) : Result | MysqlError | Cancelled
+    try check_owner(stmt)
+    if params.size != stmt.param_count
+      return MysqlError.usage("the statement takes #{stmt.param_count} parameters, not #{params.size}")
+    end
+    # The command, the statement, no cursor, and a count that's always 1;
+    # then a bit for each NULL, a mark that types follow, and the types.
+    nulls = (params.size + 7) // 8
+    size = 10
+    size += nulls + 1 + params.size * 2 if !params.empty?
+    params.each { |v| size += param_size(v) }
+    try begin_command!(size, COMMAND_EXECUTE)
+    @wire.put_int!(stmt.id.to_u64, 4)
+    @wire.put_byte!(0_u8)
+    @wire.put_int!(1_u64, 4)
+    if !params.empty?
+      i = 0
+      while i < nulls
+        bits = 0_u8
+        j = i * 8
+        while j < params.size && j < i * 8 + 8
+          bits = bits | (1_u8 << (j & 7).to_u8) if params[j].nil?
+          j += 1
+        end
+        @wire.put_byte!(bits)
+        i += 1
+      end
+      @wire.put_byte!(1_u8)
+      params.each { |v| @wire.put_int!(param_type(v), 2) }
+      i = 0
+      while i < params.size
+        case p = params[i]
+        in Nil then nil
+        in Bool then @wire.put_byte!(p ? 1_u8 : 0_u8)
+        in Int64
+          # The same 64 bits, read as a number without a sign.
+          @wire.put_int!(p < 0 ? ~(-(p + 1)).to_u64 : p.to_u64, 8)
+        in UInt64 then @wire.put_int!(p, 8)
+        in Float64 then @wire.put_int!(p.to_bits, 8)
+        in String
+          @wire.put_lenenc!(p.bytesize)
+          try @wire.put_text!(p)
+        in Array(UInt8)
+          @wire.put_lenenc!(p.size)
+          try @wire.put_bytes!(p)
+        end
+        i += 1
+      end
+    end
+    try send_command!
+    read_result!(binary: true)
+  end
+
+  # Lets the server forget a prepared statement. That's told along with
+  # the next command, since the server doesn't answer it.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   s = c.prepare!("select 1")
+  #   if s.is_a?(Mysql::Statement)
+  #     _ = c.close_statement!(s)
+  #   end
+  # end
+  # ```
+  def close_statement!(stmt : Statement) : Nil | MysqlError | Cancelled
+    return closed_error if !usable?
+    try check_owner(stmt)
+    @to_close << stmt.id
+    nil
+  end
+
+  # Asks the server whether it's there.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.ping!.nil? # => true
+  # end
+  # ```
+  def ping! : Nil | MysqlError | Cancelled
+    try begin_command!(1, COMMAND_PING)
+    try send_command!
+    try @wire.receive!
+    return message_error! if @wire.first == 255
+    return garbled!("the answer to a ping") if @wire.first != 0
+    outcome = try read_ok!
+    @status = outcome.status
+    nil
+  end
+
+  # Says goodbye to the server and closes the connection. Closing one
+  # that's closed does nothing.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   c.close!
+  #   c.usable? # => false
+  # end
+  # ```
+  def close! : Nil
+    if usable?
+      drop_batch!
+      @reading = false
+      @wire.restart!
+      @wire.begin_message!(1)
+      @wire.put_byte!(COMMAND_QUIT)
+      # Whether it arrives doesn't matter any more.
+      _ = @wire.flush!
+      @wire.close!
+    end
+  end
+
+  # ----- sending -----
+
+  private def closed_error : MysqlError = MysqlError.usage("the connection is closed: it was closed, or an earlier error ended it")
+
+  private def check_owner(stmt : Statement) : Nil | MysqlError
+    return nil if stmt.owner == @identity
+    MysqlError.usage("the statement was prepared on another connection")
+  end
+
+  # Begins a command of `size` bytes, its first being `code`, once the
+  # last one's answer has been read to its end.
+  private def begin_command!(size : Int64, code : UInt8) : Nil | MysqlError | Cancelled
+    return closed_error if !usable?
+    if size > @wire.max_packet
+      return MysqlError.of(MysqlError::Kind::TooLarge, "the statement and its values are larger than max_packet (#{@wire.max_packet} bytes)")
+    end
+    try discard_rows!
+    return @wire.fail!(MysqlError.protocol("the server sent more than was asked for")) if @wire.unread?
+    while id = @to_close.pop!
+      @wire.restart!
+      @wire.begin_message!(5)
+      @wire.put_byte!(COMMAND_CLOSE_STATEMENT)
+      @wire.put_int!(id.to_u64, 4)
+    end
+    @wire.restart!
+    @wire.begin_message!(size)
+    @wire.put_byte!(code)
+    nil
+  end
+
+  private def send_command! : Nil | MysqlError | Cancelled
+    @wire.end_message!
+    @wire.flush!
+  end
+
+  # ----- receiving -----
+
+  private def garbled!(what : String) : MysqlError = @wire.fail!(MysqlError.protocol("#{what} can't be read"))
+
+  # The server's error in the message just received.
+  private def message_error! : MysqlError
+    error = server_error(@wire.data, @wire.scan(1))
+    error.server? ? error : @wire.fail!(error)
+  end
+
+  # The outcome in an OK message, whose first byte has been looked at.
+  private def read_ok! : Outcome | MysqlError
+    walk = @wire.scan(1)
+    affected = walk.lenenc!(@wire.data)
+    insert_id = walk.lenenc!(@wire.data)
+    status = walk.int!(@wire.data, 2)
+    warnings = walk.int!(@wire.data, 2)
+    return garbled!("the server's OK") if walk.failed || affected > 9_223_372_036_854_775_807_u64
+    Outcome.new(affected.to_i64, insert_id, status, warnings, read_info(walk))
+  end
+
+  # The text at the end of an OK. The documentation has it go on to the
+  # message's end when session tracking is off, but servers put its length
+  # first then too; both are read.
+  private def read_info(own rest : Scan) : String
+    counted = rest
+    size = counted.length!(@wire.data)
+    from = size == counted.rest && !counted.failed ? counted.at : rest.at
+    shown(@wire.data, from, rest.stop - from, 512)
+  end
+
+  # The outcome in the message that ends rows: an OK, or the EOF of older
+  # servers.
+  private def read_end! : Outcome | MysqlError
+    return try read_ok! if @ends_with_ok
+    walk = @wire.scan(1)
+    warnings = walk.int!(@wire.data, 2)
+    status = walk.int!(@wire.data, 2)
+    return garbled!("the end of the server's answer") if walk.failed
+    Outcome.new(0, 0_u64, status, warnings, "")
+  end
+
+  # Whether the message received ends the rows. A row can start with the
+  # same byte only when its first value is 16 MiB or more.
+  private def at_end? : Bool = @wire.first == 254 && @wire.stop - @wire.from < FRAME_MAX
+
+  # The answer to a statement: columns with rows to follow, or an outcome.
+  private def read_result!(binary : Bool) : Result | MysqlError | Cancelled
+    columns = try read_columns!
+    if columns.empty?
+      outcome = try read_ok!
+      @status = outcome.status
+      try drop_results!(outcome.status)
+      return Result.new(@no_columns.share, outcome.affected_rows, outcome.last_insert_id, outcome.warnings, outcome.info)
+    end
+    @heading = Shared.new(Heading.of(columns))
+    @binary = binary
+    @reading = true
+    Result.new(@heading.share, 0, 0_u64, 0, "")
+  end
+
+  # The columns of the result that comes next; none when it's an outcome,
+  # which is then the message received.
+  private def read_columns! : Array(Column) | MysqlError | Cancelled
+    columns = [] of Column
+    try @wire.receive!
+    case @wire.first
+    when 0 then return columns
+    when 255 then return message_error!
+    when 251
+      return @wire.fail!(MysqlError.protocol("the server asked for a file from this computer, which is always refused"))
+    else
+      nil
+    end
+    walk = @wire.scan(0)
+    count = walk.lenenc!(@wire.data)
+    if walk.failed || walk.rest > 0 || count > MAX_COLUMNS.to_u64
+      return garbled!("the number of columns")
+    end
+    left = count.to_i64
+    while left > 0
+      try @wire.receive!
+      return message_error! if @wire.first == 255
+      column = Column.read(@wire.data, @wire.scan(0)) || return garbled!("a column's description")
+      columns << column
+      left -= 1
+    end
+    try skip_columns_end!
+    columns
+  end
+
+  private def skip_columns!(count : Int64) : Nil | MysqlError | Cancelled
+    return nil if count == 0
+    left = count
+    while left > 0
+      try @wire.receive!
+      return message_error! if @wire.first == 255
+      left -= 1
+    end
+    skip_columns_end!
+  end
+
+  # The EOF message after a list of columns, from servers that send it.
+  private def skip_columns_end! : Nil | MysqlError | Cancelled
+    return nil if @ends_with_ok
+    try @wire.receive!
+    return garbled!("the end of the list of columns") if !at_end?
+    nil
+  end
+
+  private def drop_batch!
+    @batch = nil
+    @next_cell = 0
+    @cell_count = 0
+  end
+
+  # Waits for more rows and takes all that have come, or reads the
+  # result's end. Rows are checked here, whether they're kept or not.
+  private def fetch_rows!(keep : Bool) : Nil | MysqlError | Cancelled
+    drop_batch!
+    cells = [] of Int32
+    more = false
+    while true
+      if more
+        @wire.take_ready!
+      else
+        try @wire.receive!
+      end
+      first = @wire.first
+      if first == 255
+        @reading = false
+        return message_error!
+      end
+      if at_end?
+        @reading = false
+        outcome = try read_end!
+        @status = outcome.status
+        return drop_results!(outcome.status)
+      end
+      good = if @binary
+               first == 0 && split_binary_row(@wire.data, @wire.from, @wire.stop, @heading.borrow.forms, mut cells)
+             else
+               split_text_row(@wire.data, @wire.from, @wire.stop, @heading.borrow.columns.size, mut cells)
+             end
+      return garbled!("a row") if !good
+      cells.clear! if !keep
+      # The last message, which isn't a row, is left for the next call.
+      more = @wire.ready? && @wire.row_next?
+      break if !more
+    end
+    if keep
+      @cell_count = cells.size // 2
+      @batch = Shared.new(Batch.new(@wire.take_data!, cells, @heading.share, @heading.borrow.forms.clone, @binary))
+    end
+    nil
+  end
+
+  # Reads and drops the results after the first, as long as `status` says
+  # another comes. An error among them is the statement's.
+  private def drop_results!(status : Int64) : Nil | MysqlError | Cancelled
+    left = status
+    while left & STATUS_MORE_RESULTS != 0
+      columns = try read_columns!
+      if columns.empty?
+        outcome = try read_ok!
+        left = outcome.status
+      else
+        while true
+          try @wire.receive!
+          return message_error! if @wire.first == 255
+          break if at_end?
+        end
+        outcome = try read_end!
+        left = outcome.status
+      end
+      @status = left
+    end
+    nil
+  end
+end
+
+# How many bytes a parameter's value takes in a message.
+private def param_size(value : Value) : Int64
+  case value
+  in Nil then 0
+  in Bool then 1
+  in Int64, UInt64, Float64 then 8
+  in String then lenenc_width(value.bytesize) + value.bytesize
+  in Array(UInt8) then lenenc_width(value.size) + value.size
+  end
+end
+
+# A parameter's type, as the protocol numbers them: NULL, TINY, LONGLONG
+# (with a mark for no sign), DOUBLE, STRING and BLOB.
+private def param_type(value : Value) : UInt64
+  case value
+  in Nil then 6_u64
+  in Bool then 1_u64
+  in Int64 then 8_u64
+  in UInt64 then 0x8008_u64
+  in Float64 then 5_u64
+  in String then 254_u64
+  in Array(UInt8) then 252_u64
+  end
+end
+
+# The connected socket `options` name.
+private def dial(options : Options) : TcpStream | MysqlError | Cancelled
+  if path = options.socket
+    fd = Net.connect_unix(path)
+    return MysqlError.from_io(MysqlError::Kind::Connect, "connecting to #{printable(path, 200)}", IoError.net(fd)) if fd < 0
+    # A stream is a stream: TLS and plain reading work the same on it.
+    return TcpStream.from_descriptor(fd)
+  end
+  made = TcpStream.connect(options.host, options.port)
+  case made
+  in TcpStream then made
+  in Cancelled then made
+  in IoError then MysqlError.from_io(MysqlError::Kind::Connect, "connecting to #{printable(options.host, 200)}:#{options.port}", made)
+  end
+end

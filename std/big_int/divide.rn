@@ -1,0 +1,223 @@
+# Quotients and remainders.
+
+require "./limbs"
+require "./multiply"
+
+# A divisor of one limb, made ready to divide by: `limb` is it shifted up by
+# `shift` until its top bit is set, and `inverse` is (B² - 1) // `limb` - B,
+# where B is 2^64. With that, dividing two limbs takes two multiplications.
+# The method is Möller and Granlund's ("Improved division by invariant
+# integers", 2011).
+private struct Divisor
+  getter limb : UInt64
+  getter shift : UInt64
+  getter inverse : UInt64
+
+  # `word` isn't zero.
+  def self.of(word : UInt64) : Divisor
+    shift = (64 - Limbs.width(word)).to_u64
+    limb = word << shift
+    Divisor.new(limb: limb, shift: shift, inverse: inverse_of(limb))
+  end
+
+  # (B² - 1) // `limb` - B is what `~limb` and a limb of ones, together, are
+  # divided by `limb`. Long division, with digits of 32 bits.
+  private def self.inverse_of(limb : UInt64) : UInt64
+    high, rest = half_step(~limb, 0xFFFFFFFF_u64, limb)
+    low, rest = half_step(rest, 0xFFFFFFFF_u64, limb)
+    (high << 32) | low
+  end
+
+  # Divides `rest` followed by 32 more bits by `limb`, which is more than
+  # `rest`: a quotient of 32 bits, and what's left.
+  private def self.half_step(rest : UInt64, bits : UInt64, limb : UInt64) : {UInt64, UInt64}
+    top = limb >> 32
+    low = limb & 0xFFFFFFFF_u64
+    digit = rest // top
+    # `digit` ignores `low`, so it's up to 2 too big. What's left is found
+    # modulo B, which is enough: it's less than `limb` when it's right.
+    left = rest - digit * top
+    while digit >> 32 != 0 || digit &* low > ((left << 32) | bits)
+      digit -= 1
+      left += top
+      break if left >> 32 != 0
+    end
+    {digit, ((left << 32) | bits) &- digit &* low}
+  end
+
+  # Divides `high` and `low` together by `limb`, which is more than `high`,
+  # and gives the block the quotient and what's left.
+  def divide(high : UInt64, low : UInt64, & : (UInt64, UInt64) -> Nil)
+    Limbs.wide(@inverse, high, low, 0) do |below, above|
+      quotient = above &+ high &+ 1
+      left = low &- quotient &* @limb
+      if left > below
+        quotient = quotient &- 1
+        left = left &+ @limb
+      end
+      if left >= @limb
+        quotient = quotient &+ 1
+        left = left &- @limb
+      end
+      yield(quotient, left)
+    end
+  end
+end
+
+private module Divide
+  # From this many limbs in quotient and divisor, dividing by halves is
+  # faster (measured; bench/thresholds.py).
+  private SPLIT = 32_i64
+
+  # Divides a magnitude by one limb, in place. What's left.
+  def self.by_limb!(mut a : Array(UInt64), divisor : Divisor) : UInt64
+    return 0_u64 if a.empty?
+    up = divisor.shift
+    down = 64_u64 - up
+    i = a.size - 1
+    left = a[i] >> down
+    while i >= 0
+      next_down = i > 0 ? a[i - 1] >> down : 0_u64
+      divisor.divide(left, (a[i] << up) | next_down) do |digit, rest|
+        a[i] = digit
+        left = rest
+      end
+      i -= 1
+    end
+    Limbs.trim!(mut a)
+    left >> up
+  end
+
+  # `a // b` and `a % b` for magnitudes, `b` not zero.
+  def self.divide(a : Array(UInt64), b : Array(UInt64)) : {Array(UInt64), Array(UInt64)}
+    quotient, rest, up = shifted(a, b)
+    {quotient, Limbs.shift_right(rest, up)}
+  end
+
+  # `a // b`, and whether there's nothing left.
+  def self.quotient(a : Array(UInt64), b : Array(UInt64)) : {Array(UInt64), Bool}
+    quotient, rest, _ = shifted(a, b)
+    {quotient, rest.empty?}
+  end
+
+  # `a // b`, and `a % b` moved up by as many bits as the last result says.
+  private def self.shifted(a : Array(UInt64), b : Array(UInt64)) : {Array(UInt64), Array(UInt64), Int64}
+    return {[] of UInt64, a.clone, 0} if Limbs.compare(a, b) < 0
+    if b.size == 1
+      quotient = a.clone
+      left = by_limb!(mut quotient, Divisor.of(b[0]))
+      return {quotient, Limbs.of(left), 0}
+    end
+    # Both are shifted so that the divisor's top bit is set: a digit guessed
+    # from the top limbs is then nearly right.
+    up = 64 - Limbs.width(b[b.size - 1])
+    divisor = Limbs.shift_left(b, up)
+    top = Divisor.of(divisor[b.size - 1])
+    rest = Limbs.shift_left(a, up)
+    rest << 0 if rest.size == a.size
+    count = rest.size - b.size
+    quotient = Limbs.zeros(count)
+    divide!(mut quotient, 0, mut rest, 0, divisor, 0, b.size, count, top)
+    Limbs.trim!(mut quotient)
+    rest.resize!(b.size, 0)
+    Limbs.trim!(mut rest)
+    {quotient, rest, up}
+  end
+
+  # Divides the `size + count` limbs of `a` from `a_at` by the `size` limbs
+  # of `b` from `b_at`. The quotient's `count` limbs go to `quotient`, and
+  # the remainder takes the place of the lowest `size` limbs of `a`; those
+  # above them become zero. `top` is the divisor's top limb.
+  #
+  # The top `size` limbs of `a` may be as much as `b` or a little more: then
+  # the quotient has one bit more, which is returned.
+  #
+  # This is recursive division as in Brent and Zimmermann's "Modern Computer
+  # Arithmetic" (1.4.3): a quotient of `count` limbs depends mostly on the
+  # top `count` limbs of the divisor, and the rest is put right afterwards
+  # with one product.
+  private def self.divide!(mut quotient : Array(UInt64), at : Int64, mut a : Array(UInt64), a_at : Int64, b : Array(UInt64), b_at : Int64, size : Int64, count : Int64, top : Divisor) : UInt64
+    return by_rows!(mut quotient, at, mut a, a_at, b, b_at, size, count, top) if count < SPLIT || size < SPLIT
+    if count >= size
+      half = count // 2
+      over = divide!(mut quotient, at + half, mut a, a_at + half, b, b_at, size, count - half, top)
+      # The first half left less than the divisor: this one can't be over.
+      divide!(mut quotient, at, mut a, a_at, b, b_at, size, half, top)
+      return over
+    end
+    low = size - count
+    over = divide!(mut quotient, at, mut a, a_at + low, b, b_at + low, count, count, top)
+    product = Limbs.zeros(size)
+    Multiply.product!(mut product, 0, quotient, at, count, b, b_at, low)
+    borrow = Limbs.sub!(mut a, a_at, product, 0, size)
+    borrow += Limbs.sub!(mut a, a_at + count, b, b_at, low) if over != 0
+    while borrow > 0
+      over = over &- take_one!(mut quotient, at, count)
+      borrow -= Limbs.add!(mut a, a_at, b, b_at, size)
+    end
+    over
+  end
+
+  # Takes 1 from `count` limbs. The borrow.
+  private def self.take_one!(mut a : Array(UInt64), at : Int64, count : Int64) : UInt64
+    i = at
+    while i < at + count
+      x = a[i]
+      a[i] = x &- 1
+      return 0_u64 if x != 0
+      i += 1
+    end
+    1_u64
+  end
+
+  # `divide!` by long division, a limb of the quotient at a time, for a
+  # divisor of at least two limbs.
+  private def self.by_rows!(mut quotient : Array(UInt64), at : Int64, mut a : Array(UInt64), a_at : Int64, b : Array(UInt64), b_at : Int64, size : Int64, count : Int64, top : Divisor) : UInt64
+    over = 0_u64
+    if Limbs.compare_range(a, a_at + count, b, b_at, size) >= 0
+      Limbs.sub!(mut a, a_at + count, b, b_at, size)
+      over = 1
+    end
+    second = b[b_at + size - 2]
+    row = count - 1
+    while row >= 0
+      low = a_at + row
+      high = a[low + size]
+      digit = digit_of(high, a[low + size - 1], a[low + size - 2], top, second)
+      left = high &- Limbs.sub_row!(mut a, low, b, b_at, size, digit)
+      while left != 0
+        digit -= 1
+        left = left &+ Limbs.add!(mut a, low, b, b_at, size)
+      end
+      a[low + size] = 0
+      quotient[at + row] = digit
+      row -= 1
+    end
+    over
+  end
+
+  # The next limb of a quotient, from the top three limbs of what's divided
+  # and the top two of the divisor: right, or 1 too big (Knuth, "The Art of
+  # Computer Programming" 2, 4.3.1). 2 too big where `high` is all of the
+  # divisor's top limb.
+  private def self.digit_of(high : UInt64, middle : UInt64, low : UInt64, top : Divisor, second : UInt64) : UInt64
+    return UInt64::MAX if high >= top.limb
+    guess = 0_u64
+    top.divide(high, middle) do |digit, rest|
+      guess = digit
+      left = rest
+      Limbs.wide(digit, second, 0, 0) do |low_part, high_part|
+        below = low_part
+        above = high_part
+        while above > left || (above == left && below > low)
+          guess -= 1
+          left = left &+ top.limb
+          break if left < top.limb
+          above -= 1 if below < second
+          below = below &- second
+        end
+      end
+    end
+    guess
+  end
+end

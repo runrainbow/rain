@@ -1,0 +1,75 @@
+# timeout: 60
+# A CONNECT's connection isn't kept, and a CONNECT can't carry a body: a
+# proxy that refuses CONNECT with a kept-alive 407 and doesn't read its
+# body took the body as the next request, whose answer then went to the
+# client's next GET (Go CVE-2026-56866; security audit 2026-11-14, W-6;
+# audit/client/connect.rn).
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} #{r.body}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.kind}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def read_head(conn : TcpStream) : String | IoError | Cancelled
+  text = ""
+  while !text.includes?("\r\n\r\n")
+    chunk = try conn.read(4096)
+    break if chunk.empty?
+    text << chunk
+  end
+  text
+end
+
+# Refuses the CONNECT on the first connection, which it keeps open, and
+# answers the next request only on a new one.
+def proxy(listener : TcpListener) : Nil | IoError | Cancelled
+  first = try listener.accept
+  _ = try read_head(first)
+  _ = first.write("HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 2\r\n\r\nno")
+  second = try listener.accept
+  _ = try read_head(second)
+  _ = second.write("HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\nnew connection")
+  _ = first.write("")
+  nil
+end
+
+def client(port : Int64) : Stop
+  c = Http::Client.new("127.0.0.1", port, timeout: 5.seconds)
+  puts show(c.exec!("CONNECT", "example.com:443", {} of String => String, "GET /smuggled HTTP/1.1\r\nhost: x\r\n\r\n"))
+  puts show(c.exec!("CONNECT", "example.com:443", {} of String => String, ""))
+  puts show(c.get!("/next"))
+  Stop.new
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 30.seconds) do |s|
+    s.spawn { proxy(listener) }
+    s.spawn { client(port) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

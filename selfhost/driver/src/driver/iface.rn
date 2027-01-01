@@ -1,0 +1,931 @@
+# crates/driver/src/iface.rs: interface files (docs/interfaces.md), one
+# per drop and compiler build, in `$RAIN_CACHE_DIR/interfaces/ID/
+# NAME-KEY.json` (what people, agents and tools read) and `NAME-KEY.bin`
+# (what a program requiring the drop loads instead of its source:
+# `Hir::InterfaceFile`). KEY hashes where the drop is (its folder, or
+# `std` for a drop built into the compiler).
+#
+# A program loading a drop uses the file when it's up to date: the same
+# format and compiler, every file the drop's loading reaches with the
+# text it was written from, the same `rain.yml`, and every drop it depends
+# on (transitively) with the interface hash it was checked against. A drop
+# read from source whose check was clean gets a new file afterwards
+# (`write_all`).
+#
+# How the port differs:
+# - Rust's `Loaded` decodes its bodies the first time they're asked for;
+#   `IfaceLoaded` decodes them when the file is read.
+# - Rust's `drops: &[&Drop]` (the project's drops, then the core library)
+#   is a `DropGraph`: each drop's name, the drops its files require, and
+#   its interface hash, which is all `deps_closure`, `in_cycle`,
+#   `fingerprint` and `eligible` read.
+# - serde_json's values are `JsonValue`s, printed with sorted keys as
+#   serde_json's `BTreeMap` does (`to_s`, and `pretty` for
+#   `to_string_pretty`).
+# - `READS` (the `RAIN_TIMINGS` counts of reading) isn't kept: `report`
+#   prints which drops came from interface files only.
+# - `rain interface` (`command`, `dump_file`, `sections_ok`, `render`) is
+#   stage 6.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "digest"
+require "./drop"
+require "./paths"
+require "./cache"
+require "./doc_comments"
+require "./check_cmd"
+require "./check_cache"
+
+# A JSON value as serde_json's `Value` holds one (objects keep their keys
+# sorted when printed).
+#
+# ```rain
+# v = JsonValue::Obj([{"b", JsonValue::Int(1)}, {"a", JsonValue::Arr([] of JsonValue)}])
+# v.to_s # => "{\"a\":[],\"b\":1}"
+# ```
+@[Derive(Clone)]
+enum JsonValue
+  Null
+  Boolean(v : Bool)
+  Int(v : Int64)
+  Str(v : String)
+  Arr(items : Array(JsonValue))
+  Obj(entries : Array({String, JsonValue}))
+
+  # A string, or null.
+  def self.opt(s : String?) : JsonValue
+    if v = s
+      return JsonValue::Str(v.clone)
+    end
+    JsonValue::Null
+  end
+
+  # Strings as an array.
+  def self.strs(list : Array(String)) : JsonValue
+    out = [] of JsonValue
+    list.each { |s| out << JsonValue::Str(s) }
+    JsonValue::Arr(out)
+  end
+
+  # Compact, as serde_json's `to_string`.
+  def to_s : String
+    out = ""
+    write(mut out, -1, 0)
+    out
+  end
+
+  # As serde_json's `to_string_pretty`: two spaces per level.
+  def pretty : String
+    out = ""
+    write(mut out, 2, 0)
+    out
+  end
+
+  # Writes the value; `indent` < 0 for compact.
+  def write(mut out : String, indent : Int64, depth : Int64) : Nil
+    case self
+    in Null then out << "null"
+    in Boolean(v) then out << (v ? "true" : "false")
+    in Int(v) then out << v.to_s
+    in Str(v) then out << Diagnostics::Render.json_string(v)
+    in Arr(items)
+      if items.empty?
+        out << "[]"
+        return
+      end
+      out << "["
+      k = 0
+      while k < items.size
+        out << "," if k > 0
+        JsonValue.newline(mut out, indent, depth + 1)
+        items[k].write(mut out, indent, depth + 1)
+        k += 1
+      end
+      JsonValue.newline(mut out, indent, depth)
+      out << "]"
+    in Obj(entries)
+      if entries.empty?
+        out << "{}"
+        return
+      end
+      order = JsonValue.sorted_keys(entries)
+      out << "{"
+      k = 0
+      while k < order.size
+        out << "," if k > 0
+        JsonValue.newline(mut out, indent, depth + 1)
+        out << Diagnostics::Render.json_string(entries[order[k]][0])
+        out << (indent < 0 ? ":" : ": ")
+        entries[order[k]][1].write(mut out, indent, depth + 1)
+        k += 1
+      end
+      JsonValue.newline(mut out, indent, depth)
+      out << "}"
+    end
+  end
+
+  private def self.newline(mut out : String, indent : Int64, depth : Int64) : Nil
+    return if indent < 0
+    out << "\n"
+    out << " " * (indent * depth)
+  end
+
+  # The entries' indices in key order (a later entry of an equal key
+  # replaces an earlier one, as inserting into a map does).
+  private def self.sorted_keys(entries : Array({String, JsonValue})) : Array(Int64)
+    idx = [] of Int64
+    k = 0
+    while k < entries.size
+      j = 0
+      dup = false
+      while j < idx.size
+        if entries[idx[j]][0] == entries[k][0]
+          idx[j] = k
+          dup = true
+          break
+        end
+        j += 1
+      end
+      idx << k if !dup
+      k += 1
+    end
+    idx.sort! { |a, b| entries[a][0] <=> entries[b][0] }
+    idx
+  end
+end
+
+# A drop's interface file, read and checked against this compiler (Rust's
+# `Loaded`).
+@[Derive(Clone)]
+struct IfaceLoaded
+  # The header.
+  property header : Hir::Header
+  # Each file's saved tree, still encoded.
+  property trees : Array(Array(UInt8)) = [] of Array(UInt8)
+  # Each function's record, by key, in key order.
+  property records : Array({String, Hir::Record}) = [] of {String, Hir::Record}
+  # The saved bodies by key: the text hash each was saved with, and the
+  # body. Empty if the section is damaged.
+  property bodies : Hash(String, {String, Array(UInt8)}) = {} of String => {String, Array(UInt8)}
+
+  # File `i`'s saved tree, placed in `id`, whose text is `text`.
+  def tree(i : Int64, id : Int64, text : String) : Syntax::AstFile?
+    return nil if i >= @trees.size
+    Hir::InterfaceFile.decode_tree(@trees[i], id, text)
+  end
+
+  # The saved bodies alone, by key (Rust's `StrippedBodies`).
+  def stripped : Hash(String, Array(UInt8))
+    out = {} of String => Array(UInt8)
+    @bodies.each { |k, v| out[k] = v[1].clone }
+    out
+  end
+end
+
+# What `deps_closure` and its users read of the project's drops, then the
+# core library (Rust's `&[&Drop]`).
+struct DropGraph
+  # Each drop's name.
+  property names : Array(String) = [] of String
+  # The drops each one's files require, by name, in order.
+  property requires : Array(Array(String)) = [] of Array(String)
+  # Each drop's interface hash.
+  property iface_hashes : Array(String) = [] of String
+  # Each drop is a `test/` folder's.
+  property tests : Array(Bool) = [] of Bool
+
+  # The graph of `project`'s drops, then its core library.
+  def self.of(project : Project) : DropGraph
+    g = DropGraph.new
+    project.drops.each { |d| g.add!(d) }
+    if c = project.core
+      g.add!(c)
+    end
+    g
+  end
+
+  # Adds a drop.
+  def add!(d : LoadedDrop) : Nil
+    @names << d.name
+    reqs = [] of String
+    d.files.each { |f| f.drop_requires.each { |r| reqs << r } }
+    @requires << reqs
+    @iface_hashes << d.iface_hash
+    @tests << d.tests
+  end
+
+  # How many drops.
+  def size : Int64 = @names.size
+end
+
+# Interface files.
+module Iface
+  # The JSON half's format version.
+  JSON_FORMAT = 2
+
+  # A short hex hash of `bytes`: the first 10 bytes of its SHA-256.
+  #
+  # ```rain
+  # Iface.hash([] of UInt8) # => "e3b0c44298fc1c149afb"
+  # ```
+  def self.hash(bytes : Array(UInt8)) : String = Digest::Sha256.hexdigest_bytes(bytes).byte_slice(0, 20)
+
+  # `hash` of a string's bytes.
+  def self.hash_text(text : String) : String = Digest::Sha256.hexdigest(text).byte_slice(0, 20)
+
+  # Whether programs use interface files: `RAIN_INTERFACES=0` (or `off`,
+  # `false`, `no`) turns them off.
+  def self.enabled : Bool
+    if v = ENV["RAIN_INTERFACES"]?
+      return !(v == "0" || v == "off" || v == "false" || v == "no")
+    end
+    true
+  end
+
+  # Where a drop's interface files go: `{json, bin}`. `place` says where
+  # the drop is: its folder, or `std` for one built into the compiler.
+  def self.paths(name : String, place : String) : {String, String}
+    key = Iface.hash_text("#{name}\u{0}#{place}").byte_slice(0, 16)
+    dir = Paths.join(Paths.join(Cache.dir, "interfaces"), Cache.identity)
+    {Paths.join(dir, "#{name}-#{key}.json"), Paths.join(dir, "#{name}-#{key}.bin")}
+  end
+
+  # Where a drop at `root` (its folder) is: its canonical path.
+  def self.place_of(root : String) : String
+    if c = Paths.canonicalize(root)
+      return c
+    end
+    root.clone
+  end
+
+  # Reads drop `name`'s interface file at `place`, if there is one this
+  # compiler wrote for that drop, undamaged.
+  def self.read(name : String, place : String) : IfaceLoaded?
+    p = Iface.paths(name, place)
+    bytes = File.read_bytes(p[1])
+    return nil if !bytes.is_a?(Array(UInt8))
+    file = Hir::InterfaceFile.read(bytes)
+    return nil if file.nil?
+    return nil if file.header.compiler != Cache.compiler_id || file.header.drop != name
+    trees = file.trees
+    return nil if trees.nil?
+    return nil if trees.size != file.header.files.size
+    records = file.records
+    return nil if records.nil?
+    sorted = Iface.sort_records(records)
+    bodies = {} of String => {String, Array(UInt8)}
+    if bs = file.bodies
+      bs.each { |b| bodies[b[0]] = {b[1], b[2].clone} }
+    end
+    Cache.used(p[1])
+    Cache.used(p[0])
+    IfaceLoaded.new(header: file.header.clone, trees: trees, records: sorted, bodies: bodies)
+  end
+
+  # Records by key, the last of equal keys kept (Rust's `collect` into a
+  # `BTreeMap`).
+  private def self.sort_records(own records : Array({String, Hir::Record})) : Array({String, Hir::Record})
+    out = [] of {String, Hir::Record}
+    records.each do |r|
+      lo = 0_i64
+      hi = out.size
+      while lo < hi
+        mid = (lo + hi) // 2
+        if out[mid][0] < r[0]
+          lo = mid + 1
+        else
+          hi = mid
+        end
+      end
+      if lo < out.size && out[lo][0] == r[0]
+        out[lo] = r.clone
+      else
+        out.insert!(lo, r.clone)
+      end
+    end
+    out
+  end
+
+  # A file's path inside its drop: relative to `root` when it's in it.
+  def self.rel_path(path : String, root : String?) : String
+    p = Paths.normalize(path)
+    if rt = root
+      r = Paths.normalize(rt)
+      if r != "."
+        return Iface.strip_prefix(p, r)
+      end
+    end
+    p
+  end
+
+  # Rust's `Path::strip_prefix`, the path itself when `base` isn't a
+  # prefix of it (by whole components).
+  def self.strip_prefix(path : String, base : String) : String
+    pc = Paths.components(path)
+    bc = Paths.components(base)
+    return path.clone if bc.size > pc.size
+    k = 0
+    while k < bc.size
+      return path.clone if pc[k] != bc[k]
+      k += 1
+    end
+    rest = [] of String
+    while k < pc.size
+      rest << pc[k]
+      k += 1
+    end
+    return "" if rest.empty?
+    rest.join("/")
+  end
+
+  # Rust's `{:?}` of a list of strings.
+  def self.debug_list(list : Array(String)) : String
+    out = "["
+    k = 0
+    while k < list.size
+      out << ", " if k > 0
+      out << Syntax::RustDebug.str(list[k])
+      k += 1
+    end
+    out << "]"
+    out
+  end
+
+  # Drop `d`'s hashes (docs/interfaces.md, "Hashes"): `{public, decl}`.
+  # `d` must be read from source.
+  def self.hashes(map : Diagnostics::SourceMap, d : LoadedDrop) : {String, String}
+    views = [] of Hir::ViewFile
+    d.files.each { |f| views << Hir::ViewFile.new(tree: f.ast.clone, id: f.id, text: map.file(f.id).text) }
+    public = Hir::Public.public_view(views)
+    all = [] of Syntax::AstFile
+    d.files.each { |f| all << Hir::Strip.strip_file(f.ast) }
+    {Iface.hash_trees(map, d, public), Iface.hash_trees(map, d, all)}
+  end
+
+  # The hash of drop `d` with `trees` as its files' declarations.
+  def self.hash_trees(map : Diagnostics::SourceMap, d : LoadedDrop, trees : Array(Syntax::AstFile)) : String
+    h = Digest::Sha256.new
+    root = d.root
+    h.update!("drop #{d.name} #{d.namespace} std=#{d.std}\n")
+    if m = d.manifest_file
+      h.update!("manifest ")
+      h.update!(map.file(m).text)
+      h.update!("\n")
+    end
+    k = 0
+    while k < d.files.size && k < trees.size
+      reqs = [] of String
+      d.files[k].requires.each { |p| reqs << Iface.rel_path(p, root) }
+      h.update!("file #{Iface.rel_path(d.files[k].path, root)} requires #{Iface.debug_list(reqs)} drops #{Iface.debug_list(d.files[k].drop_requires)}\n")
+      d.files[k].embeds.each do |call|
+        ids = [] of String
+        call.files.each { |x| ids << x.id }
+        h.update!("embed #{Syntax::RustDebug.str(call.pattern)} text=#{call.text} #{Iface.debug_list(ids)}\n")
+      end
+      w = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing)
+      w.ast_file!(trees[k])
+      h.update_bytes!(w.bytes)
+      k += 1
+    end
+    Cache.hex(h.final).byte_slice(0, 20)
+  end
+
+  # The hash of a drop's files' paths and texts: what it was made from.
+  def self.source_hash(map : Diagnostics::SourceMap, d : LoadedDrop) : String
+    h = Digest::Sha256.new
+    if m = d.manifest_file
+      h.update!(map.file(m).text)
+    end
+    d.files.each do |f|
+      text = map.file(f.id).text
+      h.update!("#{Iface.rel_path(f.path, d.root)}\u{0}#{text.bytesize}\u{0}")
+      h.update!(text)
+    end
+    Cache.hex(h.final).byte_slice(0, 20)
+  end
+
+  # The drops `d` depends on, by name, transitively, the core library
+  # included, sorted by index.
+  def self.deps_closure(g : DropGraph, d : Int64) : Array(Int64)
+    seen = [] of Bool
+    g.size.times { seen << false }
+    stack = [d]
+    while !stack.empty?
+      x = stack[stack.size - 1]
+      _ = stack.pop!
+      g.requires[x].each do |n|
+        if i = Iface.by_name(g, n)
+          if i != d && !seen[i]
+            seen[i] = true
+            stack << i
+          end
+        end
+      end
+    end
+    # Every drop sees the core library.
+    c = 0
+    while c < g.size
+      if g.names[c] == "core"
+        seen[c] = true if c != d
+        break
+      end
+      c += 1
+    end
+    out = [] of Int64
+    k = 0
+    while k < g.size
+      out << k if seen[k]
+      k += 1
+    end
+    out
+  end
+
+  # The drop named `n` (the last of that name, as a `BTreeMap` built from
+  # the list keeps).
+  private def self.by_name(g : DropGraph, n : String) : Int64?
+    k = g.size - 1
+    while k >= 0
+      return k if g.names[k] == n
+      k -= 1
+    end
+    nil
+  end
+
+  # Whether drop `d` requires itself through other drops.
+  def self.in_cycle(g : DropGraph, d : Int64) : Bool
+    Iface.deps_closure(g, d).each do |e|
+      return true if g.names[e] != "core" && Iface.deps_closure(g, e).includes?(d)
+    end
+    false
+  end
+
+  # The dependencies' names and interface hashes, sorted (Rust's sorted
+  # `Vec<(String, String)>`).
+  def self.dep_hashes(g : DropGraph, d : Int64) : Array({String, String})
+    deps = [] of {String, String}
+    Iface.deps_closure(g, d).each { |e| deps << {g.names[e], g.iface_hashes[e]} }
+    deps.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+    deps
+  end
+
+  # Rust's `{:?}` of a `Vec<(String, String)>`.
+  def self.debug_pairs(pairs : Array({String, String})) : String
+    out = "["
+    k = 0
+    while k < pairs.size
+      out << ", " if k > 0
+      out << "(#{Syntax::RustDebug.str(pairs[k][0])}, #{Syntax::RustDebug.str(pairs[k][1])})"
+      k += 1
+    end
+    out << "]"
+    out
+  end
+
+  # The fingerprint a drop's records are made under: the hash of all its
+  # declarations and the interface hashes of the drops it depends on.
+  def self.fingerprint(g : DropGraph, decl_hash : String, d : Int64) : String
+    Iface.hash_text("#{decl_hash}\n#{Iface.debug_pairs(Iface.dep_hashes(g, d))}")
+  end
+
+  # The drop at index `i` of the project's drops, then the core library.
+  def self.drop_at(project : Project, i : Int64) : LoadedDrop
+    return project.drops[i].clone if i < project.drops.size
+    if c = project.core
+      return c.clone
+    end
+    LoadedDrop.new(name: "", namespace: "")
+  end
+
+  # After loading: each drop's interface hash, and whether each drop read
+  # from its interface file can stay so (every drop it depends on has
+  # the interface hash it was checked against). A drop that can't is
+  # parsed from source after all.
+  def self.settle!(mut project : Project) : Nil
+    n = project.drops.size
+    k = 0
+    while k < n
+      Iface.settle_hashes!(project.map, mut project.drops[k])
+      k += 1
+    end
+    if c = project.core
+      core = c.clone
+      Iface.settle_hashes!(project.map, mut core)
+      project.core = core
+    end
+    g = DropGraph.of(project)
+    stale = [] of Int64
+    i = 0
+    while i < g.size
+      d = Iface.drop_at(project, i)
+      if d.from_interface
+        if loaded = d.interface
+          if Iface.in_cycle(g, i)
+            stale << i
+          else
+            now = Iface.dep_hashes(g, i)
+            prev_deps = loaded.header.deps.clone
+            prev_deps.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+            stale << i if now != prev_deps
+          end
+        end
+      end
+      i += 1
+    end
+    stale.each do |st|
+      if st < n
+        Iface.reparse!(project.map, mut project.drops[st], mut project.diagnostics)
+      elsif c = project.core
+        core = c.clone
+        Iface.reparse!(project.map, mut core, mut project.diagnostics)
+        project.core = core
+      end
+    end
+  end
+
+  private def self.settle_hashes!(map : Diagnostics::SourceMap, mut d : LoadedDrop) : Nil
+    if d.from_interface
+      if i = d.interface
+        d.iface_hash = i.header.interface_hash
+        d.decl_hash = i.header.decl_hash
+        return
+      end
+    end
+    h = Iface.hashes(map, d)
+    d.iface_hash = h[0]
+    d.decl_hash = h[1]
+  end
+
+  # Parses drop `d`'s files from source again.
+  private def self.reparse!(map : Diagnostics::SourceMap, mut d : LoadedDrop, mut diagnostics : Array(Diagnostics::Diagnostic)) : Nil
+    CheckCmd.timing_note("interface of `#{d.name}`: a dependency's interface changed, or it requires itself; reading its source")
+    k = 0
+    while k < d.files.size
+      id = d.files[k].id
+      parsed = Syntax::Parser.parse(id, map.file(id).text)
+      parsed.errors.each { |x| diagnostics << x.clone }
+      Syntax::Naming.check(parsed.file).each { |x| diagnostics << x.clone }
+      d.files[k].ast = parsed.file.clone
+      k += 1
+    end
+    d.from_interface = false
+  end
+
+  # With `RAIN_TIMINGS`, which drops came from interface files.
+  def self.report(project : Project) : Nil
+    return if ENV["RAIN_TIMINGS"]?.nil?
+    from = [] of String
+    source = [] of String
+    project.drops.each do |d|
+      if d.from_interface
+        from << d.name
+      else
+        source << d.name
+      end
+    end
+    if c = project.core
+      if c.from_interface
+        from << c.name
+      else
+        source << c.name
+      end
+    end
+    STDERR.puts("timing: interfaces: #{from.size} drops from interface files (#{from.join(" ")}), #{source.size} from source (#{source.join(" ")})")
+  end
+
+  # Whether drop `d` of the graph may have an interface file: a drop
+  # another requires (not the one being checked or its tests).
+  def self.eligible(g : DropGraph, d : Int64) : Bool
+    return false if d == 0 || g.tests[d] || Iface.in_cycle(g, d)
+    return true if g.names[d] == "core"
+    Iface.deps_closure(g, 0).includes?(d)
+  end
+
+  # Writes an interface file for each drop read from source that may have
+  # one and whose check was clean: no diagnostic points into it, and
+  # every function defined in it has a record and a saved body.
+  def self.write_all(project : Project, prog : Hir::Program, records : Hash(String, Hir::Record), bodies : Hash(String, {String, Array(UInt8)}), diagnostics : Array(Diagnostics::Diagnostic)) : Nil
+    g = DropGraph.of(project)
+    keys = prog.func_keys
+    i = 0
+    while i < g.size
+      d = Iface.drop_at(project, i)
+      if !d.from_interface && Iface.eligible(g, i)
+        pd : Int64? = nil
+        k = prog.drops.size - 1
+        while k >= 0
+          if prog.drops[k] == d.name
+            pd = k
+            break
+          end
+          k -= 1
+        end
+        if p = pd
+          Iface.write_one(project, g, d, i, p, prog, keys, records, bodies, diagnostics)
+        end
+      end
+      i += 1
+    end
+  end
+
+  private def self.write_one(project : Project, g : DropGraph, d : LoadedDrop, i : Int64, pd : Int64, prog : Hir::Program, keys : Array(String), records : Hash(String, Hir::Record), bodies : Hash(String, {String, Array(UInt8)}), diagnostics : Array(Diagnostics::Diagnostic)) : Nil
+    dirty = false
+    diagnostics.each do |x|
+      if s = x.span
+        d.files.each { |f| dirty = true if f.id == s.file }
+      end
+    end
+    if dirty
+      CheckCmd.timing_note("interface of `#{d.name}`: not written (diagnostics)")
+      return
+    end
+    made = Iface.contents(project, d, g, i, pd, prog, keys, records, bodies)
+    if made.nil?
+      CheckCmd.timing_note("interface of `#{d.name}`: not written (a function without a saved body)")
+      return
+    end
+    place = ""
+    if pl = d.place
+      place = pl
+    end
+    ps = Iface.paths(d.name, place)
+    a = Cache.write_atomic(ps[1], made[0])
+    b = Cache.write_atomic(ps[0], made[1].pretty.bytes)
+    if !a.is_a?(IoError) && !b.is_a?(IoError)
+      CheckCmd.timing_note("interface of `#{d.name}`: written")
+    end
+  end
+
+  # The interface file's bytes and JSON half, or nil when a function has
+  # no record or saved body.
+  def self.contents(project : Project, d : LoadedDrop, g : DropGraph, i : Int64, pd : Int64, prog : Hir::Program, keys : Array(String), records : Hash(String, Hir::Record), bodies : Hash(String, {String, Array(UInt8)})) : {Array(UInt8), JsonValue}?
+    return nil if d.place.nil?
+    root = d.root
+    recs = [] of {String, Hir::Record}
+    bods = [] of {String, String, Array(UInt8)}
+    seen = Set(String).new
+    f = 0
+    while f < prog.def_spans.size
+      code = false
+      case prog.funcs[f].body
+      in Hir::FuncBody::Code, Hir::FuncBody::Missing then code = true
+      else
+        nil
+      end
+      if prog.def_spans[f].nil? || prog.funcs[f].drop != pd || !code
+        f += 1
+        next
+      end
+      key = keys[f]
+      if seen.includes?(key)
+        CheckCmd.timing_note("interface of `#{d.name}`: #{key}: two functions share its key")
+        return nil
+      end
+      seen << key
+      if !records.has_key?(key)
+        CheckCmd.timing_note("interface of `#{d.name}`: #{key}: no record")
+        return nil
+      end
+      if !bodies.has_key?(key)
+        CheckCmd.timing_note("interface of `#{d.name}`: #{key}: no saved body")
+        return nil
+      end
+      if bodies[key][0] != records[key].hash
+        CheckCmd.timing_note("interface of `#{d.name}`: #{key}: its saved body is for other text")
+        return nil
+      end
+      recs << {key, records[key].clone}
+      bods << {key, bodies[key][0], bodies[key][1].clone}
+      f += 1
+    end
+    trees = [] of Array(UInt8)
+    metas = [] of Hir::FileMeta
+    d.files.each do |df|
+      tree = Hir::Strip.strip_file(df.ast)
+      t = Hir::InterfaceFile.encode_tree(tree, df.id)
+      return nil if t.nil?
+      trees << t
+      metas << Hir::FileMeta.new(path: Iface.rel_path(df.path, root), text_hash: Iface.hash_text(project.map.file(df.id).text))
+    end
+    deps = Iface.dep_hashes(g, i)
+    bh = Digest::Sha256.new
+    bods.each { |x| bh.update!("#{x[0]} #{x[1]}\n") }
+    body_hash = Cache.hex(bh.final).byte_slice(0, 20)
+    manifest_hash : String? = nil
+    if m = d.manifest_file
+      manifest_hash = Iface.hash_text(project.map.file(m).text)
+    end
+    header = Hir::Header.new(compiler: Cache.compiler_id, drop: d.name, namespace: d.namespace, std: d.std, source_hash: Iface.source_hash(project.map, d), interface_hash: d.iface_hash, decl_hash: d.decl_hash, body_hash: body_hash, manifest_hash: manifest_hash, files: metas, deps: deps, fingerprint: Iface.fingerprint(g, d.decl_hash, i), inferred: ProjectPrint.inferred_print_of(prog, pd))
+    json = Iface.json_of(project.map, d, prog, pd, header, recs)
+    c = Hir::Contents.new(header: header, trees: trees, records: recs, bodies: bods)
+    bytes = Hir::InterfaceFile.encode(c)
+    return nil if bytes.nil?
+    {bytes, json}
+  end
+
+  # A section's checksum, as the JSON keeps it.
+  def self.section_sum(v : JsonValue) : String = Hir::InterfaceFile.checksum(v.to_s.bytes).to_s(16, precision: 16)
+
+  # The doc comment above `span`, `# ` taken off each line; nil if none.
+  private def self.doc(map : Diagnostics::SourceMap, d : LoadedDrop, span : Diagnostics::Span) : String?
+    d.files.each do |f|
+      if f.id == span.file
+        c = DocComments.make(map.file(f.id).text, f.ast)
+        lines = c.above(c.line_of(span.start))
+        return nil if lines.empty?
+        text = [] of String
+        lines.each do |l|
+          if l.starts_with?("# ")
+            text << l.byte_slice(2, l.bytesize - 2)
+          else
+            k = 0
+            while k < l.bytesize && l.byte_at(k) == 35_u8
+              k += 1
+            end
+            text << l.byte_slice(k, l.bytesize - k)
+          end
+        end
+        return text.join("\n")
+      end
+    end
+    nil
+  end
+
+  private def self.doc_json(map : Diagnostics::SourceMap, d : LoadedDrop, span : Diagnostics::Span) : JsonValue = JsonValue.opt(Iface.doc(map, d, span))
+
+  private def self.mode_name(m : Syntax::Mode) : String
+    case m
+    in Borrow then "borrow"
+    in Mut then "mut"
+    in Own then "own"
+    end
+  end
+
+  # The JSON half: what the drop offers, for people, agents and tools.
+  def self.json_of(map : Diagnostics::SourceMap, d : LoadedDrop, prog : Hir::Program, pd : Int64, header : Hir::Header, records : Array({String, Hir::Record})) : JsonValue
+    caps = {} of String => Array(String)
+    records.each { |r| caps[r[0]] = r[1].caps.clone }
+    types = [] of JsonValue
+    prog.types.each do |t|
+      next if t.drop != pd || !t.variant_of.nil? || t.is_private
+      kind = ""
+      case t.kind
+      in Hir::TypeKind::Primitive then kind = "primitive"
+      in Hir::TypeKind::Struct
+        if t.is_class && t.is_abstract
+          kind = "abstract class"
+        elsif t.is_class
+          kind = "class"
+        elsif t.c_struct
+          kind = "c struct"
+        else
+          kind = "struct"
+        end
+      in Hir::TypeKind::Module then kind = "module"
+      in Hir::TypeKind::Lib then kind = "lib"
+      in Hir::TypeKind::Enum then kind = "enum"
+      in Hir::TypeKind::Unsupported then next
+      end
+      fields = [] of JsonValue
+      t.fields.each do |fd|
+        accessor = JsonValue::Null
+        if a = fd.accessor
+          accessor = JsonValue::Str(a.text) if !fd.accessor_drop
+        end
+        default = JsonValue::Null
+        if ds = fd.default_span
+          default = JsonValue::Str(map.snippet(ds))
+        end
+        fields << JsonValue::Obj([{"name", JsonValue::Str(fd.name)}, {"type", JsonValue::Str(prog.ty_name(fd.ty))}, {"accessor", accessor}, {"default", default}])
+      end
+      new_v = JsonValue::Null
+      if mi = t.class_methods.index_of("new")
+        if !t.class_methods.values[mi].empty?
+          nf = t.class_methods.values[mi][0]
+          ctor = false
+          case prog.funcs[nf.index].body
+          in Hir::FuncBody::Constructor then ctor = true
+          else
+            nil
+          end
+          if ctor
+            ps = [] of JsonValue
+            prog.funcs[nf.index].params.each do |p|
+              ps << JsonValue::Obj([{"name", JsonValue::Str(p.name)}, {"type", JsonValue::Str(prog.ty_name(p.ty))}, {"mode", JsonValue::Str(Iface.mode_name(p.mode))}, {"default", JsonValue::Boolean(!p.default.nil?)}])
+            end
+            new_v = JsonValue::Obj([{"private", JsonValue::Boolean(t.private_new)}, {"params", JsonValue::Arr(ps)}])
+          end
+        end
+      end
+      params = [] of String
+      t.params.each do |p|
+        params << (prog.params[p.index].int ? "#{prog.params[p.index].name} : Int64" : prog.params[p.index].name)
+      end
+      parent = JsonValue::Null
+      if pt = t.parent
+        parent = JsonValue::Str(prog.types[pt.index].name)
+      end
+      includes = [] of String
+      t.includes.each { |x| includes << prog.ty_name(x) }
+      variants = [] of String
+      t.variants.each { |v| variants << prog.types[v.index].name }
+      types << JsonValue::Obj([{"name", JsonValue::Str(t.name)}, {"kind", JsonValue::Str(kind)}, {"params", JsonValue.strs(params)}, {"copy", JsonValue::Boolean(t.is_copy)}, {"finalize", JsonValue::Boolean(t.methods.has_key?("finalize"))}, {"parent", parent}, {"includes", JsonValue.strs(includes)}, {"variants", JsonValue.strs(variants)}, {"fields", JsonValue::Arr(fields)}, {"new", new_v}, {"doc", Iface.doc_json(map, d, t.span)}])
+    end
+    keys = prog.func_keys
+    functions = [] of JsonValue
+    fi = 0
+    while fi < prog.funcs.size
+      if prog.funcs[fi].drop != pd || prog.funcs[fi].is_private || prog.funcs[fi].name.starts_with?("<")
+        fi += 1
+        next
+      end
+      owner = JsonValue::Null
+      full = prog.funcs[fi].name
+      arity = prog.funcs[fi].params.size
+      case prog.funcs[fi].owner
+      in Hir::Owner::Free then nil
+      in Hir::Owner::Instance(t)
+        owner = JsonValue::Str(prog.types[t.index].name)
+        full = "#{prog.types[t.index].name}##{prog.funcs[fi].name}"
+        arity += 1
+      in Hir::Owner::Class(t)
+        owner = JsonValue::Str(prog.types[t.index].name)
+        full = "#{prog.types[t.index].name}.#{prog.funcs[fi].name}"
+      end
+      kind = ""
+      symbol = JsonValue::Null
+      case prog.funcs[fi].body
+      in Hir::FuncBody::Code, Hir::FuncBody::Missing
+        kind = "code"
+        symbol = JsonValue::Str(Mir::Lower.symbol(prog.drops[pd], full, arity))
+      in Hir::FuncBody::Intrinsic then kind = "intrinsic"
+      in Hir::FuncBody::Abstract then kind = "abstract"
+      in Hir::FuncBody::Constructor then kind = "constructor"
+      in Hir::FuncBody::Getter then kind = "getter"
+      in Hir::FuncBody::Setter then kind = "setter"
+      in Hir::FuncBody::Extern(e)
+        kind = "c"
+        symbol = JsonValue::Str(prog.externs[e].c_name)
+      end
+      id = Hir::FuncId.new(fi)
+      forall_ps = prog.funcs[fi].type_params.clone
+      if rq = prog.requires[id]?
+        rq.each { |x| forall_ps << x[1] }
+      end
+      foralls = [] of JsonValue
+      forall_ps.each do |p|
+        cons = [] of String
+        if prog.params[p.index].int
+          cons << "Int64"
+        else
+          prog.params[p.index].constraints.each { |c| cons << prog.ty_name(c) }
+        end
+        foralls << JsonValue::Obj([{"name", JsonValue::Str(prog.params[p.index].name)}, {"constraints", JsonValue.strs(cons)}])
+      end
+      ps = [] of JsonValue
+      prog.funcs[fi].params.each do |p|
+        default = JsonValue::Null
+        if e = p.default
+          default = JsonValue::Str(map.snippet(e.span))
+        end
+        ps << JsonValue::Obj([{"name", JsonValue::Str(p.name)}, {"type", JsonValue::Str(prog.ty_name(p.ty))}, {"mode", JsonValue::Str(Iface.mode_name(p.mode))}, {"default", default}])
+      end
+      block = JsonValue::Null
+      if b = prog.funcs[fi].block
+        bps = [] of String
+        b.params.each { |t| bps << prog.ty_name(t) }
+        block = JsonValue::Obj([{"params", JsonValue.strs(bps)}, {"muts", JsonValue::Arr(b.muts.map { |m| JsonValue::Boolean(m) })}, {"returns", JsonValue::Str(prog.ty_name(b.ret))}])
+      end
+      fcaps = [] of String
+      if c = caps[keys[fi]]?
+        fcaps = c.clone
+      end
+      doc = JsonValue::Null
+      if fi < prog.def_spans.size
+        if ds = prog.def_spans[fi]
+          doc = Iface.doc_json(map, d, ds)
+        end
+      end
+      functions << JsonValue::Obj([{"name", JsonValue::Str(full)}, {"owner", owner}, {"kind", JsonValue::Str(kind)}, {"params", JsonValue::Arr(ps)}, {"block", block}, {"returns", JsonValue::Str(prog.ty_name(prog.funcs[fi].ret))}, {"forall", JsonValue::Arr(foralls)}, {"symbol", symbol}, {"capabilities", JsonValue.strs(fcaps)}, {"doc", doc}])
+      fi += 1
+    end
+    constants = [] of JsonValue
+    prog.consts.each do |c|
+      next if c.hidden || c.is_private || c.drop != pd
+      constants << JsonValue::Obj([{"name", JsonValue::Str(c.name)}, {"type", JsonValue::Str(prog.ty_name(c.ty))}, {"symbol", JsonValue::Str(Mir::Lower.symbol(prog.drops[pd], "const #{c.name}", 0))}, {"doc", Iface.doc_json(map, d, c.span)}])
+    end
+    deps = [] of JsonValue
+    header.deps.each { |x| deps << JsonValue::Obj([{"name", JsonValue::Str(x[0])}, {"interface_hash", JsonValue::Str(x[1])}]) }
+    files = [] of JsonValue
+    header.files.each { |x| files << JsonValue::Obj([{"path", JsonValue::Str(x.path)}, {"text_hash", JsonValue::Str(x.text_hash)}]) }
+    jt = JsonValue::Arr(types)
+    jf = JsonValue::Arr(functions)
+    jc = JsonValue::Arr(constants)
+    jd = JsonValue::Arr(deps)
+    jfi = JsonValue::Arr(files)
+    sums = JsonValue::Obj([{"files", JsonValue::Str(Iface.section_sum(jfi))}, {"dependencies", JsonValue::Str(Iface.section_sum(jd))}, {"types", JsonValue::Str(Iface.section_sum(jt))}, {"functions", JsonValue::Str(Iface.section_sum(jf))}, {"constants", JsonValue::Str(Iface.section_sum(jc))}])
+    JsonValue::Obj([{"format", JsonValue::Int(Iface::JSON_FORMAT)}, {"compiler", JsonValue::Str(header.compiler)}, {"drop", JsonValue::Str(header.drop)}, {"namespace", JsonValue::Str(header.namespace)}, {"version", JsonValue::Null}, {"std", JsonValue::Boolean(header.std)}, {"source_hash", JsonValue::Str(header.source_hash)}, {"interface_hash", JsonValue::Str(header.interface_hash)}, {"decl_hash", JsonValue::Str(header.decl_hash)}, {"body_hash", JsonValue::Str(header.body_hash)}, {"checksums", sums}, {"files", jfi}, {"dependencies", jd}, {"types", jt}, {"functions", jf}, {"constants", jc}])
+  end
+end

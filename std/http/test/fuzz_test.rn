@@ -1,0 +1,166 @@
+# Fuzz targets for Http::Params and the WebSocket frame reader.
+# The frame reader reads from one end of a
+# Unix socket pair; the fuzz bytes are what the client sent.
+
+require "http"
+
+def strings_of(data : Array(UInt8)) : Array(String)
+  out = [] of String
+  cur = [] of UInt8
+  data.each do |x|
+    if x == 0_u8
+      out << String.from_bytes(cur)
+      cur = [] of UInt8
+    else
+      cur << x
+    end
+  end
+  out << String.from_bytes(cur)
+  out
+end
+
+# Pairs as a query string, in order (`Params::Builder`).
+def encode_pairs(pairs : Array({String, String})) : String
+  b = Http::Params::Builder.new
+  pairs.each { |p| b.add!(p[0], p[1]) }
+  b.to_s
+end
+
+fuzz "params parse any query and encode back" do |data : Array(UInt8)|
+  text = String.from_bytes(data)
+  parsed = Http::Params.parse(text)
+  _ = Http::Params.get(text, "a")
+  _ = parsed.to_s if parsed.is_a?(Http::Params)
+  # Pairs made of the fuzz strings encode to a query that parses back to
+  # them, in order.
+  ss = strings_of(data)
+  made = [] of {String, String}
+  i = 0
+  while i + 1 < ss.size
+    made << {ss[i].clone, ss[i + 1].clone}
+    i += 2
+  end
+  encoded = encode_pairs(made)
+  if Http::Params.parse(encoded).is_a?(Http::TooManyFields)
+    assert(made.size > Http::Params::MAX_FIELDS)
+  else
+    back = [] of {String, String}
+    Http::Params.parse(encoded) { |name, value| back << {name.clone, value.clone} }
+    assert_eq(back, made) unless made.any? { |p| p[0].empty? && p[1].empty? }
+  end
+  ss.each { |s| assert_eq(Http::Params.unescape(Http::Params.escape(s)), s) }
+  _ = Http::Params.unescape(text)
+  nil
+end
+
+# Sends `data` and closes the client's end (it drops here).
+def send_and_close(own client : UnixStream, data : Array(UInt8))
+  _ = client.write_bytes(data)
+end
+
+fuzz "websocket frames from any bytes" do |data : Array(UInt8)|
+  pair = UnixStream.pair
+  if pair.is_a?(IoError)
+    panic(pair.message)
+  else
+    client, server = pair
+    ws = Http::WebSocket.new(conn: Http::Connection.unix(server))
+    send_and_close(client, data)
+    n = 0
+    while n < 100
+      m = ws.receive
+      break unless m.is_a?(String)
+      n += 1
+    end
+  end
+  nil
+end
+
+struct Done
+  include Error
+
+  def message : String = "done"
+end
+
+# Sends `data` as a client would and reads what comes back until the
+# server closes; checks that each answer starts with a status line.
+def talk(path : String, data : Array(UInt8)) : Done | IoError | Cancelled
+  conn = try UnixStream.connect(path)
+  try conn.write_bytes(data)
+  got = [] of UInt8
+  deadline = Time.monotonic + 5.seconds
+  while true
+    chunk = conn.read_bytes(65536, deadline: deadline)
+    break unless chunk.is_a?(Array(UInt8))
+    break if chunk.empty?
+    got.concat!(chunk)
+  end
+  text = String.from_bytes(got)
+  unless text.empty?
+    assert(text.starts_with?("HTTP/1.1 "))
+    assert(text.includes?("\r\n\r\n"))
+  end
+  Done.new
+end
+
+# CVE-CHECKLIST H-04, H-12 (HTTP security review 2026-11-04): the server's
+# request reading, through a real connection, on any bytes: it answers
+# with status lines or closes, and never panics or hangs. Its timeouts
+# are short so an unfinished head ends at once.
+fuzz "request heads from any bytes" do |data : Array(UInt8)|
+  path = File.tempname("rain-fuzz", ".sock")
+  listener = UnixListener.bind(path, mode: 0o600)
+  if listener.is_a?(IoError)
+    panic(listener.message)
+  else
+    server = Http::Server.new(head_timeout: 200.milliseconds, body_timeout: 200.milliseconds, idle_timeout: 200.milliseconds, write_timeout: 1.seconds) do |req|
+      Http::Response.text("#{req.method} #{req.path} #{req.headers.size} #{req.bytes.size}")
+    end
+    r = scope(timeout: 10.seconds) do |s|
+      s.spawn { server.serve_unix(listener) }
+      s.spawn { talk(path, data) }
+      nil
+    end
+    assert(r.is_a?(Done))
+  end
+  nil
+end
+
+# Cookie headers from any bytes: parsing never panics, and every cookie
+# read is one a header can carry: it writes back and reads back the same.
+fuzz "cookie headers from any bytes" do |data : Array(UInt8)|
+  text = String.from_bytes(data)
+  Http::Cookie.parse_cookies(text).each do |c|
+    again = Http::Cookie.parse_cookies(c.to_cookie_header)
+    assert_eq(again.size, 1)
+    assert_eq(again[0].name, c.name)
+    assert_eq(again[0].value, c.value.strip)
+  end
+  s = Http::Cookie.parse_set_cookie(text)
+  unless s.nil?
+    line = s.to_set_cookie_header
+    assert(!line.includes?("\r") && !line.includes?("\n"))
+    back = Http::Cookie.parse_set_cookie(line)
+    assert(!back.nil? && back == s)
+  end
+  _ = Http::Cookies.from_client_headers({"cookie" => text.clone})
+  _ = Http.parse_time(text)
+  nil
+end
+
+# Cookies made from any strings either can't be made or make a header
+# with exactly the attributes given.
+fuzz "cookies made from any strings" do |data : Array(UInt8)|
+  ss = strings_of(data)
+  name = ss[0].clone
+  value = ss.size > 1 ? ss[1].clone : ""
+  path = ss.size > 2 ? ss[2].clone : "/"
+  c = Http::Cookie.create(name, value, path: path)
+  if c.is_a?(Http::Cookie)
+    line = c.to_set_cookie_header
+    assert_eq(line.split(";").size, 2 + (c.secure ? 1 : 0))
+    back = Http::Cookie.parse_set_cookie(line)
+    assert(!back.nil? && back.name == name && back.path == path)
+  end
+  nil
+end

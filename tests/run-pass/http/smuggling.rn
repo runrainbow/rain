@@ -1,0 +1,116 @@
+# Requests the HTTP server refuses, so a proxy in front can't read the
+# stream as other requests than the server does, and responses it won't
+# send as they are (security review 2026-10-30).
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# The reply's head lines, and its body.
+def ask(conn : TcpStream) : String | IoError | Cancelled
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    chunk = try conn.read(4096)
+    return "closed without an answer" if chunk.empty?
+    reply << chunk
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  head = reply[0, head_end]
+  length = 0
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = reply[head_end + 4, reply.size - head_end - 4]
+  while body.bytesize < length
+    body << try conn.read(4096)
+  end
+  lines = head.split("\r\n").select { |l| !l.starts_with?("connection") && !l.starts_with?("content-type") }
+  lines.join(" / ") + " | " + body
+end
+
+def refused(port : Int64, request : String) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write(request)
+  ask(conn)
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  # Invalid UTF-8 in a body counts as the bytes it is: the request inside
+  # it stays body, and the next request on the connection is answered.
+  conn = try TcpStream.connect("127.0.0.1", port)
+  inner = "GET /admin HTTP/1.1\r\nHost: x\r\n\r\n"
+  body = [] of UInt8
+  16.times { |_| body << 255_u8 }
+  body.concat!(inner.bytes)
+  try conn.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: #{body.size}\r\n\r\n")
+  try conn.write_bytes(body)
+  puts try ask(conn)
+  try conn.write("GET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try ask(conn)
+  # Chunked bodies aren't read, so they're refused.
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+  # Two lengths, a space before the colon, a lone LF, a folded line.
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 0\r\n\r\nabc")
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 3\r\n\r\nabc")
+  puts try refused(port, "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\nX-B: b\r\n\r\n")
+  puts try refused(port, "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n")
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +3\r\n\r\nabc")
+  # A request line that isn't three parts with one space between each, a
+  # NUL, a header line with no colon, a length after a no-break space
+  # (only spaces and tabs are trimmed), 101 headers. Spaces and tabs around
+  # a length are fine, and so are 100 headers.
+  puts try refused(port, "GET  / HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try refused(port, "GET / HTTP/1.1 x\r\n\r\n")
+  puts try refused(port, "GET / \r\n\r\n")
+  puts try refused(port, "GET / HTTP/1.1\r\nHost: x\r\nX-A: a\u{0}b\r\n\r\n")
+  puts try refused(port, "GET / HTTP/1.1\r\nHost: x\r\nX-A\r\n\r\n")
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \u{A0}3\r\n\r\nabc")
+  puts try refused(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \t3 \r\n\r\nabc")
+  many = ""
+  99.times { |i| many << "X-#{i}: v\r\n" }
+  puts try refused(port, "GET /many HTTP/1.1\r\nHost: x\r\n#{many}\r\n")
+  puts try refused(port, "GET /many HTTP/1.1\r\nHost: x\r\n#{many}X-99: v\r\n\r\n")
+  # A header the handler built with a line break isn't sent.
+  puts try refused(port, "GET /inject HTTP/1.1\r\nHost: x\r\n\r\n")
+  # The server frames the response itself.
+  puts try refused(port, "GET /length HTTP/1.1\r\nHost: x\r\n\r\n")
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  if req.path == "/inject"
+    r = Http::Response.text("hi")
+    r.headers["x-note"] = "a\r\nset-cookie: admin=1"
+    r
+  elsif req.path == "/length"
+    r = Http::Response.text("hi")
+    r.headers["content-length"] = "100"
+    r
+  else
+    Http::Response.text("#{req.method} #{req.path} read #{req.body.bytesize}")
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

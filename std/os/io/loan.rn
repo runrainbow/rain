@@ -1,0 +1,92 @@
+require "./utf8"
+
+# How many bytes the first loan has, and the most any has.
+private FIRST_LOAN = 16
+private MOST_LENT = 65_536
+
+# How many times a loop asks the stream itself after a loan was recalled.
+private REST = 16
+
+# What `IoLoan#counted` holds until the count is settled.
+private ON_LOAN = -1
+private RECALLED = -2
+
+# A copy of the next bytes of a stream, for a loop that goes through them
+# without the stream's lock. The stream can take it back at any time, even
+# while another thread is in the loop, and learns how many bytes were used:
+# from then on the loop gets no more. So the stream's position is always
+# right, and there's nothing to clean up when the loop is left early.
+#
+# The loop first says which bytes it takes and then looks whether it still
+# may; the stream first recalls and then looks what was taken. Every
+# operation on an `Atomic` has one order for all threads, so at least one of
+# the two sees the other. If both do, whichever settles the count first
+# decides whether those last bytes were still used.
+private struct IoLoan
+  @bytes : Array(UInt8)
+  # How many bytes the loop has taken.
+  @taken : Atomic(Int64) = Atomic.new(0)
+  # How many of them count, once it's settled.
+  @counted : Atomic(Int64) = Atomic.new(ON_LOAN)
+
+  # Runs the block with each byte. False if the loan was recalled before
+  # all were used.
+  def each_byte(& : UInt8 -> Nil) : Bool
+    i = 0
+    while i < @bytes.size
+      return false if !take?(i, i + 1)
+      yield @bytes[i]
+      i += 1
+    end
+    true
+  end
+
+  # Runs the block with each character, up to one that's invalid or not all
+  # there: the stream knows what to do about that. False if the loan was
+  # recalled before.
+  def each_char(& : Char -> Nil) : Bool
+    i = 0
+    while i < @bytes.size
+      size = char_part(@bytes, i, @bytes.size)
+      return true if size == 0 || size < char_size(@bytes[i])
+      return false if !take?(i, i + size)
+      yield char_of(@bytes, i, size)
+      i += size
+    end
+    true
+  end
+
+  # Takes the bytes from `from` to before `to`, unless the loan is over.
+  private def take?(from : Int64, to : Int64) : Bool
+    @taken.set(to)
+    return true if @counted.get == ON_LOAN
+    _ = @counted.compare_and_set(RECALLED, from)
+    @counted.get == to
+  end
+
+  # Ends the loan, and returns how many bytes were used.
+  def recall : Int64
+    @counted.set(RECALLED)
+    _ = @counted.compare_and_set(RECALLED, @taken.get)
+    @counted.get
+  end
+end
+
+# How much a loop borrows next. A loan that was used up is followed by one
+# twice as big. After one that was recalled the loop does without for a
+# while: its block uses the stream itself, probably each time.
+private struct IoLoanPace
+  getter most : Int64 = FIRST_LOAN
+  @rest : Int64 = 0
+
+  def resting! : Bool
+    return false if @rest == 0
+    @rest -= 1
+    true
+  end
+
+  def ended!(used_up : Bool) : Nil
+    @most = used_up ? Math.min(@most * 2, MOST_LENT) : FIRST_LOAN
+    @rest = used_up ? 0 : REST
+  end
+end

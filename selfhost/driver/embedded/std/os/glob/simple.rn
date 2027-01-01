@@ -1,0 +1,195 @@
+require "../path/front"
+
+private STAR = 42_u8
+private OPTIONAL = 63_u8
+private SET_OPEN = 91_u8
+private SET_CLOSE = 93_u8
+private BANG = 33_u8
+private CARET = 94_u8
+private DASH = 45_u8
+
+# Matching a pattern without braces.
+#
+# Everything but `*` and `**/` fits in one way only. When something doesn't
+# fit, it's enough to go back to the last `*` of the part and give it one
+# more character: an earlier one couldn't lead to a place the last can't
+# reach. If that is out of characters, the last `**/` gets one more folder.
+# So each byte of the pattern meets each byte of the path at most a few
+# times.
+private def simple_fits?(pattern : String, path : String, windows : Bool) : Bool
+  size = pattern.bytesize
+  length = path.bytesize
+  # Where to read on in each.
+  p = 0
+  i = 0
+  # What follows the last `*` and the last `**/`, or -1, and how far into the
+  # path they reach.
+  star = -1
+  star_reach = 0
+  folders = -1
+  folders_reach = 0
+  # From where to where every `[` is known to have no `]`.
+  bare_from = -1
+  bare_to = -1
+  while p < size || i < length
+    b = byte(pattern, p)
+    c = byte(path, i)
+    if b == c && ordinary?(b)
+      p += 1
+      i += 1
+      next
+    end
+    if b == STAR
+      after = after_folders(pattern, p, windows)
+      if after > 0
+        folders = after
+        folders_reach = i
+        star = -1
+        p = after
+      else
+        p += 1
+        star = p
+        star_reach = i
+      end
+      next
+    end
+    if p < size && i < length
+      apart = b == SLASH || b == BACKSLASH ? separator_width(pattern, p, windows) : 0
+      if apart > 0
+        if separator?(c, windows)
+          p += apart
+          i += 1
+          star = -1
+          next
+        end
+      elsif b == SET_OPEN && !(p >= bare_from && p < bare_to)
+        stop = set_stop(pattern, p, windows)
+        if stop < 0
+          bare_from = p
+          bare_to = part_end(pattern, p, windows)
+          next
+        end
+        if !separator?(c, windows) && in_set?(pattern, p + 1, stop - 1, code(path, i), windows)
+          p = stop
+          i += width(c)
+          next
+        end
+      elsif b == OPTIONAL
+        if !separator?(c, windows)
+          p += 1
+          i += width(c)
+          next
+        end
+      else
+        plain = b == BACKSLASH && !windows && p + 1 < size ? p + 1 : p
+        if byte(pattern, plain) == c
+          p = plain + 1
+          i += 1
+          next
+        end
+      end
+    end
+    # It doesn't fit, so the last `*` or `**/` takes more.
+    if star >= 0 && star_reach < length && !separator?(byte(path, star_reach), windows)
+      star_reach += width(byte(path, star_reach))
+      p = star
+      i = star_reach
+    elsif folders >= 0
+      folders_reach = part_end(path, folders_reach, windows) + 1
+      return false if folders_reach > length
+      p = folders
+      i = folders_reach
+      star = -1
+    else
+      return false
+    end
+  end
+  true
+end
+
+# The byte at `i`, or 0 past the end.
+private def byte(text : String, i : Int64) : UInt8 = text.byte_at_or_nil(i) || 0_u8
+
+# Whether the byte is only ever itself in a pattern. It may say no for one
+# that is.
+private def ordinary?(b : UInt8) : Bool = b >= 97_u8 || (b >= DASH && b <= 62_u8 && b != SLASH)
+
+# The bytes of the character that starts with `b`.
+private def width(b : UInt8) : Int64
+  return 1 if b < 0xC0_u8
+  return 2 if b < 0xE0_u8
+  b < 0xF0_u8 ? 3 : 4
+end
+
+# The bytes of the separator at `p` in a pattern: 0 if there's none, 2 if a
+# `\` is before it, which changes nothing.
+private def separator_width(pattern : String, p : Int64, windows : Bool) : Int64
+  b = pattern.byte_at(p)
+  return 1 if separator?(b, windows)
+  b == BACKSLASH && separator_at?(pattern, p + 1, windows) ? 2 : 0
+end
+
+# What follows the `**/` that starts with the star at `p`, or -1 if that is
+# another star.
+private def after_folders(pattern : String, p : Int64, windows : Bool) : Int64
+  return -1 if p + 2 >= pattern.bytesize || byte(pattern, p + 1) != STAR
+  # It has to be a whole part.
+  return -1 if p > 0 && !separator?(byte(pattern, p - 1), windows)
+  apart = separator_width(pattern, p + 2, windows)
+  apart > 0 ? p + 2 + apart : -1
+end
+
+# What follows the `]` of the `[` at `p`, or -1 if there's none before the
+# next separator.
+private def set_stop(pattern : String, p : Int64, windows : Bool) : Int64
+  size = pattern.bytesize
+  i = set_first(pattern, p + 1)
+  first = true
+  while i < size
+    b = byte(pattern, i)
+    return i + 1 if b == SET_CLOSE && !first
+    if b == SLASH || b == BACKSLASH
+      return -1 if separator_width(pattern, i, windows) > 0
+      i += 1 if !windows
+    end
+    i += 1
+    first = false
+  end
+  -1
+end
+
+# Where a set's characters start: after its `!` or `^`.
+private def set_first(pattern : String, p : Int64) : Int64
+  b = byte(pattern, p)
+  b == BANG || b == CARET ? p + 1 : p
+end
+
+# Whether the set takes the character with this code. Its text is from `p` to
+# `stop`.
+private def in_set?(pattern : String, p : Int64, stop : Int64, wanted : Int64, windows : Bool) : Bool
+  i = set_first(pattern, p)
+  others = i > p
+  found = false
+  while i < stop && !found
+    i += 1 if byte(pattern, i) == BACKSLASH && !windows
+    low = code(pattern, i)
+    high = low
+    i += width(byte(pattern, i))
+    if i + 1 < stop && byte(pattern, i) == DASH
+      i += 1
+      i += 1 if byte(pattern, i) == BACKSLASH && !windows
+      high = code(pattern, i)
+      i += width(byte(pattern, i))
+    end
+    found = low <= wanted && wanted <= high
+  end
+  found != others
+end
+
+# The code of the character that starts at `i`.
+private def code(text : String, i : Int64) : Int64
+  b = byte(text, i)
+  return b.to_i64 if b < 0x80_u8
+  char = text.char_at_byte(i)
+  char.nil? ? 0 : char.ord.to_i64
+end

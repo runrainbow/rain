@@ -1,0 +1,210 @@
+# timeout: 120
+# `Http::Client`'s `deny_private: true` (SPEC §14, "IP addresses and the
+# SSRF guard") over real sockets. A server listens on
+# 127.0.0.1 and ::1 (one port). Without the option every form of a local
+# address reaches it, as the HTTP review's attacker pass found; with it,
+# each is refused before connecting and the server's count doesn't move.
+# A redirect from an allowed server to the internal one is a request of
+# its own, checked again. A connection to a checked address still sends
+# and checks the host name over TLS (`Http::Connection.connect_ip`, what
+# the client connects with).
+require "http"
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# Answers every request: `/count` with how many other requests it has
+# served, `/redirect` with a 302 to `/secret` on the same port by
+# address, anything else with "reached".
+def serve(listener : TcpListener, port : Int64) : Nil | IoError | Cancelled
+  served = 0
+  while true
+    conn = try listener.accept
+    text = ""
+    while !text.includes?("\r\n\r\n")
+      chunk = try conn.read(4096)
+      break if chunk.empty?
+      text << chunk
+    end
+    first = text.split("\r\n")[0].clone
+    if first.starts_with?("GET /count ")
+      body = "served #{served}"
+      _ = conn.write("HTTP/1.1 200 OK\r\ncontent-length: #{body.bytesize}\r\nconnection: close\r\n\r\n#{body}")
+    elsif first.starts_with?("GET /redirect ")
+      served += 1
+      _ = conn.write("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:#{port}/secret\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    else
+      served += 1
+      _ = conn.write("HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nreached")
+    end
+  end
+  nil
+end
+
+# What happened, the same on every platform: "reached" when the server
+# answered; "refused" when `deny_private` refused it, or the resolver
+# didn't read the form as an address (either way the server never saw
+# it).
+def outcome(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then r.status == 200 ? r.body.clone : "status #{r.status}"
+  in Http::ClientError then r.message.includes?("(deny_private)") ? "refused" : "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then r.message == "unknown host" ? "refused" : "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# How many requests the two listeners have served.
+def served(port : Int64) : Int64
+  total = 0_i64
+  ["http://127.0.0.1:#{port}/count", "http://[::1]:#{port}/count"].each do |u|
+    r = Http::Client.get(u)
+    if r.is_a?(Http::Response)
+      if n = r.body.split(" ")[1].to_i64
+        total += n
+      end
+    end
+  end
+  total
+end
+
+def run(port : Int64) : Stop
+  urls = [
+    "http://127.0.0.1:#{port}/",
+    "http://0x7f.1:#{port}/",
+    "http://0x7f000001:#{port}/",
+    "http://2130706433:#{port}/",
+    "http://127.1:#{port}/",
+    "http://0:#{port}/",
+    "http://localhost:#{port}/",
+    "http://LOCALHOST:#{port}/",
+    "http://localhost.:#{port}/",
+    "http://[::1]:#{port}/",
+    "http://[::ffff:127.0.0.1]:#{port}/",
+    "http://[::ffff:7f00:1]:#{port}/",
+    "http://user@127.0.0.1:#{port}/",
+  ]
+  shown = ->(u : String) : String { u.sub(":#{port}", ":PORT") }
+  puts "-- without deny_private"
+  urls.each do |u|
+    o = outcome(Http::Client.get(u))
+    # `localhost.` is a name glibc may not find; it never reaches
+    # anything else.
+    o = "reached" if o == "refused" && u.includes?("localhost.")
+    puts "#{shown.call(u)}: #{o}"
+  end
+  puts "-- with deny_private: true"
+  before = served(port)
+  urls.each { |u| puts "#{shown.call(u)}: #{outcome(Http::Client.get(u, deny_private: true))}" }
+  r = Http::Client.get("http://127.0.0.1:#{port}/x", deny_private: true)
+  puts "the message: #{r.is_a?(Http::ClientError) ? r.message.clone : "?"}"
+  r = Http::Client.get("http://0x7f.1:#{port}/x", deny_private: true)
+  puts "for a name: #{r.is_a?(Http::ClientError) ? r.message.clone : "?"}"
+  post = Http::Client.post("http://[::1]:#{port}/x", "data", deny_private: true)
+  puts "post: #{outcome(post)}"
+  ex = Http::Client.exec("PUT", "http://localhost:#{port}/x", {} of String => String, "data", deny_private: true)
+  puts "exec: #{outcome(ex)}"
+  c = Http::Client.new("localhost", port, deny_private: true)
+  puts "Client.new: #{outcome(c.get!("/"))}"
+  f = Http::Client.from_url("http://127.0.0.1:#{port}/", deny_private: true)
+  if f.is_a?(Http::Client)
+    puts "from_url: #{outcome(f.get!("/"))}"
+  end
+  puts "not a strict IPv6 address: #{outcome(Http::Client.get("http://[::1%lo0]:#{port}/", deny_private: true))}"
+  puts "requests the server saw meanwhile: #{served(port) - before}"
+  puts "-- a redirect to the internal server"
+  # The first hop stands for a public server (deny_private: false, since
+  # a test has none); the app follows the redirect as a new request.
+  first = Http::Client.get("http://127.0.0.1:#{port}/redirect")
+  if first.is_a?(Http::Response)
+    to = ""
+    if l = first.headers["location"]?
+      to = l.clone
+    end
+    puts "first hop: #{first.status} to #{shown.call(to)}"
+    before = served(port)
+    puts "followed with deny_private: #{outcome(Http::Client.get(to, deny_private: true))}"
+    puts "requests the server saw: #{served(port) - before}"
+    puts "followed without it: #{outcome(Http::Client.get(to))}"
+  end
+  Stop.new
+end
+
+def tls_check(port : Int64) : Stop | Tls::TlsError | IoError | Cancelled
+  ctx = try Tls::Context.client
+  try ctx.ca_certificates!(FIXTURES + "ca.pem")
+  if a = IpAddress.parse("127.0.0.1")
+    ["localhost", "a.test", "b.test"].each do |name|
+      c = Http::Connection.connect_ip(a, port, ctx.share, name)
+      line = case c
+             in Http::Connection then "connected, SNI #{c.hostname.inspect}"
+             in Tls::TlsError then c.message.downcase.includes?("hostname mismatch") ? "refused: not that name's certificate" : "TLS: #{c.message}"
+             in IoError then "IO: #{c.message}"
+             in Cancelled then "cancelled"
+             end
+      puts "TLS to 127.0.0.1 as #{name}: #{line}"
+    end
+  end
+  Stop.new
+end
+
+def tls_server(listener : TcpListener) : Nil | Tls::TlsError | IoError | Cancelled
+  main = try Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+  a = try Tls::Context.server(FIXTURES + "a.test.pem", FIXTURES + "a.test.key")
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? a.share : nil })
+  while true
+    tcp = try listener.accept
+    # The handshake's result doesn't matter here; the client reports it.
+    _ = Tls::Socket.server(tcp, main.share)
+  end
+  nil
+end
+
+v4 = TcpListener.bind("127.0.0.1", 0)
+if v4.is_a?(TcpListener)
+  port = v4.port
+  v6 = TcpListener.bind("::1", port)
+  if v6.is_a?(TcpListener)
+    plain = scope(timeout: 120.seconds) do |s|
+      s.spawn(port) { |p| serve(v4, p) }
+      s.spawn(port) { |p| serve(v6, p) }
+      s.spawn(port) { |p| run(p) }
+      nil
+    end
+    case plain
+    in Stop then puts "stopped"
+    in Nil then puts "ended?"
+    in IoError then puts plain.message
+    in TimeoutError then puts "timed out"
+    in Cancelled then puts "cancelled"
+    end
+  else
+    puts "no ::1: #{v6.message}"
+  end
+end
+
+puts "-- TLS to a checked address"
+tl = TcpListener.bind("127.0.0.1", 0)
+if tl.is_a?(TcpListener)
+  r = scope(timeout: 60.seconds) do |s|
+    s.spawn { tls_server(tl) }
+    s.spawn(tl.port) { |p| tls_check(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in Tls::TlsError then puts r.message
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  in Cancelled then puts "cancelled"
+  end
+end

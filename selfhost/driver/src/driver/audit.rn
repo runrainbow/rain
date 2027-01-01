@@ -1,0 +1,332 @@
+# crates/driver/src/audit.rs: `rain audit` (SPEC §12): for the drop and
+# each of its dependencies, the capabilities its `rain.yml` lists and
+# grants, where its code uses each one, and every `unsafe` block and C
+# import.
+#
+# How the port differs: Rust builds the JSON and renders the text from
+# it; the port gathers each drop's report (`AuditDrop`) once and prints
+# either form from that.
+require "diagnostics"
+require "syntax"
+require "mir"
+require "./drop"
+require "./caps"
+require "./doc"
+require "./analyze"
+require "./iface"
+require "./manifest"
+
+# A use of a capability, as the audit lists it.
+struct AuditUse
+  property capability : String
+  property file : String
+  property line : Int64
+  property col : Int64
+  property through : String
+  property listed : Bool
+end
+
+# A place in the source (`unsafe`).
+@[Derive(Clone)]
+struct AuditAt
+  property file : String
+  property line : Int64
+  property col : Int64
+end
+
+# A `lib` block.
+struct AuditLib
+  property lib_name : String
+  property at : AuditAt
+  property functions : Array(String)
+  property links : Array(String)
+  # The functions marked `@[NoOutside]`.
+  property no_outside : Array(String)
+end
+
+# A contract clause (SPEC §3, "Contracts").
+@[Derive(Clone)]
+struct AuditClause
+  property kind : String
+  property text : String
+  property at : AuditAt
+  # Release builds leave it out.
+  property dev : Bool
+  # Its check is left out everywhere the program checks it.
+  property proved : Bool
+end
+
+# One drop's part of the audit.
+struct AuditDrop
+  property name : String
+  property capabilities : Array(String)? = nil
+  property uses : Array(AuditUse) = [] of AuditUse
+  property grants : Array({String, Array(String)}) = [] of {String, Array(String)}
+  property standard_drops : Array(String) = [] of String
+  property unsafes : Array(AuditAt) = [] of AuditAt
+  property libs : Array(AuditLib) = [] of AuditLib
+  property contracts : Array(AuditClause) = [] of AuditClause
+  property contracts_dev_only : Bool = false
+
+  # How many of its clauses are proved.
+  def proved : Int64 = @contracts.count { |c| c.proved }
+end
+
+# audit.rs's functions.
+module Audit
+  # A location as `file:line:col`'s parts.
+  def self.loc(map : Diagnostics::SourceMap, span : Diagnostics::Span) : AuditAt
+    lc = map.line_col(span.file, span.start)
+    AuditAt.new(file: map.files[span.file].name, line: lc.line, col: lc.col)
+  end
+
+  # `unsafe` blocks and `lib` blocks under `e`, in source order.
+  def self.walk(map : Diagnostics::SourceMap, e : Syntax::Expr, mut unsafes : Array(AuditAt), mut libs : Array(AuditLib)) : Nil
+    case e.kind
+    in Syntax::ExprKind::UnsafeExpr(_)
+      unsafes << Audit.loc(map, e.span)
+    in Syntax::ExprKind::Lib(annotations, name, funs, _)
+      fns = [] of String
+      no_outside = [] of String
+      funs.each do |f|
+        called = f.name.text
+        if c = f.c_name
+          called = c.text
+        end
+        no_outside << called if f.annotations.any? { |a| a.path.text == "NoOutside" }
+        fns << called
+      end
+      # The `@[Link]` annotations as written.
+      links = [] of String
+      annotations.each do |a|
+        links << map.files[a.span.file].text.byte_slice(a.span.start, a.span.finish - a.span.start)
+      end
+      libs << AuditLib.new(lib_name: name.text, at: Audit.loc(map, e.span), functions: fns, links: links, no_outside: no_outside)
+    else
+    end
+    e.each_child { |c| Audit.walk(map, c, mut unsafes, mut libs) }
+  end
+
+  # The contract clauses under `e`, in source order.
+  private def self.clauses(map : Diagnostics::SourceMap, e : Syntax::Expr, dev_only : Bool, proved : Set(String), mut out : Array(AuditClause)) : Nil
+    case e.kind
+    in Syntax::ExprKind::Contract(boxed)
+      c = boxed.value.clone
+      out << AuditClause.new(kind: c.kind.text, text: Doc.one_line(c.text), at: Audit.loc(map, e.span), dev: c.dev || dev_only, proved: proved.includes?("#{e.span.file}:#{e.span.start}"))
+    else
+    end
+    e.each_child { |c| Audit.clauses(map, c, dev_only, proved, mut out) }
+  end
+
+  # The clauses (`file:offset`) whose check is left out everywhere the
+  # program checks them, by the analysis the backend leaves checks out with
+  # (`Proven.find`). One clause can be checked in several places: at each
+  # return, in each copy of generic code and in each method that inherits
+  # it. A proof in one of them says nothing about the others, so it counts
+  # only when all have one. A clause the program never compiles (in generic
+  # code nothing uses) isn't proved.
+  private def self.proved_clauses(mir : Mir::Program) : Set(String)
+    proved = Set(String).new
+    checked = Set(String).new
+    mir.funcs.each do |f|
+      next if f.check_only || f.skipped
+      next if !f.blocks.any? { |b| b.stmts.any? { |st| Caps.clause?(st.s) } }
+      proof = Mir::Proven.find(mir, f)
+      b = 0
+      while b < f.blocks.size
+        i = 0
+        while i < f.blocks[b].stmts.size
+          if Caps.clause?(f.blocks[b].stmts[i].s)
+            holds = false
+            if flags = proof
+              holds = flags[b][i] & Mir::Proven::HOLDS != 0_u8
+            end
+            at = f.blocks[b].stmts[i].span
+            key = "#{at.file}:#{at.start}"
+            if holds
+              proved << key
+            else
+              checked << key
+            end
+          end
+          i += 1
+        end
+        b += 1
+      end
+    end
+    checked.each { |k| proved.delete!(k) }
+    proved
+  end
+
+  # Each non-standard drop's report.
+  def self.drops(project : Project, mir : Mir::Program) : Array(AuditDrop)
+    used = Caps.infer(Analyze.listing_projects(project), mir)
+    proved = Audit.proved_clauses(mir)
+    out = [] of AuditDrop
+    i = 0
+    while i < project.drops.size
+      if !project.drops[i].std
+        out << Audit.drop_report(project, project.drops[i], used[i], proved)
+      end
+      i += 1
+    end
+    out
+  end
+
+  private def self.drop_report(project : Project, d : LoadedDrop, used : Array(CapUse?), proved : Set(String)) : AuditDrop
+    r = AuditDrop.new(name: d.name)
+    if m = d.manifest
+      listed = [] of String
+      m.capabilities.each { |c| listed << c.name }
+      r.capabilities = listed
+      m.dependencies.each do |dep|
+        caps = [] of String
+        dep.capabilities.each { |c| caps << c.name }
+        r.grants << {dep.name, caps}
+      end
+    end
+    Capability.all.each do |c|
+      if u = used[c.index]
+        at = Audit.loc(project.map, u.span)
+        granted = true
+        if m = d.manifest
+          granted = m.capabilities.includes?(c)
+        end
+        r.uses << AuditUse.new(capability: c.name, file: at.file, line: at.line, col: at.col, through: u.callee, listed: granted)
+      end
+    end
+    unsafes = [] of AuditAt
+    libs = [] of AuditLib
+    d.files.each do |f|
+      f.ast.items.each { |item| Audit.walk(project.map, item, mut unsafes, mut libs) }
+    end
+    if m = d.manifest
+      r.contracts_dev_only = m.contracts_dev_only
+    end
+    clauses = [] of AuditClause
+    d.files.each do |f|
+      f.ast.items.each { |item| Audit.clauses(project.map, item, r.contracts_dev_only, proved, mut clauses) }
+    end
+    r.contracts = clauses
+    r.unsafes = unsafes
+    r.libs = libs
+    project.drops.each do |x|
+      if x.std
+        req = false
+        d.files.each { |f| req = true if f.drop_requires.includes?(x.name) }
+        r.standard_drops << x.name if req
+      end
+    end
+    r
+  end
+
+  private def self.at_json(a : AuditAt, extra : Array({String, JsonValue})) : JsonValue
+    entries = [{"file", JsonValue::Str(a.file)}, {"line", JsonValue::Int(a.line)}, {"col", JsonValue::Int(a.col)}]
+    extra.each { |e| entries << e.clone }
+    JsonValue::Obj(entries)
+  end
+
+  # The audit as JSON (`--format=json`; version 1).
+  def self.json(project : Project, mir : Mir::Program) : JsonValue
+    drops = [] of JsonValue
+    Audit.drops(project, mir).each do |d|
+      uses = [] of JsonValue
+      d.uses.each do |u|
+        uses << Audit.at_json(AuditAt.new(file: u.file, line: u.line, col: u.col), [{"capability", JsonValue::Str(u.capability)}, {"through", JsonValue::Str(u.through)}, {"listed", JsonValue::Boolean(u.listed)}])
+      end
+      grants = [] of JsonValue
+      d.grants.each { |g| grants << JsonValue::Obj([{"drop", JsonValue::Str(g[0])}, {"capabilities", JsonValue.strs(g[1])}]) }
+      unsafes = [] of JsonValue
+      d.unsafes.each { |u| unsafes << Audit.at_json(u, [] of {String, JsonValue}) }
+      libs = [] of JsonValue
+      d.libs.each do |l|
+        libs << Audit.at_json(l.at, [{"lib", JsonValue::Str(l.lib_name)}, {"functions", JsonValue.strs(l.functions)}, {"links", JsonValue.strs(l.links)}, {"no_outside", JsonValue.strs(l.no_outside)}])
+      end
+      clauses = [] of JsonValue
+      d.contracts.each do |c|
+        clauses << JsonValue::Obj([
+          {"kind", JsonValue::Str(c.kind)},
+          {"clause", JsonValue::Str(c.text)},
+          {"file", JsonValue::Str(c.at.file)},
+          {"line", JsonValue::Int(c.at.line)},
+          {"col", JsonValue::Int(c.at.col)},
+          {"dev", JsonValue::Boolean(c.dev)},
+          {"status", JsonValue::Str(c.proved ? "proved" : "checked")},
+        ])
+      end
+      contracts = JsonValue::Obj([
+        {"clauses", JsonValue::Int(d.contracts.size)},
+        {"release", JsonValue::Str(d.contracts_dev_only ? "dev-only" : "checked")},
+        {"proved", JsonValue::Int(d.proved)},
+        {"checked", JsonValue::Int(d.contracts.size - d.proved)},
+        {"list", JsonValue::Arr(clauses)},
+      ])
+      caps = JsonValue::Null
+      if c = d.capabilities
+        caps = JsonValue.strs(c)
+      end
+      drops << JsonValue::Obj([
+        {"name", JsonValue::Str(d.name)},
+        {"capabilities", caps},
+        {"uses", JsonValue::Arr(uses)},
+        {"grants", JsonValue::Arr(grants)},
+        {"standard_drops", JsonValue.strs(d.standard_drops)},
+        {"unsafe", JsonValue::Arr(unsafes)},
+        {"c_imports", JsonValue::Arr(libs)},
+        {"contracts", contracts},
+      ])
+    end
+    JsonValue::Obj([{"version", JsonValue::Int(1)}, {"drops", JsonValue::Arr(drops)}])
+  end
+
+  # Names joined with `, `, or `none`.
+  #
+  # ```rain
+  # Audit.list([] of String) # => "none"
+  # Audit.list(["net", "env"]) # => "net, env"
+  # ```
+  def self.list(names : Array(String)) : String
+    return "none" if names.empty?
+    names.join(", ")
+  end
+
+  # The audit as text.
+  def self.text(project : Project, mir : Mir::Program) : String
+    out = ""
+    Audit.drops(project, mir).each do |d|
+      out << "#{d.name}\n"
+      if c = d.capabilities
+        out << "  capabilities: #{Audit.list(c)}\n"
+      else
+        out << "  capabilities: all (a file run on its own, without rain.yml)\n"
+      end
+      d.uses.each do |u|
+        missing = u.listed ? "" : " (not listed: E0901)"
+        through = "`#{u.through}`"
+        if u.through.starts_with?("C function ")
+          through = "the C function `#{u.through.byte_slice(11, u.through.bytesize - 11)}`"
+        end
+        out << "  uses #{u.capability} at #{u.file}:#{u.line}:#{u.col}, through #{through}#{missing}\n"
+      end
+      d.grants.each { |g| out << "  grants #{g[0]}: #{Audit.list(g[1])}\n" }
+      n = d.contracts.size
+      if n > 0 || d.contracts_dev_only
+        release = d.contracts_dev_only ? ", left out of release builds (`contracts: release: dev-only`)" : ""
+        out << "  contracts: #{n} clause#{n == 1 ? "" : "s"}#{release}: #{d.proved} proved, #{n - d.proved} checked while running\n"
+      end
+      d.contracts.each do |c|
+        out << "    #{c.proved ? "proved" : "checked"}: #{c.dev ? "dev " : ""}#{c.kind} #{c.text} at #{c.at.file}:#{c.at.line}:#{c.at.col}\n"
+      end
+      d.standard_drops.each { |s| out << "  requires standard drop #{s}\n" }
+      d.unsafes.each { |u| out << "  unsafe block at #{u.file}:#{u.line}:#{u.col}\n" }
+      d.libs.each do |l|
+        out << "  C functions from lib #{l.lib_name} at #{l.at.file}:#{l.at.line}:#{l.at.col}: #{Audit.list(l.functions)}\n"
+        l.links.each { |a| out << "    linked by #{a}\n" }
+        if !l.no_outside.empty?
+          out << "    said to reach nothing outside the program (@[NoOutside]; cached tests may use them): #{Audit.list(l.no_outside)}\n"
+        end
+      end
+    end
+    out
+  end
+end

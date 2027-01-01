@@ -1,0 +1,232 @@
+# How the HTTP server reads a request's head into an `Http::Request`, case
+# by case: what each part becomes (method, path, version, headers in
+# order, body and its bytes), or how the server answers or closes. Its
+# output was made before the reading was rewritten to work on the bytes
+# read (2026-11-07), so it pins what that rewrite must keep: lowercase
+# names, trimmed values, joined repeats, invalid UTF-8 as U+FFFD, and every
+# refusal. Each request is sent on a connection of its own; `<FF>` in one
+# stands for the byte 0xFF. Answers are shown with CR LF as `|`.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# The bytes of `s`, each `<FF>` in it made the byte 0xFF.
+def raw(s : String) : Array(UInt8)
+  out = [] of UInt8
+  first = true
+  s.split("<FF>").each do |part|
+    out << 255_u8 unless first
+    out.concat!(part.bytes)
+    first = false
+  end
+  out
+end
+
+# Everything the server sends until it closes the connection.
+def exchange(port : Int64, request : Array(UInt8)) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write_bytes(request)
+  got = ""
+  deadline = Time.monotonic + 5.seconds
+  while true
+    chunk = conn.read(4096, deadline: deadline)
+    break unless chunk.is_a?(String)
+    break if chunk.empty?
+    got << chunk
+  end
+  return "(closed without an answer)" if got.empty?
+  # Only the status line and the body: the other headers are the same.
+  text = got.gsub("\r\n", "|")
+  parts = [] of String
+  text.split("||").each do |p|
+    if p.starts_with?("HTTP/1.1 ")
+      parts << p.split("|")[0].clone
+    else
+      parts << p.clone
+    end
+  end
+  parts.join(" // ")
+end
+
+# At most 300 bytes of `s` (a long head or answer is cut).
+def cut(s : String) : String = s.bytesize > 300 ? "#{s.byte_slice(0, 300)}...(#{s.bytesize} bytes)" : s.clone
+
+def try_one(port : Int64, request : String) : Nil | IoError | Cancelled
+  puts "> #{cut(request.inspect)}"
+  puts "  #{cut(try exchange(port, raw(request)))}"
+  nil
+end
+
+def headers(n : Int64) : String
+  s = ""
+  n.times { |i| s << "X-H#{i}: #{i}\r\n" }
+  s
+end
+
+# Every request, in order; a line starting with `-- ` is a heading.
+def cases : Array(String)
+  c = "Connection: close\r\n"
+  [
+    "-- request lines",
+    "GET / HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET /a/b?c=d&e HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "PURGE /x HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "M-SEARCH * HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "!#$%&'*+-.^_`|~09az /x HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "OPTIONS * HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "DELETE /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "PATCH /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "PUT /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "HEAD /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GETS /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GE /d HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET  / HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    " GET / HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.1 \r\nHost: a\r\n#{c}\r\n",
+    "GET /  HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET\t/ HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.1 x\r\nHost: a\r\n#{c}\r\n",
+    "GET /\r\nHost: a\r\n#{c}\r\n",
+    "GET\r\nHost: a\r\n#{c}\r\n",
+    "GET /a\tb HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "G<FF>T / HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET /caf\u{e9}/<FF>x HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET /\u{1F600} HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "-- versions",
+    "GET / HTTP/1.0\r\n#{c}\r\n",
+    "GET / HTTP/1.0\r\nHost: a\r\n#{c}\r\n",
+    "GET / http/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/2.0\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/0.9\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.10\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.x\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1\r\nHost: a\r\n#{c}\r\n",
+    "GET / HTTPS/1.1\r\nHost: a\r\n#{c}\r\n",
+    "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n#{c}\r\n",
+    "CONNECT a:443 HTTP/1.0\r\n#{c}\r\n",
+    "CONNECT a:443 HTTP/2.0\r\nHost: a\r\n#{c}\r\n",
+    "-- names",
+    "GET / HTTP/1.1\r\nHOST: a\r\nUser-Agent: u\r\nACCEPT: */*\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Custom-THING: v\r\nx-lower: w\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n!#$%&'*+-.^_`|~09AZ: t\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nContent-Type: text/x\r\nAuthorization: b\r\nCache-Control: c\r\nIf-None-Match: d\r\nLast-Modified: e\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: a\r\nAccept-Language: b\r\nX-Forwarded-For: c\r\nContent-Encoding: d\r\nSec-WebSocket-Key: e\r\nIf-Modified-Since: f\r\nSec-WebSocket-Version: g\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nDate: a\r\nETag: b\r\nVary: c\r\nCookie: d\r\nOrigin: e\r\nServer: f\r\nUpgrade: g\r\nReferer: h\r\nExpires: i\r\nLocation: j\r\nSet-Cookie: k\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nHosts: b\r\nHos: c\r\nhost-x: d\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nBad Name: x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX@Y: x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX(Y): x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX<FF>: x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX\u{e9}: x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n: x\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nNoColon\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost : a\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n x: folded\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n\tfolded\r\n#{c}\r\n",
+    "-- values",
+    "GET / HTTP/1.1\r\nHost:a\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: \t a b \t \r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Empty:\r\nX-Blank: \t \r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a:8080\r\nX-Colons: a:b::c:\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Tab: a\tb\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Utf: caf\u{e9} \u{1F600}\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Bad: a<FF>b<FF>\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Cut: \u{e9}<FF>\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Nul: a\u{0}b\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Del: a\u{7f}b\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Cr: a\rb\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Lf: a\nb\r\n#{c}\r\n",
+    "GET / HTTP/1.1\nHost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n#{c}\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Esc: \u{1b}[31m\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-C1: a\u{85}b\r\n#{c}\r\n",
+    "-- repeated headers",
+    "GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\ncookie: b=2\r\nCOOKIE: c=3\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nAccept: a\r\naccept: b\r\nX-Y: 1\r\nX-y: 2\r\nx-Y: 3\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-E:\r\nX-E:\r\nX-F: 1\r\nX-F:\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nHOST: b\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost:\r\nHost:\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost:\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "-- how many headers",
+    "GET / HTTP/1.1\r\nHost: a\r\n#{c}#{headers(98)}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n#{c}#{headers(99)}\r\n",
+    "-- bodies",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n#{c}\r\nhello",
+    "POST /p HTTP/1.1\r\nHost: a\r\ncontent-length: 0\r\n#{c}\r\n",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 005\r\n#{c}\r\nhello",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length:  3 \t\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: +3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: -3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 3, 3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 3 3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 0x3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 3\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n#{c}\r\nabc",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n#{c}\r\n#{"z" * 100}",
+    "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n#{c}\r\n3\r\nabc\r\n0\r\n\r\n",
+    "POST /p HTTP/1.1\r\nHost: a\r\nTRANSFER-ENCODING: identity\r\n#{c}\r\n",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n#{c}\r\na<FF>b\u{e9}\u{0}",
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n#{c}\r\n\r\n\r\n",
+    "POST /p HTTP/1.0\r\nContent-Length: 2\r\n\r\nhi",
+    "CONNECT a:443 HTTP/1.1\r\nHost: a\r\nContent-Length: 200\r\n\r\n",
+    "-- one connection, requests in a row: nothing of one is in the next",
+    "POST /p HTTP/1.1\r\nHost: a\r\nCookie: x=1\r\nX-Only-First: 1\r\nContent-Length: 3\r\n\r\nabcGET /q HTTP/1.1\r\nHost: b\r\n\r\nGET /r HTTP/1.0\r\nConnection: keep-alive\r\n\r\nPOST /s HTTP/1.1\r\nHost: c\r\nContent-Length: 2\r\n\r\n<FF><FF>GET /t HTTP/1.1\r\nHost: d\r\nX-Last: 1\r\n#{c}\r\n",
+    "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\n\r\n",
+    "-- keep-alive",
+    "GET /a HTTP/1.1\r\nHost: a\r\nConnection: CLOSE\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: a\r\nConnection: close \r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET /a HTTP/1.1\r\nHost: a\r\nConnection: close, x\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "GET /a HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET /b HTTP/1.0\r\n\r\nGET /c HTTP/1.0\r\n\r\n",
+    "GET /a HTTP/1.0\r\nConnection: keep-alive, x\r\n\r\nGET /b HTTP/1.0\r\n\r\n",
+    "HEAD /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n#{c}\r\n",
+    "-- a head that's too long",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Long: #{"v" * 65400}\r\n#{c}\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nX-Long: #{"v" * 66000}\r\n#{c}\r\n",
+  ]
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  cases.each do |request|
+    if request.starts_with?("-- ")
+      puts request
+    else
+      try try_one(port, request)
+    end
+  end
+  Stop.new
+end
+
+server = Http::Server.new(max_body: 100) do |req|
+  out = "#{req.method.inspect} #{req.path.inspect} #{req.version.inspect}"
+  req.headers.each { |k, v| out << " #{k.inspect}=#{v.inspect}" }
+  out << " body=#{req.body.inspect} bytes=#{req.bytes.map { |b| b.to_s(16) }.join(",")}"
+  Http::Response.text(out)
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 60.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

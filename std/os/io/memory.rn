@@ -1,0 +1,204 @@
+require "../io_module"
+require "./line_search"
+require "./window"
+require "./loan"
+
+# The most zeros a write after a `seek` past the end puts before it. A
+# position from outside must not decide how much memory is taken.
+private MOST_FILL = 268_435_456
+
+module Io
+  # Bytes in memory that are read and written as a stream, from one
+  # position. Writing goes over what's there and then on past the end. It's
+  # a handle: `share` makes another to the same bytes and position, and
+  # several threads may use them.
+  #
+  # ```rain
+  # io = Io::Memory.new
+  # _ = io.puts("one")
+  # _ = io.puts("two")
+  # io.rewind # => 0
+  # io.gets # => "one"
+  # io.to_s # => "one\ntwo\n"
+  # ```
+  struct Memory
+    include Io
+    @window : Shared(IoWindow) = Shared.new(IoWindow.new)
+
+    # Holds `text`, with the position at its beginning.
+    #
+    # ```rain
+    # Io::Memory.from("abc").read # => "abc"
+    # ```
+    def self.from(text : String) : Memory = Memory.around(text.bytes)
+
+    # Holds a copy of `bytes`, with the position at its beginning.
+    #
+    # ```rain
+    # Io::Memory.from_bytes([1_u8, 2_u8]).size # => 2
+    # ```
+    def self.from_bytes(bytes : Array(UInt8)) : Memory = Memory.around(bytes.clone)
+
+    private def self.around(own bytes : Array(UInt8)) : Memory
+      Memory.new(window: Shared.new(IoWindow.of(bytes)))
+    end
+
+    # Up to `max` bytes from the position on; none at the end.
+    #
+    # ```rain
+    # Io::Memory.from("abc").read_bytes(2) # => [97, 98]
+    # ```
+    def read_bytes(max : Int64) : Array(UInt8) | IoError = @window.borrow_mut.take!(max)
+
+    # Writes at the position. After a `seek` past the end, zeros fill the
+    # room between, up to 256 MiB; more is an `InvalidInput` error.
+    #
+    # ```rain
+    # io = Io::Memory.from("abcd")
+    # _ = io.seek(3)
+    # io.write([120_u8, 121_u8]) # => nil
+    # io.to_s # => "abcxy"
+    # ```
+    def write(bytes : Array(UInt8)) : Nil | IoError
+      return nil if bytes.empty?
+      gap = @window.borrow_mut.put!(bytes, MOST_FILL)
+      gap == 0 ? nil : invalid("Can't write #{gap} bytes past the end of an Io::Memory")
+    end
+
+    # Goes back over the last `count` bytes, or to the beginning if there
+    # are fewer. A negative count is an `InvalidInput` error.
+    #
+    # ```rain
+    # io = Io::Memory.from("abc")
+    # _ = io.read
+    # io.unread(1) # => nil
+    # io.read # => "c"
+    # ```
+    def unread(count : Int64) : Nil | IoError
+      return invalid("Negative count") if count < 0
+      @window.borrow_mut.back_at_most!(count)
+      nil
+    end
+
+    # `Io#gets_until`, in one step for other threads.
+    #
+    # ```rain
+    # Io::Memory.from("a;b").gets_until(";") # => "a;"
+    # ```
+    def gets_until(delimiter : String, chomp : Bool = false, limit : Int64 = -1) : String | Nil | IoError
+      return "" if no_room?(limit)
+      @window.borrow_mut.last_line!(delimiter, chomp, limit)
+    end
+
+    # `Io#read_byte`, without an array for the byte.
+    #
+    # ```rain
+    # Io::Memory.from("a").read_byte # => 97
+    # ```
+    def read_byte : UInt8 | Nil | IoError = @window.borrow_mut.byte!
+
+    # `Io#read_char`, in one step for other threads.
+    #
+    # ```rain
+    # Io::Memory.from("é").read_char # => 'é'
+    # ```
+    def read_char : Char | Nil | IoError = @window.borrow_mut.char!
+
+    private(drop) def lend_ahead(most : Int64) : Shared(IoLoan)? = @window.borrow_mut.lend!(most)
+
+    # Everything it holds as text, wherever the position is (invalid UTF-8
+    # becomes U+FFFD).
+    #
+    # ```rain
+    # io = Io::Memory.from("abc")
+    # _ = io.read
+    # io.to_s # => "abc"
+    # ```
+    def to_s : String = @window.borrow.to_s
+
+    # A copy of everything it holds, wherever the position is.
+    #
+    # ```rain
+    # Io::Memory.from("hi").to_bytes # => [104, 105]
+    # ```
+    def to_bytes : Array(UInt8) = @window.borrow.to_bytes
+
+    # How many bytes it holds.
+    #
+    # ```rain
+    # Io::Memory.from("abc").size # => 3
+    # ```
+    def size : Int64 = @window.borrow.size
+
+    # The position, in bytes from the beginning.
+    #
+    # ```rain
+    # io = Io::Memory.from("abc")
+    # _ = io.read_byte
+    # io.pos # => 1
+    # ```
+    def pos : Int64 = @window.borrow_mut.at!
+
+    # Moves the position to `offset` bytes from the beginning (`whence` 0),
+    # from where it is (1) or from the end (2), and returns it. It may be
+    # past the end, where reading finds nothing. A position before the
+    # beginning, or another `whence`, is an `InvalidInput` error and moves
+    # nothing.
+    #
+    # ```rain
+    # io = Io::Memory.from("hello")
+    # io.seek(-2, 2) # => 3
+    # io.read # => "lo"
+    # io.seek(-1).is_a?(IoError) # => true
+    # ```
+    def seek(offset : Int64, whence : Int64 = 0) : Int64 | IoError
+      return invalid("Invalid whence") if whence < 0 || whence > 2
+      position = @window.borrow_mut.seek!(offset, whence)
+      return invalid("Position out of range") if position.nil?
+      position < 0 ? invalid("Negative position") : position
+    end
+
+    # Moves the position to the beginning, and returns it: 0.
+    #
+    # ```rain
+    # io = Io::Memory.from("abc")
+    # _ = io.read
+    # io.rewind # => 0
+    # ```
+    def rewind : Int64
+      @window.borrow_mut.move_to!(0)
+      0
+    end
+
+    # Drops everything it holds.
+    #
+    # ```rain
+    # io = Io::Memory.from("abc")
+    # io.clear
+    # io.size # => 0
+    # ```
+    def clear
+      @window.borrow_mut.clear!
+    end
+
+    # Another handle to the same bytes and position.
+    #
+    # ```rain
+    # io = Io::Memory.new
+    # _ = io.share.print("hi")
+    # io.to_s # => "hi"
+    # ```
+    def share : Memory = Memory.new(window: @window.share)
+
+    # How many bytes it holds.
+    #
+    # ```rain
+    # Io::Memory.from("hello") # => #<Io::Memory 5 bytes>
+    # ```
+    def inspect : String = "#<Io::Memory #{size} bytes>"
+
+    private def invalid(own message : String) : IoError
+      IoError.new(IoError::Kind::InvalidInput, message, "")
+    end
+  end
+end

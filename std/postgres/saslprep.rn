@@ -1,0 +1,177 @@
+require "./saslprep_tables"
+
+# The bytes of a password as SCRAM hashes it: prepared with SASLprep (RFC
+# 4013), so that two ways of writing one letter are one password. A
+# password with characters that it refuses is hashed as it is, since that's
+# what PostgreSQL does when the password is set. ASCII is never changed.
+private def prepared_password(password : String) : Array(UInt8)
+  return password.bytes if password.ascii_only?
+  codes = [] of Int64
+  password.each_char do |c|
+    code = c.ord.to_i64
+    if in_ranges?(PREP_SPACES, code)
+      codes << 32
+    elsif !in_ranges?(PREP_NOTHING, code)
+      take_apart!(mut codes, code)
+    end
+  end
+  put_together!(mut codes)
+  return password.bytes if codes.empty? || codes.any? { |code| in_ranges?(PREP_REFUSED, code) } || !one_direction?(codes)
+  out = ""
+  codes.each { |code| out << code.chr.to_s }
+  out.bytes
+end
+
+# The rule for text written from right to left: it begins and ends so, and
+# has nothing written the other way.
+private def one_direction?(codes : Array(Int64)) : Bool
+  return true if !codes.any? { |code| in_ranges?(PREP_RIGHT, code) }
+  return false if codes.any? { |code| in_ranges?(PREP_LEFT, code) }
+  in_ranges?(PREP_RIGHT, codes[0]) && in_ranges?(PREP_RIGHT, codes[codes.size - 1])
+end
+
+# Korean syllables are made of parts by arithmetic (Unicode, 3.12): the
+# first of the syllables, of the leading consonants, the vowels and the
+# trailing consonants, and how many of the last two there are.
+private SYLLABLE = 0xAC00
+private LEADING = 0x1100
+private VOWEL = 0x1161
+private TRAILING = 0x11A7
+private VOWELS = 21
+private TRAILINGS = 28
+private SYLLABLES = 11_172
+
+# Adds what `code` is made of to `codes`, each combining mark in its place
+# among those that end them.
+private def take_apart!(mut codes : Array(Int64), code : Int64)
+  if code >= SYLLABLE && code < SYLLABLE + SYLLABLES
+    n = code - SYLLABLE
+    codes << LEADING + n // (VOWELS * TRAILINGS)
+    codes << VOWEL + n % (VOWELS * TRAILINGS) // TRAILINGS
+    codes << TRAILING + n % TRAILINGS if n % TRAILINGS > 0
+    return
+  end
+  entry = entry_for(PREP_PARTS, code)
+  if entry.nil?
+    place_mark!(mut codes, code)
+    return
+  end
+  parts = entry.value.split(",").map { |part| part.to_i64(16) || 0 }
+  if parts.size == 1
+    codes << parts[0] + entry.distance
+  else
+    parts.each { |part| place_mark!(mut codes, part) }
+  end
+end
+
+# Marks of a lower class go before those of a higher one.
+private def place_mark!(mut codes : Array(Int64), code : Int64)
+  rank = mark_class(code)
+  at = codes.size
+  if rank > 0
+    while at > 0 && mark_class(codes[at - 1]) > rank
+      at -= 1
+    end
+  end
+  codes.insert!(at, code)
+end
+
+private def mark_class(code : Int64) : Int64
+  entry = entry_for(PREP_CLASSES, code) || return 0
+  entry.value.to_i64(16) || 0
+end
+
+# Joins characters that make one: each with the last one that isn't a mark,
+# if no mark between them has as high a class.
+private def put_together!(mut codes : Array(Int64))
+  base = -1
+  before = 0
+  i = 0
+  while i < codes.size
+    rank = mark_class(codes[i])
+    # `before` is the class of what's kept between the two; -1 for nothing.
+    if base >= 0 && before < rank
+      if one = pair(codes[base], codes[i])
+        codes[base] = one
+        codes.delete_at!(i)
+        next
+      end
+    end
+    if rank == 0
+      base = i
+      before = -1
+    else
+      before = rank
+    end
+    i += 1
+  end
+end
+
+# The one character that two make; nil when they don't.
+private def pair(first : Int64, second : Int64) : Int64?
+  if first >= LEADING && first < LEADING + 19 && second >= VOWEL && second < VOWEL + VOWELS
+    return SYLLABLE + ((first - LEADING) * VOWELS + second - VOWEL) * TRAILINGS
+  end
+  if first >= SYLLABLE && first < SYLLABLE + SYLLABLES && (first - SYLLABLE) % TRAILINGS == 0 && second > TRAILING && second < TRAILING + TRAILINGS
+    return first + second - TRAILING
+  end
+  wanted = " #{first.to_s(16).upcase}+#{second.to_s(16).upcase}="
+  PREP_PAIRS.each do |line|
+    if at = line.byte_index(wanted)
+      from = at + wanted.bytesize
+      stop = line.byte_index(" ", from) || line.bytesize
+      return line.byte_slice(from, stop - from).to_i64(16)
+    end
+  end
+  nil
+end
+
+private def in_ranges?(table : Array(String), code : Int64) : Bool = !entry_for(table, code).nil?
+
+# What a table says of a character: the text after its `=`, "" without one,
+# and how far into its entry's run it is.
+private struct PrepEntry
+  getter value : String
+  getter distance : Int64
+end
+
+private def entry_for(table : Array(String), code : Int64) : PrepEntry?
+  table.each do |line|
+    at = 0
+    while at < line.bytesize
+      # Past the space.
+      at += 1
+      first = 0
+      last = 0
+      while at < line.bytesize && hex_value(line.byte_at(at)) < 16
+        first = first * 16 + hex_value(line.byte_at(at))
+        at += 1
+      end
+      last = first
+      if at < line.bytesize && line.byte_at(at) == 45_u8 # -
+        at += 1
+        last = 0
+        while at < line.bytesize && hex_value(line.byte_at(at)) < 16
+          last = last * 16 + hex_value(line.byte_at(at))
+          at += 1
+        end
+      end
+      # Entries go up, so there's none further on.
+      return nil if first > code
+      stop = line.byte_index(" ", at) || line.bytesize
+      if code <= last
+        value = stop > at ? line.byte_slice(at + 1, stop - at - 1) : ""
+        return PrepEntry.new(value: value, distance: code - first)
+      end
+      at = stop
+    end
+  end
+  nil
+end
+
+# The value of a digit in the tables; 16 for another byte.
+private def hex_value(b : UInt8) : Int64
+  return b.to_i64 - 48 if b >= 48_u8 && b <= 57_u8
+  return b.to_i64 - 55 if b >= 65_u8 && b <= 70_u8
+  16
+end

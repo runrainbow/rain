@@ -1,0 +1,81 @@
+# Lowering and the ownership check from source (lower.rs and borrowck.rs
+# have no unit tests of their own; `selfhost/compare --layers mir`
+# compares them with the Rust compiler on every suite input): small
+# programs checked with the core files, lowered, printed and checked, as
+# `rain dump mir` prints and reports them.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+
+# The core files the checker's tests load (selfhost/hir/test/collect_test.rn).
+private def lw_core_names : Array(String) = ["core/core", "core/comparable", "core/int", "core/float", "core/bool", "core/char", "core/nil", "core/hash", "core/atomic", "core/pointer", "core/libc", "core/replace", "core/range", "core/iterator", "core/tuple", "alloc/string", "alloc/to_s", "alloc/array", "alloc/shared", "alloc/arena", "alloc/hash", "alloc/set", "alloc/error", "alloc/range", "alloc/iterator", "alloc/regex"]
+
+# Checks `src` as drop `main` with the core files and lowers it.
+private def lw_lower(src : String) : Mir::Program
+  map = Diagnostics::SourceMap.new
+  id = map.add!("main.rn", src)
+  parsed = Syntax::Parser.parse(id, src)
+  assert parsed.errors.empty?
+  core_files = [] of Hir::InputFile
+  lw_core_names.each do |name|
+    text = File.read("#{__DIR__}/../../../std/#{name}.rn")
+    if text.is_a?(String)
+      fid = map.add!("std/#{name}.rn", text)
+      p = Syntax::Parser.parse(fid, text)
+      core_files << Hir::InputFile.new(id: fid, ast: p.file.clone, requires: [] of Int64)
+    end
+  end
+  i = 0
+  while i < core_files.size
+    reqs = [] of Int64
+    core_files.size.times { |j| reqs << j }
+    core_files[i].requires = reqs
+    i += 1
+  end
+  main_file = Hir::InputFile.new(id: id, ast: parsed.file.clone)
+  drops = [Hir::InputDrop.new(name: "main", namespace: "Main", core: false, files: [main_file]), Hir::InputDrop.new(name: "core", namespace: "Core", core: true, files: core_files)]
+  input = Hir::Input.new(map: map, drops: drops, main_drop: 0)
+  c = Hir::Check.check(input, skip_bodies: false)
+  assert c.diagnostics.empty?
+  program = replace(mut c.program, Hir::Program.new)
+  Mir::Lower.lower(program)
+end
+
+# Drop 0's functions as `rain dump mir` prints them.
+private def lw_print(p : Mir::Program) : String
+  out = ""
+  p.funcs.each do |f|
+    if f.drop == 0
+      out << Mir::Print.print_fn(p, f)
+      out << "\n"
+    end
+  end
+  out
+end
+
+test "a function and main lower as the Rust compiler lowers them" do
+  p = lw_lower("def f(x : Int64) : Int64\n  y = x + 1\n  y * 2\nend\nputs f(3)\n")
+  want = "fn f(1 params)\n  let _0: Int64 // x\n  let _1: Int64 // y\n  let _2: Int64\n  let _3: Int64\n  let _4: Int64\n  bb0:\n    _2 = intrinsic Int64#+(_0, 1_Int64)\n    _1 = _2\n    _3 = intrinsic Int64#*(_1, 2_Int64)\n    _4 = _3\n    return _4\n  bb1:\n    unreachable\n\n"
+  want << "fn main(0 params)\n  let _0: Int64\n  let _1: String\n  let _2: Nil\n  bb0:\n    _0 = call f(3_Int64)\n    _1 = intrinsic Int64#to_s(_0)\n    puts &_1\n    drop _1\n    _2 = nil\n    drop _1\n    return _2\n  bb1:\n    unreachable\n\n"
+  assert_eq(lw_print(p), want)
+  assert Mir::Borrowck.check(p).empty?
+end
+
+test "a use after a move is E0301 with where it moved" do
+  p = lw_lower("def take(own s : Array(Int64)) : Nil\nend\n\ns = [1, 2]\ntake(s)\nputs s.size\n")
+  ds = Mir::Borrowck.check(p)
+  assert_eq(ds.size, 1)
+  d = ds[0].clone
+  assert_eq(d.code, "E0301")
+  assert_eq(d.message, "`s` is used after being moved")
+  assert_eq(d.label, "used here")
+  if s = d.span
+    assert_eq({s.start, s.finish}, {66_i64, 72_i64})
+  end
+  assert_eq(d.secondary.size, 1)
+  assert_eq(d.secondary[0].message, "moved here")
+  assert_eq(d.secondary[0].span.start, 58)
+  # A copy costs an allocation, so it isn't a fix by itself.
+  assert d.fix.nil?
+end

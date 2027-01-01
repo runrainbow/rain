@@ -1,0 +1,169 @@
+# crates/hir/src/property.rs: property tests (SPEC §13): the Rain
+# statements that draw a property's inputs from a `TestGen` named
+# `__rain_gen`, one generator per type.
+#
+# Rust's `Result<(), String>` is a `String?`: nil when the statements
+# were written, else the type that has no generator.
+
+require "./program"
+require "./collect"
+
+struct Checker
+  # Statements (indented by `pad`) that draw a value of `ty` into the
+  # variable `var`; nil, or the type that has no generator.
+  def gen_stmts(ty : Ty, var : String, from : Int64, pad : String, mut out : String, mut n : Int64, depth : Int64) : String?
+    name = source_ty_name(ty, from)
+    return "#{name} (nested more than 6 levels deep)" if depth > 6
+    nil_ty = @prog.prim(Prim::Nil)
+    if @prog.is_union(ty) && @prog.enum_of(ty).nil?
+      members = @prog.union_members(ty)
+      others = [] of Ty
+      members.each { |m| others << m if m != nil_ty }
+      if members.size == 2 && others.size == 1
+        n += 1
+        x = "__rain_v#{n}"
+        out << "#{pad}#{var} : #{name} = nil\n"
+        out << "#{pad}if __rain_gen.bool!\n"
+        if e = gen_stmts(others[0], x, from, "#{pad}  ", mut out, mut n, depth + 1)
+          return e
+        end
+        out << "#{pad}  #{var} = #{x}\n"
+        out << "#{pad}end\n"
+        return nil
+      end
+      return name
+    end
+    if p = @prog.prim_of(ty)
+      expr = ""
+      case p
+      in Int64 then expr = Checker.gen_int("-9223372036854775807 - 1", "9223372036854775807", "")
+      in Int32 then expr = Checker.gen_int("-2147483648", "2147483647", ".to_i32")
+      in Int16 then expr = Checker.gen_int("-32768", "32767", ".to_i16")
+      in Int8 then expr = Checker.gen_int("-128", "127", ".to_i8")
+      in UInt64 then expr = Checker.gen_int("0", "9223372036854775807", ".to_u64")
+      in UInt32 then expr = Checker.gen_int("0", "4294967295", ".to_u32")
+      in UInt16 then expr = Checker.gen_int("0", "65535", ".to_u16")
+      in UInt8 then expr = Checker.gen_int("0", "255", ".to_u8")
+      in Float64 then expr = "__rain_gen.float!"
+      in Float32 then expr = "__rain_gen.float!.to_f32"
+      in Bool then expr = "__rain_gen.bool!"
+      in Char then expr = "__rain_gen.char!"
+      in String then expr = "__rain_gen.string!"
+      else
+        return name
+      end
+      out << "#{pad}#{var} = #{expr}\n"
+      return nil
+    end
+    if h = @prog.head(ty)
+      t = h[0]
+      args = h[1]
+      if @prog.types[t.index].kind == TypeKind::Primitive(Prim::Array)
+        inner = source_ty_name(args[0], from)
+        n += 1
+        x = "__rain_v#{n}"
+        out << "#{pad}#{var} = [] of #{inner}\n"
+        out << "#{pad}__rain_gen.size!.times do |_|\n"
+        if e = gen_stmts(args[0], x, from, "#{pad}  ", mut out, mut n, depth + 1)
+          return e
+        end
+        out << "#{pad}  #{var} << #{x}\n"
+        out << "#{pad}end\n"
+        return nil
+      end
+      if @prog.types[t.index].name == "Hash" && args.size == 2
+        kn = source_ty_name(args[0], from)
+        vn = source_ty_name(args[1], from)
+        n += 1
+        k = "__rain_k#{n}"
+        v = "__rain_v#{n}"
+        out << "#{pad}#{var} = {} of #{kn} => #{vn}\n"
+        out << "#{pad}__rain_gen.size!.times do |_|\n"
+        if e = gen_stmts(args[0], k, from, "#{pad}  ", mut out, mut n, depth + 1)
+          return e
+        end
+        if e = gen_stmts(args[1], v, from, "#{pad}  ", mut out, mut n, depth + 1)
+          return e
+        end
+        out << "#{pad}  #{var}[#{k}] = #{v}\n"
+        out << "#{pad}end\n"
+        return nil
+      end
+    end
+    if en = @prog.enum_of(ty)
+      vs = @prog.types[en.index].variants
+      if vs.empty? || vs.any? { |v| !@prog.types[v.index].fields.empty? }
+        return "#{name} (only enums whose members carry no data)"
+      end
+      out << "#{pad}#{var} = case __rain_gen.below!(#{vs.size})\n"
+      i = 0
+      while i < vs.size
+        member = Collect.short_name(@prog.types[vs[i].index].name)
+        if i + 1 == vs.size
+          out << "#{pad}  else #{name}::#{member}\n"
+        else
+          out << "#{pad}  when #{i} then #{name}::#{member}\n"
+        end
+        i += 1
+      end
+      out << "#{pad}end\n"
+      return nil
+    end
+    case ty
+    in Named(t)
+      td_ok = @prog.types[t.index].kind == TypeKind::Struct && @prog.types[t.index].params.empty? && !@prog.types[t.index].is_abstract && !@prog.types[t.index].private_new && !@prog.types[t.index].methods.has_key?("finalize")
+      if td_ok
+        # A struct whose fields lead back to it would be drawn without end
+        # (the generator is unrolled, one level per type).
+        return "#{name} (it contains itself)" if generated_from_itself(t)
+        fields = @prog.types[t.index].fields.clone
+        new_args = [] of String
+        fields.each do |f|
+          next if !f.default.nil?
+          n += 1
+          x = "__rain_f#{n}"
+          if e = gen_stmts(f.ty, x, from, pad, mut out, mut n, depth + 1)
+            return "#{e} (in #{name}'s field `#{f.name}`)"
+          end
+          new_args << "#{f.name}: #{x}"
+        end
+        out << "#{pad}#{var} = #{name}.new(#{new_args.join(", ")})\n"
+        return nil
+      end
+    else
+      nil
+    end
+    name
+  end
+
+  # `__rain_gen.int!(lo, hi)` with a conversion after it.
+  def self.gen_int(lo : String, hi : String, conv : String) : String = "__rain_gen.int!(#{lo}, #{hi})#{conv}"
+
+  # Whether drawing struct `t` would draw another `t`: one of the fields
+  # `new` needs (those without defaults) holds it, through nilable types,
+  # arrays, hashes or other structs.
+  private def generated_from_itself(t : TypeId) : Bool
+    seen = [] of Ty
+    work = [] of Ty
+    @prog.types[t.index].fields.each { |f| work << f.ty if f.default.nil? }
+    while !work.empty?
+      ty = work.pop!
+      if tt = ty
+        next if seen.includes?(tt)
+        seen << tt
+        case tt
+        in Named(u)
+          return true if u == t
+          if @prog.types[u.index].kind == TypeKind::Struct
+            @prog.types[u.index].fields.each { |f| work << f.ty if f.default.nil? }
+          end
+        in Union then @prog.union_members(tt).each { |m| work << m }
+        in App(a) then @prog.apps[a.index][1].each { |m| work << m }
+        else
+          nil
+        end
+      end
+    end
+    false
+  end
+end

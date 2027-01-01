@@ -1,0 +1,132 @@
+require "digest"
+require "./error"
+require "./lib"
+require "./secret"
+
+# Keys made from passwords with PBKDF2 (RFC 8018, section 5.2), as OpenSSL
+# computes it: for encrypting something with a password (`Aes256Gcm` takes a
+# key of 32 bytes), and for formats and standards that ask for it.
+#
+# The secret is hashed over and over, `iterations` times for every block of
+# the key, so that guessing it costs as much each time. In 2026 OWASP asks
+# for 600,000 with SHA-256 (about 45 ms on that year's laptop) and 220,000
+# with SHA-512. Give every secret a salt of its own, 16 random bytes
+# (`Random.secure_bytes`), and store it and the count beside what the key
+# is for. A count that comes with somebody else's data decides how long
+# your program works: set a limit of your own first.
+#
+# HMAC fills a short secret up with zero bytes, so two that differ only in
+# zero bytes at the end make the same key; keep binary secrets at one size.
+#
+# To check passwords, `Bcrypt::Password` is the better choice: it costs an
+# attacker's graphics cards more, and its text keeps salt and cost. Take
+# PBKDF2 for that only where FIPS 140 or a format asks for it, and compare
+# keys with `Subtle`.
+#
+# ```rain
+# require "crypto"
+# require "digest"
+#
+# salt = Random.secure_bytes(16)
+# key = Crypto::Pkcs5.pbkdf2_hmac_bytes("correct horse".bytes, salt, 1_000, Digest::Algorithm::Sha256, key_size: 32)
+# key.is_a?(Array(UInt8)) && key.size == 32 # => true
+# ```
+module Pkcs5
+  # The longest key it makes, in bytes: 1 MiB.
+  MAX_KEY_SIZE = 1_048_576_i64
+
+  # What OpenSSL can count to: its sizes and counts are `int`s.
+  private INT_MAX = 2_147_483_647_i64
+
+  # A key of `key_size` bytes from a secret and a salt. A `CryptoError` if
+  # the iterations aren't 1 to 2,147,483,647, the size isn't 1 to
+  # `MAX_KEY_SIZE`, the secret or salt is over 2,147,483,647 bytes, or
+  # OpenSSL fails, as it may where FIPS rules forbid a digest.
+  #
+  # ```rain
+  # require "crypto"
+  # require "digest"
+  #
+  # key = Crypto::Pkcs5.pbkdf2_hmac("passwd", "salt", 1, Digest::Algorithm::Sha256, key_size: 4)
+  # key.is_a?(Array(UInt8)) && Digest.hex(key) == "55ac046e" # => true
+  # none = Crypto::Pkcs5.pbkdf2_hmac("passwd", "salt", 0, Digest::Algorithm::Sha256)
+  # none.is_a?(Crypto::CryptoError) && none.message == "PBKDF2: iterations must be 1 to 2147483647, not 0" # => true
+  # ```
+  def self.pbkdf2_hmac(secret : String, salt : String, iterations : Int64, algorithm : Digest::Algorithm, key_size : Int64 = 64) : Array(UInt8) | CryptoError
+    refused = Pkcs5.refusal(secret.bytesize, salt.bytesize, iterations, key_size)
+    return refused if refused.is_a?(CryptoError)
+    held = Secret.new(secret.bytes)
+    Pkcs5.derive(mut held.bytes, salt.bytes, iterations, algorithm, key_size)
+  end
+
+  # `pbkdf2_hmac` for bytes. The secret given is the caller's to wipe.
+  #
+  # ```rain
+  # require "crypto"
+  # require "digest"
+  #
+  # a = Crypto::Pkcs5.pbkdf2_hmac_bytes("passwd".bytes, "salt".bytes, 2, Digest::Algorithm::Sha512)
+  # b = Crypto::Pkcs5.pbkdf2_hmac("passwd", "salt", 2, Digest::Algorithm::Sha512)
+  # a.is_a?(Array(UInt8)) && b.is_a?(Array(UInt8)) && a == b # => true
+  # ```
+  def self.pbkdf2_hmac_bytes(secret : Array(UInt8), salt : Array(UInt8), iterations : Int64, algorithm : Digest::Algorithm, key_size : Int64 = 64) : Array(UInt8) | CryptoError
+    refused = Pkcs5.refusal(secret.size, salt.size, iterations, key_size)
+    return refused if refused.is_a?(CryptoError)
+    held = Secret.new(secret.clone)
+    Pkcs5.derive(mut held.bytes, salt.clone, iterations, algorithm, key_size)
+  end
+
+  # `pbkdf2_hmac` with SHA-1, for formats that need it: WPA2 and old files.
+  # New ones take SHA-256. (With SHA-1, OWASP asks for 1,400,000.)
+  #
+  # ```rain
+  # require "crypto"
+  # require "digest"
+  #
+  # key = Crypto::Pkcs5.pbkdf2_hmac_sha1("password", "salt", iterations: 2, key_size: 20)
+  # key.is_a?(Array(UInt8)) && Digest.hex(key) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957" # => true
+  # ```
+  def self.pbkdf2_hmac_sha1(secret : String, salt : String, iterations : Int64 = 65536, key_size : Int64 = 64) : Array(UInt8) | CryptoError
+    Pkcs5.pbkdf2_hmac(secret, salt, iterations, Digest::Algorithm::Sha1, key_size)
+  end
+
+  # Why these can't be used, or nil if they can.
+  private def self.refusal(secret_size : Int64, salt_size : Int64, iterations : Int64, key_size : Int64) : CryptoError?
+    return CryptoError.new("PBKDF2: iterations must be 1 to #{INT_MAX}, not #{iterations}") unless (1..INT_MAX).includes?(iterations)
+    return CryptoError.new("PBKDF2: the key size must be 1 to #{MAX_KEY_SIZE} bytes, not #{key_size}") unless (1..MAX_KEY_SIZE).includes?(key_size)
+    return CryptoError.new("PBKDF2: the secret may be #{INT_MAX} bytes at most, not #{secret_size}") if secret_size > INT_MAX
+    return CryptoError.new("PBKDF2: the salt may be #{INT_MAX} bytes at most, not #{salt_size}") if salt_size > INT_MAX
+    nil
+  end
+
+  # The key, for arguments `refusal` has passed. `secret` and `salt` are
+  # copies: OpenSSL is only given memory that may be written to.
+  private def self.derive(mut secret : Array(UInt8), own salt : Array(UInt8), iterations : Int64, algorithm : Digest::Algorithm, key_size : Int64) : Array(UInt8) | CryptoError
+    secret_size = secret.size.to_i32
+    salt_size = salt.size.to_i32
+    # An empty array may have no memory, and OpenSSL shouldn't have to
+    # decide what a null pointer means. The size it's told stays 0.
+    secret.resize!(1, 0_u8) if secret.empty?
+    salt.resize!(1, 0_u8) if salt.empty?
+    key = [] of UInt8
+    key.resize!(key_size, 0_u8)
+    made = false
+    unsafe do
+      digest = case algorithm
+               in Md5 then LibCrypto.evp_md5
+               in Sha1 then LibCrypto.evp_sha1
+               in Sha256 then LibCrypto.evp_sha256
+               in Sha384 then LibCrypto.evp_sha384
+               in Sha512 then LibCrypto.evp_sha512
+               end
+      # The thread's error queue is shared with every other use of OpenSSL:
+      # ours comes off it again, and what was there before stays.
+      _ = LibCrypto.err_set_mark
+      made = LibCrypto.pkcs5_pbkdf2_hmac(secret.to_unsafe, secret_size, salt.to_unsafe, salt_size, iterations.to_i32, digest, key_size.to_i32, key.to_unsafe) == 1
+      _ = LibCrypto.err_pop_to_mark
+    end
+    return key if made
+    key.wipe!
+    CryptoError.new("PBKDF2: OpenSSL couldn't make the key")
+  end
+end

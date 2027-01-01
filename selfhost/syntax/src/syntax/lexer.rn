@@ -1,0 +1,1077 @@
+# crates/syntax/src/lexer.rs: turns source text into tokens (GRAMMAR.md
+# §1). The token types are in token.rn.
+#
+# Differences from the Rust file: the lexer works in byte offsets on the
+# whole text and keeps a `limit` where the Rust one shortens `src` while it
+# reads a heredoc's body; `peek` is a `Char?` read at a byte offset.
+# Helpers the Rust file gets from `char` and `str` (`is_whitespace`,
+# `trim`) are at the end, in `LexText`.
+
+require "diagnostics"
+require "./ast"
+require "./token"
+
+# A diagnostic with its optional label and help, as the Rust builder
+# (`Diagnostic::new(..).at(..).label(..).help(..)`) makes it.
+#
+# ```rain
+# d = Diag.at("E0101", "oops", Diagnostics::Span.at(0, 1), help: "fix it")
+# d.help # => "fix it"
+# ```
+private module Diag
+  # A diagnostic at `span`.
+  def self.at(code : String, message : String, span : Diagnostics::Span, label : String? = nil, help : String? = nil) : Diagnostics::Diagnostic
+    d = Diagnostics::Diagnostic.at(code, message, span)
+    if l = label
+      d.label = l.clone
+    end
+    if h = help
+      d.help = h.clone
+    end
+    d
+  end
+end
+
+# Lets the lexer and the parser change a token in place (the Rust code
+# writes its public fields).
+struct Token
+  # Replaces its kind.
+  private(drop) def tok=(own t : Tok) : Nil
+    @tok = t
+  end
+
+  # Replaces its span.
+  private(drop) def span=(s : Diagnostics::Span) : Nil
+    @span = s
+  end
+end
+
+# Lets `parse_at` and `parse_mapped` move a comment.
+struct Comment
+  # Replaces its span.
+  private(drop) def span=(s : Diagnostics::Span) : Nil
+    @span = s
+  end
+end
+
+# A heredoc whose body starts on the next line.
+private struct PendingHeredoc
+  getter token : Int64
+  getter id : String
+  getter raw : Bool
+  getter opener : Diagnostics::Span
+end
+
+# The lexer's state (the Rust `Lexer`), and its entry point `Lexer.lex`.
+#
+# ```rain
+# l = Lexer.lex(0, "x = 1")
+# l.tokens.size # => 4
+# l.errors.empty? # => true
+# ```
+struct Lexer
+  # Deepest nesting of strings inside `#{...}` interpolations.
+  MAX_INTERP_DEPTH = 32
+  # How many lexical errors a file reports before it stops counting.
+  MAX_ERRORS = 100
+
+  getter file : Int64
+  getter src : String
+  # Where the text ends for now: its size, or a heredoc's terminator while
+  # its body is read (the Rust lexer shortens `src` instead).
+  property limit : Int64
+  property pos : Int64 = 0
+  property comments : Array(Comment) = [] of Comment
+  property errors : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  property pending_heredocs : Array(PendingHeredoc) = [] of PendingHeredoc
+  # Set by `tokens!(interp: true)`: whether the interpolation ended at its `}`.
+  property interp_closed : Bool = false
+  # Strings nested inside interpolations, to stop runaway nesting.
+  property interp_depth : Int64 = 0
+  # `Tokens.operators` and `Tokens.keywords`, made once.
+  getter operators : Array(String) = Tokens.operators
+  getter keywords : Array(String) = Tokens.keywords
+
+  # Lexes a whole file.
+  #
+  # ```rain
+  # Lexer.lex(0, "a # c").comments.size # => 1
+  # ```
+  def self.lex(file : Int64, src : String) : Lexed
+    l = Lexer.new(file: file, src: src.clone, limit: src.bytesize)
+    tokens = l.tokens!(interp: false)
+    l.direction_controls!
+    comments = replace(mut l.comments, [] of Comment)
+    errors = replace(mut l.errors, [] of Diagnostics::Diagnostic)
+    Lexed.new(tokens: tokens, comments: comments, errors: errors)
+  end
+
+  # Whether `c` can start an identifier.
+  private(drop) def self.ident_start?(c : Char?) : Bool
+    if ch = c
+      return ch.ascii_lowercase? || ch == '_'
+    end
+    false
+  end
+
+  # Whether `c` can continue an identifier.
+  private(drop) def self.ident_char?(c : Char?) : Bool
+    if ch = c
+      return ch.ascii_alphanumeric? || ch == '_'
+    end
+    false
+  end
+
+  # Whether `c` is an ASCII digit.
+  private(drop) def self.digit?(c : Char?) : Bool
+    if ch = c
+      return ch.ascii_number?
+    end
+    false
+  end
+
+  # Whether `c` is an ASCII uppercase letter.
+  private(drop) def self.upper?(c : Char?) : Bool
+    if ch = c
+      return ch.ascii_uppercase?
+    end
+    false
+  end
+
+  # Whether `c` is an ASCII hex digit.
+  private(drop) def self.hex?(c : Char?) : Bool
+    if ch = c
+      return ch.ascii_number? || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+    end
+    false
+  end
+
+  # Unicode's explicit text-direction controls (embeddings, overrides and
+  # isolates). An editor or a review tool reorders the text after one, so
+  # code can read differently from how it compiles ("Trojan Source",
+  # CVE-2021-42574); Rust denies them by default.
+  private(drop) def self.direction_control?(o : Int64) : Bool
+    (o >= 0x202A && o <= 0x202E) || (o >= 0x2066 && o <= 0x2069)
+  end
+
+  # E0109 for each text-direction control anywhere in the file: strings
+  # write them as escapes (`"\u{202E}"`), comments leave them out.
+  private(drop) def direction_controls! : Nil
+    i = 0
+    n = @src.bytesize
+    while i < n
+      # Every direction control is encoded starting with the byte 0xE2.
+      if @src.byte_at(i) == 0xE2_u8
+        if c = @src.char_at_byte(i)
+          o = c.ord.to_i64
+          if Lexer.direction_control?(o)
+            hex = o.to_s(16, upcase: true).rjust(4, '0')
+            error!(Diag.at(Diagnostics::Codes::E0109, "text-direction control U+#{hex} in the source", span(i, i + c.bytesize), label: "this character reorders how the text around it is shown", help: "in a string or char write it as an escape, `\\u{#{hex}}`; elsewhere remove it"))
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  private(drop) def span(start : Int64, finish : Int64) : Diagnostics::Span = Diagnostics::Span.new(file: @file, start: start, finish: finish)
+
+  # The character at `pos`, or nil at the end.
+  private(drop) def peek : Char?
+    return nil if @pos >= @limit
+    @src.char_at_byte(@pos)
+  end
+
+  # The `n`th character after the one at `pos`.
+  private(drop) def peek_at(n : Int64) : Char?
+    at = @pos
+    k = 0
+    while k < n
+      return nil if at >= @limit
+      at += LexText.char_len(@src.byte_at(at))
+      k += 1
+    end
+    return nil if at >= @limit
+    @src.char_at_byte(at)
+  end
+
+  # Whether the text from `pos` starts with `s`.
+  private(drop) def rest_starts?(s : String) : Bool = @pos + s.bytesize <= @limit && @src.bytes_at?(@pos, s)
+
+  # Moves past the character at `pos`.
+  private(drop) def bump! : Char?
+    c = peek
+    if ch = c
+      @pos += ch.bytesize
+    end
+    c
+  end
+
+  # Records an error; past `MAX_ERRORS`, the rest are counted into one
+  # last diagnostic, so input made of errors (`{{` or `\x01` a million
+  # times) can't make a million of them.
+  private(drop) def error!(own d : Diagnostics::Diagnostic) : Nil
+    if @errors.size < MAX_ERRORS
+      @errors << d
+    elsif @errors.size == MAX_ERRORS
+      more = Diagnostics::Diagnostic.make(d.code, "more lexical errors follow; fix these first")
+      more.help = "only the first 100 are shown"
+      if s = d.span
+        more.span = s
+      end
+      @errors << more
+    end
+  end
+
+  # Lexes tokens until end of input, or, when `interp` is set, until the
+  # `}` closing an interpolation (consumed; an `Eof` token is pushed for
+  # it).
+  private(drop) def tokens!(interp : Bool) : Array(Token)
+    out = [] of Token
+    depth = 0
+    space = false
+    line_start = true
+    while true
+      # Whitespace, comments and newlines.
+      c = peek
+      if c == ' ' || c == '\t' || c == '\r'
+        bump!
+        space = true
+        next
+      end
+      if c == '\\' && peek_at(1) == '\n'
+        @pos += 2
+        space = true
+        next
+      end
+      if c == '#'
+        start = @pos
+        while @pos < @limit && @src.byte_at(@pos) != 10_u8
+          @pos += 1
+        end
+        finish = LexText.trim_end(@src, start, @pos)
+        @comments << Comment.new(span: span(start, finish))
+        next
+      end
+      if c == '\n'
+        start = @pos
+        bump!
+        last_newline = true
+        if !out.empty?
+          case out[out.size - 1].tok
+          in Newline then last_newline = true
+          else
+            last_newline = false
+          end
+        end
+        if !last_newline
+          out << Token.new(tok: Tok::Newline, span: span(start, start + 1), space_before: space, line_start: line_start)
+        end
+        if !@pending_heredocs.empty?
+          heredoc_bodies!(mut out)
+        end
+        space = false
+        line_start = true
+        next
+      end
+      if c.nil?
+        if interp
+          # Unterminated interpolation; the string lexer reports it.
+          @interp_closed = false
+          out << eof_token(space, line_start)
+          return out
+        end
+        pending = replace(mut @pending_heredocs, [] of PendingHeredoc)
+        pending.each do |h|
+          error!(Diag.at(Diagnostics::Codes::E0102, "heredoc `#{h.id}` is never terminated", h.opener, help: "end it with a line holding only `#{h.id}`"))
+        end
+        out << eof_token(space, line_start)
+        return out
+      end
+
+      start = @pos
+      prev_dot = false
+      prev_def = false
+      if !out.empty?
+        prev_dot = out[out.size - 1].op?(".") || out[out.size - 1].op?("&.")
+        prev_def = out[out.size - 1].kw?("def")
+      end
+      found = next_token!(prev_dot || prev_def, out, space)
+      if found.nil?
+        space = true
+        next
+      end
+      tok = found
+      if interp
+        case tok
+        in Op(o)
+          if o == "{"
+            depth += 1
+          elsif o == "}" && depth == 0
+            @interp_closed = true
+            out << Token.new(tok: Tok::Eof, span: span(start, start), space_before: space, line_start: false)
+            return out
+          elsif o == "}"
+            depth -= 1
+          end
+        else
+          nil
+        end
+      end
+      out << Token.new(tok: tok, span: span(start, @pos), space_before: space, line_start: line_start)
+      space = false
+      line_start = false
+    end
+    out
+  end
+
+  private(drop) def eof_token(space : Bool, line_start : Bool) : Token = Token.new(tok: Tok::Eof, span: span(@pos, @pos), space_before: space, line_start: line_start)
+
+  # `/source/flags`, after deciding `/` starts one.
+  private(drop) def slash_regex! : Tok
+    start = @pos
+    bump!
+    source = ""
+    while true
+      c = peek
+      if c.nil?
+        error!(Diag.at(Diagnostics::Codes::E0103, "unterminated regex", span(start, @pos), help: "end it with `/`; a `/` inside it is written `\\/`"))
+        break
+      end
+      if c == '/'
+        bump!
+        break
+      end
+      if c == '\\' && peek_at(1) == '/'
+        @pos += 2
+        source << "/"
+      elsif c == '\\'
+        bump!
+        source << "\\"
+        if d = bump!
+          source << d.to_s
+        end
+      else
+        bump!
+        source << c.to_s
+      end
+    end
+    flags = regex_flags!
+    Tok::RegexTok(source, flags)
+  end
+
+  # `%r{source}flags` with `{}`, `()`, `[]`, `<>` or `||`; brackets nest.
+  private(drop) def percent_regex! : Tok
+    start = @pos
+    @pos += 2
+    open = '|'
+    if o = bump!
+      open = o
+    end
+    close = '|'
+    close = '}' if open == '{'
+    close = ')' if open == '('
+    close = ']' if open == '['
+    close = '>' if open == '<'
+    depth = 0
+    source = ""
+    while true
+      c = peek
+      if c.nil?
+        error!(Diag.at(Diagnostics::Codes::E0103, "unterminated regex", span(start, @pos), help: "end it with `#{close}`"))
+        break
+      end
+      ch = c
+      if ch == '\\'
+        bump!
+        source << "\\"
+        if d = bump!
+          source << d.to_s
+        end
+      elsif ch == close && depth == 0
+        bump!
+        break
+      else
+        if ch == open && open != close
+          depth += 1
+        elsif ch == close
+          depth -= 1
+        end
+        bump!
+        source << ch.to_s
+      end
+    end
+    flags = regex_flags!
+    Tok::RegexTok(source, flags)
+  end
+
+  private(drop) def regex_flags! : String
+    flags = ""
+    while peek == 'i' || peek == 'm' || peek == 'x'
+      if f = bump!
+        flags << f.to_s
+      end
+    end
+    flags
+  end
+
+  # Lexes one token at `pos`. Returns nil after skipping an invalid
+  # character (already reported).
+  private(drop) def next_token!(after_dot : Bool, prev : Array(Token), space : Bool) : Tok?
+    start = @pos
+    got = peek
+    return nil if got.nil?
+    c = got
+
+    if c == ';'
+      bump!
+      return Tok::Newline
+    end
+    if c.ascii_number?
+      return number!
+    end
+    if Lexer.ident_start?(c) || c.ascii_uppercase?
+      return word!(after_dot)
+    end
+    if c == '"'
+      bump!
+      parts = string_parts!('"', start)
+      return Tok::Str(parts)
+    end
+    if c == '\''
+      return char_lit!
+    end
+    if c == '@'
+      if peek_at(1) == '['
+        @pos += 2
+        return Tok::AnnotationStart
+      end
+      if peek_at(1) == '@'
+        @pos += 2
+        name = ident_chars!
+        error!(Diag.at(Diagnostics::Codes::E0108, "class variables (`@@x`) aren't in Rain", span(start, @pos), help: "they are shared mutable state; use a constant or an explicit `Shared(T)`"))
+        return Tok::Field(name)
+      end
+      if Lexer.ident_start?(peek_at(1))
+        bump!
+        name = ident_chars!
+        return Tok::Field(name)
+      end
+    end
+    if c == '$'
+      n1 = peek_at(1)
+      if Lexer.ident_char?(n1) || n1 == '~' || n1 == '?'
+        bump!
+        name = ident_chars!
+        error!(Diag.at(Diagnostics::Codes::E0108, "global variables (`$#{name}`) aren't in Rain", span(start, @pos), help: "pass the value as a parameter, or use a constant"))
+        return Tok::Ident(name)
+      end
+    end
+    if c == '{' && (peek_at(1) == '{' || peek_at(1) == '%')
+      error!(Diag.at(Diagnostics::Codes::E0108, "macros aren't in Rain", span(start, start + 2), help: "derives (`@[Derive(...)]`) and built-in keywords cover what macros were used for"))
+      @pos += 2
+      return Tok::Op("{")
+    end
+    if c == ':'
+      nxt = peek_at(1)
+      prev_value = false
+      if !prev.empty?
+        case prev[prev.size - 1].tok
+        in Ident, Const, Field, Int, Float, Str, CharTok then prev_value = true
+        else
+          prev_value = prev[prev.size - 1].op?(")") || prev[prev.size - 1].op?("]")
+        end
+      end
+      if Lexer.ident_start?(nxt) && (space || !prev_value)
+        bump!
+        name = ident_chars!
+        if (peek == '?' || peek == '!') && peek_at(1) != '='
+          if s = bump!
+            name << s.to_s
+          end
+        end
+        return Tok::Symbol(name)
+      end
+    end
+    if c == '%' && peek_at(1) == 'r'
+      n2 = peek_at(2)
+      if n2 == '{' || n2 == '(' || n2 == '[' || n2 == '<' || n2 == '|'
+        return percent_regex!
+      end
+    end
+    if c == '/' && Lexer.regex_allowed?(prev, space, peek_at(1))
+      return slash_regex!
+    end
+    if c == '<' && rest_starts?("<<-") && @pos + 3 < @limit
+      if n3 = @src.char_at_byte(@pos + 3)
+        if n3.ascii_uppercase? || n3 == '\''
+          return heredoc_start!(prev.size)
+        end
+      end
+    end
+    @operators.each do |op|
+      if rest_starts?(op)
+        if op == "&."
+          after = @pos + 2 < @limit ? @src.char_at_byte(@pos + 2) : nil
+          next if !(Lexer.ident_start?(after) || after == '@')
+        end
+        @pos += op.bytesize
+        return Tok::Op(op)
+      end
+    end
+    bump!
+    what = ""
+    if c.ascii?
+      what = "unexpected character `#{c}`"
+    else
+      hex = c.ord.to_i64.to_s(16, upcase: true).rjust(4, '0')
+      what = "unexpected character `#{c}` (U+#{hex}); only ASCII is allowed outside strings and comments"
+    end
+    error!(Diag.at(Diagnostics::Codes::E0105, what, span(start, @pos)))
+    nil
+  end
+
+  private(drop) def ident_chars! : String
+    start = @pos
+    while Lexer.ident_char?(peek)
+      bump!
+    end
+    @src.byte_slice(start, @pos - start)
+  end
+
+  private(drop) def word!(after_dot : Bool) : Tok
+    text = ident_chars!
+    constant = text.bytesize > 0 && text.byte_at(0) >= 65_u8 && text.byte_at(0) <= 90_u8
+    suffixed = false
+    if !constant && (peek == '?' || peek == '!') && peek_at(1) != '='
+      if s = bump!
+        text << s.to_s
+      end
+      suffixed = true
+    end
+    # `name:` is a label unless it's `name::`.
+    if peek == ':' && peek_at(1) != ':' && !suffixed
+      bump!
+      return Tok::Label(text)
+    end
+    if suffixed && peek == ':' && peek_at(1) != ':'
+      # `empty?:` as a label: allowed for named arguments matching `?` params.
+      bump!
+      return Tok::Label(text)
+    end
+    if constant
+      return Tok::Const(text)
+    end
+    if text == "__FILE__" || text == "__LINE__" || text == "__DIR__"
+      return Tok::Magic(text)
+    end
+    if (!after_dot || text == "self") && !suffixed && @keywords.includes?(text)
+      return Tok::Kw(text)
+    end
+    Tok::Ident(text)
+  end
+
+  private(drop) def number! : Tok
+    start = @pos
+    float = false
+    radix_prefix = rest_starts?("0x") || rest_starts?("0o") || rest_starts?("0b")
+    if radix_prefix
+      @pos += 2
+      while Lexer.hex?(peek) || peek == '_'
+        # Stop before a suffix such as `_u8` in `0b1010_u8`.
+        if peek == '_' && (peek_at(1) == 'i' || peek_at(1) == 'u')
+          break
+        end
+        bump!
+      end
+    else
+      digits!
+      if peek == '.' && Lexer.digit?(peek_at(1))
+        float = true
+        bump!
+        digits!
+      end
+      if (peek == 'e' || peek == 'E') && (Lexer.digit?(peek_at(1)) || ((peek_at(1) == '+' || peek_at(1) == '-') && Lexer.digit?(peek_at(2))))
+        float = true
+        bump!
+        if peek == '+' || peek == '-'
+          bump!
+        end
+        digits!
+      end
+    end
+    # Suffix.
+    suffix_start = @pos
+    if peek == '_'
+      bump!
+    end
+    alpha = false
+    if p = peek
+      alpha = p.ascii_letter?
+    end
+    if alpha
+      word_start = @pos
+      while true
+        q = peek
+        break if q.nil?
+        break if !q.ascii_alphanumeric?
+        bump!
+      end
+      suffix = @src.byte_slice(word_start, @pos - word_start)
+      ints = ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128"]
+      if suffix == "f32" || suffix == "f64"
+        float = true
+      elsif !ints.includes?(suffix) || float
+        error!(Diag.at(Diagnostics::Codes::E0103, "invalid number suffix `#{suffix}`", span(suffix_start, @pos), help: "integer suffixes are i8..i128 and u8..u128; float suffixes are f32 and f64"))
+      end
+    else
+      @pos = suffix_start
+    end
+    text = @src.byte_slice(start, @pos - start)
+    if text.includes?("__") || text.ends_with?("_")
+      error!(Diag.at(Diagnostics::Codes::E0103, "invalid number `#{text}`", span(start, @pos), help: "use single `_` separators between digits"))
+    end
+    float ? Tok::Float(text) : Tok::Int(text)
+  end
+
+  private(drop) def digits! : Nil
+    while Lexer.digit?(peek) || peek == '_'
+      if peek == '_' && !(Lexer.digit?(peek_at(1)) || peek_at(1) == '_')
+        break
+      end
+      bump!
+    end
+  end
+
+  # Decodes one escape after a `\`; `start` is the backslash's offset.
+  private(drop) def escape!(start : Int64) : Char?
+    got = bump!
+    return nil if got.nil?
+    c = got
+    return '\\' if c == '\\'
+    return '"' if c == '"'
+    return '\'' if c == '\''
+    return '#' if c == '#'
+    return '\n' if c == 'n'
+    return '\t' if c == 't'
+    return '\r' if c == 'r'
+    return 0.chr if c == '0'
+    return 0x1b.chr if c == 'e'
+    return 0x0c.chr if c == 'f'
+    return 0x0b.chr if c == 'v'
+    return 0x07.chr if c == 'a'
+    return 0x08.chr if c == 'b'
+    if c == 'u'
+      digits = ""
+      braced = false
+      if peek == '{'
+        bump!
+        s = @pos
+        while Lexer.hex?(peek)
+          bump!
+        end
+        digits = @src.byte_slice(s, @pos - s)
+        if peek == '}'
+          bump!
+        else
+          bad_escape!(start)
+          return nil
+        end
+        braced = true
+      else
+        s = @pos
+        4.times do
+          if Lexer.hex?(peek)
+            bump!
+          end
+        end
+        digits = @src.byte_slice(s, @pos - s)
+      end
+      valid_len = braced ? digits.bytesize >= 1 && digits.bytesize <= 6 : digits.bytesize == 4
+      if valid_len
+        v = LexText.hex_value(digits)
+        if v <= 0x10FFFF && !(v >= 0xD800 && v <= 0xDFFF)
+          return v.chr
+        end
+      end
+      bad_escape!(start)
+      return nil
+    end
+    bad_escape!(start)
+    nil
+  end
+
+  private(drop) def bad_escape!(start : Int64) : Nil
+    text = @src.byte_slice(start, @pos - start)
+    error!(Diag.at(Diagnostics::Codes::E0104, "invalid escape `#{text}`", span(start, @pos), help: "escapes are \\\\ \\\" \\' \\# \\n \\t \\r \\0 \\e \\uXXXX and \\u{X...}; write \\\\ for a backslash"))
+  end
+
+  # Lexes string contents up to the closing `close` quote (consumed), or
+  # to the end of the line when `close` is nil. `open` is the offset of
+  # the opening quote, for errors.
+  private(drop) def string_parts!(close : Char?, open : Int64) : Array(LexPart)
+    parts = [] of LexPart
+    text = ""
+    while true
+      got = peek
+      if got.nil?
+        if !close.nil?
+          error!(Diag.at(Diagnostics::Codes::E0102, "unterminated string", span(open, open + 1), label: "this string is never closed"))
+        end
+        break
+      end
+      c = got
+      if close.nil? && c == '\n'
+        break
+      end
+      if close == c
+        bump!
+        break
+      end
+      if c == '\\'
+        s = @pos
+        bump!
+        if !close.nil? && peek == '\n'
+          # A backslash-newline inside a string continues it.
+          bump!
+          next
+        end
+        if ch = escape!(s)
+          text << ch.to_s
+        end
+      elsif c == '#' && peek_at(1) == '{' && @interp_depth >= MAX_INTERP_DEPTH
+        at = @pos
+        error!(Diag.at(Diagnostics::Codes::E0101, "string interpolations nested more than #{MAX_INTERP_DEPTH} levels deep", span(at, at + 2), help: "build the string in steps with local variables"))
+        @pos += 2
+        text << "\#{"
+      elsif c == '#' && peek_at(1) == '{'
+        if !text.empty?
+          parts << LexPart::Text(replace(mut text, ""))
+        end
+        s = @pos
+        @pos += 2
+        @interp_depth += 1
+        toks = tokens!(interp: true)
+        @interp_depth -= 1
+        if !@interp_closed
+          error!(Diag.at(Diagnostics::Codes::E0102, "unterminated interpolation", span(s, s + 2), label: "this `\#{` is never closed"))
+        end
+        parts << LexPart::Interp(toks)
+      else
+        # A run of plain characters at once (the Rust lexer pushes them one
+        # by one).
+        s = @pos
+        bump!
+        while @pos < @limit
+          b = @src.byte_at(@pos)
+          break if b == 92_u8 || b == 35_u8 || b == 10_u8
+          if cl = close
+            break if b.to_i64 == cl.ord.to_i64
+          end
+          @pos += LexText.char_len(b)
+        end
+        text << @src.byte_slice(s, @pos - s)
+      end
+    end
+    if !text.empty? || parts.empty?
+      parts << LexPart::Text(text)
+    end
+    parts
+  end
+
+  private(drop) def char_lit! : Tok
+    start = @pos
+    bump!
+    value : Char? = nil
+    if peek == '\\'
+      s = @pos
+      bump!
+      value = escape!(s)
+    elsif peek == '\'' || peek == '\n' || peek.nil?
+      value = nil
+    else
+      value = bump!
+    end
+    if peek == '\''
+      bump!
+    else
+      # Skip to the closing quote on this line, if any.
+      line_end = @limit
+      if i = @src.byte_index("\n", @pos)
+        line_end = i if i < @limit
+      end
+      found_quote = false
+      if q = @src.byte_index("'", @pos)
+        if q < line_end
+          @pos = q + 1
+          found_quote = true
+          error!(Diag.at(Diagnostics::Codes::E0102, "a char literal holds exactly one character", span(start, @pos), help: "use double quotes for a string"))
+        end
+      end
+      if !found_quote
+        error!(Diag.at(Diagnostics::Codes::E0102, "unterminated char literal", span(start, start + 1), label: "never closed"))
+      end
+      return Tok::CharTok(0.chr)
+    end
+    if v = value
+      return Tok::CharTok(v)
+    end
+    if @src.byte_slice(start, @pos - start) == "''"
+      error!(Diag.at(Diagnostics::Codes::E0102, "empty char literal", span(start, @pos), help: "a char literal holds exactly one character"))
+    end
+    Tok::CharTok(0.chr)
+  end
+
+  private(drop) def heredoc_start!(token_index : Int64) : Tok
+    start = @pos
+    @pos += 3
+    raw = peek == '\''
+    if raw
+      bump!
+    end
+    id_start = @pos
+    while Lexer.upper?(peek) || Lexer.digit?(peek) || peek == '_'
+      bump!
+    end
+    id = @src.byte_slice(id_start, @pos - id_start)
+    if raw
+      if peek == '\''
+        bump!
+      else
+        error!(Diag.at(Diagnostics::Codes::E0102, "unterminated heredoc name", span(start, @pos)))
+      end
+    end
+    @pending_heredocs << PendingHeredoc.new(token: token_index, id: id, raw: raw, opener: span(start, @pos))
+    Tok::Heredoc([] of LexPart, span(@pos, @pos))
+  end
+
+  # Reads the bodies of heredocs opened on the line just ended.
+  private(drop) def heredoc_bodies!(mut out : Array(Token)) : Nil
+    pending = replace(mut @pending_heredocs, [] of PendingHeredoc)
+    pending.each do |h|
+      return if heredoc_body!(mut out, h)
+    end
+  end
+
+  # One heredoc's body; true when it was never terminated (the Rust loop
+  # returns then).
+  private(drop) def heredoc_body!(mut out : Array(Token), h : PendingHeredoc) : Bool
+    body_start = @pos
+    # Find the terminator line: (start, end) of each body line.
+    line_starts = [] of Int64
+    line_ends = [] of Int64
+    at = @pos
+    found = false
+    term_start = 0
+    indent = 0
+    term_end = 0
+    while at < @limit
+      finish = @limit
+      if i = @src.byte_index("\n", at)
+        finish = i if i < @limit
+      end
+      if LexText.trim_equals?(@src, at, finish, h.id)
+        indent = LexText.leading_spaces(@src, at, finish)
+        term_start = at
+        term_end = finish
+        found = true
+        break
+      end
+      line_starts << at
+      line_ends << finish
+      at = finish + 1 < @limit ? finish + 1 : @limit
+      break if finish == @limit
+    end
+    if !found
+      error!(Diag.at(Diagnostics::Codes::E0102, "heredoc `#{h.id}` is never terminated", h.opener, help: "end it with a line holding only `#{h.id}`"))
+      @pos = @limit
+      return true
+    end
+    parts = [] of LexPart
+    # An interpolation in the body is lexed only up to the terminator, and
+    # lines it spans aren't lexed again as body text: re-lexing the rest
+    # of the file from each line made unclosed `#{`s in nested heredocs
+    # exponential (6 KB of input took 8 s and 2 GB).
+    full = @limit
+    @limit = term_start
+    consumed = 0
+    n = 0
+    while n < line_starts.size
+      ls = line_starts[n]
+      le = line_ends[n]
+      if ls < consumed
+        n += 1
+        next
+      end
+      if n > 0
+        Lexer.push_text(mut parts, "\n")
+      end
+      if LexText.blank?(@src, ls, le)
+        n += 1
+        next
+      end
+      lead = LexText.leading_spaces(@src, ls, le)
+      if lead < indent
+        w = lead > 1 ? lead : 1
+        w = le - ls if w > le - ls
+        error!(Diag.at(Diagnostics::Codes::E0102, "heredoc line is indented less than its terminator", span(ls, ls + w), help: "indent every line at least as far as the closing `#{h.id}`"))
+      end
+      content_start = ls + (lead < indent ? lead : indent)
+      if h.raw
+        Lexer.push_text(mut parts, @src.byte_slice(content_start, le - content_start))
+      else
+        @pos = content_start
+        got = string_parts!(nil, content_start)
+        got.each do |p|
+          case p
+          in Text(t) then Lexer.push_text(mut parts, t)
+          in Interp(toks) then parts << LexPart::Interp(toks.clone)
+          end
+        end
+        consumed = @pos
+      end
+      n += 1
+    end
+    @limit = full
+    if parts.empty?
+      parts << LexPart::Text("")
+    end
+    @pos = term_end + 1 < @limit ? term_end + 1 : @limit
+    body = span(body_start, term_end)
+    if h.token < out.size
+      out[h.token].tok = Tok::Heredoc(parts, body)
+    end
+    false
+  end
+
+  private(drop) def self.push_text(mut parts : Array(LexPart), s : String) : Nil
+    n = parts.size
+    if n > 0
+      joined : String? = nil
+      case parts[n - 1]
+      in Text(t) then joined = t + s
+      else
+        nil
+      end
+      if j = joined
+        parts[n - 1] = LexPart::Text(j)
+        return
+      end
+    end
+    parts << LexPart::Text(s.clone)
+  end
+
+  # Whether a `/` starts a regex rather than dividing: when what came
+  # before can't end a value (an operator, `(`, `,`, a keyword, the start
+  # of a line; `split(//)` is an empty regex), or after a name with a
+  # space before the `/` and none after it (`split /,/`, but `n // 2`).
+  private(drop) def self.regex_allowed?(prev : Array(Token), space : Bool, nxt : Char?) : Bool
+    return true if prev.empty?
+    value = false
+    case prev[prev.size - 1].tok
+    in Ident
+      # `n // 2` divides; `split /,/` passes a regex.
+      return space && !(nxt.nil? || nxt == ' ' || nxt == '\t' || nxt == '=' || nxt == '\n' || nxt == '/')
+    in Const, Field, Int, Float, CharTok, Str, Heredoc, Symbol, RegexTok, Magic
+      value = true
+    in Kw(k)
+      # `def /(other)`: an operator method's name.
+      value = k == "self" || k == "nil" || k == "true" || k == "false" || k == "end" || k == "def"
+    in Op(o)
+      # `x./(y)`, `x&./(y)`: a call of the `/` method.
+      value = o == ")" || o == "]" || o == "}" || o == "." || o == "&."
+    else
+      value = false
+    end
+    !value
+  end
+end
+
+# What the Rust lexer gets from `char` and `str`: UTF-8 lengths, Unicode
+# whitespace and trimming, on byte ranges of a text.
+#
+# ```rain
+# LexText.char_len(0xC3_u8) # => 2
+# LexText.trim_end("ab  ", 0, 4) # => 2
+# ```
+module LexText
+  # The length of the UTF-8 character whose first byte is `b`.
+  private(drop) def self.char_len(b : UInt8) : Int64
+    return 1 if b < 0x80_u8
+    return 4 if b >= 0xF0_u8
+    return 3 if b >= 0xE0_u8
+    2
+  end
+
+  # Whether Rust's `char::is_whitespace` holds (Unicode's White_Space).
+  private(drop) def self.whitespace?(o : Int64) : Bool
+    (o >= 9 && o <= 13) || o == 32 || o == 0x85 || o == 0xA0 || o == 0x1680 || (o >= 0x2000 && o <= 0x200A) || o == 0x2028 || o == 0x2029 || o == 0x202F || o == 0x205F || o == 0x3000
+  end
+
+  # Where `text[start...finish]` ends once trailing whitespace is trimmed
+  # (Rust's `trim_end`).
+  private(drop) def self.trim_end(text : String, start : Int64, finish : Int64) : Int64
+    e = finish
+    while e > start
+      s = e - 1
+      while s > start && (text.byte_at(s) & 0xC0_u8) == 0x80_u8
+        s -= 1
+      end
+      c = text.char_at_byte(s)
+      break if c.nil?
+      break if !LexText.whitespace?(c.ord.to_i64)
+      e = s
+    end
+    e
+  end
+
+  # Where `text[start...finish]` starts once leading whitespace is
+  # trimmed (Rust's `trim_start`).
+  private(drop) def self.trim_start(text : String, start : Int64, finish : Int64) : Int64
+    s = start
+    while s < finish
+      c = text.char_at_byte(s)
+      break if c.nil?
+      ch = c
+      break if !LexText.whitespace?(ch.ord.to_i64)
+      s += ch.bytesize
+    end
+    s
+  end
+
+  # Whether `text[start...finish].trim() == word`.
+  private(drop) def self.trim_equals?(text : String, start : Int64, finish : Int64, word : String) : Bool
+    s = LexText.trim_start(text, start, finish)
+    e = LexText.trim_end(text, s, finish)
+    e - s == word.bytesize && text.bytes_at?(s, word)
+  end
+
+  # Whether `text[start...finish]` is only whitespace.
+  private(drop) def self.blank?(text : String, start : Int64, finish : Int64) : Bool = LexText.trim_start(text, start, finish) == finish
+
+  # How many spaces (only ` `) start `text[start...finish]`.
+  private(drop) def self.leading_spaces(text : String, start : Int64, finish : Int64) : Int64
+    i = start
+    while i < finish && text.byte_at(i) == 32_u8
+      i += 1
+    end
+    i - start
+  end
+
+  # The value of hex digits (at most 6 of them).
+  private(drop) def self.hex_value(digits : String) : Int64
+    v = 0_i64
+    digits.each_byte do |b|
+      d = 0_i64
+      if b >= 48_u8 && b <= 57_u8
+        d = b.to_i64 - 48
+      elsif b >= 97_u8 && b <= 102_u8
+        d = b.to_i64 - 87
+      else
+        d = b.to_i64 - 55
+      end
+      v = v * 16 + d
+    end
+    v
+  end
+end

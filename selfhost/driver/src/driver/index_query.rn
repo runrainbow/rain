@@ -1,0 +1,415 @@
+# crates/driver/src/index_query.rs: the `rain query` commands that read
+# the definition index (docs/index.md, docs/query.md): `definitions`,
+# `dependents`, `callers`, `changed` and `snapshot`.
+#
+# How the port differs: Rust's `BTreeMap`s keyed by `Dep` are `Hash`es
+# keyed by `IndexDep#sort_key`, read in sorted order where the order shows;
+# `Diff` holds indices into the two listings.
+require "sqlite"
+require "./index"
+require "./paths"
+require "./drop"
+require "./check_cmd"
+require "./query"
+require "./iface"
+require "./doc"
+require "hir"
+
+# What changed between two listings (Rust's `Diff`): indices into the old
+# and the new definitions.
+struct IndexDiff
+  property added : Array(Int64) = [] of Int64
+  property removed : Array(Int64) = [] of Int64
+  # (old, new): same kind and body, another key.
+  property renamed : Array({Int64, Int64}) = [] of {Int64, Int64}
+  # (old, new, body changed, signature changed).
+  property changed : Array({Int64, Int64, Bool, Bool}) = [] of {Int64, Int64, Bool, Bool}
+  # Same body and signature, but something they name changed.
+  property through_deps : Array({Int64, Int64}) = [] of {Int64, Int64}
+end
+
+# What a loaded index holds: its drop, the files it was written from and
+# its definitions.
+struct IndexLoaded
+  property drop : String = ""
+  property files : Array({String, String}) = [] of {String, String}
+  property defs : Array(IndexDef) = [] of IndexDef
+end
+
+# index_query.rs's functions.
+module IndexQuery
+  # The index of the drop at `path`, checked first unless `from_index`.
+  def self.load(path : String, from_index : Bool) : IndexLoaded | QueryError
+    if !from_index
+      if errors = CheckCmd.check_quietly(path)
+        return QueryError.new(errors)
+      end
+    end
+    db = DefIndex.open_read(DefIndex.db_path(path))
+    if db.nil?
+      if from_index
+        return QueryError.new("there's no definition index for this drop yet; run `rain check` first")
+      end
+      return QueryError.new("the definition index couldn't be written (RAIN_INDEX=0, or another `rain` held it); run `rain check` again")
+    end
+    defs = DefIndex.read_defs(db)
+    return QueryError.new(defs.message) if defs.is_a?(Sqlite::SqlError)
+    files = DefIndex.read_files(db)
+    return QueryError.new(files.message) if files.is_a?(Sqlite::SqlError)
+    drop = ""
+    if m = DefIndex.meta(db, "drop")
+      drop = m
+    end
+    IndexLoaded.new(drop: drop, files: files, defs: defs)
+  end
+
+  # `path`'s file as the index names it (relative to its drop's folder), if
+  # `path` is a `.rn` file.
+  def self.file_filter(path : String) : String?
+    return nil if Paths.extension(path) != "rn"
+    abs = Paths.canonicalize(path)
+    return nil if abs.nil?
+    root : String? = nil
+    if m = Drops.find_manifest(path)
+      r = Paths.dir_of(m)
+      r = "." if r.empty?
+      root = Paths.canonicalize(r)
+    end
+    if rt = root
+      rel = Iface.strip_prefix(abs, rt)
+      return Paths.display(abs) if rel == abs
+      return rel
+    end
+    Paths.file_name(abs)
+  end
+
+  # `file:line:col`.
+  def self.at(d : IndexDef) : String = "#{d.file}:#{d.line}:#{d.col}"
+
+  # `rain query definitions [PATH]`.
+  def self.definitions(path : String, from_index : Bool, json : Bool) : String | QueryError
+    got = IndexQuery.load(path, from_index)
+    return got if got.is_a?(QueryError)
+    only = IndexQuery.file_filter(path)
+    defs = [] of IndexDef
+    got.defs.each do |d|
+      if o = only
+        defs << d.clone if d.file == o
+      else
+        defs << d.clone
+      end
+    end
+    if json
+      files = [] of {String, String}
+      got.files.each do |f|
+        if o = only
+          files << f.clone if f[0] == o
+        else
+          files << f.clone
+        end
+      end
+      return "#{DefIndex.listing_json(got.drop, files, defs).to_s}\n"
+    end
+    out = ""
+    defs.each { |d| out << "#{IndexQuery.at(d)} #{d.kind} #{d.name}  #{d.definition_hash}\n" }
+    out << "no definitions\n" if out.empty?
+    out
+  end
+
+  # The kind of reference a definition is named by.
+  #
+  # ```rain
+  # IndexQuery.ref_kind("enum") # => "type"
+  # IndexQuery.ref_kind("method") # => "function"
+  # ```
+  def self.ref_kind(kind : String) : String
+    return "type" if ["struct", "class", "module", "enum", "lib", "c_struct"].includes?(kind)
+    return "constant" if kind == "constant"
+    "function"
+  end
+
+  # A definition as something others name.
+  def self.as_dep(d : IndexDef) : IndexDep
+    prefix = "#{d.drop}|"
+    name = d.key.starts_with?(prefix) ? d.key.byte_slice(prefix.bytesize, d.key.bytesize - prefix.bytesize) : d.key
+    IndexDep.new(drop: d.drop, kind: IndexQuery.ref_kind(d.kind), name: name)
+  end
+
+  # What `name` stands for: definitions of the drop, else names of other
+  # drops that its definitions use; sorted.
+  def self.targets(defs : Array(IndexDef), name : String) : Array(IndexDep)
+    local = [] of IndexDep
+    defs.each do |d|
+      if d.name == name || d.key == name || d.key == "#{d.drop}|#{name}" || (IndexQuery.ref_kind(d.kind) != "function" && Doc.last_segment(d.name) == name)
+        local << IndexQuery.as_dep(d)
+      end
+    end
+    return DefIndex.sorted_deps(local) if !local.empty?
+    # A name of another drop (`String#size`, `core|String#size/0`).
+    out = [] of IndexDep
+    defs.each do |d|
+      d.deps.each do |x|
+        base = x.name
+        if k = x.name.byte_index("/")
+          base = x.name.byte_slice(0, k)
+        end
+        if x.name == name || base == name || "#{x.drop}|#{x.name}" == name || Doc.last_segment(x.name) == name
+          out << x.clone
+        end
+      end
+    end
+    DefIndex.sorted_deps(out)
+  end
+
+  # `rain query dependents NAME` and `rain query callers NAME` (`calls`).
+  def self.dependents(path : String, name : String, calls : Bool, all : Bool, from_index : Bool, json : Bool) : String | QueryError
+    got = IndexQuery.load(path, from_index)
+    return got if got.is_a?(QueryError)
+    IndexQuery.dependents_in(got.defs, name, calls, all, json)
+  end
+
+  private def self.dependents_in(defs : Array(IndexDef), name : String, calls : Bool, all : Bool, json : Bool) : String | QueryError
+    want = IndexQuery.targets(defs, name)
+    if calls
+      kept = [] of IndexDep
+      want.each { |t| kept << t.clone if t.kind == "function" }
+      if kept.empty? && !want.empty?
+        return QueryError.new("`#{name}` isn't a function or method; `rain query dependents #{name}` lists what names it")
+      end
+      want = kept
+    end
+    return QueryError.new("nothing in the definition index is named `#{name}`") if want.empty?
+    # Who names each name, from the dependencies (one pass over them).
+    named_by = {} of String => Array(Int64)
+    i = 0
+    while i < defs.size
+      if !(calls && IndexQuery.ref_kind(defs[i].kind) == "type")
+        defs[i].deps.each do |x|
+          if !(calls && x.kind != "function")
+            list = [] of Int64
+            if l = named_by[x.sort_key]?
+              list = l.clone
+            end
+            list << i
+            named_by[x.sort_key] = list
+          end
+        end
+      end
+      i += 1
+    end
+    depth = {} of Int64 => Int64
+    frontier = want.clone
+    level = 1_i64
+    while !frontier.empty?
+      nxt = [] of IndexDep
+      frontier.each do |t|
+        if l = named_by[t.sort_key]?
+          l.each do |j|
+            if !depth.has_key?(j)
+              depth[j] = level
+              nxt << IndexQuery.as_dep(defs[j])
+            end
+          end
+        end
+      end
+      break if !all
+      frontier = nxt
+      level += 1
+    end
+    # The targets themselves aren't their own dependents.
+    wanted = Set(String).new
+    want.each { |t| wanted << t.sort_key }
+    found = [] of {Int64, Int64}
+    depth.each do |j, l|
+      found << {l, j} if !wanted.includes?(IndexQuery.as_dep(defs[j]).sort_key)
+    end
+    found.sort! do |a, b|
+      if a[0] != b[0]
+        a[0] <=> b[0]
+      elsif defs[a[1]].file != defs[b[1]].file
+        defs[a[1]].file <=> defs[b[1]].file
+      elsif defs[a[1]].start_byte != defs[b[1]].start_byte
+        defs[a[1]].start_byte <=> defs[b[1]].start_byte
+      else
+        defs[a[1]].key <=> defs[b[1]].key
+      end
+    end
+    if json
+      list = [] of JsonValue
+      found.each do |x|
+        list << JsonValue::Obj([{"key", JsonValue::Str(defs[x[1]].key)}, {"name", JsonValue::Str(defs[x[1]].name)}, {"kind", JsonValue::Str(defs[x[1]].kind)}, {"file", JsonValue::Str(defs[x[1]].file)}, {"span", DefIndex.span_json(defs[x[1]])}, {"depth", JsonValue::Int(x[0])}])
+      end
+      ts = [] of JsonValue
+      want.each { |t| ts << DefIndex.dep_json(t) }
+      v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"name", JsonValue::Str(name.clone)}, {"targets", JsonValue::Arr(ts)}, {"dependents", JsonValue::Arr(list)}])
+      return "#{v.to_s}\n"
+    end
+    out = ""
+    found.each do |x|
+      via = all && x[0] > 1 ? "  (depth #{x[0]})" : ""
+      out << "#{IndexQuery.at(defs[x[1]])} #{defs[x[1]].kind} #{defs[x[1]].name}#{via}\n"
+    end
+    if out.empty?
+      what = calls ? "calls" : "names"
+      out << "nothing #{what} `#{name}`\n"
+    end
+    out
+  end
+
+  # Compares two listings by key; a removed definition and an added one of
+  # the same kind and body hash are a rename (first by key, preferring the
+  # same file).
+  def self.diff(old : Array(IndexDef), new : Array(IndexDef)) : IndexDiff
+    olds = IndexQuery.by_key(old)
+    news = IndexQuery.by_key(new)
+    out = IndexDiff.new
+    added = [] of Int64
+    k = 0
+    while k < news.keys.size
+      n = news.values[k]
+      if o = olds[news.keys[k]]?
+        body = old[o].body_hash != new[n].body_hash
+        sig = old[o].signature_hash != new[n].signature_hash || old[o].kind != new[n].kind
+        if body || sig
+          out.changed << {o, n, body, sig}
+        elsif old[o].definition_hash != new[n].definition_hash
+          out.through_deps << {o, n}
+        end
+      else
+        added << n
+      end
+      k += 1
+    end
+    taken = [] of Bool
+    added.size.times { taken << false }
+    k = 0
+    while k < olds.keys.size
+      o = olds.values[k]
+      if !news.has_key?(olds.keys[k])
+        pick = -1
+        j = 0
+        while j < added.size && pick < 0
+          pick = j if !taken[j] && new[added[j]].kind == old[o].kind && new[added[j]].body_hash == old[o].body_hash && new[added[j]].file == old[o].file
+          j += 1
+        end
+        j = 0
+        while j < added.size && pick < 0
+          pick = j if !taken[j] && new[added[j]].kind == old[o].kind && new[added[j]].body_hash == old[o].body_hash
+          j += 1
+        end
+        if pick >= 0
+          taken[pick] = true
+          out.renamed << {o, added[pick]}
+        else
+          out.removed << o
+        end
+      end
+      k += 1
+    end
+    k = 0
+    while k < added.size
+      out.added << added[k] if !taken[k]
+      k += 1
+    end
+    out
+  end
+
+  # Definitions by key, in key order (a later one of a key replaces an
+  # earlier one, as collecting into a map does).
+  def self.by_key(defs : Array(IndexDef)) : Hir::SortedMap(String, Int64)
+    out = Hir::SortedMap(String, Int64).new
+    i = 0
+    while i < defs.size
+      out[defs[i].key] = i
+      i += 1
+    end
+    out
+  end
+
+  # A definition as `changed` lists it.
+  private def self.brief(x : IndexDef) : Array({String, JsonValue})
+    [{"key", JsonValue::Str(x.key)}, {"name", JsonValue::Str(x.name)}, {"kind", JsonValue::Str(x.kind)}, {"file", JsonValue::Str(x.file)}, {"line", JsonValue::Int(x.line)}]
+  end
+
+  # `rain query changed OLD [NEW]`.
+  def self.changed(old : String, new : String?, path : String, json : Bool) : String | QueryError
+    a = DefIndex.read_listing(old)
+    return QueryError.new(a) if a.is_a?(String)
+    b : {String, Array(IndexDef)} | String = ""
+    if n = new
+      b = DefIndex.read_listing(n)
+    else
+      got = IndexQuery.load(path, from_index: false)
+      return got if got.is_a?(QueryError)
+      b = {got.drop, got.defs.clone}
+    end
+    return QueryError.new(b) if b.is_a?(String)
+    IndexQuery.changed_in(a[1], b[1], json)
+  end
+
+  private def self.changed_in(olds : Array(IndexDef), news : Array(IndexDef), json : Bool) : String
+    d = IndexQuery.diff(olds, news)
+    if json
+      added = [] of JsonValue
+      d.added.each { |x| added << JsonValue::Obj(IndexQuery.brief(news[x])) }
+      removed = [] of JsonValue
+      d.removed.each { |x| removed << JsonValue::Obj(IndexQuery.brief(olds[x])) }
+      renamed = [] of JsonValue
+      d.renamed.each do |x|
+        renamed << JsonValue::Obj([{"from", JsonValue::Obj(IndexQuery.brief(olds[x[0]]))}, {"to", JsonValue::Obj(IndexQuery.brief(news[x[1]]))}, {"signature_changed", JsonValue::Boolean(olds[x[0]].signature_hash != news[x[1]].signature_hash)}])
+      end
+      changed = [] of JsonValue
+      d.changed.each do |x|
+        e = IndexQuery.brief(news[x[1]])
+        e << {"body", JsonValue::Boolean(x[2])}
+        e << {"signature", JsonValue::Boolean(x[3])}
+        changed << JsonValue::Obj(e)
+      end
+      through = [] of JsonValue
+      d.through_deps.each { |x| through << JsonValue::Obj(IndexQuery.brief(news[x[1]])) }
+      v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"added", JsonValue::Arr(added)}, {"removed", JsonValue::Arr(removed)}, {"renamed", JsonValue::Arr(renamed)}, {"changed", JsonValue::Arr(changed)}, {"dependencies_changed", JsonValue::Arr(through)}])
+      return "#{v.to_s}\n"
+    end
+    out = ""
+    d.added.each { |x| out << "added    #{news[x].kind} #{news[x].name} (#{IndexQuery.at(news[x])})\n" }
+    d.removed.each { |x| out << "removed  #{olds[x].kind} #{olds[x].name} (#{IndexQuery.at(olds[x])})\n" }
+    d.renamed.each { |x| out << "renamed  #{news[x[1]].kind} #{olds[x[0]].name} -> #{news[x[1]].name} (#{IndexQuery.at(news[x[1]])})\n" }
+    d.changed.each do |x|
+      what = "body"
+      if x[2] && x[3]
+        what = "signature and body"
+      elsif x[3]
+        what = "signature"
+      end
+      out << "changed  #{news[x[1]].kind} #{news[x[1]].name} (#{what}; #{IndexQuery.at(news[x[1]])})\n"
+    end
+    d.through_deps.each { |x| out << "changed  #{news[x[1]].kind} #{news[x[1]].name} (what it depends on; #{IndexQuery.at(news[x[1]])})\n" }
+    out << "no definitions changed\n" if out.empty?
+    out
+  end
+
+  # `rain query snapshot FILE`: a consistent copy of the index (SQLite's
+  # `VACUUM INTO`), even while another process updates it.
+  def self.snapshot(path : String, file : String, json : Bool) : String | QueryError
+    # Not following a symlink: a dangling one made VACUUM INTO create the
+    # file it points to.
+    if !File.info(file, follow_symlinks: false).is_a?(IoError)
+      return QueryError.new("#{Paths.display(file)} exists; give a new file")
+    end
+    if errors = CheckCmd.check_quietly(path)
+      return QueryError.new(errors)
+    end
+    index = DefIndex.db_path(path)
+    return QueryError.new("the definition index couldn't be written; run `rain check` again") if DefIndex.open_read(index).nil?
+    # A reader has `query_only` on, which refuses `VACUUM INTO`: the copy
+    # is made over a connection that may write (this is Rain's own index).
+    db = Sqlite::Db.open(index, read_only: false)
+    return QueryError.new(db.message) if db.is_a?(Sqlite::SqlError)
+    done = db.exec("VACUUM INTO ?1", [file.clone] of Sqlite::SqlValue)
+    return QueryError.new(done.message) if done.is_a?(Sqlite::SqlError)
+    if json
+      return "#{JsonValue::Obj([{"version", JsonValue::Int(1)}, {"wrote", JsonValue::Str(file.clone)}]).to_s}\n"
+    end
+    "wrote #{file}\n"
+  end
+end

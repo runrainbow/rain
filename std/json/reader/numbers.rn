@@ -1,0 +1,147 @@
+require "../bytes"
+require "../reader"
+require "./fault"
+
+# A number as it was read: one written without a point or an exponent that
+# fits an `Int64` is whole, and any other a `Float64`.
+private struct Number
+  getter whole : Bool
+  getter int : Int64
+  getter float : Float64
+
+  def self.of_int(value : Int64) : Number = Number.new(whole: true, int: value, float: 0.0)
+  def self.of_float(value : Float64) : Number = Number.new(whole: false, int: 0, float: value)
+end
+
+struct Reader
+  # Reads the number that's next: there's a digit or a minus.
+  #
+  # It looks at each digit once, for the grammar, and keeps the number as
+  # `digits * 10 ** scale`. That's enough for nearly all; `exact_float`
+  # is for the rest.
+  private(drop) def number! : Number
+    start = @at
+    at = start
+    negative = byte_at(at) == MINUS
+    at = at &+ 1 if negative
+    # Wraps around past 19 digits, and then isn't used.
+    digits = 0_u64
+
+    first = at
+    while d = digit_at(at)
+      digits = digits &* 10_u64 &+ d
+      at = at &+ 1
+    end
+    count = at &- first
+    return bad_number!(Fault::Digit, at) if count == 0
+    return bad_number!(Fault::LeadingZero, first) if count > 1 && byte_at(first) == ZERO
+
+    scale = 0
+    whole = true
+    if byte_at(at) == POINT
+      whole = false
+      at = at &+ 1
+      first = at
+      while d = digit_at(at)
+        digits = digits &* 10_u64 &+ d
+        at = at &+ 1
+      end
+      return bad_number!(Fault::Digit, at) if at == first
+      scale = first &- at
+      count = count &- scale
+    end
+    digits_end = at
+    if byte_at(at) | 32_u8 == SMALL_E
+      whole = false
+      at = at &+ 1
+      sign = byte_at(at)
+      at = at &+ 1 if sign == PLUS || sign == MINUS
+      first = at
+      exponent = 0
+      while d = digit_at(at)
+        # Past this any number is 0 or too large, whatever its digits.
+        exponent = exponent * 10 + d.to_i64 if exponent < 100000000000000
+        at = at &+ 1
+      end
+      return bad_number!(Fault::Digit, at) if at == first
+      scale += sign == MINUS ? -exponent : exponent
+    end
+    @at = at
+
+    if whole && count <= 19
+      return Number.of_int(negative ? -digits.to_i64 : digits.to_i64) if digits <= INT_MAX
+      return Number.of_int(Int64::MIN) if negative && digits == INT_MAX + 1_u64
+    end
+    value = 0.0
+    if count <= 19 && digits <= EXACT_DIGITS && scale >= -22 && scale <= 22
+      # Both are exactly a Float64, so the one division or multiplication
+      # rounds correctly (Clinger, "How to read floating point numbers
+      # accurately", 1990).
+      value = digits.to_f64
+      value = scale < 0 ? value / POWERS_OF_TEN[-scale] : value * POWERS_OF_TEN[scale]
+      value = -value if negative
+    else
+      value = exact_float(start, digits_end, at, scale)
+    end
+    return bad_number!(Fault::TooLarge, start) if value.infinite?
+    Number.of_float(value)
+  end
+
+  private def bad_number!(fault : Fault, at : Int64) : Number
+    stop!(fault, at)
+    Number.of_int(0)
+  end
+
+  # What the digit at `at` stands for, or nil if there's none.
+  private def digit_at(at : Int64) : UInt64?
+    b = @text.byte_at_or_nil(at)
+    b.nil? || b < ZERO || b > NINE ? nil : (b - ZERO).to_u64
+  end
+
+  # The number from `start` to `stop`, whose digits end at `digits_end`, the
+  # last of them worth `10 ** scale`. `String#to_f64` rounds correctly, but
+  # may take much longer than a long number has digits, so it's given at
+  # most `ENOUGH_DIGITS` of them.
+  private def exact_float(start : Int64, digits_end : Int64, stop : Int64, scale : Int64) : Float64
+    return as_float(@text.byte_slice(start, stop - start)) if stop - start <= ENOUGH_DIGITS
+
+    kept = [] of UInt8
+    dropped = 0
+    # Whether the digits dropped are more than zeros. Then a 1 stands for
+    # them all: no number that two Float64s are equally near to has so many
+    # digits, so it's only which side of one it's on that they decide.
+    more = false
+    i = start
+    while i < digits_end
+      b = byte_at(i)
+      if b == MINUS || b == POINT || b == ZERO && kept.empty?
+        # Not a digit, or one that says nothing.
+      elsif kept.size < ENOUGH_DIGITS
+        kept << b
+      else
+        dropped += 1
+        more = more || b != ZERO
+      end
+      i += 1
+    end
+    kept << ZERO if kept.empty?
+    if more
+      kept << ZERO &+ 1_u8
+      dropped -= 1
+    end
+    value = as_float("#{String.from_bytes(kept)}e#{scale + dropped}")
+    byte_at(start) == MINUS ? -value : value
+  end
+end
+
+# `text` is always a number, so it's never infinite for want of one.
+private def as_float(text : String) : Float64 = text.to_f64 || Float64::INFINITY
+
+private INT_MAX = 9223372036854775807_u64
+# 2 ** 53: every whole number up to it is exactly a Float64.
+private EXACT_DIGITS = 9007199254740992_u64
+# More digits than any number halfway between two Float64s has: at most 767.
+private ENOUGH_DIGITS = 800
+
+# Those that are exactly a Float64.
+private POWERS_OF_TEN = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]

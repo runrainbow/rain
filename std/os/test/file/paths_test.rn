@@ -1,0 +1,288 @@
+require "./support"
+
+private def mode_of(path : String) : Int64
+  info = File.info(path)
+  info.is_a?(IoError) ? panic(info.message) : info.permissions
+end
+
+test "copy: contents and permission bits, whatever was there" do
+  data = (0...700_000).to_a.map { |n| (n * 7 % 251).to_u8 }
+  done(File.write_bytes("/tmp/src", data))
+  [0o600, 0o644, 0o666, 0o777, 0o400, 0o444].each do |mode|
+    done(File.chmod("/tmp/src", mode))
+    # New, wider and longer, narrower and shorter.
+    _ = File.delete?("/tmp/new")
+    done(File.write("/tmp/long", "x" * 900_000))
+    done(File.chmod("/tmp/long", 0o666))
+    done(File.write("/tmp/short", "x"))
+    done(File.chmod("/tmp/short", 0o200))
+    ["/tmp/new", "/tmp/long", "/tmp/short"].each do |dst|
+      done(File.copy("/tmp/src", dst))
+      assert_eq(mode_of(dst), mode)
+      assert_eq(number(File.size(dst)), 700_000)
+      done(File.chmod(dst, 0o600))
+      assert(bytes(File.read_bytes(dst)) == data)
+    end
+  end
+end
+
+test "copy leaves out set-user, set-group and sticky" do
+  done(File.write("/tmp/src", "#!"))
+  done(File.chmod("/tmp/src", 0o6755))
+  assert_eq(mode_of("/tmp/src"), 0o6755)
+  done(File.copy("/tmp/src", "/tmp/new"))
+  assert_eq(mode_of("/tmp/new"), 0o755)
+  done(File.write("/tmp/old", "x"))
+  done(File.chmod("/tmp/old", 0o4755))
+  done(File.copy("/tmp/src", "/tmp/old"))
+  assert_eq(mode_of("/tmp/old"), 0o755)
+end
+
+test "copy onto itself changes nothing" do
+  done(File.write("/tmp/src", "precious"))
+  done(File.chmod("/tmp/src", 0o4755))
+  done(File.symlink("src", "/tmp/link"))
+  done(File.link("/tmp/src", "/tmp/hard"))
+  ["/tmp/src", "/tmp/link", "/tmp/hard", "/tmp/../tmp/src", "/tmp//src"].each do |path|
+    done(File.copy("/tmp/src", path))
+    done(File.copy(path, "/tmp/src"))
+    assert_eq(text(File.read("/tmp/src")), "precious")
+    assert_eq(mode_of("/tmp/src"), 0o4755)
+  end
+  assert(File.symlink?("/tmp/link"))
+end
+
+test "copy that can't be doesn't touch what's there" do
+  done(File.write("/tmp/dst", "old"))
+  done(File.chmod("/tmp/dst", 0o640))
+  assert_eq(refused(File.copy("/tmp", "/tmp/dst")), "Error reading file: '/tmp': Is a directory")
+  assert_eq(refused(File.copy("/tmp/none", "/tmp/dst")), "Error opening file with mode 'r': '/tmp/none': No such file or directory")
+  assert_eq(text(File.read("/tmp/dst")), "old")
+  assert_eq(mode_of("/tmp/dst"), 0o640)
+  assert(File.copy("/tmp", "/tmp/new").is_a?(IoError))
+  assert(!File.exists?("/tmp/new"))
+  assert_eq(refused(File.copy("/tmp/dst", "/tmp")), "Error opening file with mode 'w': '/tmp': Is a directory")
+  done(File.write("/tmp/empty", ""))
+  done(File.copy("/tmp/empty", "/tmp/dst"))
+  assert(File.empty?("/tmp/dst"))
+  done(File.copy("/tmp/dst", "/dev/null"))
+end
+
+test "same_content?" do
+  done(File.write("/tmp/a", "x" * 600_000 + "a"))
+  done(File.write("/tmp/b", "x" * 600_000 + "b"))
+  done(File.write("/tmp/c", "x" * 600_000))
+  done(File.copy("/tmp/a", "/tmp/d"))
+  assert(File.same_content?("/tmp/a", "/tmp/a"))
+  assert(File.same_content?("/tmp/a", "/tmp/d"))
+  assert(!File.same_content?("/tmp/a", "/tmp/b"))
+  assert(!File.same_content?("/tmp/a", "/tmp/c"))
+  assert(!File.same_content?("/tmp/a", "/tmp/none"))
+  assert(!File.same_content?("/tmp/none", "/tmp/none"))
+  assert(!File.same_content?("/tmp", "/tmp"))
+  assert(!File.same_content?("/dev/null", "/dev/null"))
+  done(File.chmod("/tmp/d", 0o000))
+  assert(!File.same_content?("/tmp/a", "/tmp/d"))
+end
+
+test "questions are false, never errors" do
+  done(File.write("/tmp/a", "x"))
+  done(File.symlink("a", "/tmp/link"))
+  done(File.symlink("none", "/tmp/dangling"))
+  done(File.symlink("loop", "/tmp/loop"))
+  assert(File.exists?("/tmp/link") && File.file?("/tmp/link") && File.symlink?("/tmp/link"))
+  assert(!File.exists?("/tmp/dangling") && File.symlink?("/tmp/dangling") && !File.file?("/tmp/dangling"))
+  assert(!File.exists?("/tmp/loop") && !File.file?("/tmp/loop") && File.symlink?("/tmp/loop"))
+  done(File.chmod("/tmp/a", 0o000))
+  assert(!File.readable?("/tmp/a") && !File.writable?("/tmp/a") && !File.executable?("/tmp/a") && File.exists?("/tmp/a"))
+  done(File.chmod("/tmp/a", 0o500))
+  assert(File.readable?("/tmp/a") && !File.writable?("/tmp/a") && File.executable?("/tmp/a"))
+  assert(!File.empty?("/tmp/a") && !File.empty?("/tmp/none") && !File.empty?("/tmp") && !File.empty?("/dev/null"))
+  ["", "/tmp/a/b", "x" * 100_000].each do |path|
+    assert(!File.exists?(path) && !File.file?(path) && !File.directory?(path) && !File.symlink?(path) && !File.empty?(path))
+    assert(!File.delete?(path) && !Dir.delete?(path) && !Dir.exists?(path) && !Dir.empty?(path))
+  end
+end
+
+test "touch" do
+  done(File.touch("/tmp/new", Time.unix(42)))
+  assert_eq(number(File.size("/tmp/new")), 0)
+  done(File.write("/tmp/new", "kept"))
+  done(File.touch("/tmp/new", Time.unix(43)))
+  info = File.info("/tmp/new")
+  assert(info.is_a?(File::Info) && info.modification_seconds == 43)
+  assert_eq(text(File.read("/tmp/new")), "kept")
+  # Written by nobody, but its owner may set its times.
+  done(File.chmod("/tmp/new", 0o400))
+  done(File.touch("/tmp/new"))
+  done(File.touch("/tmp"))
+  assert(File.touch("/tmp/no/new").is_a?(IoError))
+  assert(File.touch("").is_a?(IoError))
+  f = opened("/tmp/new")
+  done(f.touch(Time.unix(44)))
+  info = File.info("/tmp/new")
+  assert(info.is_a?(File::Info) && info.modification_time == Time.unix(44))
+end
+
+test "times at the ends" do
+  done(File.write("/tmp/a", ""))
+  [Time.utc(1, 1, 1), Time.utc(9999, 12, 31), Time.unix(-1), Time.unix_ns(Int64::MAX), Time.unix_ns(Int64::MIN)].each do |time|
+    done(File.utime(time, time, "/tmp/a"))
+    info = File.info("/tmp/a")
+    assert(info.is_a?(File::Info) && info.modification_time.to_unix_ns == time.to_unix_ns)
+  end
+  [Int64::MIN, Int64::MAX].each do |seconds|
+    info = File::Info.new(size: 0, permissions: 0, type: File::Type::File, modification_seconds: seconds, modification_nanoseconds: 999_999_999)
+    assert_eq(info.modification_time.year, seconds < 0 ? 1 : 9999)
+  end
+end
+
+test "tempname" do
+  dir = real_dir
+  name = File.tempname("a", ".txt", dir)
+  assert_eq(File.dirname(name), dir)
+  parts = File.basename(name, ".txt").split("-")
+  assert_eq(parts.size, 4)
+  assert_eq(parts[0], "a")
+  assert_eq(parts[1].bytesize, 8)
+  assert_eq(parts[2], Os.pid.to_s)
+  assert_eq(parts[3].bytesize, 8)
+  assert(parts[3].to_i64(36).is_a?(Int64))
+  assert_eq(File.basename(File.tempname).split("-").size, 3)
+  assert(File.tempname(".sock").ends_with?(".sock"))
+  # Nothing in a name leads out of the folder.
+  ["../../etc/x", "/etc/x", "a\0b", "..", "/"].each do |bad|
+    assert_eq(File.dirname(File.tempname(bad, bad, "/tmp")), "/tmp")
+    done(File.write(File.tempname(bad, bad, dir), ""))
+  end
+  assert_eq(names(Dir.children(dir)).size, 5)
+  seen = Set(String).new
+  2000.times { |_n| seen << File.tempname }
+  assert_eq(seen.size, 2000)
+  delete_all(dir)
+end
+
+test "join" do
+  assert_eq(File.join, "")
+  assert_eq(File.join("a"), "a")
+  assert_eq(File.join("/", "a"), "/a")
+  assert_eq(File.join("a", "/b/", "/c"), "a/b/c")
+  assert_eq(File.join("a", ""), "a/")
+  assert_eq(File.expand_path("~x", "/a"), "/a/~x")
+end
+
+test "mkdir_p" do
+  done(Dir.mkdir_p("/tmp/a/b/c/"))
+  assert(Dir.exists?("/tmp/a/b/c"))
+  done(Dir.mkdir_p("/tmp/a/b/c"))
+  done(Dir.mkdir_p("/tmp//d///e"))
+  assert(Dir.exists?("/tmp/d/e"))
+  done(Dir.mkdir_p("/tmp/f/../g/./h"))
+  assert(Dir.exists?("/tmp/f") && Dir.exists?("/tmp/g/h"))
+  done(Dir.mkdir_p("/"))
+  done(Dir.cd("/tmp"))
+  done(Dir.mkdir_p("r/s"))
+  done(Dir.mkdir_p("."))
+  done(Dir.mkdir_p(".."))
+  assert(Dir.exists?("/tmp/r/s"))
+  done(Dir.mkdir_p("r/" + "x/" * 200))
+  assert(Dir.mkdir_p("").is_a?(IoError))
+  done(File.write("/tmp/file", ""))
+  assert_eq(refused(Dir.mkdir_p("/tmp/file")), "Unable to create directory: '/tmp/file': File exists")
+  assert_eq(refused(Dir.mkdir_p("/tmp/file/x/y")), "Unable to create directory: '/tmp/file/x/y': Not a directory")
+  done(File.symlink("a", "/tmp/to_a"))
+  done(Dir.mkdir_p("/tmp/to_a"))
+  done(Dir.mkdir_p("/tmp/to_a/new/one"))
+  assert(Dir.exists?("/tmp/a/new/one"))
+  done(File.symlink("nowhere", "/tmp/dangling"))
+  assert(Dir.mkdir_p("/tmp/dangling").is_a?(IoError))
+  assert(Dir.mkdir_p("/tmp/dangling/x").is_a?(IoError))
+  # Those above can still be entered, and nobody else gets more.
+  done(Dir.mkdir_p("/tmp/tight/in", 0o500))
+  assert_eq(mode_of("/tmp/tight"), 0o700)
+  assert_eq(mode_of("/tmp/tight/in"), 0o500)
+  took = Time.measure do
+    assert(Dir.mkdir_p("/tmp/" + "a/" * 100_000).is_a?(IoError))
+  end
+  assert(took < 1.seconds)
+end
+
+test "mkdir_p from many threads at once" do
+  dir = real_dir
+  20.times do |round|
+    results = (0...8).to_a.par_map { |k| Dir.mkdir_p("#{dir}/#{round}/a/b/c/d/#{k % 2}").is_a?(Nil) }
+    assert(results.all? { |r| r })
+  end
+  delete_all(dir)
+end
+
+test "mkdir never takes what's there" do
+  done(File.symlink("/tmp", "/tmp/link"))
+  assert(Dir.mkdir("/tmp/link").is_a?(IoError))
+  done(File.symlink("/tmp/later", "/tmp/dangling"))
+  assert(Dir.mkdir("/tmp/dangling").is_a?(IoError))
+  assert(!Dir.exists?("/tmp/later"))
+end
+
+test "listing" do
+  ["b", "a", ".c", "é"].each { |name| done(File.write("/tmp/" + name, "")) }
+  assert_eq(names(Dir.children("/tmp")), [".c", "a", "b", "é"])
+  assert_eq(names(Dir.entries("/tmp")), [".", "..", ".c", "a", "b", "é"])
+  seen = [] of String
+  done(Dir.each_child("/tmp") do |name|
+    seen << name
+    # Deleting while going on is fine.
+    done(File.delete("/tmp/" + name))
+  end)
+  assert_eq(seen.size, 4)
+  assert(Dir.empty?("/tmp"))
+  r = Dir.children("/tmp/none")
+  assert(r.is_a?(IoError) && r.message == "Error opening directory: '/tmp/none': No such file or directory")
+  done(File.write("/tmp/file", ""))
+  assert(!Dir.empty?("/tmp/file") && Dir.children("/tmp/file").is_a?(IoError))
+end
+
+test "deleting folders" do
+  done(Dir.mkdir("/tmp/a"))
+  done(File.write("/tmp/a/x", ""))
+  assert_eq(refused(Dir.delete("/tmp/a")), "Unable to remove directory: '/tmp/a': Directory not empty")
+  assert(!Dir.delete?("/tmp/a"))
+  assert(!Dir.delete?("/tmp/a/x"))
+  done(File.symlink("a", "/tmp/link"))
+  assert(!Dir.delete?("/tmp/link"))
+  assert(Dir.exists?("/tmp/a"))
+end
+
+private def leave_early(path : String) : Int64
+  _ = Dir.cd(path) do
+    return 1 if path.size > 0
+    0
+  end
+  2
+end
+
+test "cd comes back however the block ends" do
+  done(Dir.mkdir_p("/tmp/home"))
+  done(Dir.mkdir_p("/tmp/away"))
+  done(Dir.cd("/tmp/home"))
+  assert_eq(text(Dir.cd("/tmp/away") { text(Dir.current) }), "/tmp/away")
+  assert_eq(Os.cwd, "/tmp/home")
+  assert_eq(leave_early("/tmp/away"), 1)
+  assert_eq(Os.cwd, "/tmp/home")
+  p = ->(path : String) { Dir.cd(path) { path.size > 0 ? panic("no") : 0 }.is_a?(IoError) }
+  assert(p.call_catching("/tmp/away").is_a?(Panic))
+  assert_eq(Os.cwd, "/tmp/home")
+  assert(Dir.cd("/tmp/none") { File.delete?("/tmp/home") }.is_a?(IoError))
+  assert_eq(Os.cwd, "/tmp/home")
+  r = Dir.cd("/tmp/away") { Dir.delete?("/tmp/home") }
+  assert(r.is_a?(IoError) && r.message == "Error while changing directory: '/tmp/home': No such file or directory")
+end
+
+test "tempdir" do
+  assert_eq(Dir.tempdir, "/tmp")
+  cases = {"/x/" => "/x", "/x//" => "/x", "/" => "/", "//" => "/", "" => "/tmp", "x" => "x"}
+  cases.each do |set, want|
+    ENV.set("TMPDIR", set)
+    assert_eq(Dir.tempdir, want)
+  end
+end

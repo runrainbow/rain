@@ -1,0 +1,116 @@
+# A token endpoint on this machine that says what a test tells it to,
+# whatever it's asked, and what came to it.
+require "oauth2"
+require "http"
+require "tls"
+
+alias AccessToken = Oauth2::AccessToken
+alias Client = Oauth2::Client
+alias Pkce = Oauth2::Pkce
+alias Session = Oauth2::Session
+alias Result = Oauth2::AccessToken | Oauth2::TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+
+# Ends the server when the test has what it wants.
+struct Finished
+  include Error
+
+  getter message : String
+end
+
+def json_answer(body : String, status : String = "200 OK") : String
+  "HTTP/1.1 #{status}\r\ncontent-type: application/json\r\ncontent-length: #{body.bytesize}\r\nconnection: close\r\n\r\n#{body}"
+end
+
+GOOD = "{\"access_token\":\"abc\",\"token_type\":\"bearer\"}"
+
+# One request, head and body, as it came.
+def take_request(conn : TcpStream) : String
+  deadline = Time.monotonic + 5.seconds
+  text = ""
+  wanted = 1
+  while wanted > 0
+    more = conn.read(4096, deadline: deadline)
+    break if !more.is_a?(String) || more.empty?
+    text << more
+    if stop = text.index("\r\n\r\n")
+      wanted = stop + 4 + length_said(text) - text.bytesize
+    end
+  end
+  text
+end
+
+def length_said(text : String) : Int64
+  size = 0
+  text.split("\r\n").each do |line|
+    size = line.byte_slice(16).to_i64 || 0 if line.starts_with?("content-length: ")
+  end
+  size
+end
+
+# Answers a request, and gives it. The connection is closed then.
+def serve(own conn : TcpStream, answer : String) : String
+  request = take_request(conn)
+  _ = conn.write(answer)
+  request
+end
+
+# Runs `ask` with the port of a server at `host` that answers connection
+# after connection with `answers`, the last one again and again. Gives the
+# requests that came, and after them what `ask` gave.
+def with_endpoint(answers : Array(String), ask : Int64 -> String, host : String = "127.0.0.1") : Array(String)
+  listener = TcpListener.bind(host, 0)
+  panic("can't listen: #{listener.message}") if listener.is_a?(IoError)
+  port = listener.port
+  seen = Channel(String).new(capacity: 100)
+  requests = seen.share
+  r = scope(timeout: 25.seconds) do |s|
+    s.spawn(listener) do |listener|
+      n = 0
+      while true
+        conn = try listener.accept
+        _ = requests.send(serve(conn, answers[n < answers.size ? n : answers.size - 1]))
+        n += 1
+      end
+      nil
+    end
+    s.spawn { Finished.new(ask.call(port)) }
+    nil
+  end
+  seen.close
+  all = [] of String
+  while true
+    one = seen.receive
+    break if !one.is_a?(String)
+    all << one
+  end
+  all << (r.is_a?(Finished) ? r.message : "the server's scope ended by itself")
+  all
+end
+
+# What came of a token request, in a line.
+def show(r : Result) : String
+  case r
+  in Oauth2::AccessToken then "token #{r.access_token}, refresh #{r.refresh_token || "-"}"
+  in Oauth2::TokenError then "#{r.status} [#{r.error || "-"}] [#{r.description || "-"}] #{r.message}"
+  in Http::ClientError then "client: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def client_at(port : Int64, scheme : Oauth2::AuthScheme = Oauth2::AuthScheme::HttpBasic, redirect_uri : String? = nil) : Oauth2::Client
+  Client.new("127.0.0.1", "client id", "s3c:ret&", port: port, scheme: "http", redirect_uri: redirect_uri.clone, auth_scheme: scheme, timeout: 10.seconds)
+end
+
+# What the client makes of one answer to a client credentials request.
+def verdict(answer : String) : String
+  all = with_endpoint([answer.clone], ->(port : Int64) { show(client_at(port).get_access_token_using_client_credentials) })
+  all[all.size - 1].clone
+end
+
+def body_of_request(request : String) : String
+  stop = request.index("\r\n\r\n") || return "no body"
+  request.byte_slice(stop + 4)
+end

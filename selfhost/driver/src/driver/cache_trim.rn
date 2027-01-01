@@ -1,0 +1,503 @@
+# crates/driver/src/cache.rs, lines 493 to 933: trimming the cache
+# (docs/cache.md): finding entries (`scan`), deciding which go (`decide`,
+# `Rules`, `Rule`, `tally`) and removing them (the trim lock, `remove`,
+# `record_trim`). The rest of cache.rs is cache.rn; `last_trim` is
+# cache_cmd.rn's.
+#
+# How the port differs: an entry's size on disk is its blocks (Rust's
+# `MetadataExt::blocks`), which Rain's `File::Info` doesn't have (a gap in
+# PORTING.md): `CacheTrim.stat` calls `lstat` through a C import and reads
+# `st_blocks` at its offset on macOS (104) or Linux (64; x86_64 and
+# aarch64 alike). Times are nanoseconds since
+# the epoch (`Int64`); Rust's `Rule` is an index (`CacheRule`), its
+# `BTreeMap<Rule, Tally>` an array of four tallies in the rules' order, and
+# `Scan::ids` (only counted and looked up) a `Hash`. The trim lock is the
+# lock file itself (`File`), released when it's closed. `--max-size`'s
+# least-recently-used order breaks ties by the paths' bytes where Rust
+# compares their components.
+require "./cache"
+
+# `lstat(2)`, for an entry's size on disk. The buffer is 20 `Int64`s, more
+# than either platform's `struct stat`.
+lib LibCacheStat
+  fun lstat(path : String, buf : Int64*) : Int32
+end
+
+# Why a trim removes an entry (Rust's `Rule`), by its place in `Rule::ALL`.
+#
+# ```rain
+# CacheRule.name(CacheRule::AGE) # => "age"
+# ```
+module CacheRule
+  # A partial write, a process's folder after it ended, or trash.
+  LEFTOVER = 0_i64
+  # Only a compiler build that hasn't run for a day could use it.
+  COMPILER = 1_i64
+  # Unused for the age.
+  AGE = 2_i64
+  # The oldest, to bring the cache under `--max-size`.
+  SIZE = 3_i64
+
+  # The rule's name in JSON.
+  def self.name(r : Int64) : String
+    return "leftover" if r == CacheRule::LEFTOVER
+    return "compiler" if r == CacheRule::COMPILER
+    return "age" if r == CacheRule::AGE
+    "size"
+  end
+end
+
+# One entry of the cache (Rust's `Entry`).
+@[Derive(Clone)]
+struct CacheEntry
+  # Its kind (an index into `Cache.kinds`).
+  property kind : Int64
+  # Where it is.
+  property path : String
+  # Bytes on disk (a folder's, all of it).
+  property size : Int64
+  # Its modification time, in nanoseconds.
+  property modified : Int64
+  # A partial write.
+  property partial : Bool = false
+  # The compiler build it belongs to, for entries under `FOLDER/ID/`.
+  property owner : String? = nil
+  # The rule that removes it once decided, or -1.
+  property rule : Int64 = -1
+end
+
+# Entries and bytes for one rule (Rust's `Tally`).
+@[Derive(Clone)]
+struct CacheTally
+  # How many entries.
+  property entries : Int64 = 0
+  # Their bytes on disk.
+  property bytes : Int64 = 0
+end
+
+# What's in a cache folder (Rust's `Scan`).
+struct CacheScan
+  # Every entry, kind by kind, by name.
+  property entries : Array(CacheEntry) = [] of CacheEntry
+  # Things Rain didn't write (path relative to the cache, size), sorted.
+  property other : Array({String, Int64}) = [] of {String, Int64}
+  # Compiler builds with a record in `ids/`: identity, and when it last
+  # ran (nanoseconds).
+  property ids : Hash(String, Int64) = {} of String => Int64
+  # Identity folders (`libs/ID/`, `check/ID/`).
+  property id_dirs : Array(String) = [] of String
+end
+
+# How a trim decides (Rust's `Rules`).
+@[Derive(Clone)]
+struct CacheRules
+  # Entries unused for this long go, in nanoseconds (five days).
+  property max_age : Int64 = 432000000000000_i64
+  # The same in days, as `rain cache` prints it.
+  property max_age_days : Float64 = 5.0
+  # Then the least recently used, until the rest total at most this many
+  # bytes; -1 for no limit.
+  property max_size : Int64 = -1
+  # Also `git/`'s clones and checkouts (never in automatic trims).
+  property git : Bool = false
+end
+
+# A file's metadata as `lstat` reads it.
+@[Derive(Clone)]
+struct CacheStat
+  # It's a folder (not a link to one).
+  property directory : Bool
+  # Its modification time, in nanoseconds.
+  property modified : Int64
+  # Bytes on disk, a folder's contents' included.
+  property disk : Int64
+end
+
+# cache.rs's trimming.
+module CacheTrim
+  # Nothing changed this recently is removed (Rust's `MIN_AGE`).
+  MIN_AGE_NS = 7200000000000_i64
+  # A compiler build gone this long has its entries removed (`GONE_AFTER`).
+  GONE_AFTER_NS = 86400000000000_i64
+  # The trim lock's file in the cache folder.
+  LOCK = "trim.lock"
+
+  # `now - t`, or 0 when `t` is later.
+  #
+  # ```rain
+  # CacheTrim.age(5, 7) # => 0
+  # ```
+  def self.age(now : Int64, t : Int64) : Int64 = now > t ? now - t : 0_i64
+
+  # A number of days as nanoseconds (0 for a negative or odd number, or
+  # one past what Rust's `Duration` holds; a longer one than an `Int64`
+  # holds is the largest `Int64`, which no entry's age reaches).
+  #
+  # ```rain
+  # CacheTrim.days(1.5) # => 129600000000000
+  # CacheTrim.days(-1.0) # => 0
+  # CacheTrim.days(1.0e9) # => 9223372036854775807
+  # ```
+  def self.days(d : Float64) : Int64
+    secs = d * 86400.0
+    return 0_i64 if !(secs >= 0.0) || secs >= 18446744073709551616.0
+    ns = secs * 1000000000.0
+    return 9223372036854775807_i64 if ns >= 9.2e18
+    ns.to_i64
+  end
+
+  # The days `days(d)` keeps, as Rust prints its `Duration` back
+  # (`as_secs_f64() / 86400`): 0.0 where it's zero.
+  #
+  # ```rain
+  # CacheTrim.days_back(1.5) # => 1.5
+  # CacheTrim.days_back(-2.0) # => 0.0
+  # ```
+  def self.days_back(d : Float64) : Float64
+    secs = d * 86400.0
+    return 0.0 if !(secs >= 0.0) || secs >= 18446744073709551616.0
+    secs / 86400.0
+  end
+
+  # `path`'s metadata, not following links, with its bytes on disk (its
+  # blocks, and a folder's contents'); nil when it can't be read. `macos`
+  # picks `st_blocks`' offset in `struct stat`.
+  def self.stat(path : String, macos : Bool) : CacheStat?
+    info = File.info(path, follow_symlinks: false)
+    return nil if info.is_a?(IoError)
+    buf = [] of Int64
+    20.times { buf << 0_i64 }
+    r = 0_i32
+    unsafe do
+      r = LibCacheStat.lstat(path, buf.to_unsafe)
+    end
+    return nil if r != 0
+    n = (macos ? buf[13] : buf[8]) * 512
+    if info.directory?
+      names = Dir.children(path)
+      if names.is_a?(Array(String))
+        names.each do |name|
+          if s = CacheTrim.stat(Cache.join(path, name), macos)
+            n += s.disk
+          end
+        end
+      end
+    end
+    CacheStat.new(directory: info.directory?, modified: info.modification_seconds * 1000000000 + info.modification_nanoseconds, disk: n)
+  end
+
+  # `dir`'s entries with their metadata, by name; none when it can't be
+  # read.
+  def self.listed(dir : String, macos : Bool) : Array({String, CacheStat})
+    out = [] of {String, CacheStat}
+    names = Dir.children(dir)
+    return out if names.is_a?(IoError)
+    names.sort!
+    names.each do |name|
+      if s = CacheTrim.stat(Cache.join(dir, name), macos)
+        out << {name, s}
+      end
+    end
+    out
+  end
+
+  # Whether a top-level name belongs to Rain: a kind's folder or a
+  # housekeeping file.
+  #
+  # ```rain
+  # CacheTrim.known_top?("git") # => true
+  # CacheTrim.known_top?("mine.txt") # => false
+  # ```
+  def self.known_top?(name : String) : Bool
+    return true if name == Cache::MARKER || name == CacheTrim::LOCK || name == "git"
+    Cache.kinds.each do |k|
+      if !k.folder.empty?
+        return true if k.folder.split("/")[0] == name
+      end
+    end
+    false
+  end
+
+  # `path` relative to the cache folder `cache` (Rust's `strip_prefix`).
+  #
+  # ```rain
+  # CacheTrim.relative("/c/objects/x", "/c/") # => "objects/x"
+  # ```
+  def self.relative(path : String, cache : String) : String
+    base = cache.clone
+    while base.bytesize > 1 && base.ends_with?("/")
+      base = base.byte_slice(0, base.bytesize - 1)
+    end
+    prefix = "#{base}/"
+    return path.byte_slice(prefix.bytesize, path.bytesize - prefix.bytesize) if path.starts_with?(prefix)
+    path.clone
+  end
+
+  # Lists every entry of the cache at `cache`. Only reads.
+  def self.scan(cache : String, macos : Bool) : CacheScan
+    s = CacheScan.new
+    kinds = Cache.kinds
+    k = 0
+    while k < kinds.size
+      CacheTrim.scan_kind(mut s, kinds[k], k, cache, macos)
+      k += 1
+    end
+    CacheTrim.listed(Cache.join(cache, "ids"), macos).each do |e|
+      s.ids[e[0]] = e[1].modified if Cache.matches("{hex}", e[0])
+    end
+    s.other.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+    s
+  end
+
+  private def self.scan_kind(mut s : CacheScan, kind : CacheKind, k : Int64, cache : String, macos : Bool) : Nil
+    dir = Cache.join(cache, kind.folder)
+    if kind.folder.empty?
+      dir = cache.ends_with?("/") ? cache.clone : "#{cache}/"
+    end
+    CacheTrim.listed(dir, macos).each do |e|
+      path = Cache.join(dir, e[0])
+      if kind.folder.empty?
+        # The cache folder itself: only `setup-PID` folders are this
+        # kind's; the rest are other kinds' folders, the housekeeping
+        # files, or not Rain's.
+        if Cache.matches_any(kind.names, e[0], e[1].directory)
+          CacheTrim.add(mut s, k, path, e[1], partial: false, owner: nil)
+        elsif !CacheTrim.known_top?(e[0])
+          s.other << {e[0], e[1].disk}
+        end
+      elsif kind.owner == CacheOwner::Compiler && e[1].directory && e[0].bytesize == 16 && Cache.matches("{hex}", e[0])
+        s.id_dirs << path
+        CacheTrim.listed(path, macos).each do |x|
+          CacheTrim.classify(mut s, kind, k, Cache.join(path, x[0]), x[0], x[1], e[0], cache)
+        end
+      else
+        CacheTrim.classify(mut s, kind, k, path, e[0], e[1], nil, cache)
+      end
+    end
+  end
+
+  private def self.classify(mut s : CacheScan, kind : CacheKind, k : Int64, path : String, name : String, m : CacheStat, owner : String?, cache : String) : Nil
+    if kind.owner != CacheOwner::Trash && Cache.matches_any(Cache.partial, name, m.directory)
+      CacheTrim.add(mut s, k, path, m, partial: true, owner: owner)
+    elsif Cache.matches_any(kind.names, name, m.directory)
+      CacheTrim.add(mut s, k, path, m, partial: false, owner: owner)
+    else
+      s.other << {CacheTrim.relative(path, cache), m.disk}
+    end
+  end
+
+  private def self.add(mut s : CacheScan, k : Int64, path : String, m : CacheStat, partial : Bool, owner : String?) : Nil
+    s.entries << CacheEntry.new(kind: k, path: path.clone, size: m.disk, modified: m.modified, partial: partial, owner: owner.clone)
+  end
+
+  # Whether a compiler build is gone: it hasn't run for a day, or it has
+  # no record.
+  def self.gone?(ids : Hash(String, Int64), id : String, now : Int64) : Bool
+    if t = ids[id]?
+      return CacheTrim.age(now, t) >= CacheTrim::GONE_AFTER_NS
+    end
+    true
+  end
+
+  # Whether the process a process-owned folder is named after still runs;
+  # folders named otherwise (a hash, from an older `rain dev`) belong to
+  # none.
+  def self.process_runs?(path : String) : Bool
+    digits = Cache.file_name(path)
+    while digits.starts_with?("setup-")
+      digits = digits.byte_slice(6, digits.bytesize - 6)
+    end
+    pid = CacheTrim.i32(digits)
+    return false if pid.nil?
+    return true if pid == Os.pid
+    return false if pid <= 0
+    r = Os.process_kill(pid, 0)
+    # EPERM: it runs, as another user's process.
+    r == 0 || r == -1
+  end
+
+  # The `i32` `s` holds (Rust's `parse::<i32>`: an optional sign, then
+  # digits), or nil.
+  #
+  # ```rain
+  # CacheTrim.i32("+12") # => 12
+  # CacheTrim.i32("2147483648").nil? # => true
+  # CacheTrim.i32("1a").nil? # => true
+  # ```
+  def self.i32(s : String) : Int64?
+    t = s.clone
+    negative = false
+    if t.starts_with?("+") || t.starts_with?("-")
+      negative = t.starts_with?("-")
+      t = t.byte_slice(1, t.bytesize - 1)
+    end
+    return nil if t.empty? || t.bytesize > 12
+    n = 0_i64
+    i = 0
+    while i < t.bytesize
+      b = t.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      n = n * 10 + (b - 48_u8).to_i64
+      i += 1
+    end
+    n = -n if negative
+    return nil if n > 2147483647 || n < -2147483648
+    n
+  end
+
+  # Sets each entry's rule: what a trim with `rules` would remove at `now`.
+  def self.decide(mut scan : CacheScan, rules : CacheRules, now : Int64) : Nil
+    kinds = Cache.kinds
+    kept = 0_i64
+    i = 0
+    while i < scan.entries.size
+      r = CacheTrim.rule_of(scan.entries[i], kinds[scan.entries[i].kind], scan.ids, rules, now)
+      scan.entries[i].rule = r
+      kept += scan.entries[i].size if r < 0 && CacheTrim.looked_at?(kinds[scan.entries[i].kind], rules)
+      i += 1
+    end
+    max = rules.max_size
+    return if max < 0
+    # The least recently used first, until what's left fits.
+    order = [] of Int64
+    i = 0
+    while i < scan.entries.size
+      order << i if CacheTrim.sizable?(scan.entries[i], kinds[scan.entries[i].kind], rules, now)
+      i += 1
+    end
+    order.sort! do |a, b|
+      x = scan.entries[a].modified <=> scan.entries[b].modified
+      x != 0 ? x : scan.entries[a].path <=> scan.entries[b].path
+    end
+    order.each do |j|
+      break if kept <= max
+      scan.entries[j].rule = CacheRule::SIZE
+      kept -= scan.entries[j].size
+    end
+  end
+
+  # Whether the rules look at an entry of `kind` (and count it as kept
+  # when it stays).
+  private def self.looked_at?(kind : CacheKind, rules : CacheRules) : Bool
+    kind.owner != CacheOwner::Trash && (kind.auto || rules.git)
+  end
+
+  # Whether `--max-size` may remove an entry the other rules keep.
+  private def self.sizable?(e : CacheEntry, kind : CacheKind, rules : CacheRules, now : Int64) : Bool
+    e.rule < 0 && (kind.auto || rules.git) && kind.owner != CacheOwner::Process && CacheTrim.age(now, e.modified) >= CacheTrim::MIN_AGE_NS
+  end
+
+  private def self.rule_of(e : CacheEntry, kind : CacheKind, ids : Hash(String, Int64), rules : CacheRules, now : Int64) : Int64
+    a = CacheTrim.age(now, e.modified)
+    return CacheRule::LEFTOVER if kind.owner == CacheOwner::Trash
+    return -1_i64 if !kind.auto && !rules.git
+    return -1_i64 if a < CacheTrim::MIN_AGE_NS
+    return CacheRule::LEFTOVER if e.partial
+    if kind.owner == CacheOwner::Process
+      return CacheTrim.process_runs?(e.path) ? -1_i64 : CacheRule::LEFTOVER
+    end
+    if o = e.owner
+      return CacheRule::COMPILER if CacheTrim.gone?(ids, o, now)
+    end
+    return CacheRule::AGE if a >= rules.max_age
+    -1_i64
+  end
+
+  # What a trim removes (or would), per rule, in the rules' order.
+  def self.tally(scan : CacheScan) : Array(CacheTally)
+    t = [] of CacheTally
+    4.times { t << CacheTally.new }
+    scan.entries.each do |e|
+      if e.rule >= 0
+        t[e.rule].entries += 1
+        t[e.rule].bytes += e.size
+      end
+    end
+    t
+  end
+
+  # Takes the trim lock, waiting for another trim when `wait`; nil when
+  # it's held and not waiting, or the lock file can't be made. The lock
+  # is released when the file is closed.
+  def self.take_lock(cache : String, wait : Bool) : File?
+    f = File.open(Cache.join(cache, CacheTrim::LOCK), "a")
+    return nil if f.is_a?(IoError)
+    r = f.flock_exclusive(blocking: wait)
+    return nil if !r.nil?
+    f
+  end
+
+  # Removes the entries `decide` chose (the caller holds the trim lock):
+  # each is renamed into `trash/` (so a reader sees it whole or gone),
+  # then deleted. One modified since the scan (a build used it meanwhile)
+  # stays. What was removed, per rule.
+  def self.remove(cache : String, mut scan : CacheScan) : Array(CacheTally)
+    kinds = Cache.kinds
+    trash = Cache.join(cache, "trash")
+    _ = Dir.mkdir_p(trash)
+    n = 0
+    i = 0
+    while i < scan.entries.size
+      if scan.entries[i].rule >= 0
+        if kinds[scan.entries[i].kind].owner == CacheOwner::Trash
+          CacheTrim.delete(scan.entries[i].path)
+        elsif !CacheTrim.unchanged?(scan.entries[i])
+          scan.entries[i].rule = -1
+        else
+          n += 1
+          to = Cache.join(trash, "#{Os.pid}-#{n}-#{Cache.file_name(scan.entries[i].path)}")
+          if File.rename(scan.entries[i].path, to).is_a?(IoError)
+            scan.entries[i].rule = -1
+          else
+            CacheTrim.delete(to)
+          end
+        end
+      end
+      i += 1
+    end
+    # Identity folders left empty by a build that's gone.
+    now = Os.clock_real
+    scan.id_dirs.each do |d|
+      _ = Os.rmdir(d) if CacheTrim.gone?(scan.ids, Cache.file_name(d), now)
+    end
+    _ = Os.rmdir(trash)
+    CacheTrim.tally(scan)
+  end
+
+  # Whether an entry's modification time is still the scan's.
+  private def self.unchanged?(e : CacheEntry) : Bool
+    info = File.info(e.path, follow_symlinks: false)
+    return false if info.is_a?(IoError)
+    info.modification_seconds * 1000000000 + info.modification_nanoseconds == e.modified
+  end
+
+  # Removes `path` and, for a folder, everything in it, without following
+  # links; errors are ignored.
+  def self.delete(path : String) : Nil
+    info = File.info(path, follow_symlinks: false)
+    return if info.is_a?(IoError)
+    if info.directory?
+      names = Dir.children(path)
+      if names.is_a?(Array(String))
+        names.each { |name| CacheTrim.delete(Cache.join(path, name)) }
+      end
+      _ = Os.rmdir(path)
+    else
+      _ = File.delete(path)
+    end
+    nil
+  end
+
+  # Records a finished trim in the marker (its modification time is when).
+  def self.record_trim(cache : String, removed : Array(CacheTally), auto : Bool) : Nil
+    entries = 0_i64
+    bytes = 0_i64
+    removed.each do |t|
+      entries += t.entries
+      bytes += t.bytes
+    end
+    text = "{\"auto\":#{auto},\"bytes\":#{bytes},\"entries\":#{entries},\"trimmed\":true,\"version\":1}\n"
+    _ = Cache.write_atomic(Cache.join(cache, Cache::MARKER), text.bytes)
+    nil
+  end
+end

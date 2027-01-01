@@ -1,0 +1,81 @@
+# The client against OpenSSL's own server.
+require "tls"
+require "./support"
+
+# What `client` gets from `openssl s_server` with these arguments when it
+# asks for its page of facts, after the word on how the handshake went.
+def ask(client : Tls::Context, args : Array(String)) : String
+  # A free port: this listener is closed again right away.
+  port = listening.port
+  # -www answers a request for / with what it knows of the connection.
+  all = ["s_server", "-accept", "127.0.0.1:#{port}", "-cert", FIXTURES + "localhost.pem", "-key", FIXTURES + "localhost.key", "-www", "-naccept", "1"]
+  all.concat!(args.clone)
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn do
+      _ = run_openssl(all, "")
+      nil
+    end
+    visit_page(port, client)
+  end
+  text_of(r)
+end
+
+def visit_page(port : Int64, client : Tls::Context) : String
+  # It takes a moment to listen.
+  tcp = TcpStream.connect("127.0.0.1", port)
+  500.times do
+    break unless tcp.is_a?(IoError)
+    _ = sleep(10.milliseconds)
+    tcp = TcpStream.connect("127.0.0.1", port)
+  end
+  return "it never listened" unless tcp.is_a?(TcpStream)
+  tls = Tls::Socket.client(tcp, client, "localhost")
+  return say(tls) unless tls.is_a?(Tls::Socket)
+  asked = tls.write!("GET / HTTP/1.0\r\n\r\n", deadline: soon)
+  return "write: #{asked.message}" if asked.is_a?(IoError)
+  page = "connected #{tls.tls_version} #{tls.cipher} #{tls.alpn_protocol || "-"} "
+  while true
+    got = tls.read!(4096, deadline: soon)
+    return page + got.message if got.is_a?(IoError)
+    break unless got.is_a?(String) && !got.empty?
+    page << got
+  end
+  page + " the end"
+end
+
+test "a page from OpenSSL's server, in both versions" do
+  client = trusting
+  page = ask(client, ["-tls1_3"])
+  assert page.starts_with?("connected TLSv1.3 TLS_") && page.includes?("New, TLSv1.3") && page.ends_with?(" the end")
+  page = ask(client, ["-tls1_2"])
+  assert page.starts_with?("connected TLSv1.2 ECDHE-") && page.includes?("New, TLSv1.2") && page.ends_with?(" the end")
+  client.min_version = Tls::Version::Tls13
+  assert ask(client, ["-tls1_2"]).starts_with?("TLS handshake failed: ")
+end
+
+test "OpenSSL's server picks a protocol, and starts over for a group it likes" do
+  client = trusting
+  client.alpn_protocols = ["h2", "http/1.1"]
+  assert ask(client, ["-alpn", "http/1.1"]).includes?(" http/1.1 ")
+  # The client has no share for this group in its first message.
+  assert ask(client, ["-tls1_3", "-groups", "P-521"]).ends_with?(" the end")
+end
+
+test "what OpenSSL's server can't offer safely isn't taken" do
+  client = trusting
+  # No encryption, and an old version.
+  assert ask(client, ["-tls1_2", "-cipher", "NULL:@SECLEVEL=0"]).starts_with?("TLS handshake failed: ")
+  assert ask(client, ["-tls1_1", "-cipher", "ALL:@SECLEVEL=0"]).starts_with?("TLS handshake failed: ")
+end
+
+test "a server that insists on a certificate gets the client's" do
+  bare = trusting
+  # In TLS 1.3 the client is done first, and learns of it by reading.
+  said = ask(bare, ["-Verify", "1", "-verify_return_error", "-CAfile", FIXTURES + "ca.pem"])
+  assert said.starts_with?("connected ") && !said.ends_with?(" the end")
+  own = trusting
+  ok(own.certificate_chain!(FIXTURES + "client.pem"))
+  ok(own.private_key!(FIXTURES + "client.key"))
+  said = ask(own, ["-Verify", "1", "-verify_return_error", "-CAfile", FIXTURES + "ca.pem"])
+  assert said.starts_with?("connected ") && said.ends_with?(" the end")
+end

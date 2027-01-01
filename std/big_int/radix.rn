@@ -1,0 +1,173 @@
+# Between limbs and digits. Digits are handled in groups: as many as fit a
+# limb, 19 for decimal. A number's groups are its digits in a much larger
+# base, the group base, least significant first.
+
+require "./limbs"
+require "./multiply"
+require "./divide"
+
+# A power of the group base: `limbs` with `zeros` zero limbs below them. A
+# large power of ten ends in many, and there's no need to multiply or divide
+# by those: it's a third less work.
+private struct Power
+  getter limbs : Array(UInt64)
+  getter zeros : Int64
+
+  # Its square.
+  def squared : Power
+    square = Multiply.square(@limbs)
+    skip = Limbs.trailing_zeros(square) // 64
+    Power.new(limbs: square[skip, square.size - skip], zeros: @zeros * 2 + skip)
+  end
+
+  # `factor` times the power, and `rest`, which is less than the power.
+  def times(factor : Array(UInt64), rest : Array(UInt64)) : Array(UInt64)
+    r = Limbs.zeros(@zeros + factor.size + @limbs.size)
+    Multiply.product!(mut r, @zeros, factor, 0, factor.size, @limbs, 0, @limbs.size)
+    carry = Limbs.add!(mut r, 0, rest, 0, rest.size)
+    Limbs.carry!(mut r, rest.size, r.size - rest.size, carry)
+    Limbs.trim!(mut r)
+    r
+  end
+
+  # `number` divided by the power, and what's left.
+  def divide(number : Array(UInt64)) : {Array(UInt64), Array(UInt64)}
+    return {[] of UInt64, number.clone} if number.size < @zeros
+    quotient, rest = Divide.divide(number[@zeros, number.size - @zeros], @limbs)
+    left = number[0, @zeros]
+    left.concat!(rest)
+    Limbs.trim!(mut left)
+    {quotient, left}
+  end
+end
+
+private struct Radix
+  # The base of the digits, 2 or more.
+  getter base : UInt64
+  # How many digits a group has.
+  getter length : Int64
+  # `base` ** `length`; 0 stands for 2^64.
+  getter group : UInt64
+  # How many bits a group is when `base` is a power of two, otherwise 0.
+  getter bits : Int64
+
+  # Fewer groups than this are converted one at a time, which takes time that
+  # grows with the square of their count. More are cut in two (measured;
+  # bench/thresholds.py).
+  private READ_SPLIT = 200_i64
+  private WRITE_SPLIT = 24_i64
+
+  # Decimal, by far the most used.
+  private DECIMAL = Radix.new(base: 10, length: 19, group: 10_000_000_000_000_000_000_u64, bits: 0)
+
+  def self.of(base : Int64) : Radix
+    return DECIMAL if base == 10
+    word = base.to_u64
+    if word & (word - 1) == 0
+      width = Limbs.low_zeros(word)
+      length = 64 // width
+      bits = width * length
+      return Radix.new(base: word, length: length, group: bits == 64 ? 0_u64 : 1_u64 << bits.to_u64, bits: bits)
+    end
+    group = word
+    length = 1
+    while group <= UInt64::MAX // word
+      group *= word
+      length += 1
+    end
+    Radix.new(base: word, length: length, group: group, bits: 0)
+  end
+
+  # The magnitude that groups stand for.
+  def number(groups : Array(UInt64)) : Array(UInt64)
+    if @bits > 0
+      out = regroup(groups, @bits, 64)
+      Limbs.trim!(mut out)
+      return out
+    end
+    read(groups, 0, groups.size, powers(groups.size, READ_SPLIT))
+  end
+
+  private def read(groups : Array(UInt64), at : Int64, count : Int64, powers : Array(Power)) : Array(UInt64)
+    if count <= READ_SPLIT
+      out = [] of UInt64
+      i = at + count - 1
+      while i >= at
+        Limbs.scale!(mut out, @group, groups[i])
+        i -= 1
+      end
+      return out
+    end
+    level = level_below(count)
+    low_count = 1 << level
+    high = read(groups, at + low_count, count - low_count, powers)
+    powers[level].times(high, read(groups, at, low_count, powers))
+  end
+
+  # The groups of a magnitude that isn't zero, without zeros at the top.
+  def groups(magnitude : Array(UInt64)) : Array(UInt64)
+    if @bits > 0
+      out = regroup(magnitude, 64, @bits)
+    else
+      # Each group takes up at least this many bits, so there are no more.
+      count = Limbs.bit_length(magnitude) // (Limbs.width(@group) - 1) + 1
+      out = Limbs.zeros(count)
+      write(mut out, 0, count, magnitude.clone, powers(count, WRITE_SPLIT))
+    end
+    Limbs.trim!(mut out)
+    out
+  end
+
+  private def write(mut out : Array(UInt64), at : Int64, count : Int64, own magnitude : Array(UInt64), powers : Array(Power)) : Nil
+    if count <= WRITE_SPLIT
+      rest = magnitude
+      divisor = Divisor.of(@group)
+      i = at
+      while !rest.empty?
+        out[i] = Divide.by_limb!(mut rest, divisor)
+        i += 1
+      end
+      return
+    end
+    level = level_below(count)
+    low_count = 1 << level
+    high, low = powers[level].divide(magnitude)
+    write(mut out, at, low_count, low, powers)
+    write(mut out, at + low_count, count - low_count, high, powers)
+  end
+
+  # The largest n with 2 ** n less than `count`, which is at least 2.
+  private def level_below(count : Int64) : Int64 = Limbs.width((count - 1).to_u64) - 1
+
+  # The group base to the powers 1, 2, 4 and so on, for numbers of `count`
+  # groups that are cut in two when they have more than `least`.
+  private def powers(count : Int64, least : Int64) : Array(Power)
+    out = [] of Power
+    return out if count <= least
+    out << Power.new(limbs: [@group], zeros: 0)
+    level_below(count).times { |i| out << out[i].squared }
+    out
+  end
+
+  # The same bits in words of `to` bits, read from words of `from` bits.
+  private def regroup(words : Array(UInt64), from : Int64, to : Int64) : Array(UInt64)
+    return words.clone if from == to
+    out = [] of UInt64
+    mask = UInt64::MAX >> (64 - to).to_u64
+    # The bits read and not yet written.
+    held = 0_u64
+    count = 0
+    words.each do |word|
+      held = held | (word << count.to_u64)
+      count += from
+      while count >= to
+        out << (held & mask)
+        count -= to
+        # What's left are the top `count` of the word's bits.
+        held = word >> (from - count).to_u64
+      end
+    end
+    out << (held & mask) if count > 0
+    out
+  end
+end

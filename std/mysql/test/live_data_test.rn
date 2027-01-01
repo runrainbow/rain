@@ -1,0 +1,419 @@
+# Statements, rows and values on a real server.
+require "./helper"
+require "./live"
+require "./session"
+require "./fake"
+require "mysql"
+
+# A connection to a database of its own, made anew.
+def database(server : Options, name : String) : Connection
+  c = connected(server)
+  _ = run!(mut c, "drop database if exists #{name}")
+  _ = run!(mut c, "create database #{name}")
+  _ = run!(mut c, "use #{name}")
+  c
+end
+
+def first!(mut c : Connection, sql : String, params : Array(Value) = [] of Value) : Row
+  rows!(mut c, sql, params).shift! || panic("no rows")
+end
+
+def problem(r : Result | MysqlError | Cancelled) : String
+  case r
+  in Result then "none"
+  in MysqlError then "#{r.kind} #{r.code}"
+  in Cancelled then "cancelled"
+  end
+end
+
+# A value as text that says its kind.
+def shown(v : Value | MysqlError) : String
+  case v
+  in Nil then "nil"
+  in Bool then "bool #{v}"
+  in Int64 then "int #{v}"
+  in UInt64 then "uint #{v}"
+  in Float64 then "float #{v}"
+  in String then "text #{v}"
+  in Array(UInt8) then "bytes #{v}"
+  in MysqlError then "error #{v.kind}"
+  end
+end
+
+# Checks that `sql` reads the same as a text query and prepared, in every
+# way a value can be read; how many values that was.
+def same_both_ways!(mut c : Connection, sql : String) : Int64
+  plain = rows!(mut c, sql)
+  s = c.prepare!(sql)
+  if !s.is_a?(Mysql::Statement)
+    panic("not prepared")
+  end
+  _ = c.execute!(s)
+  checked = 0
+  i = 0
+  while row = c.next_row!
+    if !row.is_a?(Row)
+      panic("no row")
+    end
+    row.size.times do |k|
+      where = "row #{i}, #{row.column_name(k)}: "
+      a = text(plain[i].string_or_nil(k))
+      assert_eq(where + text(row.string_or_nil(k)), where + a)
+      assert_eq(where + shown(row.value(k)), where + shown(plain[i].value(k)))
+      if !row.null?(k)
+        assert_eq(where + number_text(row.float64(k)), where + number_text(plain[i].float64(k)))
+        assert_eq(where + whole_text(row.int64(k)), where + whole_text(plain[i].int64(k)))
+        b = row.bytes(k)
+        d = plain[i].bytes(k)
+        assert(b.is_a?(Array(UInt8)) && d.is_a?(Array(UInt8)) && b == d)
+      end
+      checked += 1
+    end
+    i += 1
+  end
+  assert_eq(i, plain.size)
+  _ = c.close_statement!(s)
+  checked
+end
+
+def number_text(x : Float64 | MysqlError) : String = x.is_a?(Float64) ? x.to_s : "no number"
+
+def whole_text(x : Int64 | MysqlError) : String = x.is_a?(Int64) ? x.to_s : "no whole number"
+
+test "live: every type reads the same from a text query and prepared" do
+  if server = live
+    c = database(server, "mn_types")
+    _ = run!(mut c, "set sql_mode = ''")
+    _ = run!(mut c, "create table all_types (ti tinyint, tu tinyint unsigned, si smallint, su smallint unsigned, mi mediumint, mu mediumint unsigned, i int, iu int unsigned, b bigint, bu bigint unsigned, z int(6) zerofill, zt tinyint zerofill, f float, f2 float(7,3), f0 float(10,0), d double, d2 double(30,10), n decimal(20,6), nz decimal(10,2) zerofill, y year, bi bit(1), bl bit(64), da date, dt datetime, dt3 datetime(3), dt6 datetime(6), ts timestamp null, ts2 timestamp(2) null, t time, t1 time(1), t6 time(6), ch char(10), vc varchar(100), bin binary(4), vb varbinary(10), tx text, mt mediumtext, bb blob, e enum('x','why'), st set('p','q','r'), js json, g geometry) character set utf8mb4")
+    [
+      "(-128, 255, -32768, 65535, -8388608, 16777215, -2147483648, 4294967295, -9223372036854775808, 18446744073709551615, 42, 7, -3.402823e38, -1234.5, 123456789, -1.7976931348623157e308, -12345.6789, -12345678901234.567891, 1.5, 1901, b'1', b'1111111111111111111111111111111111111111111111111111111111111111', '1000-01-01', '1000-01-01 00:00:00', '9999-12-31 23:59:59.999', '9999-12-31 23:59:59.999999', '1970-01-02 00:00:01', '2038-01-18 03:14:07.12', '-838:59:59', '-00:00:01.5', '838:59:58.999999', 'abc', 'häß 日本 🔑', x'00ff0102', x'ff', 'text', 'medium', x'000102', 'why', 'p,r', '{\"a\": [1, null]}', st_geomfromtext('point(1 2)'))",
+      "(127, 0, 32767, 0, 8388607, 0, 2147483647, 0, 9223372036854775807, 0, 1234567, 255, 1.17549e-38, 0.0005, 3.5, 5e-324, -0.00000000001, 0, 0, 2155, b'0', b'0', '0000-00-00', '0000-00-00 00:00:00', '0000-00-00', '2026-01-31 10:20:30.000001', '2026-01-31 10:20:30', '2026-01-31 10:20:30.5', '00:00:00', '00:00:00', '-00:00:00.000001', '', '', '', '', '', '', '', 'x', '', 'null', st_geomfromtext('linestring(0 0, 1 1)'))",
+      "(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0.5, 99999999.99, 2000, b'1', b'101', '2026-02-28', '2026-02-28 01:02:03', '2026-02-28 01:02:03', '2026-02-28', '2026-02-28', '2026-02-28', '10:00', '100:00:00.1', '24:00:00', ' x ', repeat('v', 100), 'a', 'b', repeat('t', 300), repeat('m', 70000), repeat('b', 65535), null, null, '[]', null)",
+    ].each { |values| run!(mut c, "insert into all_types values #{values}") }
+    _ = run!(mut c, "insert into all_types () values ()")
+    assert_eq(same_both_ways!(mut c, "select * from all_types"), 42 * 4)
+    _ = run!(mut c, "drop database mn_types")
+  end
+end
+
+test "live: floats of every size read the same both ways" do
+  if server = live
+    c = database(server, "mn_floats")
+    _ = run!(mut c, "create table f (d double, f float, d3 double(20,3), f1 float(12,1), f4 float(9,4))")
+    # The same numbers each run.
+    _ = run!(mut c, "set session cte_max_recursion_depth = 100000")
+    _ = run!(mut c, "insert ignore into f with recursive r (n) as (select 1 union all select n + 1 from r where n < 20000) select (rand(n) - 0.5) * pow(10, n % 600 - 300), (rand(n + 7) - 0.5) * pow(10, n % 70 - 35), (rand(n + 9) - 0.5) * pow(10, n % 20 - 6), (rand(n + 11) - 0.5) * pow(10, n % 14 - 4), (rand(n + 13) - 0.5) * pow(10, n % 9 - 4) from r")
+    _ = run!(mut c, "insert into f (d, f) values (1e14, 1e14), (1e15, 1e15), (123456789012345678, 123456789), (999999999999999.9, 999999.5), (0.1, 0.1), (1e-15, 1e-15), (1e-16, 1e-16), (-0.0, -0.0), (100000, 100000), (1000005, 1000005), (0.3333333333333333, 0.3333333)")
+    assert_eq(same_both_ways!(mut c, "select * from f"), 5 * 20_011)
+    _ = run!(mut c, "drop database mn_floats")
+  end
+end
+
+test "live: parameters arrive as they were" do
+  if server = live
+    c = database(server, "mn_params")
+    _ = run!(mut c, "create table p (id int primary key auto_increment, i bigint, u bigint unsigned, d double, s text, b blob, t tinyint)")
+    text = "it's \"quoted\" \\ -- /* */ ; drop table p; \0 \n 日本 🔑"
+    [Int64::MIN, -1, 0, 1, Int64::MAX].each do |i|
+      [0_u64, 0x8000_0000_0000_0000_u64, UInt64::MAX].each do |u|
+        r = run!(mut c, "insert into p (i, u, d, s, b, t) values (?, ?, ?, ?, ?, ?)", [i, u, 0.1, text, [0_u8, 255_u8, 39_u8], true] of Value)
+        assert_eq(r.affected_rows, 1)
+        row = first!(mut c, "select i, u, d, s, b, t from p where id = ?", [r.last_insert_id] of Value)
+        assert(row.int64("i") == i)
+        assert(row.uint64("u") == u)
+        assert(row.float64("d") == 0.1)
+        assert(row.string("s") == text)
+        assert(row.bytes("b") == [0_u8, 255_u8, 39_u8])
+        assert(row.bool("t") == true)
+      end
+    end
+    row = first!(mut c, "select ?, ?, ? is null, hex(?), length(?)", [nil, false, nil, "é", [] of UInt8] of Value)
+    assert(row.null?(0))
+    assert(row.bool(1) == false)
+    assert(row.bool(2) == true)
+    assert(row.string(3) == "C3A9")
+    assert(row.int64(4) == 0)
+    # Values never become SQL.
+    assert_eq(one!(mut c, "select count(*) from p where s = ?", ["' or '1'='1"] of Value), "0")
+    _ = run!(mut c, "drop database mn_params")
+  end
+end
+
+test "live: values and packets around and over 16 MiB, both ways" do
+  if server = live
+    o = server
+    o.max_packet = 134_217_728
+    c = connected(o)
+    [250, 251, 65_535, 65_536, 16_777_160, 16_777_205, 16_777_215, 16_777_216, 33_554_420, 40_000_000].each do |n|
+      value = "0123456789abcdef" * (n // 16) + "x" * (n % 16)
+      sum = one!(mut c, "select sha2(concat(repeat('0123456789abcdef', #{n // 16}), repeat('x', #{n % 16})), 256)")
+      # Once as a parameter that's read back.
+      rows = rows!(mut c, "select sha2(?, 256), length(?)", [value, value] of Value)
+      assert(rows[0].string(0) == sum)
+      assert(rows[0].int64(1) == n)
+      back = rows!(mut c, "select ? as v", [value.bytes] of Value)
+      assert(back[0].bytes("v") == value.bytes)
+      # And in a text query, there and back.
+      assert_eq(one!(mut c, "select '#{value}'"), value)
+    end
+    assert(c.ping!.nil?)
+  end
+end
+
+test "live: what the server won't take, and what the client won't" do
+  if server = live
+    o = server
+    o.max_packet = 1_000_000
+    c = connected(o)
+    big = "x" * 1_000_000
+    assert_eq(problem(c.query!("select '#{big}'")), "TooLarge 0")
+    assert_eq(problem(c.query!("select ?", [big] of Value)), "TooLarge 0")
+    assert_eq(one!(mut c, "select 1"), "1")
+    # Too large to receive ends the connection, since the rest is on its
+    # way.
+    r = c.query_all!("select repeat('x', 1000001)")
+    assert(r.is_a?(MysqlError) && r.kind == MysqlError::Kind::TooLarge)
+    assert(!c.usable?)
+
+    o.max_packet = 1_000_000_000
+    c = connected(o)
+    # The server's limit is 128 MiB; it ends the connection, and may say
+    # why.
+    e = c.query!("select length('" + "x" * 140_000_000 + "')")
+    assert(e.is_a?(MysqlError) && !c.usable?)
+    assert(e.is_a?(MysqlError) && e.kind == MysqlError::Kind::Io)
+  end
+end
+
+test "live: outcomes, transactions and the server's errors" do
+  if server = live
+    c = database(server, "mn_outcomes")
+    _ = run!(mut c, "create table t (id bigint primary key auto_increment, v varchar(10))")
+    r = run!(mut c, "insert into t (v) values ('a'), ('b'), ('c')")
+    assert_eq(r.affected_rows, 3)
+    assert_eq(r.last_insert_id, 1_u64)
+    assert_eq(r.info, "Records: 3  Duplicates: 0  Warnings: 0")
+    assert(!r.rows?)
+    assert(r.columns.empty?)
+    assert_eq(run!(mut c, "select 1 / 0").warnings, 0)
+    assert_eq(run!(mut c, "insert ignore into t (id, v) values (1, 'x')").warnings, 1)
+    assert(!c.in_transaction?)
+    _ = run!(mut c, "start transaction")
+    assert(c.in_transaction?)
+    _ = run!(mut c, "delete from t")
+    dup = c.exec!("insert into t values (9, 'x'), (9, 'y')")
+    assert_eq(problem(dup), "Server 1062")
+    if dup.is_a?(MysqlError)
+      assert_eq(dup.sql_state, "23000")
+      assert_eq(dup.message, "Duplicate entry '9' for key 't.PRIMARY'")
+    end
+    assert(c.usable? && c.in_transaction?)
+    _ = run!(mut c, "rollback")
+    assert(!c.in_transaction?)
+    assert_eq(one!(mut c, "select count(*) from t"), "3")
+    assert_eq(problem(c.query!("selec 1")), "Server 1064")
+    assert_eq(problem(c.query!("select nothing from t where id = ?", [1] of Value)), "Server 1054")
+    # Two statements in one query aren't taken, so nothing added to a
+    # query runs.
+    assert_eq(problem(c.exec!("select 1; drop table t")), "Server 1064")
+    assert_eq(one!(mut c, "select count(*) from t"), "3")
+    # Nor is a local file, and the server knows it wasn't offered.
+    assert(problem(c.exec!("load data local infile '/etc/hosts' into table t")).starts_with?("Server "))
+    assert(c.usable?)
+    _ = run!(mut c, "drop database mn_outcomes")
+  end
+end
+
+test "live: an error in the middle of the rows" do
+  if server = live
+    c = connected(server)
+    r = c.query_all!("with recursive r (n) as (select 1 union all select n + 1 from r where n < 900) select if(n < 800, n, cast(n * 9223372036854775807 as signed)) from r")
+    assert(r.is_a?(MysqlError) && r.server? && r.code == 1690)
+    assert_eq(one!(mut c, "select 5"), "5")
+  end
+end
+
+test "live: a procedure's first result is kept, and its errors come" do
+  if server = live
+    c = database(server, "mn_calls")
+    _ = run!(mut c, "create procedure two(in n int) begin select n as one; select 2 as x, 3 as y; do 1; end")
+    _ = run!(mut c, "create procedure breaks() begin select 1 as one; signal sqlstate '45000' set message_text = 'on purpose'; end")
+    [one!(mut c, "call two(7)"), one!(mut c, "call two(?)", [7] of Value)].each { |v| assert_eq(v, "7") }
+    r = c.query_all!("call breaks()")
+    assert(r.is_a?(MysqlError) && r.code == 1644 && r.message == "on purpose")
+    assert_eq(one!(mut c, "select 5"), "5")
+    _ = run!(mut c, "drop database mn_calls")
+  end
+end
+
+test "live: rows stream, and a new statement drops what's left" do
+  if server = live
+    c = connected(server)
+    _ = run!(mut c, "set session cte_max_recursion_depth = 3000000")
+    sql = "with recursive r (n) as (select 1 union all select n + 1 from r where n < 1000000) select n, repeat('x', 100) from r"
+    before = peak_memory
+    r = c.query!(sql)
+    assert(r.is_a?(Result) && r.rows?)
+    assert(c.rows_pending?)
+    n = 0
+    sum = 0
+    while row = c.next_row!
+      break if !row.is_a?(Row)
+      v = row.int64(0)
+      sum += v.is_a?(Int64) ? v : 0
+      n += 1
+    end
+    assert_eq(n, 1_000_000)
+    assert_eq(sum, 500_000_500_000)
+    assert(!c.rows_pending?)
+    # 100 MB of rows went by.
+    assert(peak_memory - before < 8_000_000)
+    _ = c.query!(sql)
+    _ = c.next_row!
+    assert(c.rows_pending?)
+    assert_eq(one!(mut c, "select 5"), "5")
+    _ = c.query!(sql)
+    assert(c.discard_rows!.nil?)
+    assert(!c.rows_pending? && c.next_row!.nil?)
+    # More than fits the limit is an error, and the connection goes on.
+    over = c.query_all!(sql, max_bytes: 1_000_000)
+    assert(over.is_a?(MysqlError) && over.kind == MysqlError::Kind::TooLarge)
+    assert(c.usable?)
+    assert_eq(one!(mut c, "select 6"), "6")
+  end
+end
+
+test "live: a prepared statement, many times, and after it's closed" do
+  if server = live
+    c = connected(server)
+    s = c.prepare!("select ? + 1 as v, 'x'")
+    if !s.is_a?(Mysql::Statement)
+      panic("not prepared")
+    end
+    assert_eq(s.param_count, 1)
+    assert_eq(s.column_count, 2)
+    sum = 0
+    200.times do |i|
+      r = c.execute!(s, [i] of Value)
+      assert(r.is_a?(Result) && r.column_index("v") == 0 && r.column_index("w").nil?)
+      while row = c.next_row!
+        break if !row.is_a?(Row)
+        v = row.int64("v")
+        sum += v.is_a?(Int64) ? v : 0
+      end
+    end
+    assert_eq(sum, 20_100)
+    assert_eq(problem(c.execute!(s)), "Usage 0")
+    assert_eq(problem(c.execute!(s, [1, 2] of Value)), "Usage 0")
+    # On another connection it's someone else's, whatever number it has.
+    other = connected(server)
+    _ = other.prepare!("select ?")
+    assert_eq(problem(other.execute!(s, [1] of Value)), "Usage 0")
+    assert(other.usable?)
+    assert(c.close_statement!(s).nil?)
+    assert_eq(problem(c.execute!(s, [1] of Value)), "Server 1243")
+    assert(c.usable?)
+    # Queries with parameters leave nothing prepared behind.
+    50.times { |i| rows!(mut c, "select ?", [i] of Value) }
+    assert_eq(one!(mut c, "select 1"), "1")
+    assert(["0", "1"].includes?(one!(mut c, "select count(*) from performance_schema.prepared_statements_instances where owner_thread_id = ps_current_thread_id()")))
+  end
+end
+
+test "live: a connection that's over" do
+  if server = live
+    c = connected(server)
+    id = c.connection_id
+    admin = connected(server)
+    _ = run!(mut admin, "kill #{id}")
+    e = c.ping!
+    assert(e.is_a?(MysqlError))
+    assert(!c.usable?)
+    assert_eq(problem(c.query!("select 1")), "Usage 0")
+    c.close!
+
+    idle = connected(server)
+    _ = run!(mut idle, "set wait_timeout = 1")
+    _ = sleep(1500.milliseconds)
+    r = idle.query!("select 1")
+    assert(r.is_a?(MysqlError) && r.kind == MysqlError::Kind::Io && r.message.includes?("4031"))
+
+    closed = connected(server)
+    closed.close!
+    closed.close!
+    assert(!closed.usable? && !closed.rows_pending?)
+    assert_eq(problem(closed.query!("select 1")), "Usage 0")
+    assert(closed.next_row!.is_a?(MysqlError))
+  end
+end
+
+test "live: an answer that takes too long" do
+  if server = live
+    o = server
+    o.io_timeout = 300.milliseconds
+    c = connected(o)
+    assert_eq(problem(c.query!("select sleep(3)")), "Timeout 0")
+    assert(!c.usable?)
+  end
+end
+
+test "live: what a connection says about itself, and a row about its columns" do
+  if server = live
+    c = connected(server)
+    assert_eq(one!(mut c, "select version()"), c.server_version)
+    assert_eq(one!(mut c, "select connection_id()"), c.connection_id.to_s)
+    r = c.query!("select 5 as five, 'x' as `a name`, 6 as five, cast(null as signed) as gone from dual")
+    assert(r.is_a?(Result) && r.columns.map { |k| k.type_name } == ["LONGLONG", "VAR_STRING", "LONGLONG", "LONGLONG"])
+    row = c.next_row!
+    if !row.is_a?(Row)
+      panic("no row")
+    end
+    assert_eq(row.size, 4)
+    assert_eq(row.column_index("five"), 0)
+    assert(row.int64("five") == 5)
+    assert(row.column_index("FIVE").nil?)
+    assert_eq(row.column_name(1), "a name")
+    assert(row.null?("gone") && row.int64_or_nil("gone").nil? && row.value("gone").nil?)
+    [row.int64("gone"), row.int64("nothing"), row.int64(4), row.int64(-1), row.int64(1)].each do |v|
+      assert(v.is_a?(MysqlError) && v.kind == MysqlError::Kind::Value)
+    end
+    whole = first!(mut c, "select 9223372036854775808, -1, 1.5, '12 ', 1e30, 256")
+    assert(whole.int64(0).is_a?(MysqlError) && whole.uint64(0) == 9_223_372_036_854_775_808_u64)
+    assert(whole.uint64(1).is_a?(MysqlError) && whole.int64(1) == -1)
+    assert(whole.int64(2).is_a?(MysqlError) && whole.float64(2) == 1.5)
+    assert(whole.int64(3).is_a?(MysqlError) && whole.float64(3).is_a?(MysqlError))
+    assert(whole.int64(4).is_a?(MysqlError) && whole.float64(4) == 1e30)
+  end
+end
+
+test "live: text compares by the server's own collation" do
+  if server = live
+    c = connected(server)
+    assert_eq(one!(mut c, "select @@collation_connection"), "utf8mb4_0900_ai_ci")
+    sets = "select concat_ws(' ', @@character_set_client, @@character_set_connection, @@character_set_results)"
+    assert_eq(one!(mut c, sets), "utf8mb4 utf8mb4 utf8mb4")
+    # The numbers the driver sends, by the server's own list.
+    listed = "select collation_name from information_schema.collations where id = ?"
+    assert_eq(one!(mut c, listed, [255]), "utf8mb4_0900_ai_ci")
+    assert_eq(one!(mut c, listed, [45]), "utf8mb4_general_ci")
+    # utf8mb4_general_ci takes all characters past U+FFFF for the same, and
+    # a sharp s for one s.
+    assert_eq(one!(mut c, "select '\u{1F327}' = '\u{1F525}'"), "0")
+    assert_eq(one!(mut c, "select ? = ?", ["\u{DF}", "ss"]), "1")
+    # Over a Unix socket too.
+    u = connected(unix_as(server, "root", ""))
+    assert_eq(one!(mut u, "select @@collation_connection"), "utf8mb4_0900_ai_ci")
+  end
+end
+
+test "live: the whole session the fuzz test plays back" do
+  if server = live
+    c = database(server, "mn_session")
+    _ = run!(mut c, "create procedure several() begin select 1 as one; select 2 as two, 'x' as three; do 1; end")
+    o = server
+    o.database = "mn_session"
+    r = use_all(o)
+    assert(r.is_a?(Int64) && r == 2362)
+    _ = run!(mut c, "drop database mn_session")
+  end
+end

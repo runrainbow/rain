@@ -1,0 +1,168 @@
+# The unit tests of crates/syntax/src/naming.rs, ported. The Rust tests
+# parse their input; until the parser is ported these build the same trees
+# by hand (spans as the parser gives them). naming_parse_test.rn in
+# test_after_parser/ has the parsed versions.
+
+require "diagnostics"
+
+private def sp(start : Int64, finish : Int64) : Diagnostics::Span = Diagnostics::Span.new(file: 0, start: start, finish: finish)
+
+private def nm(text : String, start : Int64) : Syntax::Name = Syntax::Name.new(text: text.clone, span: sp(start, start + text.bytesize))
+
+private def ex(own kind : Syntax::ExprKind, start : Int64, finish : Int64) : Syntax::Expr = Syntax::Expr.new(kind: kind, span: sp(start, finish))
+
+private def named_type(text : String, start : Int64) : Syntax::Type
+  path = Syntax::AstPath.new(global: false, names: [nm(text, start)], span: sp(start, start + text.bytesize))
+  Syntax::Type.new(kind: Syntax::TypeKind::Named(path, [] of Syntax::Type), span: sp(start, start + text.bytesize))
+end
+
+private def param(name : String, start : Int64, type_name : String, type_start : Int64) : Syntax::Param
+  Syntax::Param.new(name: nm(name, start), mode: Syntax::Mode::Borrow, splat: false, type: named_type(type_name, type_start), default: nil, span: sp(start, type_start + type_name.bytesize))
+end
+
+private def a_def(name : String, own params : Array(Syntax::Param), own body : Array(Syntax::Expr), start : Int64, finish : Int64) : Syntax::Expr
+  d = Syntax::Def.new(annotations: [] of Syntax::Annotation, is_private: false, private_drop: false, is_abstract: false, is_override: false, class_method: false, name: nm(name, 4), parens: !params.empty?, params: params, block_param: nil, ret: nil, forall_params: [] of Syntax::TypeParam, body: body, one_line: false)
+  ex(Syntax::ExprKind::DefItem(Box.new(d)), start, finish)
+end
+
+private def type_decl(keyword : Syntax::TypeKeyword, name : String, name_start : Int64, own body : Array(Syntax::Expr), finish : Int64) : Syntax::Expr
+  t = Syntax::TypeDecl.new(annotations: [] of Syntax::Annotation, keyword: keyword, is_private: false, is_abstract: false, name: nm(name, name_start), params: [] of Syntax::TypeParam, parent: nil, body: body)
+  ex(Syntax::ExprKind::TypeItem(Box.new(t)), 0, finish)
+end
+
+private def file(own items : Array(Syntax::Expr)) : Syntax::AstFile = Syntax::AstFile.new(items: items, comments: [] of Syntax::Comment)
+
+# Each diagnostic's code and its fix's replacement, as the Rust test's
+# `names`.
+private def names(f : Syntax::AstFile) : Array(String)
+  out = [] of String
+  Syntax::Naming.check(f).each do |d|
+    rep = ""
+    if fix = d.fix
+      rep = fix.edits[0].replacement
+    end
+    out << "#{d.code} #{rep}"
+  end
+  out
+end
+
+test "predicates" do
+  ["x", "add_line", "x2", "a_1", "_unused", "_"].each { |ok| assert_eq("#{ok} #{Syntax::Naming.snake_case?(ok)}", "#{ok} true") }
+  ["addLine", "Add", "a__b", "a_", "__x"].each { |bad| assert_eq("#{bad} #{Syntax::Naming.snake_case?(bad)}", "#{bad} false") }
+  ["T", "Http", "HttpServer", "Int64", "Utf8", "X509Cert", "Io"].each { |ok| assert_eq("#{ok} #{Syntax::Naming.camel_case?(ok)}", "#{ok} true") }
+  ["HTTP", "IO", "HTTPServer", "parse_result", "Parse_Result", "UInt8"].each { |bad| assert_eq("#{bad} #{Syntax::Naming.camel_case?(bad)}", "#{bad} false") }
+  ["MAX", "MAX_SIZE", "V2", "X"].each { |ok| assert_eq("#{ok} #{Syntax::Naming.screaming_case?(ok)}", "#{ok} true") }
+  assert(!Syntax::Naming.screaming_case?("MaxSize"))
+end
+
+test "predicates on edge cases" do
+  assert(!Syntax::Naming.snake_case?(""))
+  assert(!Syntax::Naming.snake_case?("é"))
+  assert(!Syntax::Naming.camel_case?(""))
+  assert(!Syntax::Naming.screaming_case?(""))
+  assert(!Syntax::Naming.screaming_case?("A_"))
+  assert(!Syntax::Naming.screaming_case?("A__B"))
+end
+
+test "conversions" do
+  assert_eq(Syntax::Naming.to_snake_case("wordCount"), "word_count")
+  assert_eq(Syntax::Naming.to_snake_case("HTTPServer"), "http_server")
+  assert_eq(Syntax::Naming.to_camel_case("HTTPServer"), "HttpServer")
+  assert_eq(Syntax::Naming.to_camel_case("parse_result"), "ParseResult")
+  assert_eq(Syntax::Naming.to_camel_case("IO"), "Io")
+  assert_eq(Syntax::Naming.to_screaming_case("MaxSize"), "MAX_SIZE")
+  assert_eq(Syntax::Naming.words("wordCount2"), ["word", "count2"])
+  assert_eq(Syntax::Naming.to_snake_case("_myVar"), "_my_var")
+  assert_eq(Syntax::Naming.words("a-é-b"), ["a", "b"])
+end
+
+test "checks declarations" do
+  # def wordCount(maxLen : Int64)\nend
+  f = file([a_def("wordCount", [param("maxLen", 14, "Int64", 23)], [] of Syntax::Expr, 0, 33)])
+  assert_eq(names(f), ["E0201 word_count", "E0201 max_len"])
+
+  # def isEmpty? : Bool = true
+  f = file([a_def("isEmpty?", [] of Syntax::Param, [ex(Syntax::ExprKind::BoolLit(true), 22, 26)], 0, 26)])
+  assert_eq(names(f), ["E0201 is_empty?"])
+
+  # class HTTPServer\nend
+  f = file([type_decl(Syntax::TypeKeyword::Class, "HTTPServer", 6, [] of Syntax::Expr, 20)])
+  assert_eq(names(f), ["E0202 HttpServer"])
+
+  # struct S\n  @lineCount : Int64\nend
+  field = Syntax::Field.new(annotations: [] of Syntax::Annotation, accessor: nil, private_drop: false, name: nm("lineCount", 12), type: named_type("Int64", 24), default: nil)
+  f = file([type_decl(Syntax::TypeKeyword::Struct, "S", 7, [ex(Syntax::ExprKind::FieldDecl(Box.new(field)), 11, 29)], 33)])
+  assert_eq(names(f), ["E0201 line_count"])
+
+  # MaxSize = 10
+  path = Syntax::AstPath.new(global: false, names: [nm("MaxSize", 0)], span: sp(0, 7))
+  f = file([ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::PathExpr(path), 0, 7)), Box.new(ex(Syntax::ExprKind::IntLit("10"), 10, 12))), 0, 12)])
+  assert_eq(names(f), ["E0203 MAX_SIZE"])
+
+  # myVar = 1
+  f = file([ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::Ident("myVar"), 0, 5)), Box.new(ex(Syntax::ExprKind::IntLit("1"), 8, 9))), 0, 9)])
+  assert_eq(names(f), ["E0201 my_var"])
+
+  # items.each do |anItem|\nend
+  block = Syntax::Block.new(params: [Syntax::BlockName.new(name: nm("anItem", 15), mutable: false)], body: [] of Syntax::Expr, brace: false, span: sp(11, 26))
+  call = Syntax::ExprKind::Call(Box.new(ex(Syntax::ExprKind::Ident("items"), 0, 5)), nm("each", 6), [] of Syntax::Arg, parens: false, block: Box.new(block), style: Syntax::CallStyle::Normal)
+  f = file([ex(call, 0, 26)])
+  assert_eq(names(f), ["E0201 an_item"])
+
+  # enum Color\n  DARK_RED\nend
+  member = Syntax::EnumMember.new(name: nm("DARK_RED", 13), value: nil, fields: nil)
+  en = Syntax::EnumDecl.new(annotations: [] of Syntax::Annotation, is_private: false, name: nm("Color", 5), base: nil, body: [ex(Syntax::ExprKind::MemberItem(Box.new(member)), 13, 21)])
+  f = file([ex(Syntax::ExprKind::EnumItem(Box.new(en)), 0, 25)])
+  assert_eq(names(f), ["E0202 DarkRed"])
+
+  # def +(other : T) : T\nend
+  f = file([a_def("+", [param("other", 6, "T", 14)], [] of Syntax::Expr, 0, 24)])
+  assert(names(f).empty?)
+
+  # lib LibC\n  fun SDL_Init(flags : UInt32) : Int32\nend
+  cfun = Syntax::Fun.new(annotations: [] of Syntax::Annotation, name: nm("SDL_Init", 15), c_name: nil, params: [Syntax::FunParam.new(name: nm("flags", 24), type: named_type("UInt32", 32))], variadic: false, ret: named_type("Int32", 42))
+  f = file([ex(Syntax::ExprKind::Lib([] of Syntax::Annotation, nm("LibC", 4), [cfun], [] of Syntax::Expr), 0, 51)])
+  assert(names(f).empty?)
+
+  # case x\nin Circle(r) then r\nend
+  cpath = Syntax::AstPath.new(global: false, names: [nm("Circle", 10)], span: sp(10, 16))
+  pat = Syntax::AstPattern.new(kind: Syntax::PatternKind::Destructure(cpath, [Syntax::PatternField.new(label: nil, pattern: Syntax::AstPattern.new(kind: Syntax::PatternKind::Bind(nm("r", 17)), span: sp(17, 18)))]), span: sp(10, 19))
+  arm = Syntax::InArm.new(patterns: [pat], guard: nil, body: [ex(Syntax::ExprKind::Ident("r"), 25, 26)], then_form: true, span: sp(7, 26))
+  f = file([ex(Syntax::ExprKind::CaseIn(Box.new(ex(Syntax::ExprKind::Ident("x"), 5, 6)), [arm], nil), 0, 30)])
+  assert(names(f).empty?)
+end
+
+test "the diagnostic as Rust writes it" do
+  # myVar = 1
+  f = file([ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::Ident("myVar"), 0, 5)), Box.new(ex(Syntax::ExprKind::IntLit("1"), 8, 9))), 0, 9)])
+  ds = Syntax::Naming.check(f)
+  assert_eq(ds.size, 1)
+  d = ds[0].clone
+  assert_eq(d.message, "variable name `myVar` isn't snake_case")
+  assert_eq(d.label, "use lowercase letters, digits and single underscores")
+  assert_eq(d.notes, ["uses of the name need the same rename"])
+  assert(!d.fix.nil?)
+  if fix = d.fix
+    assert_eq(fix.message, "rename to `my_var`")
+    assert(fix.applicability == Diagnostics::Applicability::Suggestion)
+    assert_eq(fix.edits[0].span.start, 0)
+    assert_eq(fix.edits[0].span.finish, 5)
+  end
+end
+
+test "names inside bodies, and constants only at declaration level" do
+  # def f\n  Max = 1\n  badName = 2\nend: `Max` in a body is no constant.
+  path = Syntax::AstPath.new(global: false, names: [nm("Max", 8)], span: sp(8, 11))
+  body = [
+    ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::PathExpr(path), 8, 11)), Box.new(ex(Syntax::ExprKind::IntLit("1"), 14, 15))), 8, 15),
+    ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::Ident("badName"), 18, 25)), Box.new(ex(Syntax::ExprKind::IntLit("2"), 28, 29))), 18, 29),
+  ]
+  f = file([a_def("f", [] of Syntax::Param, body, 0, 33)])
+  assert_eq(names(f), ["E0201 bad_name"])
+
+  # module M\n  private Limit = 1\nend
+  lpath = Syntax::AstPath.new(global: false, names: [nm("Limit", 19)], span: sp(19, 24))
+  inner = ex(Syntax::ExprKind::Assign(Box.new(ex(Syntax::ExprKind::PathExpr(lpath), 19, 24)), Box.new(ex(Syntax::ExprKind::IntLit("1"), 27, 28))), 19, 28)
+  f = file([type_decl(Syntax::TypeKeyword::Module, "M", 7, [ex(Syntax::ExprKind::PrivateConst(Box.new(inner)), 11, 28)], 32)])
+  assert_eq(names(f), ["E0203 LIMIT"])
+end

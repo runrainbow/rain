@@ -1,0 +1,222 @@
+# Logging in to a real server, in each way it can ask.
+require "postgres"
+require "./helper"
+require "./live"
+
+# How connecting goes, in a line.
+def attempt(options : Options) : String
+  c = Postgres.connect(options)
+  return c.to_s if c.is_a?(PostgresError)
+  return "cancelled" if c.is_a?(Cancelled)
+  in_use = c
+  who = one!(mut in_use, "select current_user || ' in ' || current_database()")
+  "#{who}, #{in_use.tls? ? "tls" : (in_use.unix? ? "unix" : "plain")}"
+end
+
+def as(server : Options, name : String, password : String, mode : SslMode? = nil) : Options
+  o = server.clone
+  o.user = name.clone
+  o.password = password.clone
+  o.database = "postgres"
+  o.ssl_mode = mode if !mode.nil?
+  # With one, `Required` checks the certificate.
+  o.ssl_ca = nil if mode == SslMode::Required
+  o
+end
+
+def account!(mut c : Connection, name : String, password : String)
+  _ = run!(mut c, "drop role if exists #{name}")
+  _ = run!(mut c, "create role #{name} login")
+  # The one place where a password is part of a statement.
+  quoted = one!(mut c, "select quote_literal($1)", [password.clone] of Value)
+  _ = run!(mut c, "alter role #{name} password #{quoted}")
+end
+
+def tls_folder(server : Options) : String
+  ca = server.ssl_ca || panic("no sslrootcert in the test's URL")
+  ca.chomp("ca.pem")
+end
+
+# Has the server show another certificate from now on.
+def show!(mut c : Connection, folder : String, name : String)
+  _ = run!(mut c, "alter system set ssl_cert_file = '#{folder}#{name}.pem'")
+  _ = run!(mut c, "alter system set ssl_key_file = '#{folder}#{name}.key'")
+  _ = run!(mut c, "select pg_reload_conf()")
+  _ = sleep(400.milliseconds)
+  assert(one!(mut c, "show ssl_cert_file").ends_with?("/#{name}.pem"))
+end
+
+test "scram, with TLS and without" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "ada", "s3cret")
+  [SslMode::Required, SslMode::Preferred, SslMode::VerifyCa, SslMode::VerifyIdentity].each do |mode|
+    assert_eq(attempt(as(server, "ada", "s3cret", mode)), "ada in postgres, tls")
+  end
+  assert_eq(attempt(as(server, "ada", "s3cret", SslMode::Disabled)), "ada in postgres, plain")
+  assert_eq(attempt(as(by_socket(server), "ada", "s3cret")), "ada in postgres, unix")
+  assert_eq(attempt(as(server, "ada", "wrong")), "Postgres server error 28P01: password authentication failed for user \"ada\"")
+  assert_eq(attempt(as(server, "ada", "")), "Postgres login error: the server asks for a password, and none was given")
+  # A name that doesn't exist gives nothing away either.
+  assert_eq(attempt(as(server, "nobody", "s3cret")), "Postgres server error 28P01: password authentication failed for user \"nobody\"")
+end
+
+test "the login is tied to the certificate, whatever hash it was signed with" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "tied", "s3cret")
+  folder = tls_folder(server)
+  o = as(server, "tied", "s3cret", SslMode::Required)
+  ["sha384", "sha512", "pss", "server"].each do |name|
+    show!(mut c, folder, name)
+    assert_eq("#{name}: #{attempt(o)}", "#{name}: tied in postgres, tls")
+  end
+end
+
+test "a certificate without a hash to tie by is enough only when it's checked" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "untied", "s3cret")
+  folder = tls_folder(server)
+  show!(mut c, folder, "ed25519")
+  o = as(server, "untied", "s3cret", SslMode::Required)
+  STDERR.puts("Ed25519, not checked: #{attempt(o)}")
+  o.ssl_mode = SslMode::VerifyIdentity
+  o.ssl_ca = folder + "ed.pem"
+  STDERR.puts("Ed25519, checked: #{attempt(o)}")
+  show!(mut c, folder, "server")
+end
+
+test "whose certificate it is" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "ida", "s3cret")
+  o = as(server, "ida", "s3cret")
+  o.host = "localhost"
+  assert_eq(attempt(o), "ida in postgres, tls")
+  o.ssl_ca = tls_folder(server) + "other.pem"
+  assert(attempt(o).starts_with?("Postgres TLS error: "))
+  # Without one the system's authorities count, which test/live.py makes
+  # this server's.
+  o.ssl_ca = nil
+  assert_eq(attempt(o), "ida in postgres, tls")
+end
+
+test "a client certificate stands for a password" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "certain", "unused")
+  o = as(server, "certain", "")
+  assert(attempt(o).includes?("28000"))
+  o.ssl_cert = tls_folder(server) + "client.pem"
+  o.ssl_key = tls_folder(server) + "client.key"
+  assert_eq(attempt(o), "certain in postgres, tls")
+end
+
+test "no password when the account needs none, and none skipped" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "open", "unused")
+  assert_eq(attempt(as(server, "open", "")), "open in postgres, tls")
+  assert_eq(attempt(as(by_socket(server), "open", "")), "open in postgres, unix")
+  assert(attempt(as(server, "open", "s3cret")).starts_with?("Postgres login error: the server let the user in without asking for the password"))
+end
+
+test "a password in the clear only where nobody else can read it" do
+  server = live || return
+  c = connected(server)
+  account!(mut c, "clear", "s3cret")
+  assert_eq(attempt(as(server, "clear", "s3cret", SslMode::VerifyIdentity)), "clear in postgres, tls")
+  assert_eq(attempt(as(server, "clear", "s3cret", SslMode::VerifyCa)), "clear in postgres, tls")
+  assert_eq(attempt(as(by_socket(server), "clear", "s3cret")), "clear in postgres, unix")
+  assert_eq(attempt(as(server, "clear", "wrong", SslMode::VerifyIdentity)), "Postgres server error 28P01: password authentication failed for user \"clear\"")
+  [SslMode::Disabled, SslMode::Preferred, SslMode::Required].each do |mode|
+    assert(attempt(as(server, "clear", "s3cret", mode)).starts_with?("Postgres login error: the server asks for the password in the clear"))
+  end
+end
+
+test "md5 is refused with what to do about it" do
+  server = live || return
+  c = connected(server)
+  _ = run!(mut c, "set password_encryption = 'md5'")
+  account!(mut c, "old", "s3cret")
+  said = attempt(as(server, "old", "s3cret"))
+  assert(said.starts_with?("Postgres login error: the server asks for an MD5 login"))
+  assert(said.includes?("scram-sha-256"))
+  _ = run!(mut c, "reset password_encryption")
+  account!(mut c, "old", "s3cret")
+  assert_eq(attempt(as(server, "old", "s3cret")), "old in postgres, tls")
+end
+
+test "how often the password is hashed" do
+  server = live || return
+  c = connected(server)
+  # The server takes any number from 1; the driver has a floor and a
+  # ceiling.
+  [[4095, 0], [4096, 1], [600_000, 1], [2_000_000, 1], [2_000_001, 0]].each do |pair|
+    _ = run!(mut c, "set scram_iterations = #{pair[0]}")
+    account!(mut c, "counted", "s3cret")
+    said = attempt(as(server, "counted", "s3cret"))
+    assert_eq(said, pair[1] == 1 ? "counted in postgres, tls" : "Postgres login error: the server wants the password hashed #{pair[0]} times, and only 4096 to 2000000 are taken (the setting scram_iterations, when the password was set)")
+  end
+end
+
+test "passwords beyond ASCII are prepared as the server prepares them" do
+  server = live || return
+  c = connected(server)
+  passwords = [
+    "p@ss:w/rd?%&#",
+    " spaces at both ends ",
+    "x" * 900,
+    "tab\there",
+    "caf\u{E9}",
+    "cafe\u{301}",
+    "I\u{AD}X",
+    "\u{2168}",
+    "\u{AA}\u{A0}b\u{3000}c",
+    "\u{FF21}\u{FF22}\u{FB01}",
+    "\u{D55C}\u{AE00}\u{1112}\u{1161}\u{11AB}",
+    "a\u{323}\u{307} a\u{307}\u{323}",
+    "\u{627}1",
+    "\u{627}1\u{628}",
+    "\u{5D0}a",
+    "\u{1F600}\u{2168}",
+    "\u{1D400}\u{1D7CA}",
+    "\u{FDFA}",
+    "\u{E000}\u{2168}",
+    "\u{200B}",
+    "\u{1100}\u{AD}\u{1161}",
+    "\u{344}\u{F43}\u{2126}\u{212B}",
+  ]
+  passwords.each_with_index do |password, i|
+    account!(mut c, "prepared", password)
+    said = attempt(as(server, "prepared", password))
+    assert_eq("#{i}: #{said}", "#{i}: prepared in postgres, tls")
+  end
+  # Two ways of writing the same.
+  account!(mut c, "prepared", "caf\u{E9} IX")
+  assert_eq(attempt(as(server, "prepared", "cafe\u{301}\u{A0}\u{2168}")), "prepared in postgres, tls")
+end
+
+test "names with anything in them" do
+  server = live || return
+  c = connected(server)
+  _ = run!(mut c, "drop role if exists \"O'Brien \u{E9}/@:\"")
+  _ = run!(mut c, "create role \"O'Brien \u{E9}/@:\" login password 'x y'")
+  o = as(server, "O'Brien \u{E9}/@:", "x y")
+  o.application_name = "tests"
+  d = connected(o)
+  assert_eq(one!(mut d, "select current_user"), "O'Brien \u{E9}/@:")
+  assert_eq(one!(mut d, "show application_name"), "tests")
+  assert_eq(one!(mut d, "show client_encoding"), "UTF8")
+end
+
+test "the server's own refusals" do
+  server = live || return
+  o = server.clone
+  o.database = "nowhere"
+  assert_eq(attempt(o), "Postgres server error 3D000: database \"nowhere\" does not exist")
+  c = connected(server)
+  _ = run!(mut c, "drop role if exists secure")
+  _ = run!(mut c, "create role secure login password 'x'")
+end

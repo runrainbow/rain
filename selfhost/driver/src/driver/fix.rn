@@ -1,0 +1,373 @@
+# crates/driver/src/fix.rs: `rain fix` (SPEC §16): applies every fix a
+# diagnostic marks as automatic (`(rain fix applies this)`), checks
+# again, and repeats while there are more, up to ten rounds. Edits that
+# overlap an earlier one in the same round wait for the next round. Only
+# files of the drop being fixed are edited: not the standard library,
+# other drops or files a symlink leads out to. A `.rn` file inside a drop
+# is checked as part of its drop, and only that file is edited.
+#
+# How the port differs: Rust's `BTreeMap<FileId, ...>` of edits is a
+# `Hir::SortedMap` keyed by file id, and its `BTreeMap<PathBuf, String>`
+# of new texts a list sorted by `Paths.compare` (Rust's `Path` order).
+# JSON's `remaining` is the check's diagnostics as `render::json` writes
+# them with their keys sorted (serde_json reads and writes them again in
+# Rust).
+require "diagnostics"
+require "hir"
+require "mir"
+require "./drop"
+require "./analyze"
+require "./dump"
+require "./paths"
+require "./main_fmt"
+require "./iface"
+
+# A fix that was applied: where, and what it did (Rust's `Applied`).
+@[Derive(Clone)]
+struct FixApplied
+  property code : String
+  property message : String
+  property file : String
+  property line : Int64
+end
+
+# Which fixes a loop applies (Rust's `Accept`).
+@[Derive(Eq, Clone)]
+enum FixAccept
+  # Only automatic ones (`rain fix`).
+  Auto
+  # Automatic ones and the `.clone` fixes of E0305 and E0306 (`rain fix
+  # --copies`).
+  Copies
+end
+
+# One round's edits: each file's new text (sorted by path) and the fixes
+# they come from.
+struct FixRound
+  property files : Array({String, String}) = [] of {String, String}
+  property applied : Array(FixApplied) = [] of FixApplied
+end
+
+# fix.rs's functions.
+module Fix
+  # Checks the project at `path` (with its `test/` folder when `tests`)
+  # and returns it with its diagnostics.
+  def self.check(path : String, tests : Bool) : Project
+    project = tests ? Drops.load_tests(path) : Drops.load(path)
+    mir = Mir::Program.new
+    _ = Analyze.analyze_into!(mut project, mut mir)
+    Driver.mark_root_causes(mut project.diagnostics)
+    project
+  end
+
+  # Applies fixes and checks again, up to `max` rounds, writing files:
+  # the project as last checked and what was applied, or why a file
+  # couldn't be written.
+  def self.fix_loop(path : String, tests : Bool, accept : FixAccept, max : Int64) : {Project, Array(FixApplied)} | String
+    all = [] of FixApplied
+    root = Fix.editable_root(path)
+    project = Fix.check(path, tests)
+    k = 0
+    while k < max
+      r = Fix.round(project, accept, root, nil)
+      break if r.applied.empty?
+      r.files.each do |f|
+        if why = MainFmt.write_source(f[0], f[1])
+          return "can't write #{Paths.display(f[0])}: #{why}"
+        end
+      end
+      r.applied.each { |a| all << a.clone }
+      project = Fix.check(path, tests)
+      k += 1
+    end
+    {project, all}
+  end
+
+  # The folder `rain fix` may edit files in: the drop's (the one holding
+  # the `rain.yml` the path belongs to), or a single file's own folder,
+  # with symlinks resolved.
+  def self.editable_root(path : String) : String
+    base = Drops.project_root(path)
+    dir = ""
+    if Paths.dir?(base)
+      dir = base
+      if m = Drops.find_manifest(base)
+        if pm = Paths.parent(m)
+          dir = pm
+        end
+      end
+    else
+      dir = "."
+      if pb = Paths.parent(base)
+        dir = pb if !pb.empty?
+      end
+    end
+    if real = Paths.canonicalize(dir)
+      return real
+    end
+    dir
+  end
+
+  # The one file `rain fix PATH` may edit when PATH is a `.rn` file
+  # inside a drop (with symlinks resolved; the drop's folder,
+  # `Drops.project_root`, is what's checked), else nil: a file outside
+  # any drop is checked on its own (Rust's `target`).
+  def self.only_file(path : String) : String?
+    return nil if Drops.project_root(path) == path
+    if real = Paths.canonicalize(path)
+      return real
+    end
+    path.clone
+  end
+
+  # Whether the source map's file `name` is `only` (when there is one).
+  def self.only?(name : String, only : String?) : Bool
+    if o = only
+      if real = Paths.canonicalize(name)
+        return real == o
+      end
+      return false
+    end
+    true
+  end
+
+  # The edits of one round: for each file on disk, its new text, and the
+  # fixes they come from. Overlapping edits are dropped (for a later
+  # round). With `only`, edits of other files are left out.
+  def self.round(project : Project, accept : FixAccept, root : String, only : String?) : FixRound
+    edits = Hir::SortedMap(Int64, Array({Int64, Int64, String})).new
+    r = FixRound.new
+    project.diagnostics.each do |d|
+      if fx = d.fix
+        if Fix.take?(project.map, d, fx, accept, edits, root, only)
+          fx.edits.each do |e|
+            list = [] of {Int64, Int64, String}
+            if l = edits[e.span.file]?
+              list = l
+            end
+            list << {e.span.start, e.span.finish, e.replacement}
+            edits[e.span.file] = list
+          end
+          span = fx.edits[0].span
+          if s = d.span
+            span = s
+          end
+          r.applied << FixApplied.new(code: d.code, message: fx.message, file: project.map.name(span.file), line: project.map.line_col(span.file, span.start).line)
+        end
+      end
+    end
+    out = [] of {String, String}
+    k = 0
+    while k < edits.size
+      file = edits.keys[k]
+      text = project.map.file(file).text
+      # From the end, so earlier offsets stay right (a stable sort by
+      # `Reverse((start, end))`).
+      es = Fix.sorted_desc(edits.values[k])
+      es.each do |e|
+        text = text.byte_slice(0, e[0]) + e[2] + text.byte_slice(e[1], text.bytesize - e[1])
+      end
+      out << {project.map.name(file), text}
+      k += 1
+    end
+    out.sort! { |a, b| Paths.compare(a[0], b[0]) }
+    r.files = out
+    r
+  end
+
+  # Whether a round takes fix `fx` of `d`: one `accept` applies, with
+  # edits, none overlapping an edit already taken, all in files of the
+  # project being fixed (and in `only`, when given).
+  private def self.take?(map : Diagnostics::SourceMap, d : Diagnostics::Diagnostic, fx : Diagnostics::Fix, accept : FixAccept, edits : Hir::SortedMap(Int64, Array({Int64, Int64, String})), root : String, only : String?) : Bool
+    ok = false
+    case fx.applicability
+    in Diagnostics::Applicability::Auto then ok = true
+    in Diagnostics::Applicability::Suggestion
+      ok = d.copies_fix if accept == FixAccept::Copies
+    end
+    return false if !ok || fx.edits.empty?
+    # All of a fix's edits, or none.
+    fx.edits.each do |e|
+      if es = edits[e.span.file]?
+        es.each do |x|
+          a = x[0]
+          b = x[1]
+          hi = b > a + 1 ? b : a + 1
+          stop = e.span.finish > e.span.start + 1 ? e.span.finish : e.span.start + 1
+          return false if e.span.start < hi && a < stop
+        end
+      end
+    end
+    # Only files of the project being fixed, after symlinks.
+    fx.edits.each do |e|
+      name = map.name(e.span.file)
+      return false if name.starts_with?("std/")
+      real = Paths.canonicalize(name)
+      return false if real.nil?
+      return false if !Paths.starts_with?(real, root)
+      return false if !Fix.only?(name, only)
+    end
+    true
+  end
+
+  # Edits sorted by (start, end) from the last, keeping equal ones in
+  # order.
+  private def self.sorted_desc(list : Array({Int64, Int64, String})) : Array({Int64, Int64, String})
+    out = [] of {Int64, Int64, String}
+    list.each do |e|
+      j = out.size
+      while j > 0 && (out[j - 1][0] < e[0] || (out[j - 1][0] == e[0] && out[j - 1][1] < e[1]))
+        j -= 1
+      end
+      out.insert!(j, e.clone)
+    end
+    out
+  end
+
+  # Rust's `str::lines`: split at `\n`, a final `\n` ends the last line,
+  # and a `\r` before a `\n` is dropped.
+  #
+  # ```rain
+  # Fix.lines("a\r\nb\n") # => ["a", "b"]
+  # ```
+  def self.lines(text : String) : Array(String)
+    out = [] of String
+    return out if text.empty?
+    parts = text.split("\n")
+    _ = parts.pop! if text.ends_with?("\n")
+    parts.each do |l|
+      if l.ends_with?("\r")
+        out << l.byte_slice(0, l.bytesize - 1)
+      else
+        out << l
+      end
+    end
+    out
+  end
+
+  # A line-by-line comparison of two texts: changed lines with `-` and
+  # `+`.
+  #
+  # ```rain
+  # Fix.diff("a.rn", "x\ny\nz\n", "x\nY\nz\n") # => "--- a.rn\n+++ a.rn\n@@ line 2 @@\n-y\n+Y\n"
+  # ```
+  def self.diff(name : String, old : String, new_text : String) : String
+    a = Fix.lines(old)
+    b = Fix.lines(new_text)
+    pre = 0
+    while pre < a.size && pre < b.size && a[pre] == b[pre]
+      pre += 1
+    end
+    suf = 0
+    while suf < a.size - pre && suf < b.size - pre && a[a.size - 1 - suf] == b[b.size - 1 - suf]
+      suf += 1
+    end
+    out = "--- #{name}\n+++ #{name}\n@@ line #{pre + 1} @@\n"
+    k = pre
+    while k < a.size - suf
+      out << "-#{a[k]}\n"
+      k += 1
+    end
+    k = pre
+    while k < b.size - suf
+      out << "+#{b[k]}\n"
+      k += 1
+    end
+    out
+  end
+
+  # The diagnostics as `render::json`'s `diagnostics` array, keys sorted.
+  def self.remaining_json(map : Diagnostics::SourceMap, diags : Array(Diagnostics::Diagnostic)) : String
+    text = Diagnostics::Render.json(map, diags)
+    start = 0
+    if i = text.byte_index("[")
+      start = i
+    end
+    finish = text.bytesize
+    if j = text.byte_rindex(",\"summary\":")
+      finish = j
+    end
+    SortedJson.sort(text.byte_slice(start, finish - start))
+  end
+
+  # `rain fix [PATH] [--dry-run]`. A PATH that's a `.rn` file inside a
+  # drop checks the drop and fixes that file only.
+  def self.fix(given : String, dry_run : Bool, json_out : Bool, copies : Bool) : Int64
+    accept = copies ? FixAccept::Copies : FixAccept::Auto
+    all = [] of FixApplied
+    path = Drops.project_root(given)
+    only = Fix.only_file(given)
+    root = Fix.editable_root(path)
+    # With the drop's `test/` files, as `rain test` loads them.
+    project = Fix.check(path, tests: true)
+    rounds = 0
+    diffs = ""
+    while true
+      r = Fix.round(project, accept, root, only)
+      break if r.applied.empty?
+      rounds += 1
+      if dry_run
+        r.files.each do |f|
+          old = ""
+          t = File.read(f[0])
+          old = t if t.is_a?(String)
+          diffs << Fix.diff(Paths.display(f[0]), old, f[1])
+        end
+        r.applied.each { |a| all << a.clone }
+        break
+      end
+      r.files.each do |f|
+        if why = MainFmt.write_source(f[0], f[1])
+          STDERR.puts("error: can't write #{Paths.display(f[0])}: #{why}")
+          return 1
+        end
+      end
+      r.applied.each { |a| all << a.clone }
+      break if rounds == 10
+      project = Fix.check(path, tests: true)
+    end
+    # For one file of a drop, what's left in that file, and errors
+    # anywhere (the drop doesn't build with them).
+    if !only.nil?
+      kept = [] of Diagnostics::Diagnostic
+      project.diagnostics.each do |d|
+        keep = d.severity == Diagnostics::Severity::Error
+        if s = d.span
+          keep = true if Fix.only?(project.map.name(s.file), only)
+        else
+          keep = true
+        end
+        kept << d.clone if keep
+      end
+      project.diagnostics = kept
+    end
+    errors = Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error)
+    if json_out
+      fixed = [] of JsonValue
+      all.each do |a|
+        fixed << JsonValue::Obj([{"code", JsonValue::Str(a.code)}, {"fix", JsonValue::Str(a.message)}, {"file", JsonValue::Str(a.file)}, {"line", JsonValue::Int(a.line)}])
+      end
+      remaining = dry_run ? "null" : Fix.remaining_json(project.map, project.diagnostics)
+      diff = dry_run ? Diagnostics::Render.json_string(diffs) : "null"
+      puts "{\"diff\":#{diff},\"dry_run\":#{dry_run},\"fixed\":#{JsonValue::Arr(fixed).to_s},\"remaining\":#{remaining},\"version\":1}"
+    else
+      print diffs if dry_run
+      all.each { |a| STDERR.puts("#{a.file}:#{a.line}: #{a.message} (#{a.code})") }
+      verb = dry_run ? "would fix" : "fixed"
+      STDERR.puts("#{verb} #{all.size} problem#{all.size == 1 ? "" : "s"}")
+      if !dry_run && !project.diagnostics.empty?
+        STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+        if errors > 0
+          STDERR.puts("error: #{errors} error#{errors == 1 ? "" : "s"} left; rain fix applies only unambiguous fixes")
+          n_copies = 0
+          project.diagnostics.each { |d| n_copies += 1 if d.copies_fix }
+          if accept == FixAccept::Auto && n_copies > 0
+            STDERR.puts("#{n_copies} of them #{n_copies == 1 ? "is" : "are"} a copy (`.clone`): `rain fix --copies` adds #{n_copies == 1 ? "it" : "them"}")
+          end
+        end
+      end
+    end
+    return 1 if !dry_run && errors > 0
+    0
+  end
+end

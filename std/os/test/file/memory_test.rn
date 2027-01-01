@@ -1,0 +1,152 @@
+require "./support"
+
+property "memory does what an array and a number do" do |steps : Array(UInt8)|
+  io = Io::Memory.new
+  m = Model.new(bytes: [] of UInt8)
+  steps.each_with_index do |step, i|
+    n = step.to_i64 // 8
+    case step.to_i64 % 8
+    when 0, 1
+      data = (0...n).to_a.map { |k| ((k + i) % 256).to_u8 }
+      done(io.write(data))
+      m.write!(data, append: false)
+    when 2, 3
+      assert_eq(bytes(io.read_bytes(n)), m.read!(n))
+    when 4
+      back = Math.min(n, m.at)
+      done(io.unread(n))
+      m.at = m.at - back
+    when 5
+      assert_eq(number(io.seek(n * 2)), n * 2)
+      m.at = n * 2
+    when 6
+      to = m.bytes.size + n - 16
+      r = io.seek(n - 16, 2)
+      assert(to < 0 ? r.is_a?(IoError) : number(r) == to)
+      m.at = to if to >= 0
+    else
+      to = m.at + n - 16
+      r = io.seek(n - 16, 1)
+      assert(to < 0 ? r.is_a?(IoError) : number(r) == to)
+      m.at = to if to >= 0
+    end
+    assert_eq(io.pos, m.at)
+    assert_eq(io.size, m.bytes.size)
+  end
+  io.to_bytes == m.bytes
+end
+
+test "positions and counts from outside" do
+  io = Io::Memory.from("abc")
+  _ = io.read_byte
+  [[-2, 1], [Int64::MIN, 1], [-1, 0], [Int64::MIN, 0], [Int64::MAX, 1], [Int64::MAX, 2], [-4, 2], [0, 3], [0, -1], [0, 1 << 32]].each do |pair|
+    r = io.seek(pair[0], pair[1])
+    assert(r.is_a?(IoError) && r.kind == IoError::Kind::InvalidInput)
+    assert_eq(io.pos, 1)
+  end
+  r = io.seek(-1)
+  assert(r.is_a?(IoError) && r.message == "Negative position")
+  assert_eq(refused(io.unread(-1)), "Negative count")
+  assert_eq(bytes(io.read_bytes(-1)), [] of UInt8)
+  assert_eq(bytes(io.read_bytes(0)), [] of UInt8)
+  assert_eq(bytes(io.read_bytes(Int64::MAX)), [98_u8, 99_u8])
+  done(io.unread(Int64::MAX))
+  assert_eq(io.pos, 0)
+end
+
+test "a write far past the end" do
+  io = Io::Memory.from("abc")
+  assert_eq(number(io.seek(Int64::MAX)), Int64::MAX)
+  assert_eq(line(io.gets), nil)
+  assert_eq(text(io.read), "")
+  assert(io.read_char.is_a?(Nil))
+  assert(io.read_byte.is_a?(Nil))
+  assert_eq(refused(io.write_byte(1_u8)), "Can't write 9223372036854775804 bytes past the end of an Io::Memory")
+  # Nothing to write fills nothing.
+  done(io.write([] of UInt8))
+  assert_eq(io.size, 3)
+  assert_eq(number(io.seek(268_435_457, 2)), 268_435_460)
+  assert(io.write_byte(1_u8).is_a?(IoError))
+  assert_eq(io.size, 3)
+  assert_eq(number(io.seek(5)), 5)
+  done(io.write_byte(100_u8))
+  assert_eq(io.to_bytes, [97_u8, 98_u8, 99_u8, 0_u8, 0_u8, 100_u8])
+end
+
+test "handles share, and copies don't" do
+  data = "abc".bytes
+  io = Io::Memory.from_bytes(data)
+  other = io.share
+  assert(other.read_byte.is_a?(UInt8))
+  assert_eq(io.pos, 1)
+  done(io.write_byte(120_u8))
+  assert_eq(other.to_s, "axc")
+  assert_eq(data, "abc".bytes)
+  assert_eq(io.inspect, "#<Io::Memory 3 bytes>")
+  io.clear
+  assert_eq(other.size, 0)
+  assert_eq(other.pos, 0)
+end
+
+test "exact counts" do
+  [1, 3, 100].each do |most|
+    drip = Drip.of("hello world".bytes, most)
+    assert_eq(text(drip.read_string(5)), "hello")
+    done(drip.skip(1))
+    done(drip.skip(0))
+    assert_eq(bytes(drip.read_fully(0)), [] of UInt8)
+    assert_eq(bytes(drip.read_fully(2)), "wo".bytes)
+    r = drip.read_fully(1 << 50)
+    assert(r.is_a?(IoError) && r.kind == IoError::Kind::EndOfFile)
+    assert_eq(refused(drip.skip(1)), "End of file reached")
+    done(drip.skip_to_end)
+  end
+  calls = [
+    ->(io : Io::Memory) { io.read_fully(-1).is_a?(IoError) },
+    ->(io : Io::Memory) { io.read_string(Int64::MIN).is_a?(IoError) },
+    ->(io : Io::Memory) { io.skip(-1).is_a?(IoError) },
+  ]
+  calls.each do |call|
+    r = call.call_catching(Io::Memory.from("a"))
+    assert(r.is_a?(Panic) && r.message.includes?("Negative count"))
+  end
+end
+
+test "copy" do
+  data = (0...200_000).to_a.map { |n| (n * 7 % 251).to_u8 }
+  dst = Io::Memory.new
+  assert_eq(number(Io.copy(Drip.of(data, 777), dst)), 200_000)
+  assert(dst.to_bytes == data)
+  [0, 1, 65_536, 65_537, 200_000, 200_001, Int64::MAX].each do |limit|
+    src = Drip.of(data, 100_000)
+    dst = Io::Memory.new
+    count = Math.min(limit, 200_000)
+    assert_eq(number(Io.copy(src, dst, limit)), count)
+    assert_eq(src.at, count)
+    assert_eq(dst.size, count)
+  end
+  assert(Io.copy(Io::Memory.from("a"), dst, limit: -2).is_a?(IoError))
+  assert(Io.copy(Drip.of(data, 10, fails_at: 3), dst).is_a?(IoError))
+  assert(Io.copy(Io::Memory.from("a"), Drip.of(data, 10)).is_a?(IoError))
+end
+
+test "writing text" do
+  io = Io::Memory.new
+  done(io.puts)
+  done(io.puts("a\n"))
+  done(io.puts("é"))
+  done(io.print("\n"))
+  done(io.print(""))
+  assert_eq(io.to_s, "\na\né\n\n")
+end
+
+test "ends_with?" do
+  assert(Io.ends_with?([1_u8], [] of UInt8))
+  assert(Io.ends_with?([] of UInt8, [] of UInt8))
+  assert(!Io.ends_with?([] of UInt8, [1_u8]))
+end
+
+test "threads that use one memory lose and repeat nothing" do
+  io = Io::Memory.from((0...40_000).to_a.map { |n| n.to_s }.join("\n") + "\n")
+  assert_eq(sums_of_lines(io).sum { |n| n }, 40_000 * 39_999 // 2)
+end

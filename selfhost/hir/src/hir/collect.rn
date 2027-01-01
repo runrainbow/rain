@@ -1,0 +1,4255 @@
+# crates/hir/src/collect.rs: collecting declarations into namespaces,
+# name lookup, and resolving signatures.
+#
+# Names and shapes that differ from the Rust ones:
+# - Rust's `Checker<'a>` borrows the input and keeps references into its
+#   syntax trees (`pending_fields`, `pending_defs`, ...). Rain can't keep
+#   references, so the checker owns a copy of the input (`Checker#input`)
+#   and each pending entry owns a copy of its piece of syntax.
+#   `pending_defs` is filled for every function (Rust fills it lazily
+#   after a session resumes; `resume` and `reset_body!` find the
+#   definitions again at once here).
+# - `CheckScope#owner` is kept as an index (`owner_at`, -1 for none) so that
+#   `CheckScope` stays a copy type; `CheckScope#owner` gives the `TypeId?`.
+# - `Item::Drop` is `Item::DropNs` (a drop's namespace); `Lookup` and
+#   `lookup_in`'s `Result<Item, bool>` are enums (`LookupIn`).
+# - Rust's tuples in the pending lists are small structs (`PendingField`,
+#   `PendingTest`, ...); `GenericEnv`'s pairs are `GenericName`s.
+# - `regex_consts` and `field_opts`, which Rust only looks things up in,
+#   are a `Hash` keyed by text.
+# - `Checker::new` is `Checker.make`; `finish` and `suspend` take the
+#   program out (`finish!`, `suspend!`) since a method can't consume
+#   `self` and still change it. Methods that change the checker end in
+#   `!`, as Rain requires.
+# - `input_file` and `pending_def` return borrows in Rust: they're read in
+#   place (`@input.drops[d].files[f]`, `@pending_defs[i]`) where used.
+# - Free functions are `Collect`'s class methods (`Collect.relative_require`).
+# - The `names` field (bodies saved in interface files, codec.rs) is left
+#   out: the port loads every drop from source.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./input"
+require "./program"
+require "./derive"
+require "./body_cache"
+require "./strip"
+require "./body_cx"
+
+# Index of a namespace.
+@[Derive(Eq, Clone)]
+struct NsId
+  # Rust's `.0`.
+  getter index : Int64
+end
+
+# Something a name can refer to.
+@[Derive(Eq, Clone)]
+enum Item
+  # A type.
+  Type(id : TypeId)
+  # A constant.
+  Const(id : ConstId)
+  # An alias, by index into `Checker#aliases`.
+  Alias(index : Int64)
+  # A required drop's namespace (Rust's `Item::Drop`).
+  DropNs(drop : Int64)
+end
+
+# A name in a namespace.
+@[Derive(Clone)]
+struct Entry
+  # What it names.
+  property item : Item
+  # Files (indices within the drop) that declare it.
+  property files : Array(Int64) = [] of Int64
+  # Declared `private` (drop-private).
+  property is_private : Bool = false
+end
+
+# A namespace: a drop's top level, a type's or a module's body.
+@[Derive(Clone)]
+struct Ns
+  # The enclosing namespace.
+  property parent : NsId? = nil
+  # The drop it's in.
+  property drop : Int64
+  # Prefix for full names: `""` at a drop's root, `"Geometry::"` inside a module.
+  property prefix : String
+  # Its names.
+  property entries : SortedMap(String, Entry) = SortedMap(String, Entry).new
+  # Top-level functions (only used at a drop's root).
+  property funcs : SortedMap(String, Array(FuncId)) = SortedMap(String, Array(FuncId)).new
+end
+
+# Where code is: its namespace, drop and file.
+@[Derive(Eq, Clone)]
+struct CheckScope
+  # Its namespace.
+  getter ns : NsId
+  # Its drop.
+  getter drop : Int64
+  # Its file, an index within the drop.
+  getter file : Int64
+  # The index of the type whose body this is in, or -1.
+  getter owner_at : Int64 = -1
+
+  # A scope in type `owner`'s body, or outside any type.
+  def self.of(ns : NsId, drop : Int64, file : Int64, owner : TypeId?) : CheckScope
+    if o = owner
+      return CheckScope.new(ns: ns, drop: drop, file: file, owner_at: o.index)
+    end
+    CheckScope.new(ns: ns, drop: drop, file: file, owner_at: -1)
+  end
+
+  # The type whose body this is in, if any.
+  def owner : TypeId?
+    return nil if @owner_at < 0
+    TypeId.new(@owner_at)
+  end
+end
+
+# A generic parameter name in scope (Rust's `(String, ParamId)`).
+@[Derive(Clone)]
+struct GenericName
+  # The name.
+  getter name : String
+  # The parameter.
+  getter param : ParamId
+end
+
+# A function whose signature and body are still to check.
+@[Derive(Clone)]
+struct PendingFn
+  # The function.
+  getter id : FuncId
+  # Where it's written.
+  getter scope : CheckScope
+  # The whole definition, `def` through `end`.
+  getter span : Diagnostics::Span
+  # The name in the definition: where to find the syntax again after a
+  # session resumes.
+  getter name : Diagnostics::Span
+  # Written by a derive (its syntax is in `derived_defs`).
+  getter derived : Bool
+end
+
+# An `alias`.
+@[Derive(Clone)]
+struct AliasDef
+  # The type it stands for, as written.
+  property ty : Syntax::Type
+  # Where it's written.
+  property scope : CheckScope
+  # The type, once resolved.
+  property resolved : Ty? = nil
+  # Being resolved (an alias that refers to itself).
+  property resolving : Bool = false
+  # The module or drop namespace it names (`alias Objects = ShelfObjects`,
+  # SPEC §3, Q25a), once resolved; then it isn't a type.
+  property target : Item? = nil
+end
+
+# Return-type inference state of private methods without a return type.
+@[Derive(Eq, Clone)]
+enum RetState
+  # Known.
+  Known
+  # Still to infer from the body.
+  Pending
+  # Being inferred.
+  InProgress
+end
+
+# Result of looking up a name.
+@[Derive(Clone)]
+enum Lookup
+  # Found.
+  Found(item : Item)
+  # Defined in this drop, in a file that isn't required directly.
+  NotRequired(file : Int64)
+  # A dependency's namespace that this file doesn't require.
+  DropNotRequired(drop : Int64)
+  # Not found.
+  NotFound
+end
+
+# What `lookup_in` finds (Rust's `Result<Item, bool>`).
+@[Derive(Clone)]
+enum LookupIn
+  # The member.
+  Found(item : Item)
+  # It's private to another drop (`Err(true)`).
+  Private
+  # There's no such member (`Err(false)`).
+  Missing
+end
+
+# A test block waiting to be checked: its name, span, body and scope,
+# what kind of test it is, and a property's or fuzz test's inputs.
+@[Derive(Clone)]
+struct PendingTest
+  # Its name.
+  getter name : String
+  # The whole block.
+  getter span : Diagnostics::Span
+  # Its body.
+  getter body : Array(Syntax::Expr)
+  # Where it's written.
+  getter scope : CheckScope
+  # `test`, `property` or `fuzz`.
+  getter kind : Syntax::TestKind
+  # A property's or fuzz test's inputs.
+  getter params : Array(Syntax::Param)
+end
+
+# A C function of a `lib` block, with its declaration.
+@[Derive(Clone)]
+struct PendingFun
+  # The function.
+  getter id : FuncId
+  # Its declaration.
+  getter decl : Syntax::Fun
+  # The lib's scope.
+  getter scope : CheckScope
+end
+
+# An `@[Export]` function: its C name and the annotation's span.
+@[Derive(Clone)]
+struct PendingExport
+  # The function.
+  getter id : FuncId
+  # Its C name.
+  getter name : String
+  # The annotation.
+  getter span : Diagnostics::Span
+end
+
+# A field declaration whose type is still to resolve.
+@[Derive(Clone)]
+struct PendingField
+  # Its type.
+  getter type_id : TypeId
+  # The declaration.
+  getter field : Syntax::Field
+  # Where it's written.
+  getter scope : CheckScope
+end
+
+# A field whose default is still to check.
+@[Derive(Clone)]
+struct PendingFieldDefault
+  # Its type.
+  property type_id : TypeId
+  # The field's index (shifted when a subclass inherits fields).
+  property index : Int64
+  # The declaration.
+  property field : Syntax::Field
+  # Where it's written.
+  property scope : CheckScope
+end
+
+# A constant whose value is still to check.
+@[Derive(Clone)]
+struct PendingConst
+  # The constant.
+  getter id : ConstId
+  # Its value.
+  getter value : Syntax::Expr
+  # Where it's written.
+  getter scope : CheckScope
+end
+
+# A statement of the entry file, for `main`.
+@[Derive(Clone)]
+struct MainStmt
+  # The statement.
+  getter expr : Syntax::Expr
+  # Where it's written.
+  getter scope : CheckScope
+end
+
+# A generic parameter whose constraints are still to resolve, with the
+# generic names in scope there.
+@[Derive(Clone)]
+struct PendingParam
+  # The parameter.
+  getter param : ParamId
+  # Its constraints as written.
+  getter constraints : Array(Syntax::Type)
+  # Where it's written.
+  getter scope : CheckScope
+  # The generic names in scope.
+  getter env : Array(GenericName)
+end
+
+# An enum variant's payload field still to resolve.
+@[Derive(Clone)]
+struct PendingVariantField
+  # The variant's type.
+  getter type_id : TypeId
+  # The payload field.
+  getter param : Syntax::Param
+  # The enum's scope.
+  getter scope : CheckScope
+end
+
+# A type written in a declaration (an `include` or a class's parent).
+@[Derive(Clone)]
+struct PendingType
+  # The type it's in.
+  getter type_id : TypeId
+  # The type as written.
+  getter ty : Syntax::Type
+  # Where it's written.
+  getter scope : CheckScope
+end
+
+# `@[Derive(...)]` on a type.
+@[Derive(Clone)]
+struct PendingDerive
+  # The type.
+  getter type_id : TypeId
+  # The annotation.
+  getter ann : Syntax::Annotation
+  # The type's body's scope.
+  getter scope : CheckScope
+end
+
+# `delegate size, empty?, to: @items`.
+@[Derive(Clone)]
+struct PendingDelegate
+  # The type.
+  getter type_id : TypeId
+  # The methods.
+  getter methods : Array(Syntax::Name)
+  # What they're delegated to.
+  getter to : Syntax::Expr
+  # Where it's written.
+  getter scope : CheckScope
+end
+
+# What a field's annotations and default say, for the `Json` and `Yaml`
+# derives.
+@[Derive(Clone)]
+struct FieldOpts
+  # The key it's written under (`key:`), if not its name.
+  property key : String? = nil
+  # Left out of the text (`ignore: true`).
+  property ignore : Bool = false
+  # Its default value, as source.
+  property default : String? = nil
+end
+
+# The checker: collects declarations, resolves signatures, checks bodies
+# (body.rn), and gives the program and its diagnostics.
+struct Checker
+  # The input (Rust borrows it).
+  property input : Input
+  # The program being built.
+  property prog : Program
+  # Diagnostics so far, unsorted.
+  property diags : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # Every namespace.
+  property ns : Array(Ns) = [] of Ns
+  # Each drop's root namespace.
+  property roots : Array(NsId) = [] of NsId
+  # Each type's namespace, by `TypeId`.
+  property type_ns : Array(NsId) = [] of NsId
+  # The core library's drop.
+  property core : Int64? = nil
+  # Functions whose signatures and bodies are to check.
+  property pending_fns : Array(PendingFn) = [] of PendingFn
+  # Each pending function's syntax.
+  property pending_defs : Array(Syntax::Def) = [] of Syntax::Def
+  # After `resume_owned`, which of `pending_defs` were found again (the
+  # others hold a placeholder until `ensure_pending_def!`); empty when
+  # every one is there.
+  property pending_found : Array(Bool) = [] of Bool
+  # C functions from `lib` blocks, with their declarations.
+  property pending_funs : Array(PendingFun) = [] of PendingFun
+  # `@[Export]` functions, checked once signatures are known.
+  property pending_exports : Array(PendingExport) = [] of PendingExport
+  # Fields whose types are to resolve.
+  property pending_fields : Array(PendingField) = [] of PendingField
+  # Fields whose defaults are to check.
+  property pending_field_defaults : Array(PendingFieldDefault) = [] of PendingFieldDefault
+  # Functions whose bodies have been checked (or are being checked).
+  property done_fns : Array(FuncId) = [] of FuncId
+  # Constants whose values are to check.
+  property pending_consts : Array(PendingConst) = [] of PendingConst
+  # The hidden constant for each distinct regex literal of a drop, by
+  # `Collect.regex_key(drop, source, flags)`.
+  property regex_consts : Hash(String, ConstId) = {} of String => ConstId
+  # Every alias.
+  property aliases : Array(AliasDef) = [] of AliasDef
+  # The entry file's statements.
+  property main_stmts : Array(MainStmt) = [] of MainStmt
+  # `test` blocks.
+  property pending_tests : Array(PendingTest) = [] of PendingTest
+  # Indexed by FuncId: whether the return type is known yet.
+  property ret_state : Array(RetState) = [] of RetState
+  # Indexed by FuncId: index into `pending_fns`, for bodies.
+  property fn_source : Array(Int64?) = [] of Int64?
+  # Indexed by ConstId: checked yet / being checked.
+  property const_state : Array(RetState) = [] of RetState
+  # Generic parameters whose constraints are still to resolve.
+  property pending_params : Array(PendingParam) = [] of PendingParam
+  # Enum variants' payload fields still to resolve.
+  property pending_variant_fields : Array(PendingVariantField) = [] of PendingVariantField
+  # Interfaces used as value types, checked once their methods'
+  # signatures are known (E0509).
+  property pending_dyn : Array({TypeId, Diagnostics::Span}) = [] of {TypeId, Diagnostics::Span}
+  # Concrete generic types as written, checked against the largest value
+  # size once every field is known (E0516).
+  property pending_sizes : Array({Ty, Diagnostics::Span}) = [] of {Ty, Diagnostics::Span}
+  # `include`s still to resolve.
+  property pending_includes : Array(PendingType) = [] of PendingType
+  # Each class's parent, resolved with the includes.
+  property pending_parents : Array(PendingType) = [] of PendingType
+  # `@[Derive(...)]` on a type.
+  property pending_derives : Array(PendingDerive) = [] of PendingDerive
+  # Enums that may get generated `to_s` and `inspect`, with the scope of
+  # their body.
+  property pending_enum_names : Array({TypeId, CheckScope}) = [] of {TypeId, CheckScope}
+  # `delegate`s, generated once signatures are known.
+  property pending_delegates : Array(PendingDelegate) = [] of PendingDelegate
+  # Generic parameter names in scope for `resolve_ty!`.
+  property generic_env : Array(GenericName) = [] of GenericName
+  # While a method's body is checked: what it requires of its owner's
+  # parameters (`Program#requires`).
+  property requiring : Array({ParamId, ParamId}) = [] of {ParamId, ParamId}
+  # Each resolved parent: the class and where it's written.
+  property parent_spans : Array({TypeId, Diagnostics::Span}) = [] of {TypeId, Diagnostics::Span}
+  # Each resolved `include`: the type, the interface, where it's written.
+  property include_spans : Array({TypeId, Ty, Diagnostics::Span}) = [] of {TypeId, Ty, Diagnostics::Span}
+  # Private methods that yield without a declared block type.
+  property infer_block : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions whose parameter defaults are checked.
+  property defaults_done : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Methods derives wrote.
+  property derived_defs : SortedMap(FuncId, Syntax::Def) = SortedMap(FuncId, Syntax::Def).new
+  # Field annotations and defaults as text, by `Collect.field_key`.
+  property field_opts : Hash(String, FieldOpts) = {} of String => FieldOpts
+  # Each type and a derive written on it, as "TYPE_INDEX NAME".
+  property serial_derives : Set(String) = Set(String).new
+  # Each field annotation: its type, its derive (`Json`, `Yaml`) and span.
+  property field_anns : Array({TypeId, String, Diagnostics::Span}) = [] of {TypeId, String, Diagnostics::Span}
+  # Private methods whose return type comes from their body.
+  property inferred_ret : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Whether bodies a cache says are unchanged are left out.
+  property leave_out : Bool = true
+  # Set by `saved_body!` when the cache said the body it asked about is
+  # unchanged.
+  property saw_unchanged : Bool = false
+  # What the cache says, and the stripped bodies of drops loaded from
+  # interface files (body_cache.rn).
+  property cache : BodyCache = BodyCache.new
+  # `saved_body!`'s loaded body.
+  property saved_tmp : Body? = nil
+  # The body being checked (Rust's `Cx` without its checker; body_cx.rn).
+  property cx : Cx = Cx.blank
+  # Each struct's and class's body scope, and its `invariant` clauses
+  # (SPEC §3, "Contracts"), for its hidden invariant method.
+  property type_scopes : SortedMap(TypeId, CheckScope) = SortedMap(TypeId, CheckScope).new
+  property invariant_clauses : SortedMap(TypeId, Array(Syntax::Expr)) = SortedMap(TypeId, Array(Syntax::Expr)).new
+end
+
+# A checker's state without the syntax: what a session keeps between
+# edits.
+@[Derive(Clone)]
+struct CheckState
+  # The program.
+  property prog : Program = Program.new
+  # Every namespace.
+  property ns : Array(Ns) = [] of Ns
+  # Each drop's root namespace.
+  property roots : Array(NsId) = [] of NsId
+  # Each type's namespace.
+  property type_ns : Array(NsId) = [] of NsId
+  # The core library's drop.
+  property core : Int64? = nil
+  # The pending functions.
+  property pending : Array(PendingFn) = [] of PendingFn
+  # Methods derives wrote.
+  property derived_defs : SortedMap(FuncId, Syntax::Def) = SortedMap(FuncId, Syntax::Def).new
+  # Functions whose bodies are checked.
+  property done_fns : Array(FuncId) = [] of FuncId
+  # Every alias.
+  property aliases : Array(AliasDef) = [] of AliasDef
+  # Return-type states.
+  property ret_state : Array(RetState) = [] of RetState
+  # Pending function by FuncId.
+  property fn_source : Array(Int64?) = [] of Int64?
+  # Constant states.
+  property const_state : Array(RetState) = [] of RetState
+  # Private methods that infer their block's type.
+  property infer_block : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Functions whose parameter defaults are checked.
+  property defaults_done : SortedSet(FuncId) = SortedSet(FuncId).new
+  # Private methods whose return type comes from their body.
+  property inferred_ret : SortedSet(FuncId) = SortedSet(FuncId).new
+end
+
+# Rust's `State` is `CheckState` (`State` would read as a std name); a
+# suspended check is it with the diagnostics so far.
+struct Suspended
+  # The state.
+  getter state : CheckState
+  # The diagnostics.
+  getter diags : Array(Diagnostics::Diagnostic)
+
+  # Takes the state out (a session keeps it).
+  def take_state! : CheckState = replace(mut @state, CheckState.new)
+end
+
+struct Checker
+  # Ends a check, keeping what checking more needs.
+  def suspend! : Suspended
+    check_value_sizes!
+    st = CheckState.new(
+      prog: replace(mut @prog, Program.new),
+      ns: replace(mut @ns, [] of Ns),
+      roots: replace(mut @roots, [] of NsId),
+      type_ns: replace(mut @type_ns, [] of NsId),
+      core: @core,
+      pending: replace(mut @pending_fns, [] of PendingFn),
+      derived_defs: replace(mut @derived_defs, SortedMap(FuncId, Syntax::Def).new),
+      done_fns: replace(mut @done_fns, [] of FuncId),
+      aliases: replace(mut @aliases, [] of AliasDef),
+      ret_state: replace(mut @ret_state, [] of RetState),
+      fn_source: replace(mut @fn_source, [] of Int64?),
+      const_state: replace(mut @const_state, [] of RetState),
+      infer_block: replace(mut @infer_block, SortedSet(FuncId).new),
+      defaults_done: replace(mut @defaults_done, SortedSet(FuncId).new),
+      inferred_ret: replace(mut @inferred_ret, SortedSet(FuncId).new),
+    )
+    Suspended.new(state: st, diags: replace(mut @diags, [] of Diagnostics::Diagnostic))
+  end
+
+  # A checker for `input` (the same files as before) that goes on from
+  # `st`. Functions' syntax is found again in `input`'s files.
+  def self.resume(input : Input, own st : CheckState) : Checker
+    ck = Checker.make(input)
+    ck.pending_fns = st.pending.clone
+    ck.prog = st.prog.clone
+    ck.ns = st.ns.clone
+    ck.roots = st.roots.clone
+    ck.type_ns = st.type_ns.clone
+    ck.core = st.core
+    ck.derived_defs = st.derived_defs.clone
+    ck.done_fns = st.done_fns.clone
+    ck.aliases = st.aliases.clone
+    ck.ret_state = st.ret_state.clone
+    ck.fn_source = st.fn_source.clone
+    ck.const_state = st.const_state.clone
+    ck.infer_block = st.infer_block.clone
+    ck.defaults_done = st.defaults_done.clone
+    ck.inferred_ret = st.inferred_ret.clone
+    i = 0
+    while i < ck.pending_fns.size
+      ck.pending_defs << ck.find_pending_def(i)
+      i += 1
+    end
+    ck
+  end
+
+  # `resume`, taking `input` and `st` over instead of copying them (a
+  # session's recheck, `Session#recheck!`): the input comes back with
+  # `replace(mut ck.input, ...)`.
+  def self.resume_owned(own input : Input, own st : CheckState) : Checker
+    s = st
+    ck = Checker.make_owned(input)
+    ck.pending_fns = replace(mut s.pending, [] of PendingFn)
+    ck.prog = replace(mut s.prog, Program.new)
+    ck.ns = replace(mut s.ns, [] of Ns)
+    ck.roots = replace(mut s.roots, [] of NsId)
+    ck.type_ns = replace(mut s.type_ns, [] of NsId)
+    ck.core = s.core
+    ck.derived_defs = replace(mut s.derived_defs, SortedMap(FuncId, Syntax::Def).new)
+    ck.done_fns = replace(mut s.done_fns, [] of FuncId)
+    ck.aliases = replace(mut s.aliases, [] of AliasDef)
+    ck.ret_state = replace(mut s.ret_state, [] of RetState)
+    ck.fn_source = replace(mut s.fn_source, [] of Int64?)
+    ck.const_state = replace(mut s.const_state, [] of RetState)
+    ck.infer_block = replace(mut s.infer_block, SortedSet(FuncId).new)
+    ck.defaults_done = replace(mut s.defaults_done, SortedSet(FuncId).new)
+    ck.inferred_ret = replace(mut s.inferred_ret, SortedSet(FuncId).new)
+    # Found when used (as Rust's `pending_def` does after a resume): a
+    # recheck reads only the definitions it checks again.
+    if !ck.pending_fns.empty?
+      ph = Collect.without_body(ck.find_pending_def(0))
+      ck.pending_fns.size.times do
+        ck.pending_defs << ph.clone
+        ck.pending_found << false
+      end
+    end
+    ck
+  end
+
+  # Finds `pending_defs[i]` again if `resume_owned` left it out.
+  def ensure_pending_def!(i : Int64) : Nil
+    return if @pending_found.empty? || @pending_found[i]
+    @pending_defs[i] = find_pending_def(i)
+    @pending_found[i] = true
+  end
+
+  # Readies function `pending_fns[i]` to be checked again: its body is
+  # dropped, and its syntax found again in today's files.
+  def reset_body!(i : Int64)
+    id = @pending_fns[i].id
+    @prog.funcs[id.index].body = FuncBody::Missing
+    kept = [] of FuncId
+    @done_fns.each { |f| kept << f if f != id }
+    @done_fns = kept
+    if @inferred_ret.includes?(id)
+      @ret_state[id.index] = RetState::Pending
+    end
+    @pending_defs[i] = find_pending_def(i)
+    @pending_found[i] = true if !@pending_found.empty?
+  end
+
+  # Checks the entry file's statements again as a new `main`; the old
+  # one is dropped.
+  def recheck_main!(old : FuncId, own stmts : Array(MainStmt))
+    retire!(old)
+    @prog.main = nil
+    @main_stmts = stmts
+    check_main!(skip_bodies: false)
+  end
+
+  # Checks test `old` (named `name`, at `span`) again as a new function;
+  # its id.
+  def recheck_test!(old : FuncId, name : String, span : Diagnostics::Span) : FuncId?
+    d = -1
+    fi = -1
+    i = 0
+    while i < @input.drops.size && d < 0
+      j = 0
+      while j < @input.drops[i].files.size
+        if @input.drops[i].files[j].id == span.file
+          d = i
+          fi = j
+          break
+        end
+        j += 1
+      end
+      i += 1
+    end
+    return nil if d < 0
+    found : PendingTest? = nil
+    sc = CheckScope.of(@roots[d], d, fi, nil)
+    @input.drops[d].files[fi].ast.items.each do |e|
+      if found.nil? && e.span.start == span.start
+        case e.kind
+        in Test(kind, tname, _, params, body)
+          if tname == name
+            found = PendingTest.new(name: tname, span: e.span, body: body.clone, scope: sc, kind: kind, params: params.clone)
+          end
+        else
+          nil
+        end
+      end
+    end
+    t = found
+    return nil if t.nil?
+    retire!(old)
+    kept = [] of TestDef
+    @prog.tests.each { |x| kept << x.clone if x.func != old }
+    @prog.tests = kept
+    @pending_tests << t
+    before = @prog.funcs.size
+    check_tests!(skip_bodies: false)
+    return FuncId.new(before) if @prog.funcs.size > before
+    nil
+  end
+
+  # Drops a function that was replaced: no body, no definition.
+  private def retire!(id : FuncId) : Nil
+    @prog.funcs[id.index].body = FuncBody::Missing
+    if id.index < @prog.def_spans.size
+      @prog.def_spans[id.index] = nil
+    end
+  end
+
+  # A checker for `input` (Rust's `Checker::new`).
+  def self.make(input : Input) : Checker
+    core : Int64? = nil
+    i = 0
+    while i < input.drops.size
+      if input.drops[i].core && core.nil?
+        core = i
+      end
+      i += 1
+    end
+    prog = Program.new
+    prog.embeds = input.embeds.clone
+    prog.core_drop = core
+    prog.main_drop = input.main_drop
+    input.drops.each do |d|
+      prog.drops << d.name
+      files = [] of Int64
+      d.files.each { |f| files << f.id }
+      prog.drop_files << files
+      deps = [] of Int64
+      d.files.each { |f| f.drop_requires.each { |r| deps << r } }
+      deps.sort!
+      uniq = [] of Int64
+      deps.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+      prog.drop_deps << uniq
+      prog.namespaces << d.namespace
+      prog.contracts_dev_only.add!(prog.drops.size - 1) if d.contracts_dev_only
+    end
+    # A copy of the input (`SourceMap` isn't `Clone`: its files are
+    # added again).
+    map = Diagnostics::SourceMap.new
+    input.map.files.each { |f| map.add!(f.name, f.text) }
+    copy = Input.new(map: map, drops: input.drops.clone, main_drop: input.main_drop, embeds: input.embeds.clone)
+    Checker.new(input: copy, prog: prog, core: core)
+  end
+
+  # `make`, taking `input` over instead of copying it.
+  def self.make_owned(own input : Input) : Checker
+    probe = Input.new(map: Diagnostics::SourceMap.new, drops: [] of InputDrop, main_drop: input.main_drop, embeds: [] of Embedded)
+    ck = Checker.make(probe)
+    core : Int64? = nil
+    i = 0
+    while i < input.drops.size
+      if input.drops[i].core && core.nil?
+        core = i
+      end
+      i += 1
+    end
+    prog = Program.new
+    prog.embeds = input.embeds.clone
+    prog.core_drop = core
+    prog.main_drop = input.main_drop
+    input.drops.each do |d|
+      prog.drops << d.name
+      files = [] of Int64
+      d.files.each { |f| files << f.id }
+      prog.drop_files << files
+      deps = [] of Int64
+      d.files.each { |f| f.drop_requires.each { |r| deps << r } }
+      deps.sort!
+      uniq = [] of Int64
+      deps.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+      prog.drop_deps << uniq
+      prog.namespaces << d.namespace
+      prog.contracts_dev_only.add!(prog.drops.size - 1) if d.contracts_dev_only
+    end
+    _ = ck
+    Checker.new(input: input, prog: prog, core: core)
+  end
+
+  # Function `pending_fns[i]`'s syntax, found in today's files by its
+  # name's position (Rust's `pending_def` after a session resumed).
+  def find_pending_def(i : Int64) : Syntax::Def
+    p = @pending_fns[i]
+    if p.derived
+      if d = @derived_defs[p.id]?
+        return d
+      end
+      panic("a derived function's definition is kept")
+    end
+    if d = Collect.find_def(@input.drops[p.scope.drop].files[p.scope.file].ast.items, p.name.start)
+      return d
+    end
+    panic("a resumed function's definition is where its name is")
+  end
+
+  # The `end` keyword that closes the construct spanning `span`, or the
+  # whole span if it doesn't end with one.
+  def end_keyword(span : Diagnostics::Span) : Diagnostics::Span
+    e = span.finish
+    if e >= 3
+      last = Diagnostics::Span.new(file: span.file, start: e - 3, finish: e)
+      return last if @input.map.snippet(last) == "end"
+    end
+    span
+  end
+
+  # The program and its diagnostics, ending the check.
+  def finish! : {Program, Array(Diagnostics::Diagnostic)}
+    check_value_sizes!
+    {replace(mut @prog, Program.new), replace(mut @diags, [] of Diagnostics::Diagnostic)}
+  end
+
+  # Records a diagnostic.
+  def err!(own d : Diagnostics::Diagnostic)
+    @diags << d
+  end
+
+  # A diagnostic with a code, a message and a span (Rust's
+  # `Diagnostic::new(code, msg).at(span)`).
+  def self.dg(code : String, message : String, span : Diagnostics::Span) : Diagnostics::Diagnostic = Diagnostics::Diagnostic.at(code, message, span)
+
+  # Records `Diagnostic::new(code, msg).at(span)`.
+  def err_at!(code : String, message : String, span : Diagnostics::Span)
+    @diags << Checker.dg(code, message, span)
+  end
+
+  # Records `Diagnostic::new(code, msg).at(span).help(help)`.
+  def err_help!(code : String, message : String, span : Diagnostics::Span, help : String)
+    d = Checker.dg(code, message, span)
+    d.help = help.clone
+    @diags << d
+  end
+
+  # The file id of `scope`'s file.
+  def file_id(sc : CheckScope) : Int64 = @input.drops[sc.drop].files[sc.file].id
+
+  private def new_ns!(parent : NsId?, drop : Int64, own prefix : String) : NsId
+    id = NsId.new(@ns.size)
+    @ns << Ns.new(parent: parent, drop: drop, prefix: prefix)
+    id
+  end
+
+  # Adds a function; `known_ret` false for a private method whose return
+  # type comes from its body.
+  def new_func!(own f : FuncDef, known_ret : Bool) : FuncId
+    id = FuncId.new(@prog.funcs.size)
+    @prog.funcs << f
+    @inferred_ret.add!(id) if !known_ret
+    @ret_state << (known_ret ? RetState::Known : RetState::Pending)
+    @fn_source << nil
+    id
+  end
+
+  private def new_type!(own name : String, kind : TypeKind, drop : Int64, span : Diagnostics::Span, ns : NsId) : TypeId
+    id = TypeId.new(@prog.types.size)
+    @prog.types << TypeDef.new(name: name, kind: kind, drop: drop, span: span)
+    @type_ns << ns
+    id
+  end
+
+  private def new_param!(name : String, span : Diagnostics::Span) : ParamId
+    id = ParamId.new(@prog.params.size)
+    @prog.params << GenericParam.new(name: name.clone, span: span)
+    id
+  end
+
+  # A declared generic parameter: an integer one when it's written
+  # `N : Int64` (SPEC §5), whose constraints aren't interfaces.
+  private def new_type_param!(tp : Syntax::TypeParam) : ParamId
+    p = new_param!(tp.name.text, tp.name.span)
+    @prog.params[p.index].int = tp.constraints.any? { |c| Collect.is_int64(c) }
+    p
+  end
+
+  # The generic names a type's body sees: an interface's `Self`, then
+  # its parameters.
+  def type_env(t : TypeId) : Array(GenericName)
+    out = [] of GenericName
+    if s = @prog.types[t.index].self_param
+      out << GenericName.new(name: @prog.params[s.index].name, param: s)
+    end
+    @prog.types[t.index].params.each do |p|
+      out << GenericName.new(name: @prog.params[p.index].name, param: p)
+    end
+    out
+  end
+
+  # The generic names a function's signature and body see.
+  def func_env(f : FuncId) : Array(GenericName)
+    out = [] of GenericName
+    @prog.generic_params(f).each do |p|
+      out << GenericName.new(name: @prog.params[p.index].name, param: p)
+    end
+    out
+  end
+
+  # The type `self` has in a type's instance methods: the type itself,
+  # a generic struct applied to its own parameters (`Box(T)`), or an
+  # interface's `Self`.
+  def self_type!(t : TypeId) : Ty
+    if s = @prog.types[t.index].self_param
+      return Ty::Param(s)
+    end
+    return Ty::Named(t) if @prog.types[t.index].params.empty?
+    args = @prog.types[t.index].params.map { |p| Ty::Param(p) }
+    @prog.app!(t, args)
+  end
+
+  # A map from a type's parameters to `args`, in order.
+  def param_map(params : Array(ParamId), args : Array(Ty)) : SortedMap(ParamId, Ty)
+    map = SortedMap(ParamId, Ty).new
+    i = 0
+    while i < params.size && i < args.size
+      map[params[i]] = args[i]
+      i += 1
+    end
+    map
+  end
+
+  # The interfaces a type includes (for a generic instance, with its
+  # arguments substituted), or a parameter's constraints.
+  def interfaces_of!(ty : Ty) : Array(Ty)
+    case ty
+    in Param(p)
+      cs = @prog.params[p.index].constraints.clone
+      # What the method being checked requires of its owner's parameter.
+      @requiring.each do |req|
+        if req[0] == p
+          @prog.params[req[1].index].constraints.each { |c| cs << c }
+        end
+      end
+      return cs
+    else
+      h = @prog.head(ty)
+      return [] of Ty if h.nil?
+      t = h[0]
+      map = param_map(@prog.types[t.index].params, h[1])
+      incs = @prog.types[t.index].includes.clone
+      out = [] of Ty
+      incs.each { |i| out << @prog.subst!(i, map) }
+      return out
+    end
+  end
+
+  # Whether `ty` includes interface `iface` (or, for a parameter, is
+  # constrained by it).
+  def satisfies!(ty : Ty, iface : Ty) : Bool
+    return true if ty == Ty::Error
+    # An interface value has its interface's methods.
+    return true if ty == iface && !@prog.interface_of(ty).nil?
+    return true if interfaces_of!(ty).includes?(iface)
+    return true if conforms!(ty, iface, 0)
+    union_satisfies!(ty, iface)
+  end
+
+  # A union is `Clone`, `Equatable`, `Hashable` or `Inspectable` when
+  # every member is: the operation runs on the member it holds (SPEC §5,
+  # decided 2026-10-30). Other interfaces stay strict.
+  def union_satisfies!(ty : Ty, iface : Ty) : Bool
+    is_union = false
+    case ty
+    in Union then is_union = true
+    else
+      nil
+    end
+    return false if !is_union || !union_interface(iface)
+    members = @prog.union_members(ty)
+    members.each do |m|
+      return false if !satisfies!(m, iface)
+    end
+    true
+  end
+
+  # Whether `iface` is one of the core interfaces a union can have
+  # (`Clone`, `Equatable`, `Hashable`, `Inspectable`).
+  def union_interface(iface : Ty) : Bool
+    case iface
+    in Named(id)
+      return false if @core != @prog.types[id.index].drop
+      return false if @prog.types[id.index].kind != TypeKind::Module
+      n = @prog.types[id.index].name
+      return n == "Clone" || n == "Equatable" || n == "Hashable" || n == "Inspectable"
+    else
+      return false
+    end
+  end
+
+  # Whether an instance of a generic type has the interface's methods
+  # itself, with what they require of its arguments met: `Array(Path)`
+  # is `Inspectable` because `Array#inspect` needs only `T :
+  # Inspectable` (SPEC §5, method requirements).
+  private def conforms!(ty : Ty, iface : Ty, depth : Int64) : Bool
+    return false if depth > 8
+    th = @prog.head(ty)
+    ih = @prog.head(iface)
+    return false if th.nil? || ih.nil?
+    t = th[0]
+    it = ih[0]
+    return false if @prog.types[t.index].params.empty? || @prog.types[it.index].kind != TypeKind::Module
+    map = param_map(@prog.types[t.index].params, th[1])
+    wanted = [] of {String, Int64}
+    @prog.types[it.index].methods.each do |n, fs|
+      fs.each do |f|
+        case @prog.funcs[f.index].body
+        in Abstract then wanted << {n, @prog.funcs[f.index].params.size}
+        else
+          nil
+        end
+      end
+    end
+    return false if wanted.empty?
+    wanted.each do |w|
+      f : FuncId? = nil
+      if mi = @prog.types[t.index].methods.index_of(w[0])
+        @prog.types[t.index].methods.values[mi].each do |g|
+          f = g if f.nil? && @prog.funcs[g.index].params.size == w[1]
+        end
+      end
+      found = f
+      return false if found.nil?
+      reqs = [] of {ParamId, ParamId}
+      if rs = @prog.requires[found]?
+        reqs = rs
+      end
+      reqs.each do |req|
+        arg = map[req[0]]?
+        return false if arg.nil?
+        a = arg
+        cs = @prog.params[req[1].index].constraints.clone
+        cs.each do |c0|
+          c = @prog.subst!(c0, map)
+          ok = a == Ty::Error || interfaces_of!(a).includes?(c) || conforms!(a, c, depth + 1) || union_satisfies!(a, c)
+          return false if !ok
+        end
+      end
+    end
+    true
+  end
+
+  # Checks each argument of a generic instance against its parameter's
+  # constraints, reporting E0506 at `span`.
+  def check_constraints!(params : Array(ParamId), args : Array(Ty), span : Diagnostics::Span, what : String)
+    map = param_map(params, args)
+    i = 0
+    while i < params.size && i < args.size
+      p = params[i]
+      a = args[i]
+      cs = @prog.params[p.index].constraints.clone
+      cs.each do |c|
+        need = @prog.subst!(c, map)
+        if !satisfies!(a, need)
+          an = @prog.ty_name(a)
+          nn = @prog.ty_name(need)
+          pn = @prog.params[p.index].name.clone
+          a_union = false
+          case a
+          in Union then a_union = true
+          else
+            nil
+          end
+          help = ""
+          if !a_union
+            help = "add `include #{nn}` to #{an} and define its methods, or use a type that has it"
+          elsif union_interface(need)
+            m = ""
+            found = false
+            @prog.union_members(a).each do |x|
+              if !found && !satisfies!(x, need)
+                found = true
+                m = @prog.ty_name(x)
+              end
+            end
+            help = "a union is #{nn} only when every member is, and #{m} isn't"
+          else
+            help = "a union is never #{nn} (only Clone, Equatable, Hashable and Inspectable hold for unions); narrow it first"
+          end
+          err_help!("E0506", "#{an} can't be used for `#{pn}` in #{what}: it doesn't include #{nn}", span, help)
+        end
+      end
+      i += 1
+    end
+  end
+end
+
+struct Checker
+  # ----- collection -----
+
+  # Collects every drop's declarations into namespaces.
+  def collect!
+    nd = @input.drops.size
+    d = 0
+    while d < nd
+      root = new_ns!(nil, d, "")
+      @roots << root
+      @prog.free_funcs << SortedMap(String, Array(FuncId)).new
+      d += 1
+    end
+    # Core first, so its names exist when other drops collide with them.
+    order = [] of Int64
+    d = 0
+    while d < nd
+      order << d if @input.drops[d].core
+      d += 1
+    end
+    d = 0
+    while d < nd
+      order << d if !@input.drops[d].core
+      d += 1
+    end
+    order.each do |dd|
+      fi = 0
+      while fi < @input.drops[dd].files.size
+        sc = CheckScope.of(@roots[dd], dd, fi, nil)
+        is_main = @input.main_drop == dd && fi == 0
+        items = @input.drops[dd].files[fi].ast.items.clone
+        items.each { |item| collect_item!(item, sc, is_main) }
+        items.each { |item| collect_regexes!(item, sc) }
+        fi += 1
+      end
+    end
+    # A drop's function and its main type's class method can't share a
+    # name: `Log.stdout` must mean one thing.
+    d = 0
+    while d < nd
+      if t = main_type(d)
+        clashes = [] of String
+        @prog.free_funcs[d].keys.each do |n|
+          clashes << n if @prog.types[t.index].class_methods.has_key?(n)
+        end
+        clashes.each do |n|
+          span = @prog.types[t.index].span
+          ns = @input.drops[d].namespace
+          err_help!("E0410", "`#{ns}.#{n}` is both a function of the drop and a class method of its type `#{ns}`", span, "rename one of them")
+        end
+      end
+      d += 1
+    end
+    Prim.all.each do |p|
+      if !@prog.prims.has_key?(p)
+        # The core library is missing a primitive; fall back so checking can continue.
+        ns = @roots[0]
+        id = new_type!(p.name, TypeKind::Primitive(p), 0, Diagnostics::Span.at(0, 0), ns)
+        @prog.prims[p] = id
+      end
+    end
+  end
+
+  # A hidden constant for each distinct regex literal in `e`, so each is
+  # compiled once, the first time it's evaluated (SPEC §15).
+  private def collect_regexes!(e : Syntax::Expr, sc : CheckScope) : Nil
+    case e.kind
+    in RegexLit(source, flags)
+      key = Collect.regex_key(sc.drop, source, flags)
+      if !@regex_consts.has_key?(key)
+        id = ConstId.new(@prog.consts.size)
+        @prog.consts << ConstDef.new(name: "/#{source}/#{flags}", ty: Ty::Error, drop: sc.drop, span: e.span, hidden: true, is_private: true)
+        @const_state << RetState::Pending
+        @pending_consts << PendingConst.new(id: id, value: e.clone, scope: sc)
+        @regex_consts[key] = id
+      end
+      return
+    else
+      nil
+    end
+    e.each_child { |c| collect_regexes!(c, sc) }
+  end
+
+  private def unsupported!(span : Diagnostics::Span, what : String, milestone : String) : Nil
+    d = Checker.dg("E0002", "#{what} arrive in #{milestone}", span)
+    d.note!("Rain doesn't have this yet")
+    err!(d)
+  end
+
+  private def collect_item!(item : Syntax::Expr, sc : CheckScope, is_main : Bool) : Nil
+    in_type = !sc.owner.nil?
+    case item.kind
+    in Require then nil
+    in DefItem(d) then collect_def!(d.value, item.span, sc)
+    in TypeItem(decl) then collect_type!(decl.value, item.span, sc)
+    in EnumItem(e) then collect_enum!(e.value, sc)
+    in Lib(annotations, name, funs, items) then collect_lib!(annotations, name, funs, items, sc)
+    in Alias(name, ty, is_private)
+      idx = @aliases.size
+      @aliases << AliasDef.new(ty: ty.clone, scope: sc)
+      declare!(name, Item::Alias(idx), sc, is_private)
+    in Assign(target, value)
+      if target.value.kind.path?
+        collect_const!(target.value, value.value, sc, is_private: false)
+      elsif !in_type && is_main
+        @main_stmts << MainStmt.new(expr: item.clone, scope: sc)
+      end
+    in PrivateConst(inner)
+      case inner.value.kind
+      in Assign(target, value)
+        if target.value.kind.path?
+          collect_const!(target.value, value.value, sc, is_private: true)
+        end
+      else
+        nil
+      end
+    in FieldDecl(f)
+      done = false
+      if o = sc.owner
+        if @prog.types[o.index].kind == TypeKind::Struct
+          @pending_fields << PendingField.new(type_id: o, field: f.value.clone, scope: sc)
+          done = true
+        elsif @prog.types[o.index].kind == TypeKind::Unsupported
+          done = true
+        end
+      end
+      if !done
+        err_help!("E0418", "fields belong in a struct", f.value.name.span, "modules hold functions (`def self.name`) and types, not fields")
+      end
+    in PrivateNew(drop)
+      if o = sc.owner
+        @prog.types[o.index].private_new = true
+        @prog.types[o.index].new_drop = drop
+      end
+    in Include(t)
+      done = false
+      if o = sc.owner
+        ok = false
+        case @prog.types[o.index].kind
+        in Struct, Module, Primitive, Enum then ok = true
+        else
+          nil
+        end
+        if ok
+          @pending_includes << PendingType.new(type_id: o, ty: t.clone, scope: sc)
+          done = true
+        elsif @prog.types[o.index].kind == TypeKind::Unsupported
+          done = true
+        end
+      end
+      err_at!("E0418", "`include` belongs in a struct, enum or module", t.span) if !done
+    in Delegate(methods, to)
+      done = false
+      if o = sc.owner
+        if @prog.types[o.index].kind == TypeKind::Struct
+          @pending_delegates << PendingDelegate.new(type_id: o, methods: methods.clone, to: to.value.clone, scope: sc)
+          done = true
+        end
+      end
+      err_at!("E0418", "`delegate` belongs in a struct or class body", methods[0].span) if !done
+    in Contract(c)
+      span = c.value.cond.span
+      if o = sc.owner
+        case @prog.types[o.index].kind
+        in Struct then @invariant_clauses.update!(o, [] of Syntax::Expr) { |v| v + [item.clone] }
+        in Unsupported then nil
+        else
+          err!(Checker.misplaced_invariant("a module", span))
+        end
+      else
+        err!(Checker.misplaced_invariant("this place", span))
+      end
+    in MemberItem then nil
+    in Test(kind, name, _, params, body)
+      @pending_tests << PendingTest.new(name: name, span: item.span, body: body.clone, scope: sc, kind: kind, params: params.clone)
+    else
+      if !in_type && is_main
+        @main_stmts << MainStmt.new(expr: item.clone, scope: sc)
+      end
+    end
+  end
+
+  # A constant, `private` (drop-private) or not (SPEC §3).
+  private def collect_const!(target : Syntax::Expr, value : Syntax::Expr, sc : CheckScope, is_private : Bool) : Nil
+    case target.kind
+    in PathExpr(p)
+      name = p.names[0]
+      id = ConstId.new(@prog.consts.size)
+      full = "#{@ns[sc.ns.index].prefix}#{name.text}"
+      @prog.consts << ConstDef.new(name: full, ty: Ty::Error, drop: sc.drop, span: name.span, hidden: false, is_private: is_private)
+      @const_state << RetState::Pending
+      @pending_consts << PendingConst.new(id: id, value: value.clone, scope: sc)
+      declare!(name, Item::Const(id), sc, is_private)
+    else
+      panic("a constant's target is a path")
+    end
+  end
+
+  # Adds a name to the scope's namespace, reporting duplicates.
+  private def declare!(name : Syntax::Name, item : Item, sc : CheckScope, is_private : Bool) : Nil
+    n = sc.ns.index
+    if i = @ns[n].entries.index_of(name.text)
+      if @ns[n].entries.values[i].item == item
+        if !@ns[n].entries.values[i].files.includes?(sc.file)
+          @ns[n].entries.update!(name.text, Entry.new(item: item)) do |e|
+            e2 = e.clone
+            e2.files << sc.file
+            e2
+          end
+        end
+        return
+      end
+      d = Checker.dg("E0410", "`#{name.text}` is defined twice", name.span)
+      d.label = "defined again here"
+      err!(d)
+      return
+    end
+    @ns[n].entries[name.text] = Entry.new(item: item, files: [sc.file], is_private: is_private)
+  end
+
+  # Adds `file` to the files that declare `name` in namespace `n`.
+  private def add_entry_file!(n : Int64, name : String, file : Int64) : Nil
+    @ns[n].entries.update!(name.clone, Entry.new(item: Item::Alias(-1))) do |e|
+      e2 = e.clone
+      e2.files << file if !e2.files.includes?(file)
+      e2
+    end
+  end
+
+  # Whether core type `name` is in the standard library's `os` layer
+  # (`std/os/`), which a drop's own type may hide (SPEC §3).
+  private def core_type_in_os(name : String) : Bool
+    c = @core
+    return false if c.nil?
+    i = @ns[@roots[c].index].entries.index_of(name)
+    return false if i.nil?
+    case @ns[@roots[c].index].entries.values[i].item
+    in Type(t)
+      return @input.map.name(@prog.types[t.index].span.file).starts_with?("std/os/")
+    else
+      return false
+    end
+  end
+
+  # A name for a drop's own type in place of core type `name`: the drop's
+  # namespace and the name (`ShopChannel`), unless that's taken too.
+  private def free_type_name(name : String, sc : CheckScope) : String
+    free = "#{@input.drops[sc.drop].namespace}#{name}"
+    while free_taken(free, sc)
+      free << "2"
+    end
+    free
+  end
+
+  private def free_taken(n : String, sc : CheckScope) : Bool
+    return true if @ns[sc.ns.index].entries.has_key?(n)
+    if c = @core
+      return true if @ns[@roots[c].index].entries.has_key?(n)
+    end
+    false
+  end
+
+  private def collect_type!(decl : Syntax::TypeDecl, span : Diagnostics::Span, sc : CheckScope) : Nil
+    name = decl.name
+    # Reopening?
+    existing : Item? = nil
+    if ei = @ns[sc.ns.index].entries.index_of(name.text)
+      existing = @ns[sc.ns.index].entries.values[ei].item
+    end
+    core_clash = false
+    if c = @core
+      if sc.owner.nil? && sc.drop != c
+        core_clash = @ns[@roots[c].index].entries.has_key?(name.text)
+      end
+    end
+    # A type named like an `os`-layer core type is the drop's own (SPEC
+    # §3, Q13), noted once at its first definition; `core` and `alloc`
+    # names stay E0413.
+    os_type = core_clash && core_type_in_os(name.text)
+    if os_type
+      if existing.nil?
+        dns = @input.drops[sc.drop].namespace
+        d = Checker.dg("L0008", "`#{name.text}` hides the core type `#{name.text}` in this drop", name.span)
+        d.note!("inside this drop `#{name.text}` is this type, and the core `#{name.text}` can't be reached; other drops see it as `#{dns}::#{name.text}`")
+        err!(d)
+      end
+    end
+    if core_clash && !os_type
+      # Reported once: the drop's uses of the name (and other files'
+      # definitions of it) then mean a type that stands for an error, so
+      # they add none.
+      if ex0 = existing
+        case ex0
+        in Type(t0)
+          return if @prog.types[t0.index].drop == sc.drop && @prog.types[t0.index].kind == TypeKind::Unsupported
+        else
+          nil
+        end
+      end
+      free = free_type_name(name.text, sc)
+      err_help!("E0413", "`#{name.text}` is a core type and can't be reopened", name.span, "types can be reopened only inside the drop that defines them; to define your own, pick another name, such as `#{free}`")
+      prefix0 = @ns[sc.ns.index].prefix.clone
+      ns0 = new_ns!(sc.ns, sc.drop, "#{prefix0}#{name.text}::")
+      pt = new_type!("#{prefix0}#{name.text}", TypeKind::Unsupported, sc.drop, name.span, ns0)
+      declare!(name, Item::Type(pt), sc, decl.is_private)
+      return
+    end
+    tid = TypeId.new(0)
+    reopened = false
+    if ex = existing
+      case ex
+      in Type(t)
+        if @prog.types[t.index].drop == sc.drop
+          reopened = true
+          add_entry_file!(sc.ns.index, name.text, sc.file)
+          expected = decl.keyword == Syntax::TypeKeyword::Module ? TypeKind::Module : TypeKind::Struct
+          kind = @prog.types[t.index].kind
+          prim = false
+          case kind
+          in Primitive then prim = true
+          else
+            nil
+          end
+          if kind != expected && kind != TypeKind::Unsupported && !prim
+            err_at!("E0410", "`#{name.text}` is already declared as a different kind of type", name.span)
+          end
+          tid = t
+        end
+      else
+        nil
+      end
+      if !reopened
+        d = Checker.dg("E0410", "`#{name.text}` is defined twice", name.span)
+        d.label = "defined again here"
+        err!(d)
+        return
+      end
+    else
+      prefix = @ns[sc.ns.index].prefix
+      full = "#{prefix}#{name.text}"
+      ns = new_ns!(sc.ns, sc.drop, "#{full}::")
+      kind = TypeKind::Struct
+      kind = TypeKind::Module if decl.keyword == Syntax::TypeKeyword::Module
+      decl.annotations.each do |a|
+        an = a.path.text
+        if an == "Primitive" && @core == sc.drop
+          if p = Prim.from_name(name.text)
+            kind = TypeKind::Primitive(p)
+          else
+            err_at!("E0418", "`#{name.text}` isn't a primitive type", a.span)
+          end
+        elsif an == "Primitive"
+          err_at!("E0418", "`@[Primitive]` is only for the core library", a.span)
+        elsif an == "Derive"
+          nil
+        elsif an == "Json" || an == "Yaml"
+          unsupported!(a.span, "serialization annotations", "M11")
+        else
+          unsupported!(a.span, "this annotation", "a later milestone")
+        end
+      end
+      if decl.is_abstract && decl.keyword != Syntax::TypeKeyword::Class
+        err_help!("E0418", "only classes can be abstract", span, "an abstract set of methods for structs is a module with `abstract def`s (an interface)")
+        kind = TypeKind::Unsupported
+      end
+      t = new_type!(full, kind, sc.drop, name.span, ns)
+      if decl.keyword == Syntax::TypeKeyword::Class
+        @prog.types[t.index].is_class = true
+        @prog.types[t.index].is_abstract = decl.is_abstract
+      end
+      case kind
+      in Primitive(p) then @prog.prims[p] = t
+      else
+        nil
+      end
+      # Generic parameters, and an interface's (or abstract class's)
+      # `Self`: its methods are compiled for each type that includes (or
+      # inherits) it.
+      if kind == TypeKind::Module || (decl.keyword == Syntax::TypeKeyword::Class && decl.is_abstract)
+        s = new_param!("Self", name.span)
+        @prog.types[t.index].self_param = s
+      end
+      params = [] of ParamId
+      decl.params.each { |tp| params << new_type_param!(tp) }
+      @prog.types[t.index].params = params.clone
+      env = type_env(t)
+      i = 0
+      while i < decl.params.size
+        @pending_params << PendingParam.new(param: params[i], constraints: decl.params[i].constraints.clone, scope: sc, env: env.clone)
+        i += 1
+      end
+      declare!(name, Item::Type(t), sc, decl.is_private)
+      @prog.types[t.index].is_private = decl.is_private
+      tid = t
+    end
+    if parent = decl.parent
+      if decl.keyword == Syntax::TypeKeyword::Class
+        @pending_parents << PendingType.new(type_id: tid, ty: parent.clone, scope: sc)
+      end
+      if decl.keyword == Syntax::TypeKeyword::Struct
+        err_help!("E0418", "structs can't inherit", parent.span, "share behavior between structs with an interface (a module included in each), from M6")
+      end
+    end
+    inner = CheckScope.of(@type_ns[tid.index], sc.drop, sc.file, tid)
+    return if @prog.types[tid.index].kind == TypeKind::Unsupported
+    decl.annotations.each do |a|
+      if a.path.text == "Derive"
+        @pending_derives << PendingDerive.new(type_id: tid, ann: a.clone, scope: inner)
+      end
+    end
+    if @prog.types[tid.index].kind == TypeKind::Struct && !@type_scopes.has_key?(tid)
+      @type_scopes[tid] = inner
+    end
+    decl.body.each { |member| collect_item!(member, inner, is_main: false) }
+  end
+
+  # An enum (SPEC §6): a type whose values are one of its variants. Each
+  # variant is a struct of its payload (`Shape::Circle` with `r`),
+  # declared in the enum's namespace; the enum's own methods are
+  # collected as usual.
+  private def collect_enum!(e : Syntax::EnumDecl, sc : CheckScope) : Nil
+    # An enum may be nested in a module, struct or class
+    # (`Time::DayOfWeek`), but not in another enum.
+    if o = sc.owner
+      if @prog.types[o.index].kind == TypeKind::Enum
+        err_at!("E0418", "an enum can't be declared inside another enum", e.name.span)
+        return
+      end
+    end
+    derives = [] of Syntax::Annotation
+    e.annotations.each do |a|
+      if a.path.text == "Derive"
+        derives << a.clone
+      else
+        unsupported!(a.span, "annotations on enums other than `@[Derive]`", "a later milestone")
+      end
+    end
+    if b = e.base
+      unsupported!(b.span, "an enum's backing type (`enum Color : UInt8`)", "a later milestone")
+    end
+    prefix = @ns[sc.ns.index].prefix
+    full = "#{prefix}#{e.name.text}"
+    ns = new_ns!(sc.ns, sc.drop, "#{full}::")
+    t = new_type!(full, TypeKind::Enum, sc.drop, e.name.span, ns)
+    declare!(e.name, Item::Type(t), sc, e.is_private)
+    @prog.types[t.index].is_private = e.is_private
+    inner = CheckScope.of(ns, sc.drop, sc.file, t)
+    e.body.each do |member|
+      case member.kind
+      in MemberItem(mb)
+        m = mb.value.clone
+        if v = m.value
+          unsupported!(v.span, "enum member values (`Red = 1`)", "a later milestone")
+        end
+        vns = new_ns!(ns, sc.drop, "#{full}::#{m.name.text}::")
+        vt = new_type!("#{full}::#{m.name.text}", TypeKind::Struct, sc.drop, m.name.span, vns)
+        idx = @prog.types[t.index].variants.size
+        @prog.types[vt.index].variant_of = {t, idx}
+        @prog.types[t.index].variants << vt
+        declare!(m.name, Item::Type(vt), inner, is_private: false)
+        if fs = m.fields
+          fs.each do |p|
+            @pending_variant_fields << PendingVariantField.new(type_id: vt, param: p.clone, scope: sc)
+          end
+        end
+      else
+        collect_item!(member, inner, is_main: false)
+      end
+    end
+    @pending_enum_names << {t, inner}
+    derives.each do |a|
+      @pending_derives << PendingDerive.new(type_id: t, ann: a.clone, scope: inner)
+    end
+    if @prog.types[t.index].variants.empty?
+      err_at!("E0418", "enum `#{e.name.text}` has no members", e.name.span)
+    end
+  end
+
+  # A `lib` block: a namespace of C functions (SPEC §12).
+  private def collect_lib!(annotations : Array(Syntax::Annotation), name : Syntax::Name, funs : Array(Syntax::Fun), items : Array(Syntax::Expr), sc : CheckScope) : Nil
+    if !sc.owner.nil?
+      err_at!("E0418", "`lib` blocks belong at the top level", name.span)
+      return
+    end
+    annotations.each do |a|
+      # `@[Link("LLVM")]`, or `@[Link("LLVM", ldflags: "-L/dir")]`.
+      link = Collect.link_of(a)
+      bad = false
+      if lk = link
+        l = lk[0]
+        flags = lk[1]
+        msg : String? = nil
+        if !Collect.valid_link_name(l)
+          msg = "`#{l}` isn't a library name"
+        else
+          flags.split.each do |w|
+            msg = "`#{w}` isn't allowed in `ldflags`" if msg.nil? && !Collect.valid_link_flag(w)
+          end
+        end
+        # Only a library's name and the folders to look for it in, so a
+        # drop can't pass the linker options that run programs or write
+        # files (`-fuse-ld=...`, `-B`, `-o`, `@file`); security review
+        # 2026-10-30.
+        if m = msg
+          err_help!("E0905", m, a.span, "`@[Link]` takes a library name (letters, digits, `_`, `-`, `+`, `.`) and `ldflags` of `-L/absolute/dir` and `-lname` only")
+          bad = true
+        end
+      end
+      if !bad
+        ok = false
+        if lk = link
+          if !lk[0].empty?
+            ok = true
+            l = lk[0]
+            flags = lk[1]
+            @prog.link_uses << {sc.drop, a.span, l}
+            @prog.links << l if !@prog.links.includes?(l)
+            if !flags.strip.empty? && !@prog.link_flags.includes?(flags)
+              @prog.link_flags << flags
+            end
+          end
+        end
+        if !ok
+          err_help!("E0905", "a `lib` block takes only `@[Link(\"library\")]` or `@[Link(\"library\", ldflags: \"...\")]`", a.span, "name the C library as a string: `@[Link(\"m\")]` links `-lm`; add `ldflags: \"-L/dir\"` where it isn't in a system directory")
+        end
+      end
+    end
+    prefix = @ns[sc.ns.index].prefix
+    full = "#{prefix}#{name.text}"
+    ns = new_ns!(sc.ns, sc.drop, "#{full}::")
+    t = new_type!(full, TypeKind::Lib, sc.drop, name.span, ns)
+    declare!(name, Item::Type(t), sc, is_private: false)
+    # C structs and aliases, in the lib's namespace.
+    inner = CheckScope.of(ns, sc.drop, sc.file, nil)
+    items.each do |item|
+      case item.kind
+      in TypeItem(decl)
+        before = @prog.types.size
+        collect_type!(decl.value, item.span, inner)
+        i = before
+        while i < @prog.types.size
+          @prog.types[i].c_struct = true if @prog.types[i].kind == TypeKind::Struct
+          i += 1
+        end
+      else
+        collect_item!(item, inner, is_main: false)
+      end
+    end
+    # A program's own `lib LibC` also gets the core platform names
+    # (`LibC::SizeT`) it doesn't declare itself.
+    if name.text == "LibC" && @core != sc.drop
+      core_names = [] of {String, Item}
+      if c = @core
+        if li = @ns[@roots[c].index].entries.index_of("LibC")
+          case @ns[@roots[c].index].entries.values[li].item
+          in Type(lt)
+            cns = @type_ns[lt.index]
+            @ns[cns.index].entries.each do |k, e|
+              case e.item
+              in Alias then core_names << {k, e.item}
+              else
+                nil
+              end
+            end
+          else
+            nil
+          end
+        end
+      end
+      core_names.each do |kv|
+        if !@ns[ns.index].entries.has_key?(kv[0])
+          @ns[ns.index].entries[kv[0]] = Entry.new(item: kv[1], files: [sc.file], is_private: false)
+        end
+      end
+    end
+    funs.each do |fx|
+      no_outside = false
+      fx.annotations.each do |a|
+        # `@[NoOutside]`: calling it doesn't reach the world outside the
+        # program (SPEC §12, "C names and library paths").
+        if a.path.text == "NoOutside" && a.args.nil?
+          no_outside = true
+        else
+          err_at!("E0905", "`fun` declarations take no annotations but `@[NoOutside]`", a.span)
+        end
+      end
+      ext = @prog.externs.size
+      c_name = fx.name.text
+      if cn = fx.c_name
+        c_name = cn.text
+      end
+      @prog.externs << ExternDef.new(c_name: c_name, variadic: fx.variadic, no_outside: no_outside)
+      id = new_func!(FuncDef.new(name: fx.name.text, owner: Owner::Class(t), ret: Ty::Error, body: FuncBody::Extern(ext), drop: sc.drop, file: file_id(sc), span: fx.name.span), known_ret: true)
+      clash = false
+      if mi = @prog.types[t.index].class_methods.index_of(fx.name.text)
+        clash = !@prog.types[t.index].class_methods.values[mi].empty?
+      end
+      if clash
+        err_at!("E0410", "`#{fx.name.text}` is declared twice", fx.name.span)
+        next
+      end
+      @prog.types[t.index].class_methods.update!(fx.name.text, [] of FuncId) { |v| v + [id] }
+      # Signatures see the lib's own structs and aliases.
+      @pending_funs << PendingFun.new(id: id, decl: fx.clone, scope: inner)
+    end
+  end
+
+  # Whether a C signature may use this type: a number, `Bool` or a
+  # pointer (a `lib` struct only behind a pointer, for now).
+  private def c_scalar(t : Ty) : Bool
+    return false if !is_c_type(t, void_ok: false)
+    if h = @prog.head(t)
+      return false if @prog.types[h[0].index].c_struct
+    end
+    true
+  end
+
+  # Resolves a C function's signature: numbers, `Bool`, pointers, and
+  # `String` parameters (a NUL-terminated copy for the call); `Nil` (or
+  # nothing) for a `void` return (SPEC §12).
+  private def resolve_fun!(id : FuncId, fd : Syntax::Fun, sc : CheckScope) : Nil
+    string = @prog.prim(Prim::String)
+    params = [] of ParamDef
+    i = 0
+    while i < fd.params.size
+      fp = fd.params[i].clone
+      t = resolve_ty!(fp.type, sc)
+      ok = c_scalar(t) || t == string
+      if !ok && t != Ty::Error
+        err_help!("E0903", "C functions can't take `#{@prog.ty_name(t)}`", fp.type.span, "C signatures take numbers, Bool, pointers and String; pass a `lib` struct by pointer (SPEC §12)")
+      end
+      pname = "arg#{i}"
+      if n = fp.name
+        pname = n.text
+      end
+      params << ParamDef.new(name: pname, ty: ok ? t : Ty::Error, mode: Syntax::Mode::Borrow)
+      i += 1
+    end
+    ret = Ty::Error
+    if rt = fd.ret
+      t = resolve_ty!(rt, sc)
+      ok = c_scalar(t) || @prog.prim_of(t) == Prim::Nil
+      if !ok && t != Ty::Error
+        err_help!("E0903", "C functions can't return `#{@prog.ty_name(t)}`", rt.span, "C functions return numbers, Bool or pointers; read a C string with `String.from_c`, and leave out the return type for `void` (SPEC §12)")
+      end
+      ret = ok ? t : Ty::Error
+    else
+      ret = @prog.prim(Prim::Nil)
+    end
+    @prog.funcs[id.index].params = params
+    @prog.funcs[id.index].ret = ret
+  end
+
+  private def collect_def!(d : Syntax::Def, span : Diagnostics::Span, sc : CheckScope) : Nil
+    owner = Owner::Free
+    if o = sc.owner
+      return if @prog.types[o.index].kind == TypeKind::Unsupported
+      owner = d.class_method ? Owner::Class(o) : Owner::Instance(o)
+    end
+    if d.class_method && sc.owner.nil?
+      err_help!("E0418", "`def self.` needs a struct or module to belong to", d.name.span, "top-level functions are written `def name`")
+      return
+    end
+    in_module = false
+    if o = sc.owner
+      in_module = @prog.types[o.index].kind == TypeKind::Module || @prog.types[o.index].is_abstract
+    end
+    if d.is_abstract && !(in_module && !d.class_method)
+      err_help!("E0418", "`abstract def` belongs in a module (an interface) or an abstract class", d.name.span, "mark the class `abstract class`, or give the method a body")
+      return
+    end
+    if d.name.text == "finalize" && !d.class_method
+      in_struct = false
+      if o = sc.owner
+        in_struct = @prog.types[o.index].kind == TypeKind::Struct
+      end
+      problem : String? = nil
+      if !in_struct
+        problem = "`finalize` belongs in a struct"
+      elsif !d.params.empty? || !d.block_param.nil?
+        problem = "`finalize` takes no parameters"
+      elsif r = d.ret
+        nil_ret = false
+        case r.kind
+        in Named(path, _) then nil_ret = path.text == "Nil"
+        else
+          nil
+        end
+        problem = "`finalize` returns nothing" if !nil_ret
+      end
+      if msg = problem
+        err_help!("E0310", msg, d.name.span, "write `def finalize` with no parameters or return type; it runs when the value's owner goes away")
+        return
+      end
+    end
+    intrinsic = false
+    export : {String, Diagnostics::Span}? = nil
+    d.annotations.each do |a|
+      an = a.path.text
+      if an == "Intrinsic" && @core == sc.drop
+        intrinsic = true
+      elsif an == "Intrinsic"
+        err_at!("E0418", "`@[Intrinsic]` is only for the core library", a.span)
+      elsif an == "Export"
+        ename = Collect.export_name(a, d.name.text)
+        eproblem : String? = nil
+        if owner != Owner::Free
+          eproblem = "only a function at the top level can be exported, not a method"
+        elsif sc.drop != 0
+          eproblem = "only the drop being built exports functions"
+        elsif !d.forall_params.empty?
+          eproblem = "a generic function can't be exported: C needs one signature"
+        elsif ename.nil?
+          eproblem = "`@[Export]` takes nothing, or the C name as a string: `@[Export(\"rain_add\")]`"
+        end
+        if p = eproblem
+          err_at!("E0909", p, a.span)
+        elsif n = ename
+          export = {n, a.span}
+        end
+      else
+        unsupported!(a.span, "annotations on methods", "a later milestone")
+      end
+    end
+    known_ret = !d.ret.nil? || !d.is_private || intrinsic
+    body = FuncBody::Missing
+    if intrinsic
+      body = FuncBody::Intrinsic
+    elsif d.is_abstract
+      body = FuncBody::Abstract
+    end
+    id = new_func!(FuncDef.new(name: d.name.text, owner: owner, ret: Ty::Error, body: body, is_private: d.is_private, private_drop: d.private_drop, drop: sc.drop, file: file_id(sc), span: d.name.span), known_ret)
+    if ex = export
+      @pending_exports << PendingExport.new(id: id, name: ex[0], span: ex[1])
+    end
+    @prog.contracts[id] = d.contracts.clone if !d.contracts.empty?
+    # `forall T : Printable` naming the owner's own `T` is a
+    # requirement of this method, not a new parameter.
+    owner_params = [] of ParamId
+    case owner
+    in Instance(t) then owner_params = @prog.types[t.index].params.clone
+    in Class(t) then owner_params = @prog.types[t.index].params.clone
+    in Free then nil
+    end
+    own = [] of ParamId
+    all = [] of ParamId
+    requires = [] of {ParamId, ParamId}
+    d.forall_params.each do |tp|
+      p = new_type_param!(tp)
+      op : ParamId? = nil
+      owner_params.each do |x|
+        op = x if op.nil? && @prog.params[x.index].name == tp.name.text
+      end
+      if oo = op
+        requires << {oo, p}
+      else
+        own << p
+      end
+      all << p
+    end
+    @prog.requires[id] = requires if !requires.empty?
+    @prog.funcs[id.index].type_params = own
+    env = func_env(id)
+    i = 0
+    while i < d.forall_params.size
+      @pending_params << PendingParam.new(param: all[i], constraints: d.forall_params[i].constraints.clone, scope: sc, env: env.clone)
+      i += 1
+    end
+    @fn_source[id.index] = @pending_fns.size
+    @pending_fns << PendingFn.new(id: id, scope: sc, span: span, name: d.name.span, derived: false)
+    @pending_defs << d.clone
+    case owner
+    in Free
+      @prog.free_funcs[sc.drop].update!(d.name.text, [] of FuncId) { |v| v + [id] }
+      @ns[sc.ns.index].funcs.update!(d.name.text, [] of FuncId) { |v| v + [id] }
+    in Instance(t)
+      @prog.types[t.index].methods.update!(d.name.text, [] of FuncId) { |v| v + [id] }
+    in Class(t)
+      @prog.types[t.index].class_methods.update!(d.name.text, [] of FuncId) { |v| v + [id] }
+    end
+  end
+
+  # ----- lookup -----
+
+  # Whether file `file` of drop `drop` may see a name declared in
+  # `files`: nil when it may, else the file to require.
+  private def visible_from(drop : Int64, file : Int64, files : Array(Int64)) : Int64?
+    return nil if files.includes?(file)
+    files.each do |f|
+      return nil if @input.drops[drop].files[file].requires.includes?(f)
+    end
+    files[0]
+  end
+
+  # Looks up a simple name from `scope`.
+  def lookup(sc : CheckScope, name : String) : Lookup
+    root = @roots[sc.drop]
+    cur : NsId? = sc.ns
+    while c = cur
+      if i = @ns[c.index].entries.index_of(name)
+        if c == root && @core != sc.drop
+          if file = visible_from(sc.drop, sc.file, @ns[c.index].entries.values[i].files)
+            # A core type's name the drop failed to define (E0413) still
+            # means the core type where it isn't required.
+            case @ns[c.index].entries.values[i].item
+            in Type(ut)
+              if @prog.types[ut.index].kind == TypeKind::Unsupported
+                if core = @core
+                  if ci = @ns[@roots[core].index].entries.index_of(name)
+                    return Lookup::Found(@ns[@roots[core].index].entries.values[ci].item)
+                  end
+                end
+              end
+            else
+              nil
+            end
+            return Lookup::NotRequired(file)
+          end
+        end
+        return Lookup::Found(@ns[c.index].entries.values[i].item)
+      end
+      cur = @ns[c.index].parent
+    end
+    if core = @core
+      if core != sc.drop
+        if i = @ns[@roots[core].index].entries.index_of(name)
+          return Lookup::Found(@ns[@roots[core].index].entries.values[i].item)
+        end
+      end
+    end
+    # A drop names itself as other drops do (`Reflect.run` inside the
+    # `reflect` drop), so a function a method hides stays reachable.
+    if !@input.drops[sc.drop].core && @input.drops[sc.drop].namespace == name
+      if t = main_type(sc.drop)
+        return Lookup::Found(Item::Type(t))
+      end
+      return Lookup::Found(Item::DropNs(sc.drop))
+    end
+    @input.drops[sc.drop].files[sc.file].drop_requires.each do |d|
+      if @input.drops[d].namespace == name
+        # A drop whose main type has its namespace's name: `Log` is that
+        # type, and `Log::Severity` still reaches the drop.
+        if t = main_type(d)
+          return Lookup::Found(Item::Type(t))
+        end
+        return Lookup::Found(Item::DropNs(d))
+      end
+    end
+    d = 0
+    while d < @input.drops.size
+      if d != sc.drop && !@input.drops[d].core && @input.drops[d].namespace == name
+        return Lookup::DropNotRequired(d)
+      end
+      d += 1
+    end
+    Lookup::NotFound
+  end
+
+  # Looks up a member of a type's or drop's namespace (`A::B`).
+  def lookup_in(container : Item, name : String, from_drop : Int64) : LookupIn
+    ns = NsId.new(0)
+    case container
+    in Type(t) then ns = @type_ns[t.index]
+    in DropNs(d) then ns = @roots[d]
+    else
+      return LookupIn::Missing
+    end
+    if i = @ns[ns.index].entries.index_of(name)
+      if @ns[ns.index].entries.values[i].is_private && @ns[ns.index].drop != from_drop
+        return LookupIn::Private
+      end
+      return LookupIn::Found(@ns[ns.index].entries.values[i].item)
+    end
+    case container
+    in Type(t)
+      # A drop's main type stands for the drop: what the type doesn't
+      # hold, the drop's top level does.
+      if d = main_type_drop(t)
+        return lookup_in(Item::DropNs(d), name, from_drop)
+      end
+    else
+      nil
+    end
+    LookupIn::Missing
+  end
+
+  # The main type of drop `d`: a type at its top level named like its
+  # namespace (`struct Log` in the `log` drop).
+  def main_type(d : Int64) : TypeId?
+    return nil if @input.drops[d].core
+    root = @roots[d].index
+    if i = @ns[root].entries.index_of(@input.drops[d].namespace)
+      return nil if @ns[root].entries.values[i].is_private
+      case @ns[root].entries.values[i].item
+      in Type(t) then return t
+      else
+        return nil
+      end
+    end
+    nil
+  end
+
+  # The drop `t` is the main type of, if it is one.
+  def main_type_drop(t : TypeId) : Int64?
+    d = @prog.types[t.index].drop
+    return d if main_type(d) == t
+    nil
+  end
+
+  # Where a fix that adds a `require` to `scope`'s file inserts it.
+  private def require_insert_at(sc : CheckScope) : Int64
+    at = 0
+    @input.drops[sc.drop].files[sc.file].ast.items.each do |i|
+      case i.kind
+      in Require
+        at = i.span.finish + 1 if i.span.finish + 1 > at
+      else
+        nil
+      end
+    end
+    at
+  end
+
+  # The require to add so `scope`'s file can see file `target` of the
+  # same drop.
+  def require_fix(sc : CheckScope, target : Int64, span : Diagnostics::Span, what : String) : Diagnostics::Diagnostic
+    from = @input.map.name(file_id(sc))
+    to = @input.map.name(@input.drops[sc.drop].files[target].id)
+    rel = Collect.relative_require(from, to)
+    insert_at = require_insert_at(sc)
+    d = Checker.dg("E0216", "#{what} is defined in `#{to}`, which this file doesn't require", span)
+    d.label = "not required here"
+    if Collect.in_tests(from) && Collect.in_tests(to)
+      # A test file requiring another works, but what tests share reads
+      # better in a file of its own.
+      dir = ""
+      i = to.bytesize - 1
+      while i >= 0
+        if to.byte_at(i) == 47_u8
+          dir = to.byte_slice(0, i + 1)
+          break
+        end
+        i -= 1
+      end
+      d.help = "`#{to}` is a test file: put what tests share in a helper file, such as `#{dir}helper.rn`, and require that from each test"
+    end
+    d.fix!("add `require \"#{rel}\"`", Diagnostics::Span.at(file_id(sc), insert_at), "require \"#{rel}\"\n", Diagnostics::Applicability::Auto)
+    d
+  end
+
+  # E0216 for a drop's namespace that `scope`'s file doesn't require.
+  def drop_require_diag(sc : CheckScope, d : Int64, span : Diagnostics::Span) : Diagnostics::Diagnostic
+    name = @input.drops[d].name
+    insert_at = require_insert_at(sc)
+    diag = Checker.dg("E0216", "`#{@input.drops[d].namespace}` is the namespace of drop `#{name}`, which this file doesn't require", span)
+    diag.label = "not required here"
+    diag.fix!("add `require \"#{name}\"`", Diagnostics::Span.at(file_id(sc), insert_at), "require \"#{name}\"\n", Diagnostics::Applicability::Auto)
+    diag
+  end
+
+  # Names visible from `scope`, for "did you mean" suggestions.
+  def visible_names(sc : CheckScope, types : Bool) : Array(String)
+    out = [] of String
+    cur : NsId? = sc.ns
+    while c = cur
+      @ns[c.index].entries.each do |k, e|
+        out << k if types == Collect.type_like(e.item)
+      end
+      if !types
+        @ns[c.index].funcs.keys.each { |k| out << k }
+      end
+      cur = @ns[c.index].parent
+    end
+    if core = @core
+      @ns[@roots[core].index].entries.each do |k, e|
+        out << k if types == Collect.type_like(e.item)
+      end
+    end
+    out.sort!
+    uniq = [] of String
+    out.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+    uniq
+  end
+
+  # ----- types in signatures -----
+
+  # A type as written in a signature.
+  def resolve_ty!(t : Syntax::Type, sc : CheckScope) : Ty
+    ty = resolve_ty_in!(t, sc, arg: false)
+    if @prog.is_int_arg(ty)
+      what = "a number isn't a type"
+      case ty
+      in Param(p) then what = "`#{@prog.params[p.index].name}` is an integer parameter, not a type"
+      else
+        nil
+      end
+      err_help!("E0512", what, t.span, "integers are generic arguments, as in `StaticArray(UInt8, 16)`; in code, an integer parameter is an `Int64` value (SPEC §5)")
+      return Ty::Error
+    end
+    ty
+  end
+
+  # A generic argument: a type, or an integer (`16`, or an integer
+  # parameter `N`; SPEC §5).
+  def resolve_ty_arg!(t : Syntax::Type, sc : CheckScope) : Ty = resolve_ty_in!(t, sc, arg: true)
+
+  # `resolve_ty!`, or with `arg` `resolve_ty_arg!`.
+  private def resolve_ty_in!(t : Syntax::Type, sc : CheckScope, arg : Bool) : Ty
+    case t.kind
+    in IntArg(text) then return int_arg!(text, t.span)
+    in Named(path, args0)
+      # A generic parameter in scope.
+      if path.names.size == 1 && args0.empty?
+        i = @generic_env.size - 1
+        while i >= 0
+          return Ty::Param(@generic_env[i].param) if @generic_env[i].name == path.names[0].text
+          i -= 1
+        end
+      end
+      args = [] of Ty
+      args0.each { |a| args << resolve_ty_arg!(a, sc) }
+      # `Tuple(A, B)` is `{A, B}`.
+      if path.names.size == 1 && path.names[0].text == "Tuple" && !args.empty?
+        return tuple_ty!(args, t.span)
+      end
+      item = resolve_path!(path, sc)
+      written = path.text
+      if it = item
+        case it
+        in Type(id)
+          if @prog.types[id.index].kind == TypeKind::Module && is_interface(id)
+            # An interface as a value type (SPEC §5).
+            @pending_dyn << {id, t.span}
+            return apply_type!(id, args, t.span, written)
+          end
+          if @prog.types[id.index].kind == TypeKind::Struct || !@prog.types[id.index].params.empty?
+            return apply_type!(id, args, t.span, written)
+          end
+        else
+          nil
+        end
+        if !args.empty?
+          err_at!("E0504", "`#{written}` isn't generic, so it takes no type arguments", t.span)
+          return Ty::Error
+        end
+        case it
+        in Type(id)
+          case @prog.types[id.index].kind
+          in Unsupported then return Ty::Error
+          in Module, Lib
+            is_lib = @prog.types[id.index].kind == TypeKind::Lib
+            what = is_lib ? "a C library (`lib` block)" : "a module"
+            d = Checker.dg("E0402", "`#{written}` is #{what}, not a type", t.span)
+            if !is_lib
+              d.help = "a module is a type only when it's an interface, with at least one `abstract def`"
+            end
+            err!(d)
+            return Ty::Error
+          else
+            return Ty::Named(id)
+          end
+        in Alias(a)
+          aty = resolve_alias!(a, t.span)
+          if target = @aliases[a].target
+            what = "a module"
+            case target
+            in DropNs(d) then what = "the namespace of drop `#{@input.drops[d].name}`"
+            else
+            end
+            named = ""
+            case @aliases[a].ty.kind
+            in Named(apath, _) then named = apath.text
+            else
+            end
+            d = Checker.dg("E0402", "`#{written}` is an alias of #{what} (`#{named}`), not a type", t.span)
+            d.help = "an alias of a module or a drop's namespace stands for it in a path (`Objects::Store`) and as a receiver (`Objects.open(path)`); name a type there"
+            err!(d)
+            return Ty::Error
+          end
+          return aty
+        in Const
+          if arg
+            err_help!("E0513", "`#{written}` is a constant: an integer type argument is a number or an integer parameter", t.span, "write its value; constants as type arguments may come later (SPEC §5)")
+          else
+            err_at!("E0402", "`#{written}` is a constant, not a type", t.span)
+          end
+          return Ty::Error
+        in DropNs
+          err_at!("E0402", "`#{written}` is a drop's namespace, not a type", t.span)
+          return Ty::Error
+        end
+      end
+      return Ty::Error
+    in SelfType
+      if o = sc.owner
+        return self_type!(o)
+      end
+      err_at!("E0402", "`self` as a type is only meaningful inside a type", t.span)
+      return Ty::Error
+    in Nilable(inner)
+      i = resolve_ty!(inner.value, sc)
+      nil_ty = @prog.prim(Prim::Nil)
+      return @prog.union_of!([i, nil_ty])
+    in Union(members)
+      ms = [] of Ty
+      members.each { |m| ms << resolve_ty!(m, sc) }
+      return @prog.union_of!(ms)
+    in PointerType(inner)
+      i = resolve_ty!(inner.value, sc)
+      if p = @prog.prims[Prim::Pointer]?
+        return apply_type!(p, [i], t.span, "Pointer")
+      end
+      return Ty::Error
+    in TupleType(elems)
+      ts = [] of Ty
+      elems.each { |e| ts << resolve_ty!(e, sc) }
+      return tuple_ty!(ts, t.span)
+    in ProcType(params, muts, ret)
+      ps = [] of Ty
+      params.each { |p| ps << resolve_ty!(p, sc) }
+      r = Ty::Error
+      if rt = ret
+        r = resolve_ty!(rt.value, sc)
+      else
+        r = @prog.prim(Prim::Nil)
+      end
+      return @prog.proc_of!(ps, r, muts.clone)
+    end
+  end
+
+  # An integer type argument as written: a literal without a suffix, 0
+  # to `Int32::MAX` (SPEC §5); E0513 otherwise.
+  private def int_arg!(text : String, span : Diagnostics::Span) : Ty
+    digits = text.gsub("_", "")
+    value = Collect.parse_i64(digits)
+    why = ""
+    if v = value
+      return Ty::Int(v) if v >= 0 && v <= 2147483647
+      why = v < 0 ? "a size can't be negative" : "it's over 2,147,483,647, the largest size"
+    else
+      all_digits = true
+      digits.each_char { |c| all_digits = false if !c.ascii_number? && c != '-' }
+      why = all_digits ? "it's over 2,147,483,647, the largest size" : "an integer type argument is written without a suffix or base"
+    end
+    err_help!("E0513", "`#{text}` can't be an integer type argument: #{why}", span, "write a number from 0 to 2,147,483,647, like `16` (SPEC §5)")
+    Ty::Error
+  end
+
+  # The tuple type of `elems`: `Tuple2` to `Tuple8` in the core library
+  # (std/core/tuple.rn).
+  def tuple_ty!(own elems : Array(Ty), span : Diagnostics::Span) : Ty
+    n = elems.size
+    if id = core_type_named("Tuple#{n}")
+      return apply_type!(id, elems, span, "Tuple")
+    end
+    err_help!("E0402", "a tuple holds 2 to 8 values, not #{n}", span, "use a struct")
+    Ty::Error
+  end
+
+  # The number of values in a tuple type, or nil if `ty` isn't one.
+  def tuple_arity(ty : Ty) : Int64?
+    h = @prog.head(ty)
+    return nil if h.nil?
+    core = @core
+    return nil if core.nil?
+    t = h[0]
+    n = h[1].size
+    if @prog.types[t.index].drop == core && @prog.types[t.index].name == "Tuple#{n}" && n >= 2
+      return n
+    end
+    nil
+  end
+
+  # A named struct with type arguments: checks their number and the
+  # parameters' constraints (E0504, E0506).
+  def apply_type!(id : TypeId, own args : Array(Ty), span : Diagnostics::Span, written : String) : Ty
+    params = @prog.types[id.index].params.clone
+    return Ty::Named(id) if params.empty? && args.empty?
+    if params.size != args.size
+      names = params.map { |p| @prog.params[p.index].name }
+      msg = ""
+      if params.empty?
+        msg = "`#{written}` isn't generic, so it takes no type arguments"
+      elsif args.empty?
+        msg = "`#{written}` is generic: write its type arguments, `#{written}(#{names.join(", ")})`"
+      else
+        s = params.size == 1 ? "" : "s"
+        msg = "`#{written}` takes #{params.size} type argument#{s}, not #{args.size}"
+      end
+      err_at!("E0504", msg, span)
+      return Ty::Error
+    end
+    return Ty::Error if args.includes?(Ty::Error)
+    # Integer parameters take integers, type parameters types (E0512).
+    i = 0
+    while i < params.size
+      p = params[i]
+      a = args[i]
+      pname = @prog.params[p.index].name
+      want_int = @prog.params[p.index].int
+      if want_int != @prog.is_int_arg(a)
+        an = @prog.ty_name(a)
+        msg = ""
+        help = ""
+        if want_int
+          msg = "`#{written}`'s `#{pname}` is an integer, but `#{an}` is a type"
+          help = "write a number such as `4`, or an integer parameter (`forall #{pname} : Int64`)"
+        else
+          what = "the number `#{an}`"
+          case a
+          in Param(q) then what = "`#{@prog.params[q.index].name}`, an integer parameter"
+          else
+            nil
+          end
+          msg = "`#{written}`'s `#{pname}` is a type, not #{what}"
+          help = "write a type here; integer arguments go only where a parameter is declared `: Int64` (SPEC §5)"
+        end
+        err_help!("E0512", msg, span, help)
+        return Ty::Error
+      end
+      i += 1
+    end
+    if @prog.types[id.index].kind == TypeKind::Primitive(Prim::Atomic) && !@prog.has_params(args[0])
+      pa = @prog.prim_of(args[0])
+      if pa != Prim::Int32 && pa != Prim::Int64 && pa != Prim::Bool
+        an = @prog.ty_name(args[0])
+        err_help!("E0506", "`Atomic` holds an Int32, Int64 or Bool, not #{an}", span, "share other values with `Shared(T)`")
+        return Ty::Error
+      end
+    end
+    if @prog.types[id.index].kind == TypeKind::Primitive(Prim::Pointer) && !@prog.has_params(args[0]) && !is_c_type(args[0], void_ok: true)
+      an = @prog.ty_name(args[0])
+      err_help!("E0903", "a pointer can't point at #{an}", span, "pointers point at numbers, Bool, pointers, `lib` structs, or Void (SPEC §12)")
+      return Ty::Error
+    end
+    check_constraints!(params, args, span, "`#{written}`")
+    ty = @prog.app!(id, args)
+    @pending_sizes << {ty, span} if !@prog.has_params(ty)
+    ty
+  end
+
+  # Whether C can see values of this type: a number, `Bool`, a pointer
+  # or a `lib` struct (and `Void`, behind a pointer, with `void_ok`).
+  def is_c_type(t : Ty, void_ok : Bool) : Bool
+    if p = @prog.prim_of(t)
+      return !p.int_range.nil? || p.float? || p == Prim::Bool || (void_ok && p == Prim::Void)
+    end
+    if h = @prog.head(t)
+      return @prog.types[h[0].index].c_struct || @prog.types[h[0].index].kind == TypeKind::Primitive(Prim::Pointer)
+    end
+    false
+  end
+
+  # Whether this is a pointer type.
+  def is_pointer(t : Ty) : Bool
+    if h = @prog.head(t)
+      return @prog.types[h[0].index].kind == TypeKind::Primitive(Prim::Pointer)
+    end
+    false
+  end
+
+  # An interface type, for a constraint or an `include`: a module,
+  # possibly generic (`Comparable(T)`).
+  def resolve_iface!(t : Syntax::Type, sc : CheckScope) : Ty
+    case t.kind
+    in Named(path, args0)
+      args = [] of Ty
+      args0.each { |a| args << resolve_ty!(a, sc) }
+      item = resolve_path!(path, sc)
+      if it = item
+        case it
+        in Type(id)
+          if @prog.types[id.index].kind == TypeKind::Module
+            n = @prog.types[id.index].params.size
+            if n != args.size
+              s = n == 1 ? "" : "s"
+              err_at!("E0504", "`#{path.text}` takes #{n} type argument#{s}, not #{args.size}", t.span)
+              return Ty::Error
+            end
+            return Ty::Named(id) if args.empty?
+            return @prog.app!(id, args)
+          end
+          return Ty::Error if @prog.types[id.index].kind == TypeKind::Unsupported
+        else
+          nil
+        end
+        err_help!("E0402", "`#{path.text}` isn't an interface", t.span, "constraints and `include` name modules with abstract methods, like `Comparable(T)`")
+      end
+      return Ty::Error
+    else
+      err_at!("E0402", "an interface is a module, like `Comparable(T)`", t.span)
+      return Ty::Error
+    end
+  end
+
+  # Resolves a constant path, reporting failures; nil after an error.
+  def resolve_path!(path : Syntax::AstPath, sc : CheckScope) : Item?
+    resolve_path_as!(path, sc, as_value: false)
+  end
+
+  # Like `resolve_path!`; `as_value` words errors for a value position.
+  def resolve_path_as!(path : Syntax::AstPath, sc : CheckScope, as_value : Bool) : Item?
+    first = path.names[0]
+    item = Item::Alias(-1)
+    if path.global
+      # `::String`: the drop's top level, then the
+      # prelude's.
+      found : Item? = nil
+      if i = @ns[@roots[sc.drop].index].entries.index_of(first.text)
+        found = @ns[@roots[sc.drop].index].entries.values[i].item
+      elsif c = @core
+        if i = @ns[@roots[c].index].entries.index_of(first.text)
+          found = @ns[@roots[c].index].entries.values[i].item
+        end
+      end
+      if f = found
+        item = f
+      else
+        unknown_type!(first, sc, as_value)
+        return nil
+      end
+    else
+      case lookup(sc, first.text)
+      in Found(i) then item = i
+      in NotRequired(file)
+        d = require_fix(sc, file, first.span, "`#{first.text}`")
+        err!(d)
+        return nil
+      in DropNotRequired(dd)
+        diag = drop_require_diag(sc, dd, first.span)
+        err!(diag)
+        return nil
+      in NotFound
+        unknown_type!(first, sc, as_value)
+        return nil
+      end
+    end
+    k = 1
+    while k < path.names.size
+      seg = path.names[k]
+      item = alias_as_type!(item, seg.span)
+      case item
+      in Type(t)
+        return nil if @prog.types[t.index].kind == TypeKind::Unsupported
+      else
+        nil
+      end
+      case lookup_in(item, seg.text, sc.drop)
+      in Found(i) then item = i
+      in Private
+        d = sc.drop
+        case item
+        in DropNs(x) then d = x
+        in Type(t) then d = @prog.types[t.index].drop
+        else
+          nil
+        end
+        dn = @input.drops[d].name
+        diag = Checker.dg("E0412", "`#{seg.text}` is private to drop `#{dn}`", seg.span)
+        diag.note!("it's declared `private`: only code in the `#{dn}` drop uses it")
+        err!(diag)
+        return nil
+      in Missing
+        container = [] of String
+        j = 0
+        while j < k
+          container << path.names[j].text
+          j += 1
+        end
+        cs = container.join("::")
+        diag = Checker.dg("E0402", "`#{cs}` has no type or constant `#{seg.text}`", seg.span)
+        # `String::Builder` and `IO::Memory` in other languages: a String grows in
+        # place with `<<`.
+        if (cs == "String" && seg.text == "Builder") || (cs == "IO" && seg.text == "Memory")
+          diag.help = "build a string by appending to one: `s = \"\"`, then `s << part`; `<<` grows it in place"
+        end
+        err!(diag)
+        return nil
+      end
+      k += 1
+    end
+    item = alias_as_type!(item, path.span) if as_value
+    item
+  end
+
+  # An alias of a struct or class (no type arguments) stands for the
+  # type in a path or as a receiver: `Http::Params.parse(...)`,
+  # `Http::Params::MAX_FIELDS`, `Http::Params::Builder` through `alias
+  # Params = Uri::Params`. Other aliases
+  # (unions, generic instances, procs, tuples) stay aliases.
+  private def alias_as_type!(item : Item, span : Diagnostics::Span) : Item
+    case item
+    in Alias(a)
+      aty = resolve_alias!(a, span)
+      # An alias of a module or a drop's namespace stands for it (SPEC §3,
+      # Q25a).
+      if target = @aliases[a].target
+        return target
+      end
+      case aty
+      in Named(t)
+        return Item::Type(t) if @prog.types[t.index].params.empty?
+      else
+        nil
+      end
+    else
+      nil
+    end
+    item
+  end
+
+  private def unknown_type!(name : Syntax::Name, sc : CheckScope, as_value : Bool) : Nil
+    names = visible_names(sc, types: true)
+    if as_value
+      visible_names(sc, types: false).each { |n| names << n }
+    end
+    d = Checker.dg("E0402", "unknown type `#{name.text}`", name.span)
+    if as_value
+      d = Checker.dg("E0401", "unknown name `#{name.text}`", name.span)
+      d.label = "not a constant or type in scope"
+    else
+      d.label = "not a type in scope"
+    end
+    qualified = name_in_required_drops(name.text, sc, as_value)
+    if qualified.size == 1
+      d.fix!("use `#{qualified[0]}`", name.span, qualified[0], Diagnostics::Applicability::Auto)
+    elsif !qualified.empty?
+      d.help = "the required drops define #{qualified.map { |q| "`#{q}`" }.join(" and ")}"
+    elsif c = Diagnostics::Suggest.closest(name.text, names)
+      d.fix!("use `#{c}`", name.span, c, Diagnostics::Applicability::Suggestion)
+    end
+    err!(d)
+  end
+
+  # `Drop::Name` for each drop the file requires whose top level (or main
+  # type) defines `name` publicly: a type, or with `as_value` also a
+  # constant. In the file's order of requires.
+  private def name_in_required_drops(name : String, sc : CheckScope, as_value : Bool) : Array(String)
+    out = [] of String
+    @input.drops[sc.drop].files[sc.file].drop_requires.each do |d|
+      found = lookup_in(Item::DropNs(d), name, sc.drop)
+      if !found.is_a?(LookupIn::Found)
+        if t = main_type(d)
+          found = lookup_in(Item::Type(t), name, sc.drop)
+        end
+      end
+      fits = false
+      case found
+      in LookupIn::Found(item)
+        case item
+        in Type, Alias then fits = true
+        else
+          fits = as_value
+        end
+      else
+        nil
+      end
+      out << "#{@input.drops[d].namespace}::#{name}" if fits
+    end
+    out
+  end
+
+  private def resolve_alias!(a : Int64, use_span : Diagnostics::Span) : Ty
+    if t = @aliases[a].resolved
+      return t
+    end
+    if @aliases[a].resolving
+      err_at!("E0418", "this alias refers to itself", use_span)
+      return Ty::Error
+    end
+    @aliases[a].resolving = true
+    ty = @aliases[a].ty.clone
+    sc = @aliases[a].scope
+    # `alias Objects = ShelfObjects`, `alias Store = Shelf::Objects`: a module
+    # (not an interface, which is a type) or a drop's namespace, which the
+    # alias then stands for; an alias of such an alias too (SPEC §3, Q25a).
+    case ty.kind
+    in Named(path, args0)
+      if args0.empty?
+        found = resolve_path!(path, sc)
+        if found.nil?
+          @aliases[a].resolved = Ty::Error
+          @aliases[a].resolving = false
+          return Ty::Error
+        end
+        target : Item? = nil
+        case found
+        in DropNs(d) then target = Item::DropNs(d)
+        in Type(id)
+          if @prog.types[id.index].kind == TypeKind::Module && @prog.types[id.index].params.empty? && !is_interface(id)
+            target = Item::Type(id)
+          end
+        in Alias(b)
+          resolve_alias!(b, use_span)
+          target = @aliases[b].target
+        else
+          nil
+        end
+        if !target.nil?
+          @aliases[a].target = target
+          @aliases[a].resolved = Ty::Error
+          @aliases[a].resolving = false
+          return Ty::Error
+        end
+      end
+    else
+      nil
+    end
+    t = resolve_ty!(ty, sc)
+    @aliases[a].resolved = t
+    @aliases[a].resolving = false
+    t
+  end
+
+  # ----- signatures -----
+
+  # Resolves every signature: constraints, includes, parents, aliases,
+  # fields, payloads, C functions, parameters and return types; then
+  # generates `new`, accessors, delegates and derives, and checks
+  # overloads, copy-ness, sizes, includes, overrides, interface values
+  # and exports.
+  def resolve_signatures!
+    # Constraints first: types used with generic parameters are checked
+    # against them.
+    params = replace(mut @pending_params, [] of PendingParam)
+    params.each do |pp|
+      @generic_env = pp.env.clone
+      p = pp.param
+      cs = pp.constraints.clone
+      if @prog.params[p.index].int
+        # `N : Int64` declares an integer; it takes no interfaces.
+        if cs.size > 1
+          name = @prog.params[p.index].name
+          span = cs[0].span
+          found = false
+          cs.each do |c|
+            if !found && !Collect.is_int64(c)
+              found = true
+              span = c.span
+            end
+          end
+          err_help!("E0512", "`#{name}` is an integer parameter (`#{name} : Int64`), so it takes no interfaces", span, "write `#{name} : Int64` alone")
+        end
+        next
+      end
+      cs.each do |c|
+        i = resolve_iface!(c, pp.scope)
+        @prog.params[p.index].constraints << i if i != Ty::Error
+      end
+    end
+    @generic_env = [] of GenericName
+    # Includes, then each interface's `Self`, constrained by it.
+    incs = replace(mut @pending_includes, [] of PendingType)
+    incs.each do |inc|
+      t = inc.type_id
+      @generic_env = type_env(t)
+      i = resolve_iface!(inc.ty, inc.scope)
+      if i != Ty::Error
+        if @prog.types[t.index].includes.includes?(i)
+          n = @prog.ty_name(i)
+          err_at!("E0410", "#{n} is included twice", inc.ty.span)
+        else
+          @prog.types[t.index].includes << i
+          @include_spans << {t, i, inc.ty.span}
+        end
+      end
+    end
+    @generic_env = [] of GenericName
+    resolve_parents!
+    t = 0
+    while t < @prog.types.size
+      tid = TypeId.new(t)
+      if s = @prog.types[t].self_param
+        args = @prog.types[t].params.map { |p| Ty::Param(p) }
+        me = Ty::Named(tid)
+        me = @prog.app!(tid, args) if !args.empty?
+        cs = [me]
+        @prog.types[t].includes.each { |x| cs << x }
+        @prog.params[s.index].constraints = cs
+      end
+      t += 1
+    end
+    a = 0
+    while a < @aliases.size
+      span = @aliases[a].ty.span
+      resolve_alias!(a, span)
+      a += 1
+    end
+    # Fields.
+    fields = replace(mut @pending_fields, [] of PendingField)
+    fields.each do |pf|
+      tt = pf.type_id
+      f = pf.field.clone
+      @generic_env = type_env(tt)
+      ty = resolve_ty!(f.type, pf.scope)
+      if @prog.types[tt.index].fields.any? { |x| x.name == f.name.text }
+        err_at!("E0410", "field `@#{f.name.text}` is declared twice", f.name.span)
+        next
+      end
+      idx = @prog.types[tt.index].fields.size
+      opts = FieldOpts.new
+      if dv = f.default
+        opts.default = Syntax::Print.expr(dv)
+      end
+      f.annotations.each do |an|
+        name = an.path.text
+        if name != "Json::Field" && name != "Yaml::Field"
+          err_help!("E0418", "there's no field annotation `#{name}`", an.span, "field annotations are `@[Json::Field(...)]` and `@[Yaml::Field(...)]`")
+          next
+        end
+        format = name.byte_slice(0, name.bytesize - "::Field".bytesize)
+        @field_anns << {tt, format, an.span}
+        if aargs = an.args
+          aargs.each do |arg|
+            case arg
+            in Named(n, v)
+              if n.text == "key"
+                case v.kind
+                in StrExpr(lit)
+                  if lit.parts.empty?
+                    opts.key = ""
+                  elsif lit.parts.size == 1
+                    case lit.parts[0]
+                    in Text(k) then opts.key = k
+                    else
+                      err_at!("E0418", "`key:` takes a plain string", v.span)
+                    end
+                  else
+                    err_at!("E0418", "`key:` takes a plain string", v.span)
+                  end
+                else
+                  err_at!("E0418", "`key:` takes a string", v.span)
+                end
+              elsif n.text == "ignore"
+                case v.kind
+                in BoolLit(b) then opts.ignore = b
+                else
+                  err_at!("E0418", "`ignore:` takes `true` or `false`", v.span)
+                end
+              else
+                err_help!("E0418", "`#{name}` has no option `#{n.text}`", n.span, "the options are `key:` and `ignore:`")
+              end
+            else
+              err_at!("E0418", "`#{name}` takes named options: `key:`, `ignore:`", an.span)
+            end
+          end
+        end
+      end
+      @field_opts[Collect.field_key(tt, idx)] = opts
+      default_span : Diagnostics::Span? = nil
+      if dv = f.default
+        default_span = dv.span
+      end
+      @prog.types[tt.index].fields << FieldDef.new(name: f.name.text, ty: ty, accessor: f.accessor, accessor_drop: f.private_drop, span: f.name.span, default_span: default_span)
+      @pending_field_defaults << PendingFieldDefault.new(type_id: tt, index: @prog.types[tt.index].fields.size - 1, field: f.clone, scope: pf.scope)
+    end
+    inherit_fields!
+    # Enum variants' payloads: read through getters once narrowed.
+    vfields = replace(mut @pending_variant_fields, [] of PendingVariantField)
+    vfields.each do |pv|
+      p = pv.param.clone
+      ty = Ty::Error
+      if pt = p.type
+        ty = resolve_ty!(pt, pv.scope)
+      else
+        err_help!("E0406", "payload `#{p.name.text}` needs a type", p.name.span, "write `#{p.name.text} : Type`")
+      end
+      @prog.types[pv.type_id.index].fields << FieldDef.new(name: p.name.text, ty: ty, accessor: Syntax::AccessorKind::Getter, accessor_drop: false, span: p.name.span)
+    end
+    # C functions.
+    funs = replace(mut @pending_funs, [] of PendingFun)
+    funs.each { |pf| resolve_fun!(pf.id, pf.decl, pf.scope) }
+    # Parameters and return types.
+    i = 0
+    while i < @pending_fns.size
+      id = @pending_fns[i].id
+      sc = @pending_fns[i].scope
+      sig = def_sig(i)
+      d = sig.decl.clone
+      @generic_env = func_env(id)
+      # What the method requires of its owner's parameters (`forall T :
+      # Hashable` in `Array(T)`) holds in its signature too: `def tally :
+      # Hash(T, Int64) forall T : Hashable`.
+      @requiring = [] of {ParamId, ParamId}
+      if rs = @prog.requires[id]?
+        @requiring = rs
+      end
+      ps = [] of ParamDef
+      d.params.each do |p|
+        ty = Ty::Error
+        if pt = p.type
+          ty = resolve_ty!(pt, sc)
+        else
+          err_help!("E0406", "parameter `#{p.name.text}` needs a type", p.name.span, "write `#{p.name.text} : Type`")
+        end
+        # `*parts : String`: an `Array(String)` of the positional
+        # arguments from here on, empty when there are none.
+        if p.splat
+          if @prog.splats.has_key?(id)
+            err_at!("E0406", "a method takes at most one splat parameter", p.span)
+          end
+          @prog.splats[id] = ps.size
+          ty = @prog.array_of!(ty) if ty != Ty::Error
+        end
+        ps << ParamDef.new(name: p.name.text, ty: ty, mode: p.mode)
+      end
+      if bp = d.block_param
+        if bt = bp.type
+          case bt.kind
+          in ProcType(bps, bmuts, bret)
+            bparams = [] of Ty
+            bps.each { |x| bparams << resolve_ty!(x, sc) }
+            r = Ty::Error
+            if rr = bret
+              r = resolve_ty!(rr.value, sc)
+            else
+              r = @prog.prim(Prim::Nil)
+            end
+            @prog.funcs[id.index].block = BlockSig.new(params: bparams, muts: bmuts.clone, ret: r)
+          else
+            err_help!("E0406", "a block's type is written `T -> U`", bt.span, "for example `& : String -> Nil`, or `& : (K, V) -> Bool`")
+          end
+        elsif d.is_private
+          @infer_block.add!(id)
+        else
+          err_help!("E0406", "public method `#{d.name.text}` needs its block's type", bp.span, "write what the block receives and returns: `& : T -> Nil` (SPEC §8)")
+        end
+      elsif sig.yields
+        if d.is_private
+          @infer_block.add!(id)
+        else
+          err_help!("E0406", "public method `#{d.name.text}` yields, so it needs a block parameter", d.name.span, "declare what the block receives and returns: `& : T -> Nil` (SPEC §8)")
+        end
+      end
+      ret = Ty::Error
+      intrinsic = false
+      case @prog.funcs[id.index].body
+      in Intrinsic then intrinsic = true
+      else
+        nil
+      end
+      if rt = d.ret
+        ret = resolve_ty!(rt, sc)
+      elsif d.one_line && !d.is_private && !intrinsic
+        err_help!("E0406", "public method `#{d.name.text}` needs a return type", d.name.span, "a public method without a return type returns Nil; write `def name : Type = ...`")
+        ret = Ty::Error
+      elsif d.is_private
+        # Inferred from the body.
+        ret = Ty::Error
+      else
+        ret = @prog.prim(Prim::Nil)
+      end
+      @prog.funcs[id.index].params = ps
+      @prog.funcs[id.index].ret = ret
+      check_predicate!(d.name, ret)
+      i += 1
+    end
+    @requiring = [] of {ParamId, ParamId}
+    @generic_env = [] of GenericName
+    generate_members!
+    generate_delegates!
+    check_overloads!
+    compute_copy!
+    check_type_sizes!
+    generate_derives!
+    generate_invariants!
+    check_includes!
+    check_replaced_defaults!
+    check_overrides!
+    check_dyn!
+    check_exports!
+  end
+
+  # Function `pending_fns[i]`'s signature: its definition without the
+  # body, and what the body says about it (Rust reads the borrowed
+  # definition in place).
+  def def_sig(i : Int64) : DefSig
+    d = Collect.without_body(@pending_defs[i])
+    DefSig.new(decl: d, yields: Strip.body_yields(@pending_defs[i].body))
+  end
+
+  # `@[Export]` functions: C types only (plus `String`), read-only
+  # parameters, and C names that are identifiers and unique (SPEC §12).
+  private def check_exports! : Nil
+    string = @prog.prim(Prim::String)
+    nil_ty = @prog.prim(Prim::Nil)
+    seen = SortedMap(String, Diagnostics::Span).new
+    exports = replace(mut @pending_exports, [] of PendingExport)
+    exports.each do |pe|
+      id = pe.id
+      name = pe.name
+      span = pe.span
+      f = @prog.funcs[id.index].clone
+      ok = true
+      if !Collect.c_ident(name)
+        trimmed = name
+        while trimmed.ends_with?("?") || trimmed.ends_with?("!")
+          trimmed = trimmed.byte_slice(0, trimmed.bytesize - 1)
+        end
+        err_help!("E0909", "`#{name}` isn't a C name", span, "give it one: `@[Export(\"#{trimmed}\")]`")
+        ok = false
+      elsif prev = seen[name]?
+        d = Checker.dg("E0909", "two functions are exported as `#{name}`", span)
+        d.secondary!(prev, "the other one")
+        err!(d)
+        ok = false
+      end
+      seen[name] = span
+      f.params.each do |p|
+        fine = c_scalar(p.ty) || p.ty == string || p.ty == Ty::Error
+        if !fine
+          err_help!("E0909", "an exported function can't take `#{@prog.ty_name(p.ty)}`", span, "C passes numbers, Bool, pointers and String (SPEC §12)")
+          ok = false
+        end
+        if p.mode != Syntax::Mode::Borrow
+          err_at!("E0909", "exported parameter `#{p.name}` can't be `mut` or `own`", span)
+          ok = false
+        end
+      end
+      if !f.block.nil?
+        err_at!("E0909", "an exported function can't take a block", span)
+        ok = false
+      end
+      r = f.ret
+      if !(c_scalar(r) || r == string || r == nil_ty || r == Ty::Error)
+        err_help!("E0909", "an exported function can't return `#{@prog.ty_name(r)}`", span, "C gets numbers, Bool, pointers, String or nothing back (SPEC §12)")
+        ok = false
+      end
+      if ok
+        @prog.exports << ExportDef.new(func: id, name: name, span: span)
+      end
+    end
+  end
+
+  # A core library type by name (`Hashable`, `Hasher`, `Comparable`).
+  def core_type_named(name : String) : TypeId?
+    core = @core
+    return nil if core.nil?
+    i = 0
+    while i < @prog.types.size
+      return TypeId.new(i) if @prog.types[i].name == name && @prog.types[i].drop == core
+      i += 1
+    end
+    nil
+  end
+
+  # The derive names an annotation lists (`Eq`, `Json`), with their spans.
+  private def derive_names(ann : Syntax::Annotation) : Array({String, Diagnostics::Span})
+    out = [] of {String, Diagnostics::Span}
+    if args = ann.args
+      args.each do |a|
+        case a
+        in TypeArg(t)
+          case t.kind
+          in Named(path, _) then out << {path.text, t.span}
+          else
+            nil
+          end
+        in Pos(e)
+          case e.kind
+          in PathExpr(p) then out << {p.text, e.span}
+          else
+            nil
+          end
+        else
+          nil
+        end
+      end
+    end
+    out
+  end
+
+  # `@[Derive(Eq, Hash, Debug, Clone, Compare)]`: each derive's methods,
+  # queued for checking like written ones (SPEC §3, §11).
+  private def generate_derives! : Nil
+    # Enums whose members carry no data print as the member's name.
+    names_list = replace(mut @pending_enum_names, [] of {TypeId, CheckScope})
+    names_list.each do |pn|
+      t = pn[0]
+      sc = pn[1]
+      variants = @prog.types[t.index].variants
+      next if variants.any? { |v| !@prog.types[v.index].fields.empty? }
+      names = variants.map { |v| Collect.short_name(@prog.types[v.index].name) }
+      span = @prog.types[t.index].span
+      string = @prog.prim(Prim::String)
+      ["to_s", "inspect"].each do |m|
+        next if @prog.types[t.index].methods.has_key?(m)
+        add_derived!(t, Derive.enum_name(m, names, span), [] of ParamDef, string, sc, span)
+      end
+      derive_include!(t, "Printable", span)
+      derive_include!(t, "Inspectable", span)
+    end
+    # A field annotation needs its format's derive on the type.
+    serial = [] of String
+    @pending_derives.each do |pd|
+      derive_names(pd.ann).each { |n| serial << "#{pd.type_id.index} #{n[0]}" }
+    end
+    serial.each { |s| @serial_derives << s }
+    anns = replace(mut @field_anns, [] of {TypeId, String, Diagnostics::Span})
+    anns.each do |fa|
+      t = fa[0]
+      format = fa[1]
+      if !serial.includes?("#{t.index} #{format}")
+        tn = @prog.types[t.index].name
+        err_help!("E0418", "`@[#{format}::Field]` does nothing: #{tn} doesn't derive #{format}", fa[2], "add `@[Derive(#{format})]` to #{tn}, or remove the annotation")
+      end
+    end
+    derives = replace(mut @pending_derives, [] of PendingDerive)
+    derives.each do |pd|
+      t = pd.type_id
+      sc = pd.scope
+      names = derive_names(pd.ann)
+      tn = @prog.types[t.index].name.clone
+      if @prog.types[t.index].kind == TypeKind::Enum
+        derive_enum!(t, names, sc)
+        next
+      end
+      if @prog.types[t.index].kind != TypeKind::Struct || @prog.types[t.index].is_abstract
+        err_at!("E0418", "`@[Derive]` on #{tn}: only concrete structs and classes derive methods, so far", pd.ann.span)
+        next
+      end
+      fields = [] of DeriveField
+      @prog.types[t.index].fields.each do |f|
+        fields << DeriveField.new(name: f.name, copy: copy_ty(f.ty), union: @prog.is_union(f.ty) && @prog.enum_of(f.ty).nil?)
+      end
+      short = Collect.short_name(tn)
+      me = self_type!(t)
+      bool_ty = @prog.prim(Prim::Bool)
+      nil_ty = @prog.prim(Prim::Nil)
+      string = @prog.prim(Prim::String)
+      int32 = @prog.prim(Prim::Int32)
+      wants = names.map { |n| n[0] }
+      eq_done = false
+      names.each do |nn|
+        n = nn[0]
+        span = nn[1]
+        if (n == "Eq" || n == "Hash") && !eq_done && (n == "Eq" || !wants.includes?("Eq"))
+          eq_done = true
+          other = [ParamDef.new(name: "other", ty: me, mode: Syntax::Mode::Borrow)]
+          union_helpers!(t, "eq", sc, span)
+          add_derived!(t, Derive.eq(fields, span), other.clone, bool_ty, sc, span)
+          add_derived!(t, Derive.ne(span), other, bool_ty, sc, span)
+          derive_include!(t, "Equatable", span)
+          derive_hash!(t, fields, nil_ty, sc, span) if n == "Hash"
+        elsif n == "Eq"
+          nil
+        elsif n == "Hash"
+          derive_hash!(t, fields, nil_ty, sc, span)
+        elsif n == "Debug"
+          derive_debug!(t, short, sc, span)
+        elsif n == "Clone" && @prog.types[t.index].methods.has_key?("finalize")
+          # A derived `clone` would copy what `finalize` frees (a C
+          # handle kept as a number), and both copies would free it (SPEC
+          # §1.9).
+          err_help!("E0607", "#{tn} has `finalize`, so it can't derive `Clone`", span, "a derived `clone` would copy what `finalize` frees, and both copies would free it; write `def clone : #{short}` by hand, making what the copy owns its own")
+        elsif n == "Clone"
+          path = Syntax::AstPath.new(global: false, names: [Syntax::Name.new(text: short, span: span)], span: span)
+          union_helpers!(t, "clone", sc, span)
+          add_derived!(t, Derive.clone(path, fields, span), [] of ParamDef, me, sc, span)
+          derive_include!(t, "Clone", span)
+        elsif n == "Compare"
+          other = [ParamDef.new(name: "other", ty: me, mode: Syntax::Mode::Borrow)]
+          add_derived!(t, Derive.compare(fields, span), other, int32, sc, span)
+          if c = core_type_named("Comparable")
+            iface = @prog.app!(c, [me])
+            if !@prog.types[t.index].includes.includes?(iface)
+              @prog.types[t.index].includes << iface
+              @include_spans << {t, iface, span}
+            end
+          end
+        elsif n == "Json"
+          derive_serial!(t, n, sc, span)
+        elsif n == "Yaml"
+          derive_serial!(t, n, sc, span)
+        else
+          err_help!("E0418", "there's no `#{n}` derive", span, "derives are `Eq`, `Hash`, `Debug`, `Clone` and `Compare`")
+        end
+      end
+    end
+  end
+
+  # Whether a type is a named copy type (Rust's `matches!(ty,
+  # Ty::Named(id) if prog.ty(id).is_copy)`).
+  def copy_ty(ty : Ty) : Bool
+    case ty
+    in Named(id) then return @prog.types[id.index].is_copy
+    else
+      return false
+    end
+  end
+
+  # `@[Derive(Debug)]` on a struct: `inspect`, with a helper per union
+  # field that narrows it (`nil`, or its value's `inspect`).
+  private def derive_debug!(t : TypeId, short : String, sc : CheckScope, span : Diagnostics::Span) : Nil
+    nil_ty = @prog.prim(Prim::Nil)
+    string = @prog.prim(Prim::String)
+    field_tys = [] of {String, Ty}
+    @prog.types[t.index].fields.each { |f| field_tys << {f.name, f.ty} }
+    from = @prog.types[t.index].drop
+    text = "def inspect : String\n  \"#{short}("
+    helpers = ""
+    i = 0
+    while i < field_tys.size
+      fname = field_tys[i][0]
+      fty = field_tys[i][1]
+      sep = i == 0 ? "" : ", "
+      if @prog.is_union(fty) && @prog.enum_of(fty).nil?
+        text << "#{sep}#{fname}: \#{derive_inspect_#{fname}}"
+        arms = ""
+        @prog.union_members(fty).each do |m|
+          body = m == nil_ty ? "\"nil\"" : "@#{fname}.inspect"
+          arms << "  in #{source_ty_name(m, from)} then #{body}\n"
+        end
+        helpers << "private def derive_inspect_#{fname} : String\n  case @#{fname}\n#{arms}  end\nend\n\n"
+      else
+        text << "#{sep}#{fname}: \#{@#{fname}.inspect}"
+      end
+      i += 1
+    end
+    text << ")\"\nend\n\n"
+    text << helpers
+    parsed = Syntax::Parser.parse_at(text, span)
+    before = @prog.derived.size
+    parsed.file.items.each do |item|
+      case item.kind
+      in DefItem(d) then add_derived!(t, d.value.clone, [] of ParamDef, string, sc, span)
+      else
+        nil
+      end
+    end
+    Collect.truncate(mut @prog.derived, before)
+    @prog.derived << {t, text}
+    derive_include!(t, "Inspectable", span)
+  end
+
+  # A type as source code in drop `from` would write it: types of other
+  # drops (not the core library) get their namespace (`Json::Any`).
+  def source_ty_name(ty : Ty, from : Int64) : String
+    case ty
+    in Named(id) then return @prog.qualified_name(id, from)
+    in App(a)
+      t = @prog.apps[a.index][0]
+      args = @prog.apps[a.index][1].map { |x| source_ty_name(x, from) }
+      return "#{source_ty_name(Ty::Named(t), from)}(#{args.join(", ")})"
+    in Union(u)
+      m = @prog.unions[u.index]
+      nil_ty = @prog.prim(Prim::Nil)
+      if m.size == 2 && m[1] == nil_ty
+        return "#{source_ty_name(m[0], from)}?"
+      end
+      return m.map { |x| source_ty_name(x, from) }.join(" | ")
+    else
+      return @prog.ty_name(ty)
+    end
+  end
+
+  # The private helpers `@[Derive(Eq, Hash, Clone)]` call for each union
+  # field (`derive_eq_NAME`, `derive_hash_NAME`, `derive_clone_NAME`):
+  # each narrows the field with `case` and handles one member per arm.
+  private def union_helpers!(t : TypeId, kind : String, sc : CheckScope, span : Diagnostics::Span) : Nil
+    nil_ty = @prog.prim(Prim::Nil)
+    fields = [] of {String, Ty}
+    @prog.types[t.index].fields.each do |f|
+      fields << {f.name, f.ty} if @prog.is_union(f.ty) && @prog.enum_of(f.ty).nil?
+    end
+    return if fields.empty?
+    me = self_type!(t)
+    from = @prog.types[t.index].drop
+    text = ""
+    fields.each do |fl|
+      fname = fl[0]
+      fty = fl[1]
+      arms = ""
+      @prog.union_members(fty).each do |m|
+        copy = copy_ty(m)
+        is_nil = m == nil_ty
+        body = ""
+        if kind == "eq"
+          body = is_nil ? "other.@#{fname}.nil?" : "other.@#{fname} == @#{fname}"
+        elsif kind == "hash"
+          body = is_nil ? "h.add!(0_u8)" : "h.add!(@#{fname})"
+        elsif is_nil
+          body = "nil"
+        elsif copy
+          body = "@#{fname}"
+        else
+          body = "@#{fname}.clone"
+        end
+        arms << "  in #{source_ty_name(m, from)} then #{body}\n"
+      end
+      head = ""
+      if kind == "eq"
+        head = "derive_eq_#{fname}(other : Self) : Bool"
+      elsif kind == "hash"
+        head = "derive_hash_#{fname}(mut h : Hasher) : Nil"
+      else
+        head = "derive_clone_#{fname} : #{source_ty_name(fty, from)}"
+      end
+      text << "private def #{head}\n  case @#{fname}\n#{arms}  end\nend\n\n"
+    end
+    parsed = Syntax::Parser.parse_at(text, span)
+    before = @prog.derived.size
+    bool_ty = @prog.prim(Prim::Bool)
+    k = 0
+    while k < parsed.file.items.size && k < fields.size
+      fty = fields[k][1]
+      case parsed.file.items[k].kind
+      in DefItem(d)
+        dd = d.value.clone
+        if kind == "eq"
+          add_derived!(t, dd, [ParamDef.new(name: "other", ty: me, mode: Syntax::Mode::Borrow)], bool_ty, sc, span)
+        elsif kind == "hash"
+          if h = core_type_named("Hasher")
+            add_derived!(t, dd, [ParamDef.new(name: "h", ty: Ty::Named(h), mode: Syntax::Mode::Mut)], nil_ty, sc, span)
+          end
+        else
+          add_derived!(t, dd, [] of ParamDef, fty, sc, span)
+        end
+      else
+        nil
+      end
+      k += 1
+    end
+    Collect.truncate(mut @prog.derived, before)
+    @prog.derived << {t, text}
+  end
+
+  # Makes a derived type include the core interface `name` (an
+  # `Equatable`, `Inspectable` or `Clone` without type parameters).
+  private def derive_include!(t : TypeId, name : String, span : Diagnostics::Span) : Nil
+    if c = core_type_named(name)
+      iface = Ty::Named(c)
+      if !@prog.types[t.index].includes.includes?(iface)
+        @prog.types[t.index].includes << iface
+        @include_spans << {t, iface, span}
+      end
+    end
+  end
+
+  private def derive_hash!(t : TypeId, fields : Array(DeriveField), nil_ty : Ty, sc : CheckScope, span : Diagnostics::Span) : Nil
+    hasher = core_type_named("Hasher")
+    return if hasher.nil?
+    h = [ParamDef.new(name: "h", ty: Ty::Named(hasher), mode: Syntax::Mode::Mut)]
+    union_helpers!(t, "hash", sc, span)
+    add_derived!(t, Derive.hash(fields, span), h, nil_ty, sc, span)
+    if hs = core_type_named("Hashable")
+      iface = Ty::Named(hs)
+      if !@prog.types[t.index].includes.includes?(iface)
+        @prog.types[t.index].includes << iface
+        @include_spans << {t, iface, span}
+      end
+    end
+  end
+
+  # Adds a derived method to type `t` and queues its body for checking.
+  def add_derived!(t : TypeId, own d : Syntax::Def, own params : Array(ParamDef), ret : Ty, sc : CheckScope, span : Diagnostics::Span)
+    name = d.name.text
+    arity = params.size
+    class_method = d.class_method
+    clash = false
+    if class_method
+      if i = @prog.types[t.index].class_methods.index_of(name)
+        clash = @prog.types[t.index].class_methods.values[i].any? { |f| @prog.funcs[f.index].params.size == arity }
+      end
+    elsif i = @prog.types[t.index].methods.index_of(name)
+      clash = @prog.types[t.index].methods.values[i].any? { |f| @prog.funcs[f.index].params.size == arity }
+    end
+    if clash
+      tn = @prog.types[t.index].name
+      err_help!("E0410", "#{tn} defines `#{name}` itself and also derives it", span, "remove the derive or the method")
+      return
+    end
+    # The source it stands for, for `rain query expand`.
+    ps = params.map { |p| Syntax::PrintParam.new(mode: p.mode, name: p.name, type: @prog.ty_name(p.ty)) }
+    text = Syntax::Print.def_text(d, ps, @prog.ty_name(ret))
+    @prog.derived << {t, text}
+    file = @prog.types[t.index].span.file
+    drop = @prog.types[t.index].drop
+    owner = class_method ? Owner::Class(t) : Owner::Instance(t)
+    id = new_func!(FuncDef.new(name: name, owner: owner, params: params, ret: ret, body: FuncBody::Missing, is_private: d.is_private, private_drop: false, drop: drop, file: file, span: span), known_ret: true)
+    if class_method
+      @prog.types[t.index].class_methods.update!(name, [] of FuncId) { |v| v + [id] }
+    else
+      @prog.types[t.index].methods.update!(name, [] of FuncId) { |v| v + [id] }
+    end
+    @fn_source[id.index] = @pending_fns.size
+    @pending_fns << PendingFn.new(id: id, scope: sc, span: span, name: d.name.span, derived: true)
+    @derived_defs[id] = d.clone
+    @pending_defs << d
+  end
+
+  # `delegate m, to: @field`: a method `m` with the field's method's
+  # signature, whose body calls it on the field (SPEC §3).
+  private def generate_delegates! : Nil
+    delegates = replace(mut @pending_delegates, [] of PendingDelegate)
+    delegates.each do |pd|
+      t = pd.type_id
+      fname = ""
+      is_field = false
+      case pd.to.kind
+      in FieldRead(n)
+        fname = n
+        is_field = true
+      else
+        nil
+      end
+      if !is_field
+        err_at!("E0418", "`delegate` forwards to a field: `to: @name`", pd.to.span)
+        next
+      end
+      fi = -1
+      k = 0
+      while k < @prog.types[t.index].fields.size
+        if fi < 0 && @prog.types[t.index].fields[k].name == fname
+          fi = k
+        end
+        k += 1
+      end
+      if fi < 0
+        tn = @prog.types[t.index].name
+        err_at!("E0405", "#{tn} has no field `@#{fname}`", pd.to.span)
+        next
+      end
+      fty = @prog.types[t.index].fields[fi].ty
+      h = @prog.head(fty)
+      next if h.nil?
+      tt = h[0]
+      args = h[1]
+      map = param_map(@prog.types[tt.index].params, args)
+      pd.methods.each do |m|
+        targets = [] of FuncId
+        if v = @prog.types[tt.index].methods[m.text]?
+          targets = v
+        end
+        if targets.empty?
+          fname2 = @prog.ty_name(fty)
+          err_at!("E0405", "#{fname2} has no method `#{m.text}` to delegate to", m.span)
+          next
+        end
+        if @prog.types[t.index].methods.has_key?(m.text)
+          tn = @prog.types[t.index].name
+          err_at!("E0410", "#{tn} already has a method `#{m.text}`", m.span)
+          next
+        end
+        targets.each do |g|
+          gd = @prog.funcs[g.index].clone
+          if !gd.block.nil? || !gd.type_params.empty? || gd.is_private
+            err_help!("E0418", "`#{m.text}` can't be delegated: it takes a block, is generic or is private", m.span, "write the forwarding method yourself")
+            next
+          end
+          params = [] of ParamDef
+          gd.params.each do |p|
+            params << ParamDef.new(name: p.name, ty: @prog.subst!(p.ty, map), mode: p.mode)
+          end
+          ret = @prog.subst!(gd.ret, map)
+          locals = params.map { |p| LocalDef.new(name: p.name, ty: p.ty, span: m.span, binding: false, pattern: false) }
+          me = self_type!(t)
+          recv = Expr.new(kind: ExprKind::SelfRef, ty: me, span: m.span)
+          field = Expr.new(kind: ExprKind::Field(Box.new(recv), fi), ty: fty, span: m.span)
+          call_args = [] of Expr?
+          j = 0
+          while j < params.size
+            call_args << Expr.new(kind: ExprKind::Local(LocalId.new(j)), ty: params[j].ty, span: m.span)
+            j += 1
+          end
+          body = Expr.new(kind: ExprKind::Call(g, Box.new(field), call_args, args.clone, nil), ty: ret, span: m.span)
+          file = @prog.types[t.index].span.file
+          drop = @prog.types[t.index].drop
+          f = new_func!(FuncDef.new(name: m.text, owner: Owner::Instance(t), params: params, ret: ret, body: FuncBody::Code(Body.new(locals: locals, expr: body, exit: m.span)), is_private: false, private_drop: false, drop: drop, file: file, span: m.span), known_ret: true)
+          @prog.types[t.index].methods.update!(m.text, [] of FuncId) { |v| v + [f] }
+        end
+      end
+    end
+  end
+
+  # Each class's parent: an abstract class of the same drop (SPEC §3). A
+  # subclass includes its ancestors (and what they include), so it gets
+  # their methods and is checked for their abstract ones.
+  private def resolve_parents! : Nil
+    parents = replace(mut @pending_parents, [] of PendingType)
+    parents.each do |pp|
+      t = pp.type_id
+      ty = pp.ty.clone
+      path : Syntax::AstPath? = nil
+      has_args = false
+      case ty.kind
+      in Named(pth, args)
+        path = pth.clone
+        has_args = !args.empty?
+      else
+        nil
+      end
+      if path.nil?
+        err_at!("E0603", "a class inherits from a class", ty.span)
+        next
+      end
+      item = resolve_path!(path, pp.scope)
+      p = TypeId.new(0)
+      is_type = false
+      if it = item
+        case it
+        in Type(x)
+          p = x
+          is_type = true
+        else
+          nil
+        end
+      end
+      next if !is_type
+      pn = @prog.types[p.index].name
+      tn = @prog.types[t.index].name
+      p_class = @prog.types[p.index].is_class
+      p_abstract = @prog.types[p.index].is_abstract
+      if !p_class || !p_abstract || has_args
+        help = "a class can inherit only from a non-generic abstract class; structs share behavior through modules"
+        if p_class && !p_abstract
+          help = "only abstract classes can be subclassed (SPEC §3): make it `abstract class #{pn}`, or share behavior through a module"
+        end
+        err_help!("E0603", "#{tn} can't inherit from #{pn}", ty.span, help)
+        next
+      end
+      if @prog.types[p.index].drop != @prog.types[t.index].drop
+        err_help!("E0603", "#{tn} can't inherit from #{pn}: it's in another drop", ty.span, "a class's subclasses are declared in its own drop; another drop extends it through an interface (a module) instead (SPEC §3)")
+        next
+      end
+      # No cycles.
+      a : TypeId? = p
+      cycle = false
+      while x = a
+        if x == t
+          cycle = true
+          break
+        end
+        a = @prog.types[x.index].parent
+      end
+      if cycle
+        err_at!("E0603", "#{tn} would inherit from itself", ty.span)
+        next
+      end
+      @prog.types[t.index].parent = p
+      @include_spans << {t, Ty::Named(p), ty.span}
+      @parent_spans << {t, ty.span}
+    end
+    # Ancestors and their includes, nearest first.
+    t = 0
+    while t < @prog.types.size
+      a : TypeId? = @prog.types[t].parent
+      while x = a
+        add = [Ty::Named(x)]
+        @prog.types[x.index].includes.each { |i| add << i }
+        add.each do |i|
+          @prog.types[t].includes << i if !@prog.types[t].includes.includes?(i)
+        end
+        a = @prog.types[x.index].parent
+      end
+      t += 1
+    end
+  end
+
+  # A subclass's fields: its ancestors' first, in order, then its own,
+  # so a field is at the same position in every subclass.
+  private def inherit_fields! : Nil
+    n = @prog.types.size
+    done = [] of Bool
+    n.times { done << false }
+    t = 0
+    while t < n
+      inherit_fields_of!(TypeId.new(t), mut done)
+      t += 1
+    end
+  end
+
+  private def inherit_fields_of!(t : TypeId, mut done : Array(Bool)) : Nil
+    return if done[t.index]
+    done[t.index] = true
+    p = @prog.types[t.index].parent
+    return if p.nil?
+    parent = p
+    inherit_fields_of!(parent, mut done)
+    inherited = @prog.types[parent.index].fields.clone
+    shift = inherited.size
+    own = replace(mut @prog.types[t.index].fields, [] of FieldDef)
+    own.each do |f|
+      if inherited.any? { |x| x.name == f.name }
+        pn = @prog.types[parent.index].name
+        err_help!("E0410", "field `@#{f.name}` is already declared in #{pn}", f.span, "a subclass has its parent's fields; use another name")
+      end
+    end
+    all = inherited
+    own.each { |f| all << f.clone }
+    @prog.types[t.index].fields = all
+    # Defaults: the own fields moved; the parent's apply here too.
+    i = 0
+    while i < @pending_field_defaults.size
+      if @pending_field_defaults[i].type_id == t
+        @pending_field_defaults[i].index = @pending_field_defaults[i].index + shift
+      end
+      i += 1
+    end
+    extra = [] of PendingFieldDefault
+    @pending_field_defaults.each do |e|
+      if e.type_id == parent
+        extra << PendingFieldDefault.new(type_id: t, index: e.index, field: e.field.clone, scope: e.scope)
+      end
+    end
+    extra.each { |e| @pending_field_defaults << e.clone }
+  end
+
+  # `override def` exactly where a subclass method replaces a parent
+  # method that has a body, with the same signature (E0605).
+  private def check_overrides! : Nil
+    i = 0
+    while i < @pending_fns.size
+      id = @pending_fns[i].id
+      d = Collect.without_body(@pending_defs[i])
+      f = @prog.funcs[id.index].clone
+      if f.name == Checker.invariant_name
+        i += 1
+        next
+      end
+      t = TypeId.new(0)
+      instance = false
+      case f.owner
+      in Instance(x)
+        t = x
+        instance = true
+      else
+        nil
+      end
+      if !instance
+        if d.is_override
+          err_at!("E0605", "only instance methods of a subclass can `override`", d.name.span)
+        end
+        i += 1
+        next
+      end
+      # The nearest ancestor method of the same name and arity.
+      found : {TypeId, FuncId}? = nil
+      a : TypeId? = @prog.types[t.index].parent
+      while x = a
+        g : FuncId? = nil
+        if mi = @prog.types[x.index].methods.index_of(f.name)
+          @prog.types[x.index].methods.values[mi].each do |c|
+            g = c if g.nil? && @prog.funcs[c.index].params.size == f.params.size
+          end
+        end
+        if gg = g
+          found = {x, gg}
+          break
+        end
+        a = @prog.types[x.index].parent
+      end
+      tn = @prog.types[t.index].name.clone
+      if fnd = found
+        x = fnd[0]
+        g = fnd[1]
+        contract_parent!(id, g)
+        xn = @prog.types[x.index].name.clone
+        gf = @prog.funcs[g.index].clone
+        g_abstract = false
+        g_accessor = false
+        case gf.body
+        in Abstract then g_abstract = true
+        in Getter, Setter then g_accessor = true
+        else
+          nil
+        end
+        # A drop-private method can't replace a public one: calls through
+        # the parent would reach it from any drop (an abstract one is
+        # reported with the class's other abstract methods).
+        if f.private_drop && !gf.is_private && !g_abstract
+          dg = Checker.dg("E0605", "`#{f.name}` in #{tn} is `private(drop)`, but it replaces #{xn}'s public `#{f.name}`", d.name.span)
+          dg.note!("calls through #{xn} would reach it from outside its drop")
+          dg.help = "make it public, or rename it if it isn't meant to replace the parent's"
+          err!(dg)
+        end
+        if g_abstract
+          if d.is_override
+            err_help!("E0605", "`#{f.name}` is abstract in #{xn}, so this implements it rather than overriding", d.name.span, "remove `override`: implementing an abstract method needs no marker (SPEC §3)")
+          end
+        elsif g_accessor
+          err_at!("E0605", "`#{f.name}` is an accessor of #{xn}'s field, which a subclass can't replace", d.name.span)
+        elsif !d.is_override
+          dg = Checker.dg("E0605", "`#{f.name}` replaces #{xn}'s method, so it's written `override def`", d.name.span)
+          dg.help = "mark it `override def`, or rename it if it isn't meant to replace the parent's"
+          dg.fix!("mark it `override`", Diagnostics::Span.at(d.name.span.file, def_keyword_start(d)), "override ", Diagnostics::Applicability::Auto)
+          err!(dg)
+        end
+        # The same signature, with the parent's `Self` as this class.
+        if s = @prog.types[x.index].self_param
+          me = self_type!(t)
+          map = SortedMap(ParamId, Ty).new
+          map[s] = me
+          want = [] of {Ty, Syntax::Mode}
+          gf.params.each { |p| want << {@prog.subst!(p.ty, map), p.mode} }
+          want_ret = @prog.subst!(gf.ret, map)
+          got = f.params.map { |p| {p.ty, p.mode} }
+          differs = !Collect.same_sig(got, want) || (f.ret != want_ret && want_ret != Ty::Error && f.ret != Ty::Error)
+          if differs && !g_accessor
+            w = show_sig(f.name, want, want_ret)
+            h = show_sig(f.name, got, f.ret)
+            err_at!("E0605", "`#{f.name}` in #{tn} doesn't match #{xn}'s: it's `#{h}`, but #{xn} has `#{w}`", d.name.span)
+          end
+        end
+      elsif d.is_override
+        what = "#{tn} has no parent class"
+        if pp = @prog.types[t.index].parent
+          what = "#{@prog.types[pp.index].name} has no method `#{f.name}` to replace"
+        end
+        err_help!("E0605", "`override def #{f.name}`, but #{what}", d.name.span, "remove `override`")
+      end
+      i += 1
+    end
+  end
+
+  # A method's signature for messages: `name(A, B) : R`.
+  private def show_sig(name : String, ps : Array({Ty, Syntax::Mode}), r : Ty) : String
+    "#{name}(#{ps.map { |p| @prog.ty_name(p[0]) }.join(", ")}) : #{@prog.ty_name(r)}"
+  end
+
+  # Where a `def`'s line starts its keyword (for the `override` fix).
+  private def def_keyword_start(d : Syntax::Def) : Int64
+    # `def name`: the name follows `def ` (and `self.` for class methods).
+    d.name.span.start - "def ".bytesize
+  end
+
+  # A method named `name?` must return `Bool` (E0601).
+  def check_predicate!(name : Syntax::Name, ret : Ty)
+    first = name.text.char_at_byte(0)
+    starts = false
+    if c = first
+      starts = c.ascii_lowercase? || c == '_'
+    end
+    is_predicate = name.text.ends_with?("?") && starts
+    if is_predicate && ret != Ty::Error && ret != @prog.prim(Prim::Bool)
+      rn = @prog.ty_name(ret)
+      trimmed = name.text
+      while trimmed.ends_with?("?")
+        trimmed = trimmed.byte_slice(0, trimmed.bytesize - 1)
+      end
+      err_help!("E0601", "`#{name.text}` ends in `?`, so it must return Bool, not #{rn}", name.span, "return Bool, or rename it to `#{trimmed}` if it returns a value")
+    end
+  end
+
+  # Whether module `t` is an interface: it has an abstract method.
+  def is_interface(t : TypeId) : Bool
+    found = false
+    @prog.types[t.index].methods.values.each do |fs|
+      fs.each do |f|
+        case @prog.funcs[f.index].body
+        in Abstract then found = true
+        else
+          nil
+        end
+      end
+    end
+    found
+  end
+
+  # An interface used as a value type must have abstract methods that a
+  # call through any value of it can make: none mentioning `Self` or the
+  # interface's type parameters, taking a block or generic (E0509).
+  private def check_dyn! : Nil
+    reported = [] of TypeId
+    dyns = replace(mut @pending_dyn, [] of {TypeId, Diagnostics::Span})
+    dyns.each do |dy|
+      t = dy[0]
+      span = dy[1]
+      next if reported.includes?(t)
+      own = @prog.types[t.index].params.map { |p| Ty::Param(p) }
+      if s = @prog.types[t.index].self_param
+        own << Ty::Param(s)
+      end
+      methods = [] of FuncId
+      @prog.types[t.index].methods.values.each { |fs| fs.each { |f| methods << f } }
+      methods.sort!
+      done = false
+      methods.each do |f|
+        next if done
+        is_abstract = false
+        case @prog.funcs[f.index].body
+        in Abstract then is_abstract = true
+        else
+          nil
+        end
+        next if !is_abstract
+        tys = @prog.funcs[f.index].params.map { |p| p.ty }
+        tys << @prog.funcs[f.index].ret
+        mentions = tys.any? { |ty| own.any? { |o| @prog.mentions(ty, o) } }
+        why = ""
+        if mentions
+          why = "mentions `Self` or the interface's type parameters"
+        elsif !@prog.funcs[f.index].block.nil? || @infer_block.includes?(f)
+          why = "takes a block"
+        elsif !@prog.funcs[f.index].type_params.empty?
+          why = "is generic"
+        else
+          next
+        end
+        iname = @prog.types[t.index].name
+        mname = @prog.funcs[f.index].name
+        mspan = @prog.funcs[f.index].span
+        d = Checker.dg("E0509", "#{iname} can't be a value type: its method `#{mname}` #{why}", span)
+        d.secondary!(mspan, "`#{mname}` is declared here")
+        d.help = "use a generic instead: `forall T : #{iname}`, which a call fixes to one type"
+        err!(d)
+        reported << t
+        done = true
+      end
+    end
+  end
+
+  # Each included interface's abstract methods must be defined by the
+  # type, with the interface's `Self` and parameters substituted (E0507).
+  private def check_includes! : Nil
+    spans = replace(mut @include_spans, [] of {TypeId, Ty, Diagnostics::Span})
+    spans.each do |is|
+      t = is[0]
+      iface = is[1]
+      span = is[2]
+      h = @prog.head(iface)
+      next if h.nil?
+      m = h[0]
+      map = param_map(@prog.types[m.index].params, h[1])
+      me = self_type!(t)
+      if s = @prog.types[m.index].self_param
+        map[s] = me
+      end
+      # A subclass of an abstract class needn't define what it inherits
+      # if it's abstract itself.
+      inherits = @prog.types[m.index].is_class
+      next if inherits && @prog.types[t.index].is_abstract
+      tn = @prog.types[t.index].name.clone
+      inn = @prog.ty_name(iface)
+      methods = [] of {String, Array(FuncId)}
+      @prog.types[m.index].methods.each { |k, v| methods << {k, v.clone} }
+      methods.each do |mv|
+        name = mv[0]
+        mv[1].each do |fid|
+          check_getter_impl!(t, name, fid, inn, span)
+          is_abstract = false
+          case @prog.funcs[fid.index].body
+          in Abstract then is_abstract = true
+          else
+            nil
+          end
+          next if !is_abstract
+          want_params = [] of {Ty, Syntax::Mode}
+          @prog.funcs[fid.index].params.clone.each { |p| want_params << {@prog.subst!(p.ty, map), p.mode} }
+          r = @prog.funcs[fid.index].ret
+          want_ret = @prog.subst!(r, map)
+          own : FuncId? = nil
+          if mi = @prog.types[t.index].methods.index_of(name)
+            @prog.types[t.index].methods.values[mi].each do |f|
+              own = f if own.nil? && @prog.funcs[f.index].params.size == want_params.size
+            end
+          end
+          if f = own
+            contract_parent!(f, fid)
+            fd = @prog.funcs[f.index].clone
+            # A drop-private method can't stand in for a public one: calls
+            # through the interface would reach it from any drop (SPEC §3).
+            if fd.private_drop && !@prog.funcs[fid.index].is_private
+              dn = @input.drops[fd.drop].name
+              d = Checker.dg("E0507", "`#{name}` in #{tn} is `private(drop)`, but #{inn}'s `#{name}` is public", fd.span)
+              d.secondary!(span, "#{inn} #{inherits ? "inherited" : "included"} here")
+              d.note!("calls through #{inn} would reach it from outside the `#{dn}` drop")
+              d.help = "make `#{name}` public, or don't include #{inn}"
+              err!(d)
+            end
+            got = fd.params.map { |p| {p.ty, p.mode} }
+            if !Collect.same_sig(got, want_params) || (fd.ret != want_ret && want_ret != Ty::Error)
+              want = show_sig(name, want_params, want_ret)
+              have = show_sig(name, got, fd.ret)
+              d = Checker.dg("E0507", "`#{name}` in #{tn} doesn't match #{inn}: it's `#{have}`, but #{inn} needs `#{want}`", fd.span)
+              d.secondary!(span, "#{inn} included here")
+              err!(d)
+            end
+          else
+            want = show_sig(name, want_params, want_ret)
+            verb = inherits ? "inherits from" : "includes"
+            err_help!("E0507", "#{tn} #{verb} #{inn} but doesn't define `#{name}`", span, "define `def #{want}` in #{tn}")
+          end
+        end
+      end
+    end
+  end
+
+  # A getter that stands in for interface method `fid`: a call through
+  # the interface returns a value the caller owns, so the getter's field
+  # is copied, or cloned for a `String`. Other types need a general
+  # `Clone` interface, which isn't there yet.
+  private def check_getter_impl!(t : TypeId, name : String, fid : FuncId, inn : String, span : Diagnostics::Span) : Nil
+    arity = @prog.funcs[fid.index].params.size
+    g : FuncId? = nil
+    if mi = @prog.types[t.index].methods.index_of(name)
+      @prog.types[t.index].methods.values[mi].each do |f|
+        g = f if g.nil? && @prog.funcs[f.index].params.size == arity
+      end
+    end
+    return if g.nil?
+    gid = g
+    is_getter = false
+    case @prog.funcs[gid.index].body
+    in Getter then is_getter = true
+    else
+      nil
+    end
+    return if !is_getter
+    ty = @prog.funcs[gid.index].ret
+    copyable = false
+    is_string = ty == @prog.prim(Prim::String)
+    case ty
+    in Named(id) then copyable = @prog.types[id.index].is_copy || is_string
+    in Error then copyable = true
+    else
+      nil
+    end
+    if !copyable
+      tn = @prog.types[t.index].name
+      fty = @prog.ty_name(ty)
+      gspan = @prog.funcs[gid.index].span
+      d = Checker.dg("E0507", "the getter `#{name}` in #{tn} can't stand in for #{inn}'s method: a call through #{inn} returns its own #{fty}, and #{fty} can't be copied yet", gspan)
+      d.secondary!(span, "#{inn} included here")
+      d.help = "define the method and build the value it returns: `def #{name} : #{fty}`; a getter can stand in only for copy types and `String` until there's a general `Clone` interface"
+      err!(d)
+    end
+  end
+
+  # Generated `new` and accessors.
+  private def generate_members! : Nil
+    t = 0
+    while t < @prog.types.size
+      tid = TypeId.new(t)
+      if @prog.types[t].kind != TypeKind::Struct
+        t += 1
+        next
+      end
+      ty = self_type!(tid)
+      drop = @prog.types[t].drop
+      span = @prog.types[t].span
+      file = span.file
+      if mi = @prog.types[t].class_methods.index_of("new")
+        if @prog.types[t].class_methods.values[mi].size > 0
+          user = @prog.types[t].class_methods.values[mi][0]
+          s = @prog.funcs[user.index].span
+          err_help!("E0410", "`new` is generated from the fields", s, "give a custom constructor its own name, like `def self.from_parts(...)`, and call `new` inside it")
+        end
+      end
+      params = @prog.types[t].fields.map { |f| ParamDef.new(name: f.name, ty: f.ty, mode: Syntax::Mode::Own) }
+      # An abstract class is only ever one of its subclasses.
+      is_abstract = @prog.types[t].is_abstract
+      new_id = new_func!(FuncDef.new(name: "new", owner: Owner::Class(tid), params: params, ret: ty, body: FuncBody::Constructor(tid), is_private: @prog.types[t].private_new, private_drop: @prog.types[t].new_drop, drop: drop, file: file, span: span), known_ret: true)
+      if !is_abstract
+        @prog.types[t].class_methods["new"] = [new_id]
+      end
+      i = 0
+      while i < @prog.types[t].fields.size
+        f = @prog.types[t].fields[i].clone
+        if kind = f.accessor
+          if kind == Syntax::AccessorKind::Getter || kind == Syntax::AccessorKind::Property
+            accessor!(tid, f.name, [] of ParamDef, f.ty, FuncBody::Getter(i), f.span, drop, f.accessor_drop)
+          end
+          if kind == Syntax::AccessorKind::Setter || kind == Syntax::AccessorKind::Property
+            p = ParamDef.new(name: "value", ty: f.ty, mode: Syntax::Mode::Own)
+            nil_ty = @prog.prim(Prim::Nil)
+            accessor!(tid, "#{f.name}=", [p], nil_ty, FuncBody::Setter(i), f.span, drop, f.accessor_drop)
+          end
+        end
+        i += 1
+      end
+      t += 1
+    end
+  end
+
+  private def accessor!(t : TypeId, name : String, own params : Array(ParamDef), ret : Ty, own body : FuncBody, span : Diagnostics::Span, drop : Int64, private_drop : Bool) : Nil
+    arity = params.size
+    if mi = @prog.types[t.index].methods.index_of(name)
+      if @prog.types[t.index].methods.values[mi].any? { |f| @prog.funcs[f.index].params.size == arity }
+        first = @prog.types[t.index].methods.values[mi][0]
+        s = @prog.funcs[first.index].span
+        d = Checker.dg("E0410", "`#{name}` is already generated by the field's accessor", s)
+        d.secondary!(span, "accessor declared here")
+        err!(d)
+        return
+      end
+    end
+    id = new_func!(FuncDef.new(name: name.clone, owner: Owner::Instance(t), params: params, ret: ret, body: body, is_private: private_drop, private_drop: private_drop, drop: drop, file: span.file, span: span), known_ret: true)
+    @prog.types[t.index].methods.update!(name.clone, [] of FuncId) { |v| v + [id] }
+  end
+
+  private def check_overloads! : Nil
+    groups = [] of Array(FuncId)
+    @prog.types.each do |t|
+      t.methods.values.each { |v| groups << v.clone }
+      t.class_methods.values.each { |v| groups << v.clone }
+    end
+    @prog.free_funcs.each do |fs|
+      fs.values.each { |v| groups << v.clone }
+    end
+    groups.each do |g|
+      i = 0
+      while i < g.size
+        a = g[i]
+        j = 0
+        while j < i
+          b = g[j]
+          # One taking a block and one not may share a count: a call
+          # picks by whether it passes a block (`sort` and `sort { |a, b|
+          # ... }`).
+          ya = !@prog.funcs[a.index].block.nil? || @infer_block.includes?(a)
+          yb = !@prog.funcs[b.index].block.nil? || @infer_block.includes?(b)
+          if ya != yb
+            j += 1
+            next
+          end
+          overlap = @prog.funcs[a.index].min_args <= @prog.funcs[b.index].max_args && @prog.funcs[b.index].min_args <= @prog.funcs[a.index].max_args
+          if overlap
+            same = @prog.funcs[a.index].params.size == @prog.funcs[b.index].params.size
+            if same
+              k = 0
+              while k < @prog.funcs[a.index].params.size
+                same = false if @prog.funcs[a.index].params[k].ty != @prog.funcs[b.index].params[k].ty
+                k += 1
+              end
+            end
+            name = @prog.funcs[a.index].name
+            code = same ? "E0410" : "E0407"
+            msg = same ? "`#{name}` is defined twice with the same parameters" : "`#{name}` is overloaded by parameter types"
+            d = Checker.dg(code, msg, @prog.funcs[a.index].span)
+            d.secondary!(@prog.funcs[b.index].span, "other definition")
+            d.help = "methods may share a name only if they take different numbers of arguments, or one takes a block and the other doesn't; rename one"
+            err!(d)
+            break
+          end
+          j += 1
+        end
+        i += 1
+      end
+    end
+  end
+
+  private def compute_copy! : Nil
+    n = @prog.types.size
+    i = 0
+    while i < n
+      copy = false
+      case @prog.types[i].kind
+      in Primitive(p)
+        copy = true
+        case p
+        in String, Array, Shared, Weak, Atomic, Arena, Fiber, Scope, Scheduler, Net, Os, Lock, Void, StaticArray then copy = false
+        else
+          nil
+        end
+      else
+        nil
+      end
+      @prog.types[i].is_copy = copy
+      i += 1
+    end
+    # Structs: copy if every field is copy and it has no `finalize`
+    # (copying would finalize the same value twice; SPEC §1.2). A field
+    # with `finalize` is therefore never copy either. Iterate to a fixed
+    # point; starting from "copy" for structs would accept cycles, so
+    # start false.
+    changed = true
+    while changed
+      changed = false
+      i = 0
+      while i < n
+        if @prog.types[i].kind == TypeKind::Enum && !@prog.types[i].is_copy
+          if @prog.types[i].variants.all? { |v| @prog.types[v.index].is_copy }
+            @prog.types[i].is_copy = true
+            changed = true
+          end
+          i += 1
+          next
+        end
+        # A class value owns its heap object: always moved (SPEC §3).
+        skip = @prog.types[i].kind != TypeKind::Struct || @prog.types[i].is_class || @prog.types[i].is_copy || @prog.types[i].methods.has_key?("finalize")
+        if !skip
+          if @prog.types[i].fields.all? { |f| copy_ty(f.ty) }
+            @prog.types[i].is_copy = true
+            changed = true
+          end
+        end
+        i += 1
+      end
+    end
+  end
+
+  # Reports a private function used from outside.
+  def private_err!(name : String, span : Diagnostics::Span, what : String)
+    d = Checker.dg("E0412", "`#{name}` is private", span)
+    d.label = what.clone
+    err!(d)
+  end
+end
+
+# A function's definition without its body, and what the body says
+# about the signature (`Checker#def_sig`).
+@[Derive(Clone)]
+struct DefSig
+  # The definition, its body left out.
+  getter decl : Syntax::Def
+  # Whether the body yields (`Strip.body_yields`).
+  getter yields : Bool
+end
+
+# collect.rs's free functions.
+module Collect
+  # Whether a written constraint is `Int64`, which makes its parameter an
+  # integer one (SPEC §5).
+  #
+  # ```rain
+  # t = Syntax::Type.new(kind: Syntax::TypeKind::SelfType, span: Diagnostics::Span.at(0, 0))
+  # Collect.is_int64(t) # => false
+  # ```
+  def self.is_int64(t : Syntax::Type) : Bool
+    case t.kind
+    in Named(path, args)
+      return args.empty? && !path.global && path.names.size == 1 && path.names[0].text == "Int64"
+    else
+      return false
+    end
+  end
+
+  # Whether a file's name is in a `test/` folder.
+  #
+  # ```rain
+  # Collect.in_tests("test/a_test.rn") # => true
+  # ```
+  def self.in_tests(name : String) : Bool
+    name.starts_with?("test/") || name.includes?("/test/")
+  end
+
+  # The require path from file `from` to file `to`, both drop-relative
+  # display paths: `src/main.rn` → `src/models/user.rn` gives
+  # `./models/user`.
+  #
+  # ```rain
+  # Collect.relative_require("src/main.rn", "src/models/user.rn") # => "./models/user"
+  # ```
+  def self.relative_require(from : String, to : String) : String
+    from_parts = from.split("/")
+    from_dir = [] of String
+    i = 0
+    while i + 1 < from_parts.size
+      from_dir << from_parts[i]
+      i += 1
+    end
+    stem = to.clone
+    stem = to.byte_slice(0, to.bytesize - 3) if to.ends_with?(".rn")
+    while stem.ends_with?(".rn")
+      stem = stem.byte_slice(0, stem.bytesize - 3)
+    end
+    to_parts = stem.split("/")
+    common = 0
+    while common < from_dir.size && common < to_parts.size && from_dir[common] == to_parts[common]
+      common += 1
+    end
+    ups = from_dir.size - common
+    out = ups == 0 ? "./" : "../" * ups
+    rest = [] of String
+    j = common
+    while j < to_parts.size
+      rest << to_parts[j]
+      j += 1
+    end
+    out << rest.join("/")
+    out
+  end
+
+  # The definition whose name starts at `start`, among `items` and inside
+  # them (methods of types and modules).
+  private(drop) def self.find_def(items : Array(Syntax::Expr), start : Int64) : Syntax::Def?
+    items.each do |e|
+      if d = Collect.find_def_in(e, start)
+        return d
+      end
+    end
+    nil
+  end
+
+  private(drop) def self.find_def_in(e : Syntax::Expr, start : Int64) : Syntax::Def?
+    case e.kind
+    in DefItem(d)
+      return d.value.clone if d.value.name.span.start == start
+      # Nothing is defined inside a method's body.
+      return nil
+    else
+      nil
+    end
+    return nil if !(e.span.start <= start && start < e.span.finish)
+    found : Syntax::Def? = nil
+    e.each_child do |c|
+      if found.nil?
+        found = Collect.find_def_in(c, start)
+      end
+    end
+    found
+  end
+
+  # A C library's name in `@[Link("name")]`: what `-lname` and `libname`
+  # take, with no `/` (a path) and not starting with `-` (an option).
+  private(drop) def self.valid_link_name(name : String) : Bool
+    return false if name.empty? || name.starts_with?("-")
+    # `-lto_library PATH` makes Apple's linker load PATH as its LTO
+    # plugin, running its code at build time (Go's CVE-2024-24787), and
+    # `-lazy_library`/`-lazy_framework`/`-lazy-l` take the next word too:
+    # options spelled like a library, refused as Go refuses them.
+    return false if name.starts_with?("to_library") || name.starts_with?("azy")
+    ok = true
+    name.each_char do |c|
+      ok = false if !(c.ascii_alphanumeric? || c == '_' || c == '-' || c == '+' || c == '.')
+    end
+    ok && name != "." && name != ".."
+  end
+
+  # A word of `ldflags`: `-L` with an absolute folder (one without
+  # `..`), or `-l` with a library name. Nothing else reaches the linker.
+  private(drop) def self.valid_link_flag(word : String) : Bool
+    if word.starts_with?("-L")
+      dir = word.byte_slice(2)
+      return false if !dir.starts_with?("/")
+      return false if dir.split("/").includes?("..")
+      control = false
+      dir.each_char { |c| control = true if c.ord < 0x20 || (c.ord >= 0x7f && c.ord <= 0x9f) }
+      return !control
+    end
+    return Collect.valid_link_name(word.byte_slice(2)) if word.starts_with?("-l")
+    false
+  end
+
+  # A plain string literal's text, with no interpolation (`collect_lib`'s
+  # `text`).
+  private(drop) def self.plain_text(e : Syntax::Expr) : String?
+    case e.kind
+    in StrExpr(lit)
+      return "" if lit.parts.empty?
+      if lit.parts.size == 1
+        case lit.parts[0]
+        in Text(t) then return t.clone
+        else
+          return nil
+        end
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  # `@[Link("LLVM")]` or `@[Link("LLVM", ldflags: "-L/dir")]`: the
+  # library and its flags, or nil for any other annotation.
+  private(drop) def self.link_of(a : Syntax::Annotation) : {String, String}?
+    return nil if a.path.text != "Link"
+    args = a.args.clone
+    return nil if args.nil?
+    xs = args
+    if xs.size == 1
+      case xs[0]
+      in Pos(e)
+        if l = Collect.plain_text(e)
+          return {l, ""}
+        end
+      else
+        nil
+      end
+      return nil
+    end
+    if xs.size == 2
+      lib_name : String? = nil
+      case xs[0]
+      in Pos(e) then lib_name = Collect.plain_text(e)
+      else
+        return nil
+      end
+      case xs[1]
+      in Named(n, f)
+        return nil if n.text != "ldflags"
+        if l = lib_name
+          if fl = Collect.plain_text(f)
+            return {l, fl}
+          end
+        end
+      else
+        nil
+      end
+    end
+    nil
+  end
+
+  # `@[Export]`'s C name: the function's name, or the one string
+  # argument; nil when it's written any other way.
+  private(drop) def self.export_name(a : Syntax::Annotation, default : String) : String?
+    args = a.args.clone
+    return default.clone if args.nil?
+    xs = args
+    return default.clone if xs.empty?
+    return nil if xs.size != 1
+    case xs[0]
+    in Pos(e)
+      case e.kind
+      in StrExpr(lit)
+        if lit.parts.size == 1
+          case lit.parts[0]
+          in Text(t) then return t.clone
+          else
+            nil
+          end
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+    nil
+  end
+
+  # Whether `name` is a C identifier.
+  private(drop) def self.c_ident(name : String) : Bool
+    first = name.char_at_byte(0)
+    return false if first.nil?
+    f = first
+    return false if !(f.ascii_letter? || f == '_')
+    ok = true
+    name.each_char { |c| ok = false if !(c.ascii_alphanumeric? || c == '_') }
+    ok
+  end
+
+  # Whether two signatures' parameter types and modes are the same.
+  private(drop) def self.same_sig(a : Array({Ty, Syntax::Mode}), b : Array({Ty, Syntax::Mode})) : Bool
+    return false if a.size != b.size
+    i = 0
+    while i < a.size
+      return false if a[i][0] != b[i][0] || a[i][1] != b[i][1]
+      i += 1
+    end
+    true
+  end
+
+  # Whether a name's item is a type or an alias (`visible_names`).
+  private(drop) def self.type_like(item : Item) : Bool
+    case item
+    in Type, Alias then true
+    else
+      false
+    end
+  end
+
+  # The last part of a `::`-separated name.
+  private(drop) def self.short_name(name : String) : String
+    parts = name.split("::")
+    parts[parts.size - 1].clone
+  end
+
+  # The key `regex_consts` finds a drop's regex literal by.
+  private(drop) def self.regex_key(drop : Int64, source : String, flags : String) : String = "#{drop}/#{flags}/#{source}"
+
+  # The key `field_opts` finds field `index` of type `t` by.
+  private(drop) def self.field_key(t : TypeId, index : Int64) : String = "#{t.index}:#{index}"
+
+  # Drops the elements of `a` from `before` on (Rust's `truncate`).
+  private(drop) def self.truncate(mut a : Array({TypeId, String}), before : Int64) : Nil
+    while a.size > before
+      a.pop!
+    end
+  end
+
+  # A definition without its body.
+  private(drop) def self.without_body(d : Syntax::Def) : Syntax::Def
+    Syntax::Def.new(annotations: d.annotations.clone, is_private: d.is_private, private_drop: d.private_drop, is_abstract: d.is_abstract, is_override: d.is_override, class_method: d.class_method, name: d.name.clone, parens: d.parens, params: d.params.clone, block_param: d.block_param.clone, ret: d.ret.clone, forall_params: d.forall_params.clone, body: [] of Syntax::Expr, one_line: d.one_line, contracts: d.contracts.clone)
+  end
+
+  # Rust's `str::parse::<i64>`: an optional sign and decimal digits, nil
+  # when there are none, another character, or it overflows.
+  private(drop) def self.parse_i64(s : String) : Int64?
+    i = 0
+    neg = false
+    if s.starts_with?("-") || s.starts_with?("+")
+      neg = s.starts_with?("-")
+      i = 1
+    end
+    return nil if i >= s.bytesize
+    mag = 0_u64
+    while i < s.bytesize
+      b = s.byte_at(i).to_i64
+      return nil if b < 48 || b > 57
+      digit = (b - 48).to_u64
+      return nil if mag > (18446744073709551615_u64 - digit) // 10_u64
+      mag = mag * 10_u64 + digit
+      i += 1
+    end
+    if neg
+      return nil if mag > 9223372036854775808_u64
+      return -9223372036854775807 - 1 if mag == 9223372036854775808_u64
+      return -mag.to_i64
+    end
+    return nil if mag > 9223372036854775807_u64
+    mag.to_i64
+  end
+end

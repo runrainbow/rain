@@ -1,0 +1,708 @@
+# crates/driver/src/manifest.rs: the `rain.yml` drop manifest. Format:
+# `docs/manifest.md`.
+#
+# How the port differs: Rust's `parse` and the free functions are
+# `Manifest.parse`, `Manifest.is_snake_case` and `Manifest.to_snake_case`;
+# its `Source` is `DepSource` (`PathDep`, `GitDep`; `Path` is a std type)
+# and its `Validator` is `ManifestValidator`. The constants are
+# `Manifest.editions`, `Manifest::CURRENT_EDITION` and
+# `Manifest.outside_kinds`. `test: jobs:` is an `Int64`: a number past
+# `Int64`'s range (which Rust's `usize` would take, up to 2^64 - 1) is
+# reported as not a whole number.
+require "diagnostics"
+require "syntax"
+require "./yaml"
+
+# A capability a drop may be granted (crates/driver/src/manifest.rs).
+#
+# ```rain
+# Capability::FsRead.name # => "fs.read"
+# Capability.from_name("net") == Capability::Net # => true
+# ```
+@[Derive(Eq, Clone)]
+enum Capability
+  FsRead
+  FsWrite
+  Net
+  Env
+  Exec
+  Ffi
+
+  # Every capability, in the order the spec lists them.
+  def self.all : Array(Capability) = [Capability::FsRead, Capability::FsWrite, Capability::Net, Capability::Env, Capability::Exec, Capability::Ffi]
+
+  # The name used in `rain.yml`.
+  def name : String
+    case self
+    in FsRead then "fs.read"
+    in FsWrite then "fs.write"
+    in Net then "net"
+    in Env then "env"
+    in Exec then "exec"
+    in Ffi then "ffi"
+    end
+  end
+
+  # Its place in `all` (and Rust's derived order).
+  def index : Int64
+    case self
+    in FsRead then 0_i64
+    in FsWrite then 1_i64
+    in Net then 2_i64
+    in Env then 3_i64
+    in Exec then 4_i64
+    in Ffi then 5_i64
+    end
+  end
+
+  # The capability with this `rain.yml` name.
+  def self.from_name(name : String) : Capability?
+    Capability.all.each { |c| return c if c.name == name }
+    nil
+  end
+end
+
+# A parsed, validated `rain.yml`.
+#
+# ```rain
+# map = Diagnostics::SourceMap.new
+# f = map.add!("rain.yml", "name: app\nedition: \"2026\"\n")
+# m = Manifest.parse(map, f)
+# m.is_a?(Manifest) # => true
+# ```
+@[Derive(Clone)]
+struct Manifest
+  # Drop name, `snake_case`.
+  property name : String
+  # One of `Manifest.editions`.
+  property edition : String
+  # Capabilities for this drop's own code, in source order.
+  property capabilities : Array(Capability) = [] of Capability
+  # Dependencies, in source order.
+  property dependencies : Array(Dependency) = [] of Dependency
+  # `test: jobs:`, how many tests `rain test` runs at once when `--jobs`
+  # isn't given. Nil is one per core.
+  property test_jobs : Int64? = nil
+  # `test: cached: true`: `rain test` skips tests whose inputs haven't
+  # changed since they last passed, as `--cached` does.
+  property test_cached : Bool = false
+  # `test: cache_outside: [...]`: the kinds of outside-world use
+  # (`Manifest.outside_kinds`) a cached test may reach and still be
+  # skipped.
+  property test_cache_outside : Array(String) = [] of String
+  # `panic: abort`: a panic ends the process, with no unwinding (SPEC
+  # §7); `panic: unwind`, the default, unwinds the fiber.
+  property panic_abort : Bool = false
+  # `doc_examples: false`: the doc-example lint (L0004) isn't reported
+  # for this drop. True, the default, reports it for a library drop.
+  property doc_examples : Bool = true
+  # `contracts: release: dev-only`: this drop's `expects`, `ensures` and
+  # `invariant` clauses run only in dev and test builds, as if each was
+  # marked `dev` (SPEC §3, "Contracts").
+  property contracts_dev_only : Bool = false
+  # `unneeded_clones: false`: the clone lint (L0010) isn't reported for
+  # this drop. True, the default, reports it.
+  property unneeded_clones : Bool = true
+
+  # The edition new drops are created with.
+  CURRENT_EDITION = "2026"
+
+  # Editions this compiler understands, oldest first.
+  #
+  # ```rain
+  # Manifest.editions # => ["2026"]
+  # ```
+  def self.editions : Array(String) = ["2026"]
+
+  # The fields a `rain.yml` may have.
+  def self.top_fields : Array(String) = ["name", "edition", "capabilities", "dependencies", "test", "panic", "doc_examples", "unneeded_clones", "contracts"]
+
+  # The fields `contracts` may have.
+  def self.contract_fields : Array(String) = ["release"]
+
+  # The fields a dependency may have.
+  def self.dep_fields : Array(String) = ["path", "git", "rev", "tag", "branch", "capabilities"]
+
+  # The fields `test` may have.
+  def self.test_fields : Array(String) = ["jobs", "cached", "cache_outside"]
+
+  # What a test can reach of the world outside the program, by kind
+  # (docs/testing.md, "Cached tests"): the capabilities, the clock,
+  # randomness and the process's surroundings.
+  #
+  # ```rain
+  # Manifest.outside_kinds.size # => 9
+  # ```
+  def self.outside_kinds : Array(String) = ["fs.read", "fs.write", "net", "env", "exec", "ffi", "time", "random", "process"]
+
+  # Parses and validates the manifest in `file`. Reports every problem
+  # found, not only the first.
+  #
+  # ```rain
+  # map = Diagnostics::SourceMap.new
+  # f = map.add!("rain.yml", "name: App\n")
+  # r = Manifest.parse(map, f)
+  # r.is_a?(Array(Diagnostics::Diagnostic)) # => true
+  # ```
+  def self.parse(map : Diagnostics::SourceMap, file : Int64) : Manifest | Array(Diagnostics::Diagnostic)
+    text = map.file(file).text
+    root = YamlParse.parse_doc(file, text)
+    if root.is_a?(YamlError)
+      return [root.diagnostic.clone]
+    end
+    v = ManifestValidator.new(file: file, text: text)
+    manifest = v.manifest!(root)
+    if m = manifest
+      return m.clone if v.errors.empty?
+    end
+    v.errors.clone
+  end
+
+  # Whether `name` is `snake_case`: `[a-z][a-z0-9]*(_[a-z0-9]+)*`.
+  #
+  # ```rain
+  # Manifest.is_snake_case("json_parser") # => true
+  # Manifest.is_snake_case("a__b") # => false
+  # ```
+  def self.is_snake_case(name : String) : Bool
+    return false if name.empty?
+    first = name.byte_at(0)
+    return false if first < 97_u8 || first > 122_u8
+    name.split("_").each do |part|
+      return false if part.empty?
+      part.each_byte do |b|
+        return false if !((b >= 97_u8 && b <= 122_u8) || (b >= 48_u8 && b <= 57_u8))
+      end
+    end
+    true
+  end
+
+  # Best-effort conversion to `snake_case`: `WeatherApp` → `weather_app`,
+  # `json-parser` → `json_parser`, `HTTPClient` → `http_client`.
+  #
+  # ```rain
+  # Manifest.to_snake_case("HTTPClient") # => "http_client"
+  # ```
+  def self.to_snake_case(name : String) : String = Syntax::Naming.words(name).join("_")
+end
+
+# The `test` mapping's settings.
+@[Derive(Clone)]
+private struct TestSettings
+  property jobs : Int64? = nil
+  property cached : Bool = false
+  property cache_outside : Array(String) = [] of String
+end
+
+# One entry under `dependencies`.
+@[Derive(Clone)]
+struct Dependency
+  # Name the dependency is required by, `snake_case`.
+  property name : String
+  # Where the name is written in `rain.yml`.
+  property name_span : Diagnostics::Span
+  # Where it comes from.
+  property source : DepSource
+  # Capabilities granted to it. Empty (pure) when omitted.
+  property capabilities : Array(Capability) = [] of Capability
+end
+
+# Where a dependency's source lives (Rust's `Source`).
+@[Derive(Clone, Eq)]
+enum DepSource
+  # A directory, relative to the manifest.
+  PathDep(path : String)
+  # A git repository, optionally pinned.
+  GitDep(url : String, pin : GitPin?)
+end
+
+# How a git dependency is pinned.
+@[Derive(Clone, Eq)]
+enum GitPin
+  # A commit.
+  Rev(v : String)
+  # A tag.
+  Tag(v : String)
+  # A branch.
+  Branch(v : String)
+end
+
+# A pin as it was written (`rev`, `tag` or `branch`) and where.
+@[Derive(Clone)]
+private struct PinField
+  property key : String
+  property key_span : Diagnostics::Span
+  property pin : GitPin
+end
+
+# Checks the YAML tree against the manifest's shape (Rust's `Validator`).
+private struct ManifestValidator
+  getter file : Int64
+  getter text : String
+  getter errors : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+
+  def manifest!(root : YamlNode) : Manifest?
+    entries = [] of YamlEntry
+    case root.value
+    in Map(e) then entries = e.clone
+    in Null then nil
+    else
+      @errors << Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "rain.yml must be a mapping, found #{root.value.kind}", root.span)
+      return nil
+    end
+
+    name : String? = nil
+    edition : String? = nil
+    capabilities = [] of Capability
+    dependencies = [] of Dependency
+    test = TestSettings.new
+    panic_abort = false
+    doc_examples = true
+    unneeded_clones = true
+    contracts_dev_only = false
+    entries.each do |entry|
+      k = entry.key
+      if k == "name"
+        name = drop_name!(entry.value, "drop name")
+      elsif k == "edition"
+        edition = edition!(entry.value)
+      elsif k == "capabilities"
+        capabilities = capabilities!(entry.value)
+      elsif k == "dependencies"
+        dependencies = dependencies!(entry.value)
+      elsif k == "test"
+        test = test_settings!(entry.value)
+      elsif k == "panic"
+        panic_abort = panic_setting!(entry.value)
+      elsif k == "doc_examples"
+        doc_examples = boolean!(entry.value, "doc_examples")
+      elsif k == "unneeded_clones"
+        unneeded_clones = boolean!(entry.value, "unneeded_clones")
+      elsif k == "contracts"
+        contracts_dev_only = contract_settings!(entry.value)
+      else
+        unknown_field!(entry, Manifest.top_fields, "rain.yml")
+      end
+    end
+
+    if !ManifestValidator.has(entries, "name")
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "missing required field `name`", Diagnostics::Span.at(@file, 0))
+      d.help = "add `name: your_drop` at the top of rain.yml"
+      @errors << d
+    end
+    if !ManifestValidator.has(entries, "edition")
+      at = @text.bytesize
+      prefix = @text.empty? || @text.ends_with?("\n") ? "" : "\n"
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "missing required field `edition`", Diagnostics::Span.at(@file, at))
+      d.fix!("add `edition: \"#{Manifest::CURRENT_EDITION}\"`", Diagnostics::Span.at(@file, at), "#{prefix}edition: \"#{Manifest::CURRENT_EDITION}\"\n", Diagnostics::Applicability::Auto)
+      @errors << d
+    end
+    return nil if name.nil? || edition.nil?
+    Manifest.new(name: name, edition: edition, capabilities: capabilities, dependencies: dependencies, test_jobs: test.jobs, test_cached: test.cached, test_cache_outside: test.cache_outside.clone, panic_abort: panic_abort, doc_examples: doc_examples, contracts_dev_only: contracts_dev_only, unneeded_clones: unneeded_clones)
+  end
+
+  # Whether a mapping has `key`.
+  def self.has(entries : Array(YamlEntry), key : String) : Bool
+    entries.each { |e| return true if e.key == key }
+    false
+  end
+
+  # A scalar as Rust's error messages quote it, or the value's kind.
+  def self.found(v : YamlValue) : String
+    case v
+    in Scalar(s) then "`#{s}`"
+    in Null then "nothing"
+    in Seq then "a list"
+    in Map then "a mapping"
+    end
+  end
+
+  # The `contracts` mapping: whether release builds leave the drop's
+  # clauses out (`release: dev-only`) or check them (`release: checked`,
+  # the default).
+  def contract_settings!(node : YamlNode) : Bool
+    entries = [] of YamlEntry
+    case node.value
+    in Map(e) then entries = e.clone
+    in Null then return false
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a mapping for `contracts`, found #{node.value.kind}", node.span)
+      d.help = "write `release: dev-only` indented under `contracts:`"
+      @errors << d
+      return false
+    end
+    dev_only = false
+    entries.each do |entry|
+      if entry.key != "release"
+        unknown_field!(entry, Manifest.contract_fields, "`contracts`")
+        next
+      end
+      written = ""
+      case entry.value.value
+      in Scalar(s) then written = s
+      else
+      end
+      if written == "dev-only"
+        dev_only = true
+      elsif written == "checked"
+        dev_only = false
+      else
+        found = ManifestValidator.found(entry.value.value)
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected `checked` or `dev-only` for `contracts: release`, found #{found}", entry.value.span)
+        d.help = "`dev-only` leaves the drop's contract clauses out of release builds; `checked`, the default, keeps them (SPEC §3, \"Contracts\")"
+        @errors << d
+      end
+    end
+    dev_only
+  end
+
+  # `panic:`, `unwind` (the default) or `abort`; whether it's `abort`.
+  def panic_setting!(node : YamlNode) : Bool
+    case node.value
+    in Scalar(s)
+      return true if s == "abort"
+      return false if s == "unwind"
+    else
+      nil
+    end
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected `unwind` or `abort` for `panic`, found #{ManifestValidator.found(node.value)}", node.span)
+    d.help = "`panic: abort` ends the program at any panic, with smaller, faster code; leave it out to unwind the fiber (SPEC §7)"
+    @errors << d
+    false
+  end
+
+  # The `test` mapping.
+  def test_settings!(node : YamlNode) : TestSettings
+    entries = [] of YamlEntry
+    case node.value
+    in Map(e) then entries = e.clone
+    in Null then return TestSettings.new
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a mapping for `test`, found #{node.value.kind}", node.span)
+      d.help = "write `jobs: 1` indented under `test:`"
+      @errors << d
+      return TestSettings.new
+    end
+    out = TestSettings.new
+    entries.each do |entry|
+      k = entry.key
+      if k == "jobs"
+        out.jobs = jobs!(entry.value)
+      elsif k == "cached"
+        out.cached = boolean!(entry.value, "test: cached")
+      elsif k == "cache_outside"
+        out.cache_outside = outside_kinds!(entry.value)
+      else
+        unknown_field!(entry, Manifest.test_fields, "`test`")
+      end
+    end
+    out
+  end
+
+  # `true` or `false`.
+  def boolean!(node : YamlNode, what : String) : Bool
+    case node.value
+    in Scalar(s)
+      return true if s == "true"
+      return false if s == "false"
+    else
+      nil
+    end
+    @errors << Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected `true` or `false` for `#{what}`, found #{ManifestValidator.found(node.value)}", node.span)
+    false
+  end
+
+  # `test: cache_outside:`, a list of `Manifest.outside_kinds`.
+  def outside_kinds!(node : YamlNode) : Array(String)
+    items = [] of YamlNode
+    case node.value
+    in Seq(i) then items = i.clone
+    in Null then return [] of String
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a list for `test: cache_outside`, found #{node.value.kind}", node.span)
+      d.help = "for example `cache_outside: [fs.read]`; the kinds are #{Manifest.outside_kinds.join(", ")}"
+      @errors << d
+      return [] of String
+    end
+    out = [] of String
+    items.each do |item|
+      if name = string!(item, "a kind of outside-world use")
+        if Manifest.outside_kinds.includes?(name)
+          out << name if !out.includes?(name)
+        else
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "unknown kind of outside-world use `#{name}` in `test: cache_outside`", item.span)
+          d.help = "the kinds are #{Manifest.outside_kinds.join(", ")}"
+          @errors << d
+        end
+      end
+    end
+    out
+  end
+
+  # `test: jobs:`, a whole number of at least 1.
+  def jobs!(node : YamlNode) : Int64?
+    n : Int64? = nil
+    case node.value
+    in Scalar(s) then n = ManifestValidator.parse_usize(s)
+    else
+      nil
+    end
+    if v = n
+      n = nil if v <= 0
+    end
+    if n.nil?
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a whole number of at least 1 for `test: jobs`, found #{ManifestValidator.found(node.value)}", node.span)
+      d.help = "`jobs: 1` runs tests one at a time; leave it out for one per core"
+      @errors << d
+    end
+    n
+  end
+
+  # Rust's `str::parse::<usize>`: an optional `+`, then decimal digits;
+  # nil past `Int64`'s range.
+  def self.parse_usize(s : String) : Int64?
+    i = 0_i64
+    i = 1_i64 if s.starts_with?("+")
+    return nil if i >= s.bytesize
+    n = 0_i64
+    while i < s.bytesize
+      b = s.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      d = (b - 48_u8).to_i64
+      return nil if n > (9223372036854775807_i64 - d) // 10
+      n = n * 10 + d
+      i += 1
+    end
+    n
+  end
+
+  def string!(node : YamlNode, what : String) : String?
+    found = ""
+    case node.value
+    in Scalar(s)
+      return s.clone if !s.empty?
+      found = "an empty string"
+    else
+      found = node.value.kind
+    end
+    @errors << Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a string for #{what}, found #{found}", node.span)
+    nil
+  end
+
+  def unknown_field!(entry : YamlEntry, known : Array(String), place : String) : Nil
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "unknown field `#{entry.key}` in #{place}", entry.key_span)
+    d.note!("known fields: #{known.map { |f| "`#{f}`" }.join(", ")}")
+    if s = Diagnostics::Suggest.closest(entry.key, known)
+      d.label = "did you mean `#{s}`?"
+      d.fix!("rename to `#{s}`", entry.key_span, s, Diagnostics::Applicability::Suggestion)
+    end
+    @errors << d
+  end
+
+  def drop_name!(node : YamlNode, what : String) : String?
+    if name = string!(node, what)
+      return check_name!(name, node.span, what)
+    end
+    nil
+  end
+
+  def check_name!(name : String, span : Diagnostics::Span, what : String) : String?
+    return name.clone if Manifest.is_snake_case(name)
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0803, "#{what} `#{name}` isn't snake_case", span)
+    d.label = "must be lowercase letters, digits and single underscores, starting with a letter"
+    fixed = Manifest.to_snake_case(name)
+    if Manifest.is_snake_case(fixed)
+      d.fix!("rename to `#{fixed}`", span, fixed, Diagnostics::Applicability::Auto)
+    end
+    @errors << d
+    nil
+  end
+
+  def edition!(node : YamlNode) : String?
+    edition = string!(node, "`edition`")
+    return nil if edition.nil?
+    return edition if Manifest.editions.includes?(edition)
+    known = Manifest.editions.map { |e| "`#{e}`" }.join(", ")
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0804, "unknown edition `#{edition}`", node.span)
+    d.label = "this compiler knows #{known}"
+    d.help = "if the drop was written for a newer edition, upgrade the compiler"
+    d.fix!("use edition #{Manifest::CURRENT_EDITION}", node.span, "\"#{Manifest::CURRENT_EDITION}\"", Diagnostics::Applicability::Suggestion)
+    @errors << d
+    nil
+  end
+
+  def capabilities!(node : YamlNode) : Array(Capability)
+    items = [] of YamlNode
+    case node.value
+    in Seq(i) then items = i.clone
+    in Null then return [] of Capability
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a list for `capabilities`, found #{node.value.kind}", node.span)
+      case node.value
+      in Scalar(s)
+        d.fix!("wrap it in a list", node.span, "[#{s}]", Diagnostics::Applicability::Auto)
+      else
+        nil
+      end
+      @errors << d
+      return [] of Capability
+    end
+    names = Capability.all.map { |c| c.name }
+    out = [] of Capability
+    spans = [] of Diagnostics::Span
+    items.each do |item|
+      if name = string!(item, "a capability")
+        if cap = Capability.from_name(name)
+          at = -1_i64
+          k = 0_i64
+          while k < out.size
+            if out[k] == cap
+              at = k
+              break
+            end
+            k += 1
+          end
+          if at >= 0
+            d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0805, "capability `#{name}` is listed twice", item.span)
+            d.label = "listed again here"
+            d.secondary!(spans[at], "first listed here")
+            @errors << d
+          else
+            out << cap
+            spans << item.span
+          end
+        else
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0805, "unknown capability `#{name}`", item.span)
+          d.note!("capabilities are #{names.map { |n| "`#{n}`" }.join(", ")}")
+          if name == "fs"
+            d.help = "file access is split into `fs.read` and `fs.write`"
+          elsif s = Diagnostics::Suggest.closest(name, names)
+            d.label = "did you mean `#{s}`?"
+            d.fix!("use `#{s}`", item.span, s, Diagnostics::Applicability::Suggestion)
+          end
+          @errors << d
+        end
+      end
+    end
+    out
+  end
+
+  def dependencies!(node : YamlNode) : Array(Dependency)
+    entries = [] of YamlEntry
+    case node.value
+    in Map(e) then entries = e.clone
+    in Null then return [] of Dependency
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a mapping for `dependencies`, found #{node.value.kind}", node.span)
+      d.help = "list each dependency as `name:` with `path:` or `git:` indented under it"
+      @errors << d
+      return [] of Dependency
+    end
+    deps = [] of Dependency
+    entries.each do |e|
+      if dep = dependency!(e)
+        deps << dep
+      end
+    end
+    i = 0_i64
+    while i < deps.size
+      ns = Syntax::Naming.to_camel_case(deps[i].name)
+      j = 0_i64
+      while j < i
+        if Syntax::Naming.to_camel_case(deps[j].name) == ns
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0213, "dependencies `#{deps[j].name}` and `#{deps[i].name}` would both be the namespace `#{ns}`", deps[i].name_span)
+          d.secondary!(deps[j].name_span, "also this one")
+          d.help = "rename one of the dependency keys"
+          @errors << d
+          break
+        end
+        j += 1
+      end
+      i += 1
+    end
+    deps
+  end
+
+  def dependency!(entry : YamlEntry) : Dependency?
+    name = check_name!(entry.key, entry.key_span, "dependency name")
+    fields = [] of YamlEntry
+    case entry.value.value
+    in Map(f) then fields = f.clone
+    in Null then nil
+    else
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0802, "expected a mapping for dependency `#{entry.key}`, found #{entry.value.value.kind}", entry.value.span)
+      d.help = "put `path:` or `git:` on an indented line under the dependency's name"
+      @errors << d
+      return nil
+    end
+
+    path : String? = nil
+    path_span = entry.key_span
+    git : String? = nil
+    git_span = entry.key_span
+    pins = [] of PinField
+    capabilities = [] of Capability
+    fields.each do |field|
+      k = field.key
+      if k == "path"
+        path = string!(field.value, "`path`")
+        path_span = field.key_span
+      elsif k == "git"
+        git = string!(field.value, "`git`")
+        git_span = field.key_span
+      elsif k == "rev" || k == "tag" || k == "branch"
+        if s = string!(field.value, "`#{k}`")
+          pin = if k == "rev"
+                  GitPin::Rev(s)
+                elsif k == "tag"
+                  GitPin::Tag(s)
+                else
+                  GitPin::Branch(s)
+                end
+          pins << PinField.new(key: k, key_span: field.key_span, pin: pin)
+        end
+      elsif k == "capabilities"
+        capabilities = capabilities!(field.value)
+      else
+        unknown_field!(field, Manifest.dep_fields, "dependency `#{entry.key}`")
+      end
+    end
+
+    source : DepSource? = nil
+    if !path.nil? && !git.nil?
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0806, "dependency `#{entry.key}` has both `path` and `git`", git_span)
+      d.secondary!(path_span, "`path` given here")
+      d.help = "keep the one the drop should come from"
+      @errors << d
+    elsif p = path
+      if pins.empty?
+        source = DepSource::PathDep(p)
+      else
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0806, "`#{pins[0].key}` only applies to git dependencies", pins[0].key_span)
+        d.help = "remove it, or use `git:` instead of `path:`"
+        @errors << d
+      end
+    elsif url = git
+      if pins.size > 1
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0806, "dependency `#{entry.key}` is pinned more than once", pins[1].key_span)
+        d.secondary!(pins[0].key_span, "already pinned here")
+        d.help = "give at most one of `rev`, `tag` and `branch`"
+        @errors << d
+      else
+        pin : GitPin? = nil
+        pin = pins[0].pin.clone if pins.size == 1
+        source = DepSource::GitDep(url, pin)
+      end
+    elsif !ManifestValidator.has(fields, "path") && !ManifestValidator.has(fields, "git")
+      # A bad `path:` or `git:` value was already reported.
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0806, "dependency `#{entry.key}` doesn't say where it comes from", entry.key_span)
+      d.help = "add `path: ../dir` or `git: <url>` under it"
+      @errors << d
+    end
+    return nil if name.nil?
+    if src = source
+      return Dependency.new(name: name, name_span: entry.key_span, source: src.clone, capabilities: capabilities)
+    end
+    nil
+  end
+end

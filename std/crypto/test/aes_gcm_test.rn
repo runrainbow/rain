@@ -1,0 +1,144 @@
+# AES-256-GCM: known answers from the GCM specification's AES-256 test
+# cases 13 to 16 (McGrew and Viega, "The Galois/Counter Mode of
+# Operation", the vectors NIST's GCM validation uses; checked against
+# OpenSSL 3.5 from C on 2026-11-10), opened through the public API as
+# nonce + ciphertext + tag; and what an attacker can do to sealed data:
+# flip any bit, cut it, lengthen it, move it to another key or other
+# associated data. Each must be refused without any plaintext.
+
+require "crypto"
+
+def unhex(text : String) : Array(UInt8)
+  out = [] of UInt8
+  i = 0
+  while i < text.bytesize
+    out << ((nibble(text.byte_at(i)) << 4) | nibble(text.byte_at(i + 1)))
+    i += 2
+  end
+  out
+end
+
+def nibble(c : UInt8) : UInt8
+  return c - 48_u8 if c <= 57_u8
+  c - 87_u8
+end
+
+def key_of(hex : String) : Crypto::Aes256Gcm
+  k = Crypto::Aes256Gcm.from_key(unhex(hex))
+  panic(k.message) if k.is_a?(Crypto::CryptoError)
+  k
+end
+
+def sealed_by(key : Crypto::Aes256Gcm, plain : Array(UInt8), aad : Array(UInt8)) : Array(UInt8)
+  s = key.seal(plain, aad)
+  panic(s.message) if s.is_a?(Crypto::CryptoError)
+  s
+end
+
+def opened(key : Crypto::Aes256Gcm, sealed : Array(UInt8), aad : Array(UInt8)) : Array(UInt8)
+  p = key.open(sealed, aad)
+  panic(p.message) if p.is_a?(Crypto::CryptoError)
+  p
+end
+
+def refused?(key : Crypto::Aes256Gcm, sealed : Array(UInt8), aad : Array(UInt8)) : Bool
+  key.open(sealed, aad).is_a?(Crypto::CryptoError)
+end
+
+ZERO_KEY = "0000000000000000000000000000000000000000000000000000000000000000"
+KEY_15 = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+PLAIN_15 = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+COUNTING_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+CIPHER_15 = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+
+test "GCM test case 13: no plaintext" do
+  sealed = unhex("000000000000000000000000" + "530f8afbc74536b9a963b4f1c4cb738b")
+  assert_eq(opened(key_of(ZERO_KEY), sealed, [] of UInt8), [] of UInt8)
+end
+
+test "GCM test case 14: one zero block" do
+  sealed = unhex("000000000000000000000000" + "cea7403d4d606b6e074ec5d3baf39d18" + "d0d1c8a799996bf0265b98b5d48ab919")
+  assert_eq(opened(key_of(ZERO_KEY), sealed, [] of UInt8), unhex("00000000000000000000000000000000"))
+end
+
+test "GCM test case 15: four blocks" do
+  sealed = unhex("cafebabefacedbaddecaf888" + CIPHER_15 + "b094dac5d93471bdec1a502270e3cc6c")
+  assert_eq(opened(key_of(KEY_15), sealed, [] of UInt8), unhex(PLAIN_15))
+end
+
+test "GCM test case 16: a partial block and associated data" do
+  sealed = unhex("cafebabefacedbaddecaf888" + CIPHER_15[0, 120] + "76fc6ece0f4e1768cddf8853bb2d551b")
+  aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+  assert_eq(opened(key_of(KEY_15), sealed, aad), unhex(PLAIN_15[0, 120]))
+  # The same bytes without the associated data, or with one bit of it changed.
+  assert(refused?(key_of(KEY_15), sealed, [] of UInt8))
+  aad[0] = aad[0] ^ 1_u8
+  assert(refused?(key_of(KEY_15), sealed, aad))
+end
+
+test "sealing: layout, fresh nonces, round trips of every size to 100" do
+  key = key_of(KEY_15)
+  aad = "cookie: session".bytes
+  n = 0
+  while n <= 100
+    plain = [] of UInt8
+    n.times { |i| plain << (i * 7 % 256).to_u8 }
+    a = sealed_by(key, plain, aad)
+    b = sealed_by(key, plain, aad)
+    assert_eq(a.size, 12 + n + 16)
+    assert(a[0, 12] != b[0, 12])
+    assert_eq(opened(key, a, aad), plain)
+    assert_eq(opened(key, b, aad), plain)
+    n += 1
+  end
+end
+
+test "every changed bit is refused" do
+  key = key_of(KEY_15)
+  sealed = sealed_by(key, "attack at dawn".bytes, "v1".bytes)
+  i = 0
+  while i < sealed.size
+    bit = 0
+    while bit < 8
+      changed = sealed.clone
+      changed[i] = changed[i] ^ (1_u8 << bit.to_u8)
+      assert(refused?(key, changed, "v1".bytes))
+      bit += 1
+    end
+    i += 1
+  end
+end
+
+test "cut, lengthened, another key, swapped pieces" do
+  key = key_of(KEY_15)
+  sealed = sealed_by(key, "attack at dawn".bytes, [] of UInt8)
+  # Every shorter prefix, down to nothing.
+  n = 0
+  while n < sealed.size
+    assert(refused?(key, sealed[0, n], [] of UInt8))
+    n += 1
+  end
+  longer = sealed.clone
+  longer << 0_u8
+  assert(refused?(key, longer, [] of UInt8))
+  assert(refused?(key_of(ZERO_KEY), sealed, [] of UInt8))
+  # Another message's tag on this one's ciphertext.
+  other = sealed_by(key, "attack at dusk".bytes, [] of UInt8)
+  mixed = sealed[0, sealed.size - 16]
+  other[other.size - 16, 16].each { |b| mixed << b }
+  assert(refused?(key, mixed, [] of UInt8))
+end
+
+test "keys of the wrong size, strings" do
+  assert(Crypto::Aes256Gcm.from_key([] of UInt8).is_a?(Crypto::CryptoError))
+  assert(Crypto::Aes256Gcm.from_key(unhex(KEY_15)[0, 31]).is_a?(Crypto::CryptoError))
+  assert(Crypto::Aes256Gcm.from_key(unhex(KEY_15 + "00")).is_a?(Crypto::CryptoError))
+  key = key_of(COUNTING_KEY)
+  s = key.seal_string("héllo", aad: "a")
+  if s.is_a?(Array(UInt8))
+    assert_eq(key.open_string(s, aad: "a"), "héllo")
+    assert(key.open_string(s, aad: "b").is_a?(Crypto::CryptoError))
+  else
+    panic(s.message)
+  end
+end

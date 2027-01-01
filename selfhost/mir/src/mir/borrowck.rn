@@ -1,0 +1,2246 @@
+# crates/mir/src/borrowck.rs: the ownership checker (SPEC §1).
+#
+# A forward dataflow over each function's blocks tracks which places may
+# have been moved out or never assigned. On that, it checks:
+#
+# - no use of a moved (E0301) or unassigned (E0302) value; a move in one
+#   branch or one loop iteration counts afterwards;
+# - nothing moves out of a borrow (E0303), including returning (E0304) and
+#   storing (E0305) one, and nothing keeps a value a getter lent (E0306);
+# - nothing changes a read-only borrow (E0307);
+# - in one statement, a place lent for writing isn't used any other way
+#   (E0308);
+# - no field moves out of a type with `finalize` (E0311);
+# - an array doesn't change while an element lent from it is used (E0313),
+#   and what a spawned fiber reads in place isn't changed before its scope
+#   ends (E0702).
+#
+# Each error is reported once per variable per function.
+#
+# How the port differs in shape:
+# - Rust's `Checker<'a>` borrows the program and the function; here the
+#   `Checker` keeps only its own state, and its methods take the program
+#   and the function (`p`, `f`) as parameters.
+# - Rust's `State`, a `BTreeMap<(u32, Vec<u32>), Empty>`, and the spawn
+#   check's `Held` map are `PathMap`s: entries kept sorted as Rust's map
+#   orders its keys (by local, then the field path, a prefix first), so a
+#   search finds what Rust's in-order iteration finds first. A local's
+#   entries are found by binary search.
+# - `reported`, Rust's set of `(local, code)`, is a `Set(String)`.
+# - Rust's `{x:<width$}` (pad to `width` characters) is `Borrowck.pad`.
+
+require "diagnostics"
+require "hir"
+require "./lib"
+
+# Why a place may be empty.
+@[Derive(Eq, Clone)]
+enum Empty
+  # Never assigned on some path.
+  Unassigned
+  # Moved out at this span.
+  Moved(at : Diagnostics::Span)
+  # Dropped where its arena block ends (this span).
+  ArenaEnded(at : Diagnostics::Span)
+end
+
+# Where a moved value goes, for wording the error.
+@[Derive(Eq, Clone)]
+enum Dest
+  Return
+  Store
+  Other
+end
+
+# A map from places (a local and a field path) to values, in Rust's
+# `BTreeMap<(u32, Vec<u32>), V>` order: Rust's `State` (`V` is `Empty`)
+# and the spawn check's `Held`.
+#
+# ```rain
+# m = PathMap(Int64).new
+# m.insert!(2, [1_i64], 5_i64)
+# m.insert!(1, [] of Int64, 7_i64)
+# m.locals # => [1, 2]
+# ```
+struct PathMap(V)
+  # The entries' locals, sorted.
+  getter locals : Array(Int64) = [] of Int64
+  # Each entry's field path.
+  getter paths : Array(Array(Int64)) = [] of Array(Int64)
+  # Each entry's value.
+  getter vals : Array(V) = [] of V
+
+  # How many entries.
+  def size : Int64 = @locals.size
+
+  # A copy.
+  def clone : PathMap(V) forall V : Clone
+    PathMap(V).new(locals: @locals.clone, paths: @paths.clone, vals: @vals.clone)
+  end
+
+  # The first entry of `local`, or where it would go.
+  def first_of(local : Int64) : Int64
+    lo = 0_i64
+    hi = @locals.size
+    while lo < hi
+      mid = (lo + hi) // 2
+      if @locals[mid] < local
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    lo
+  end
+
+  # Rust's `Vec<u32>` order: -1, 0 or 1.
+  def self.cmp_path(a : Array(Int64), b : Array(Int64)) : Int64
+    n = a.size < b.size ? a.size : b.size
+    i = 0
+    while i < n
+      return -1_i64 if a[i] < b[i]
+      return 1_i64 if a[i] > b[i]
+      i += 1
+    end
+    return -1_i64 if a.size < b.size
+    return 1_i64 if a.size > b.size
+    0_i64
+  end
+
+  # Whether `path` starts with `prefix`.
+  def self.starts_with(path : Array(Int64), prefix : Array(Int64)) : Bool
+    return false if prefix.size > path.size
+    i = 0
+    while i < prefix.size
+      return false if path[i] != prefix[i]
+      i += 1
+    end
+    true
+  end
+
+  # The index of the entry for exactly this key, or -1.
+  def find(local : Int64, path : Array(Int64)) : Int64
+    i = first_of(local)
+    while i < @locals.size && @locals[i] == local
+      c = PathMap.cmp_path(@paths[i], path)
+      return i if c == 0
+      return -1_i64 if c > 0
+      i += 1
+    end
+    -1_i64
+  end
+
+  # Whether the key is there.
+  def has?(local : Int64, path : Array(Int64)) : Bool = find(local, path) >= 0
+
+  # Sets the key's value (Rust's `insert`).
+  def insert!(local : Int64, path : Array(Int64), own v : V) : Nil
+    i = first_of(local)
+    while i < @locals.size && @locals[i] == local
+      c = PathMap.cmp_path(@paths[i], path)
+      if c == 0
+        @vals[i] = v
+        return
+      end
+      break if c > 0
+      i += 1
+    end
+    @locals.insert!(i, local)
+    @paths.insert!(i, path.clone)
+    @vals.insert!(i, v)
+  end
+
+  # Removes entry `i`.
+  def delete_at!(i : Int64) : Nil
+    @locals.delete_at!(i)
+    @paths.delete_at!(i)
+    @vals.delete_at!(i)
+  end
+
+  # Removes every entry of `local` whose path starts with `prefix`.
+  def remove_prefix!(local : Int64, prefix : Array(Int64)) : Nil
+    i = first_of(local)
+    while i < @locals.size && @locals[i] == local
+      if PathMap.starts_with(@paths[i], prefix)
+        delete_at!(i)
+      else
+        i += 1
+      end
+    end
+  end
+
+  # Removes every entry of `local`.
+  def remove_local!(local : Int64) : Nil
+    i = first_of(local)
+    while i < @locals.size && @locals[i] == local
+      delete_at!(i)
+    end
+  end
+
+  # Adds the entries of `other` this map lacks (the fixed point's merge);
+  # whether it added any.
+  def merge!(other : PathMap(V)) : Bool forall V : Clone
+    changed = false
+    i = 0
+    while i < other.size
+      if !has?(other.locals[i], other.paths[i])
+        insert!(other.locals[i], other.paths[i], other.vals[i].clone)
+        changed = true
+      end
+      i += 1
+    end
+    changed
+  end
+end
+
+# A held place of the spawn check: the scope's local, and where the
+# fiber was spawned.
+@[Derive(Clone)]
+struct HeldBy
+  # The scope's local.
+  getter scope : Int64
+  # The spawn.
+  getter span : Diagnostics::Span
+end
+
+# What a `Statement::HandOut` hands to its block.
+@[Derive(Clone)]
+struct HandedOut
+  # The method that yields, and the block's parameters.
+  getter method : String
+  getter names : Array(String)
+  # Where the block is.
+  getter block : Diagnostics::Span
+  # What only the block's parameters may reach while it runs: what they
+  # were lent, and what the caller lent the method `mut`, each with what
+  # it was lent from in turn.
+  getter held : Array(Place)
+  # The hand-outs those places were reached through: this one's block runs
+  # inside theirs.
+  getter outer : Array(Int64)
+end
+
+# The locals whose state each block, or one after it, may look at before
+# the local is assigned as a whole. What the state says of any other local
+# on entry to the block can't matter, so the fixed point leaves it out: a
+# long `case` has thousands of locals and blocks, and each branch needs only
+# a few.
+struct Needed
+  # The bit of each local some block looks at before assigning it, or -1.
+  property bits : Array(Int64) = [] of Int64
+  # How many bits there are.
+  property count : Int64 = 0
+  # Per block, those locals' bits, 64 to a word.
+  property at : Array(Array(UInt64)) = [] of Array(UInt64)
+
+  # Per block of `f`, what it needs; `order` is its `Borrowck.block_order`.
+  def self.of(f : Function, order : Array(Int64)) : Needed
+    out = Needed.new
+    f.locals.size.times { out.bits << -1_i64 }
+    # Per block: the locals it looks at first, and those it assigns.
+    looks = [] of Array(Int64)
+    assigns = [] of Hir::SortedSet(Int64)
+    f.blocks.size.times do
+      looks << [] of Int64
+      assigns << Hir::SortedSet(Int64).new
+    end
+    order.each do |b|
+      look = [] of Int64
+      done = Hir::SortedSet(Int64).new
+      f.blocks[b].stmts.each do |st|
+        st.s.operands.each do |op|
+          if pl = Borrowck.op_place(op)
+            out.look!(pl.local.index, done, mut look)
+          end
+        end
+        case st.s
+        in Statement::Assign(d, _) then out.assign!(d, mut done, mut look)
+        in Statement::ScopeEnter(d, _, _) then out.assign!(d, mut done, mut look)
+        in Statement::ScopeLeave(_, status, failed)
+          out.assign!(status, mut done, mut look)
+          failed.each do |x|
+            if d = x
+              out.assign!(d, mut done, mut look)
+            end
+          end
+        else
+        end
+      end
+      last = -1_i64
+      case f.blocks[b].term
+      in Terminator::If(op, _, _) then last = Borrowck.op_local(op)
+      in Terminator::Return(op) then last = Borrowck.op_local(op)
+      else
+      end
+      out.look!(last, done, mut look) if last >= 0
+      looks[b] = look
+      assigns[b] = done
+    end
+    out.spread!(f, order, looks, assigns)
+    out
+  end
+
+  # A block looks at `local`, having assigned `done`.
+  def look!(local : Int64, done : Hir::SortedSet(Int64), mut look : Array(Int64)) : Nil
+    return if done.includes?(local)
+    if @bits[local] < 0
+      @bits[local] = @count
+      @count += 1
+    end
+    look << @bits[local]
+  end
+
+  # A block assigns `pl`: a field needs the rest of the value already.
+  def assign!(pl : Place, mut done : Hir::SortedSet(Int64), mut look : Array(Int64)) : Nil
+    if pl.fields.empty?
+      done.add!(pl.local.index)
+    else
+      look!(pl.local.index, done, mut look)
+    end
+  end
+
+  # What each block needs: what it looks at, and what the blocks after it
+  # need less what it assigns. A fixed point, from the last block back.
+  def spread!(f : Function, order : Array(Int64), looks : Array(Array(Int64)), assigns : Array(Hir::SortedSet(Int64))) : Nil
+    words = (@count + 63) // 64
+    f.blocks.size.times { @at << Needed.none(words) }
+    changed = true
+    while changed
+      changed = false
+      i = order.size - 1
+      while i >= 0
+        b = order[i]
+        i -= 1
+        set = Needed.none(words)
+        Borrowck.succs(f.blocks[b].term).each do |s|
+          w = 0
+          while w < words
+            set[w] = set[w] | @at[s][w]
+            w += 1
+          end
+        end
+        assigns[b].each do |l|
+          k = @bits[l]
+          set[k // 64] = set[k // 64] & ~(1_u64 << (k % 64).to_u64) if k >= 0
+        end
+        looks[b].each { |k| set[k // 64] = set[k // 64] | (1_u64 << (k % 64).to_u64) }
+        if set != @at[b]
+          @at[b] = set
+          changed = true
+        end
+      end
+    end
+  end
+
+  # `words` words with no bit set.
+  def self.none(words : Int64) : Array(UInt64)
+    out = [] of UInt64
+    words.times { out << 0_u64 }
+    out
+  end
+
+  # Whether block `b` needs to know the state of `local`.
+  def has?(b : Int64, local : Int64) : Bool
+    k = @bits[local]
+    k >= 0 && (@at[b][k // 64] & (1_u64 << (k % 64).to_u64)) != 0_u64
+  end
+end
+
+# The checker of one function: what it reported, and the temporaries
+# whose value is returned or stored.
+struct Checker
+  # `"<local> <code>"` for each error reported.
+  property reported : Set(String) = Set(String).new
+  property diags : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # Temporaries whose value is later returned or stored.
+  property forwarded : Hash(Int64, Dest) = {} of Int64 => Dest
+  # What each `Statement::HandOut` hands to its block, by number.
+  property hands : Hash(Int64, HandedOut) = {} of Int64 => HandedOut
+  # The locals holding a copy-type element read by `[]`: copies of its
+  # bytes, independent of the collection they name as their source.
+  property copied : Array(Bool) = [] of Bool
+
+  # Every check on one function (Rust's `run`).
+  def run!(p : Program, f : Function) : Array(Diagnostics::Diagnostic)
+    n = f.blocks.size
+    order = Borrowck.block_order(f)
+    place_of = [] of Int64
+    n.times { place_of << 0_i64 }
+    order.each_with_index { |b, i| place_of[b] = i }
+    needed = Needed.of(f, order)
+    entry = PathMap(Empty).new
+    i = 0
+    while i < f.locals.size
+      case f.locals[i].kind
+      in LocalKind::Param, LocalKind::SelfParam
+      else
+        entry.insert!(i, [] of Int64, Empty::Unassigned) if needed.has?(0, i)
+      end
+      i += 1
+    end
+    ins = [] of PathMap(Empty)?
+    n.times { ins << nil }
+    ins[0] = entry
+    # Fixed point, without reporting: always the first block waiting, so a
+    # block where branches meet waits for all of them.
+    work = Hir::SortedSet(Int64).new
+    work.add!(0)
+    while !work.empty?
+      first = work.items[0]
+      work.delete!(first)
+      b = order[first]
+      st = PathMap(Empty).new
+      if x = ins[b]
+        st = x.clone
+      end
+      block!(p, f, b, mut st, report: false)
+      Borrowck.succs(f.blocks[b].term).each do |s|
+        changed = ins[s].nil?
+        m = PathMap(Empty).new
+        if old = ins[s].take!
+          m = old
+        end
+        j = 0
+        while j < st.size
+          if needed.has?(s, st.locals[j]) && !m.has?(st.locals[j], st.paths[j])
+            m.insert!(st.locals[j], st.paths[j], st.vals[j])
+            changed = true
+          end
+          j += 1
+        end
+        ins[s] = m
+        work.add!(place_of[s]) if changed
+      end
+    end
+    # Report, once per reachable block.
+    b = 0
+    while b < n
+      if x = ins[b]
+        st = x.clone
+        block!(p, f, b, mut st, report: true)
+      end
+      b += 1
+    end
+    @hands = Borrowck.hands(f)
+    @copied = Borrowck.copied(p, f)
+    handed_out!(p, f)
+    lent_elements!(p, f)
+    spawn_borrows!(p, f)
+    replace(mut @diags, [] of Diagnostics::Diagnostic)
+  end
+
+  # E0308: while a block with a `mut` parameter runs, what the parameter was
+  # lent, and what the caller lent the method `mut`, are reached only
+  # through the block's parameters (SPEC §8). A forward dataflow of the
+  # hand-outs that may be running, merged by union.
+  #
+  # Reads count too: the parameter and the variable it was lent from are
+  # one place under two names, and what flow typing knows about one name
+  # isn't forgotten when the other is changed.
+  private def handed_out!(p : Program, f : Function) : Nil
+    return if @hands.empty?
+    n = f.blocks.size
+    ins = [] of Hir::SortedSet(Int64)?
+    n.times { ins << nil }
+    ins[0] = Hir::SortedSet(Int64).new
+    work = [0_i64]
+    while top = work.pop!
+      running = Hir::SortedSet(Int64).new
+      if x = ins[top]
+        running = x.clone
+      end
+      f.blocks[top].stmts.each { |st| Borrowck.hand_step(mut running, st.s) }
+      Borrowck.succs(f.blocks[top].term).each do |s|
+        if old = ins[s]
+          m = old.clone
+          grew = false
+          running.each { |r| grew = true if m.add!(r) }
+          if grew
+            ins[s] = m
+            work << s
+          end
+        else
+          ins[s] = running.clone
+          work << s
+        end
+      end
+    end
+    # A method called in the block that yields too is lowered here: its own
+    # uses of what it was lent are reported at the call, so only when
+    # nothing was, there.
+    inside = [] of {Int64, Diagnostics::Diagnostic}
+    b = 0
+    while b < n
+      if x = ins[b]
+        running = x.clone
+        f.blocks[b].stmts.each do |st|
+          if !running.empty?
+            # A name lent from a place reads it where it's used.
+            st.s.operands.each do |op|
+              if u = Borrowck.op_place(op)
+                check_handed!(p, f, u, running, st.span, mut inside)
+              end
+            end
+            Borrowck.writes(st.s).each { |w| check_handed!(p, f, w[0], running, st.span, mut inside) }
+          end
+          Borrowck.hand_step(mut running, st.s)
+        end
+        op : Operand? = nil
+        case f.blocks[b].term
+        in Terminator::If(o, _, _) then op = o.clone
+        in Terminator::Return(o) then op = o.clone
+        else
+        end
+        if o = op
+          if u = Borrowck.op_place(o)
+            check_handed!(p, f, u, running, f.blocks[b].term_span, mut inside)
+          end
+        end
+      end
+      b += 1
+    end
+    inside.each do |x|
+      if h = @hands[x[0]]?
+        block = h.block
+        said = @diags.any? { |d| Borrowck.said_in(d, block) }
+        @diags << x[1].clone if !said
+      end
+    end
+  end
+
+  # Reports a use of `pl` that reaches what a running block was handed,
+  # other than through that block's parameters.
+  private def check_handed!(p : Program, f : Function, pl : Place, running : Hir::SortedSet(Int64), span : Diagnostics::Span, mut inside : Array({Int64, Diagnostics::Diagnostic})) : Nil
+    reached = Borrowck.lenders(f, pl, @copied)
+    i = 0
+    while i < running.items.size
+      id = running.items[i]
+      i += 1
+      found = @hands[id]?
+      next if found.nil?
+      h = found
+      next if reached.any? { |r| Borrowck.through(@hands, r, id) }
+      next if !h.held.any? { |c| reached.any? { |r| r.overlaps(c) } }
+      names = h.names.map { |n| "`#{n}`" }.join(" and ")
+      # An argument of a method that yields has a hidden name.
+      shown = pl.clone
+      j = 0
+      while j < reached.size
+        if Borrowck.text(f.locals[reached[j].local.index].name) != "%inlined"
+          shown = reached[j].clone
+          break
+        end
+        j += 1
+      end
+      name = name_of(p, f, shown)
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0308, "can't use `#{name}` in this block: it's lent `mut` to `#{h.method}` until the call ends", span)
+      d.label = "used while the block may change it"
+      d.help = "use what the block is given (#{names}), or use `#{name}` before or after the call"
+      if !Borrowck.within(span, h.block)
+        inside << {id, d} if !inside.any? { |x| x[0] == id }
+        return
+      end
+      # The call itself may be refused already.
+      said = @diags.any? { |x| x.code == "E0308" && x.span == span }
+      @diags << d if !said && first!(pl.local.index, "E0308 handed")
+      return
+    end
+  end
+
+  # E0702: what a spawned fiber reads in place can't be changed, moved or
+  # dropped until its scope's `ScopeLeave`. A forward dataflow of the
+  # places held, merged by union.
+  private def spawn_borrows!(p : Program, f : Function) : Nil
+    any = false
+    f.blocks.each do |bl|
+      bl.stmts.each do |st|
+        case st.s
+        in Statement::Assign(_, rv)
+          case rv
+          in Rvalue::Spawn then any = true
+          else
+          end
+        else
+        end
+      end
+    end
+    return if !any
+    n = f.blocks.size
+    ins = [] of PathMap(HeldBy)?
+    n.times { ins << nil }
+    ins[0] = PathMap(HeldBy).new
+    work = [0_i64]
+    while !work.empty?
+      b = work[work.size - 1]
+      work.pop!
+      held = PathMap(HeldBy).new
+      if x = ins[b]
+        held = x.clone
+      end
+      f.blocks[b].stmts.each { |st| spawn_step!(p, f, mut held, st.s, st.span, report: false) }
+      Borrowck.succs(f.blocks[b].term).each do |s|
+        if old = ins[s]
+          m = old.clone
+          if m.merge!(held)
+            ins[s] = m
+            work << s
+          end
+        else
+          ins[s] = held.clone
+          work << s
+        end
+      end
+    end
+    b = 0
+    while b < n
+      if x = ins[b]
+        held = x.clone
+        f.blocks[b].stmts.each { |st| spawn_step!(p, f, mut held, st.s, st.span, report: true) }
+      end
+      b += 1
+    end
+  end
+
+  # One statement of the spawn check (Rust's `step` closure).
+  private def spawn_step!(p : Program, f : Function, mut held : PathMap(HeldBy), s : Statement, span : Diagnostics::Span, report : Bool) : Nil
+    if report
+      Borrowck.writes(s).each do |w|
+        pl = w[0]
+        hit = -1_i64
+        j = held.first_of(pl.local.index)
+        while j < held.size && held.locals[j] == pl.local.index
+          if PathMap.starts_with(held.paths[j], pl.fields) || PathMap.starts_with(pl.fields, held.paths[j])
+            hit = j
+            break
+          end
+          j += 1
+        end
+        if hit >= 0 && first!(held.locals[hit], "E0702")
+          held_place = Place.new(local: Local.new(held.locals[hit]), fields: held.paths[hit].clone)
+          name = name_of(p, f, held_place)
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0702, "can't #{w[1]} `#{name}` while a fiber reads it", span)
+          d.secondary!(held.vals[hit].span, "this fiber reads `#{name}` until the scope ends")
+          d.help = "change it before the spawn or after the scope, or move a copy into the fiber: `s.spawn(#{name}.clone) { |v| ... }` (SPEC §9)"
+          @diags << d
+        end
+      end
+    end
+    case s
+    in Statement::Assign(_, rv)
+      case rv
+      in Rvalue::Spawn(scope, _, ops, _)
+        sp = Borrowck.op_local(scope)
+        return if sp < 0
+        ops.each do |op|
+          case op
+          in Operand::Ref(rp)
+            q : Place? = rp.clone
+            while !q.nil?
+              qq = Borrowck.unwrap_place(q)
+              held.insert!(qq.local.index, qq.fields, HeldBy.new(scope: sp, span: span))
+              q = f.locals[qq.local.index].source.clone
+            end
+          else
+          end
+        end
+      else
+      end
+    in Statement::ScopeLeave(scope, _, _)
+      sp = Borrowck.op_local(scope)
+      if sp >= 0
+        j = 0
+        while j < held.size
+          if held.vals[j].scope == sp
+            held.delete_at!(j)
+          else
+            j += 1
+          end
+        end
+      end
+    else
+    end
+  end
+
+  # E0313: an array can't change while an element lent from it (a `Lent`
+  # local with a source) is still used later. Backward liveness of those
+  # locals, then a check at each statement that changes a place. A
+  # copy-type element read by `[]` is a copy of its bytes, independent of
+  # the collection.
+  private def lent_elements!(p : Program, f : Function) : Nil
+    nl = f.locals.size
+    lent_ids = [] of Int64
+    lent_srcs = [] of Place
+    ids = [] of Bool
+    nl.times { ids << false }
+    i = 0
+    while i < nl
+      if !@copied[i]
+        if src = f.locals[i].source
+          lent_ids << i
+          lent_srcs << src.clone
+          ids[i] = true
+        end
+      end
+      i += 1
+    end
+    return if lent_ids.empty?
+    n = f.blocks.size
+    # Which lent locals are live entering each block.
+    live_in = [] of Hir::SortedSet(Int64)
+    n.times { live_in << Hir::SortedSet(Int64).new }
+    changed = true
+    while changed
+      changed = false
+      b = n - 1
+      while b >= 0
+        live = Hir::SortedSet(Int64).new
+        Borrowck.succs(f.blocks[b].term).each { |s| live_in[s].each { |x| live.add!(x) } }
+        t = Borrowck.term_use(f.blocks[b].term, ids)
+        live.add!(t) if t >= 0
+        k = f.blocks[b].stmts.size - 1
+        while k >= 0
+          Borrowck.live_step(f.blocks[b].stmts[k].s, ids, mut live)
+          k -= 1
+        end
+        if live.items != live_in[b].items
+          live_in[b] = live
+          changed = true
+        end
+        b -= 1
+      end
+    end
+    # Which lent locals may have been assigned entering each block.
+    preds = [] of Array(Int64)
+    n.times { preds << [] of Int64 }
+    b = 0
+    while b < n
+      Borrowck.succs(f.blocks[b].term).each { |s| preds[s] << b }
+      b += 1
+    end
+    assigns = [] of Hir::SortedSet(Int64)
+    b = 0
+    while b < n
+      a = Hir::SortedSet(Int64).new
+      f.blocks[b].stmts.each do |st|
+        case st.s
+        in Statement::Assign(d, _)
+          a.add!(d.local.index) if ids[d.local.index]
+        else
+        end
+      end
+      assigns << a
+      b += 1
+    end
+    assigned_in = [] of Hir::SortedSet(Int64)
+    n.times { assigned_in << Hir::SortedSet(Int64).new }
+    changed = true
+    while changed
+      changed = false
+      b = 0
+      while b < n
+        a = Hir::SortedSet(Int64).new
+        preds[b].each do |pr|
+          assigned_in[pr].each { |x| a.add!(x) }
+          assigns[pr].each { |x| a.add!(x) }
+        end
+        if a.items != assigned_in[b].items
+          assigned_in[b] = a
+          changed = true
+        end
+        b += 1
+      end
+    end
+    # Statements that change an array while an element of it is live.
+    b = 0
+    while b < n
+      before = [] of Hir::SortedSet(Int64)
+      a = assigned_in[b].clone
+      f.blocks[b].stmts.each do |st|
+        before << a.clone
+        case st.s
+        in Statement::Assign(d, _)
+          a.add!(d.local.index) if ids[d.local.index]
+        else
+        end
+      end
+      live = Hir::SortedSet(Int64).new
+      Borrowck.succs(f.blocks[b].term).each { |s| live_in[s].each { |x| live.add!(x) } }
+      t = Borrowck.term_use(f.blocks[b].term, ids)
+      live.add!(t) if t >= 0
+      k = f.blocks[b].stmts.size - 1
+      while k >= 0
+        lent_changes!(p, f, f.blocks[b].stmts[k].s, f.blocks[b].stmts[k].span, before[k], live, ids, lent_ids, lent_srcs)
+        Borrowck.live_step(f.blocks[b].stmts[k].s, ids, mut live)
+        k -= 1
+      end
+      b += 1
+    end
+  end
+
+  # One statement of `lent_elements`' last pass: E0313 for each change of
+  # a place an element is lent from while the element is live.
+  private def lent_changes!(p : Program, f : Function, st : Statement, span : Diagnostics::Span, before : Hir::SortedSet(Int64), live : Hir::SortedSet(Int64), ids : Array(Bool), lent_ids : Array(Int64), lent_srcs : Array(Place)) : Nil
+    changes = [] of Place
+    defines = -1_i64
+    case st
+    in Statement::Assign(d, rv)
+      changes << d.clone
+      rv.operands.each do |op|
+        case op
+        in Operand::RefMut(x) then changes << x.clone
+        in Operand::Move(x, _) then changes << x.clone
+        else
+        end
+      end
+      defines = d.local.index if d.fields.empty?
+    in Statement::Drop(x, _, _) then changes << x.clone
+    in Statement::HandOut(_, _, _, ops, _)
+      # The block may change what it's lent `mut`.
+      ops.each do |op|
+        if x = Borrowck.refmut_place(op)
+          changes << x
+        end
+      end
+    else
+    end
+    return if changes.empty?
+    is_drop = false
+    case st
+    in Statement::Drop then is_drop = true
+    else
+    end
+    # Lent locals this statement itself reads.
+    here = Hir::SortedSet(Int64).new
+    st.operands.each do |op|
+      u = Borrowck.op_use(op, ids)
+      here.add!(u) if u >= 0
+    end
+    changes.each do |ch|
+      # What a block lent `mut` only reads: E0307 already.
+      if h = ch.hand
+        next if !h.offered.nil?
+      end
+      j = 0
+      while j < lent_ids.size
+        l = lent_ids[j]
+        same = here.includes?(l)
+        if (live.includes?(l) || same) && before.includes?(l) && lent_srcs[j].overlaps(ch) && ch.local.index != l && defines != l
+          lent_report!(p, f, l, lent_srcs[j], ch, same, is_drop, span)
+        end
+        j += 1
+      end
+    end
+  end
+
+  # The E0313 for lent local `l` (lent from `src`) when `ch` changes.
+  private def lent_report!(p : Program, f : Function, l : Int64, src : Place, ch : Place, same : Bool, is_drop : Bool, span : Diagnostics::Span) : Nil
+    name = name_of(p, f, src)
+    as_dyn = false
+    case f.locals[l].ty
+    in Ty::Dyn then as_dyn = true
+    else
+    end
+    return if !first!(src.local.index, "E0313")
+    bound = f.locals[l].name
+    code = Diagnostics::Codes::E0313
+    temp : {String, String, String?}? = nil
+    temp = temp_desc(p, f, src.local.index) if ch.local == src.local
+    if td = temp
+      # What's lent from is a temporary, which code can't name (SPEC §4,
+      # Q23a).
+      what = td[0]
+      who = "an element lent from it is still used afterwards"
+      if bn = bound
+        who = "`#{bn}` is lent from it and still used afterwards" if src.pattern && !bn.starts_with_str?("%")
+      end
+      msg = "can't change #{what} here: #{who}"
+      label = "changes #{what}"
+      if is_drop
+        msg = "#{what} is dropped here, but #{who}"
+        label = "dropped here"
+      end
+      d = Diagnostics::Diagnostic.at(code, msg, span)
+      d.label = label
+      d.help = Borrowck.temp_help(td[1], td[2])
+      @diags << d
+    elsif bound == "%inlined"
+      # A read-only argument of a method that yields.
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: it's lent to a method that yields until that call ends", span)
+      d.label = "changes `#{name}`"
+      d.help = "change `#{name}` after the call, or pass a copy (`#{name}.clone`)"
+      @diags << d
+    elsif bound == "%chain"
+      # What an iterator chain borrows (SPEC §14).
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: an iterator chain borrows it until the chain is used up", span)
+      d.label = "changes `#{name}`"
+      d.help = "change `#{name}` after the statement that uses the chain up, or let the chain borrow a copy (`#{name}.clone`)"
+      @diags << d
+    elsif at = f.locals[l].span
+      # A name given to a lent value (`best = names[0]`, SPEC §4): where it
+      # was given can copy instead.
+      changed = name_of(p, f, ch)
+      who = "a value is"
+      help = "finish with it first, or keep a copy (`.clone`)"
+      if named = bound
+        who = "`#{named}` is"
+        help = "finish with `#{named}` first, or give it a copy (`.clone`)"
+      end
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{changed}` here: #{who} lent from it and still used afterwards", span)
+      d.label = "changes `#{changed}`"
+      d.secondary!(at, "lent here")
+      how = f.locals[l].ty == Ty::Prim(Prim::String) ? Diagnostics::Applicability::Auto : Diagnostics::Applicability::Suggestion
+      d.fix!("keep a copy", Diagnostics::Span.at(at.file, at.finish), ".clone", how)
+      d.help = help
+      @diags << d
+    elsif src.pattern && !bound.nil?
+      # A condition binding (`if a = author`).
+      a = Borrowck.text(bound)
+      changed = name_of(p, f, ch)
+      from = changed == name ? "" : " (`#{a}` is lent from `#{name}`)"
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{changed}` here: `#{a}` is lent from it and still used afterwards#{from}", span)
+      d.label = "changes `#{changed}`"
+      d.help = "finish with `#{a}` first, or keep a copy (`#{a}.clone`); to take the value instead, bind it with `#{a} = #{name}.take!`"
+      @diags << d
+    elsif src.pattern
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: a name bound to a part of it is still used afterwards", span)
+      d.label = "changes `#{name}`"
+      d.help = "finish with the bound name first, or bind a copy (`.clone`)"
+      @diags << d
+    elsif lent_as_union(p, f, l, src)
+      # Lent for one call's arguments only.
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: it's lent to a union parameter of the same call", span)
+      d.label = "changes `#{name}`"
+      d.help = "pass the arguments in separate statements, or pass a copy (`.clone`)"
+      @diags << d
+    elsif as_dyn
+      w = same ? "in this same call" : "that is still used"
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: it's lent as an interface value #{w}", span)
+      d.label = "changes `#{name}`"
+      d.help = "pass the arguments in separate statements, or pass a copy (`.clone`)"
+      @diags << d
+    else
+      d = Diagnostics::Diagnostic.at(code, "can't change `#{name}` here: an element lent from it is still used afterwards", span)
+      d.label = "changes `#{name}`"
+      d.help = "finish with the element first, or keep a copy of what you need (`.clone`)"
+      @diags << d
+    end
+  end
+
+  # One block of the dataflow.
+  def block!(p : Program, f : Function, b : Int64, mut st : PathMap(Empty), report : Bool) : Nil
+    f.blocks[b].stmts.each { |x| statement!(p, f, x.s, x.span, mut st, report) }
+    case f.blocks[b].term
+    in Terminator::If(op, _, _) then use_operand!(p, f, op, f.blocks[b].term_span, mut st, report, Dest::Other)
+    in Terminator::Return(op) then use_operand!(p, f, op, f.blocks[b].term_span, mut st, report, Dest::Return)
+    else
+    end
+  end
+
+  # One statement of the dataflow.
+  def statement!(p : Program, f : Function, s : Statement, span : Diagnostics::Span, mut st : PathMap(Empty), report : Bool) : Nil
+    # The `yield` is checked where the method is defined; here only whether
+    # the caller may lend it for writing.
+    case s
+    in Statement::HandOut(_, _, _, ops, _)
+      if report
+        ops.each do |op|
+          if x = Borrowck.refmut_place(op)
+            check_mutation!(p, f, x, span, "lend {} for writing")
+          end
+        end
+      end
+      return
+    in Statement::HandBack then return
+    else
+    end
+    exclusivity!(p, f, s, span) if report
+    case s
+    in Statement::Assign(dest, rv)
+      into = Dest::Other
+      is_struct = false
+      is_call = false
+      case rv
+      in Rvalue::Struct then is_struct = true
+      in Rvalue::Call then is_call = true
+      else
+      end
+      if is_struct
+        into = Dest::Store
+      elsif f.locals[dest.local.index].kind == LocalKind::Return
+        into = Dest::Return
+      elsif dest.fields.empty? && @forwarded.has_key?(dest.local.index)
+        into = @forwarded[dest.local.index]
+      elsif !dest.fields.empty?
+        into = Dest::Store
+      end
+      into = Dest::Other if is_call
+      rv.operands.each { |op| use_operand!(p, f, op, span, mut st, report, into) }
+      check_mutation!(p, f, dest, span, "change {}") if report
+      # A field assignment needs the rest of the value to be there.
+      if !dest.fields.empty?
+        if why = Borrowck.empty_ancestor(dest, st)
+          report_empty!(p, f, Place.local(dest.local), why, span) if report
+        end
+      end
+      st.remove_prefix!(dest.local.index, dest.fields)
+    in Statement::Puts(op) then use_operand!(p, f, op, span, mut st, report, Dest::Other)
+    in Statement::Assert(op) then use_operand!(p, f, op, span, mut st, report, Dest::Other)
+    in Statement::Panic(op) then use_operand!(p, f, op, span, mut st, report, Dest::Other)
+    in Statement::Contract(cond, message)
+      use_operand!(p, f, cond, span, mut st, report, Dest::Other)
+      use_operand!(p, f, message, span, mut st, report, Dest::Other)
+    in Statement::AssertEq(cond, actual, expected, _)
+      use_operand!(p, f, cond, span, mut st, report, Dest::Other)
+      use_operand!(p, f, actual, span, mut st, report, Dest::Other)
+      use_operand!(p, f, expected, span, mut st, report, Dest::Other)
+    in Statement::CheckIndex(a, i)
+      use_operand!(p, f, a, span, mut st, report, Dest::Other)
+      use_operand!(p, f, i, span, mut st, report, Dest::Other)
+    in Statement::CheckKey(i) then use_operand!(p, f, i, span, mut st, report, Dest::Other)
+    in Statement::Drop(pl, _, reason)
+      # A value of an arena block is gone once the block ends.
+      st.insert!(pl.local.index, pl.fields, Empty::ArenaEnded(span)) if reason == DropReason::Arena
+    in Statement::ArenaEnter(a)
+      if o = a
+        use_operand!(p, f, o, span, mut st, report, Dest::Other)
+      end
+    in Statement::ArenaLeave, Statement::AllocAt, Statement::FiberFail
+    in Statement::Detach(_, ops) then ops.each { |op| use_operand!(p, f, op, span, mut st, report, Dest::Store) }
+    in Statement::Hold(ops) then ops.each { |op| use_operand!(p, f, op, span, mut st, report, Dest::Other) }
+    in Statement::ScopeCancel(o) then use_operand!(p, f, o, span, mut st, report, Dest::Other)
+    in Statement::ScopeEnter(pl, t, _)
+      if o = t
+        use_operand!(p, f, o, span, mut st, report, Dest::Other)
+      end
+      st.remove_prefix!(pl.local.index, pl.fields)
+    in Statement::ScopeLeave(scope, status, failed)
+      use_operand!(p, f, scope, span, mut st, report, Dest::Other)
+      st.remove_prefix!(status.local.index, status.fields)
+      failed.each do |fp|
+        if x = fp
+          st.remove_prefix!(x.local.index, x.fields)
+        end
+      end
+    end
+  end
+
+  # One operand of the dataflow.
+  def use_operand!(p : Program, f : Function, op : Operand, span : Diagnostics::Span, mut st : PathMap(Empty), report : Bool, into : Dest) : Nil
+    case op
+    in Operand::Const then return
+    in Operand::Copy(pl) then use_place!(p, f, op, pl, span, mut st, report, into)
+    in Operand::Move(pl, _) then use_place!(p, f, op, pl, span, mut st, report, into)
+    in Operand::Ref(pl) then use_place!(p, f, op, pl, span, mut st, report, into)
+    in Operand::RefMut(pl) then use_place!(p, f, op, pl, span, mut st, report, into)
+    end
+  end
+
+  # `use_operand` for an operand on `place`.
+  private def use_place!(p : Program, f : Function, op : Operand, place : Place, span : Diagnostics::Span, mut st : PathMap(Empty), report : Bool, into : Dest) : Nil
+    if why = Borrowck.empty_overlapping(place, st)
+      report_empty!(p, f, place, why, Borrowck.op_span(op, span)) if report
+      # Don't repeat the error at later uses.
+      st.remove_local!(place.local.index)
+      return
+    end
+    case op
+    in Operand::Move(_, mspan)
+      if check_move!(p, f, place, mspan, into, report)
+        st.remove_prefix!(place.local.index, place.fields)
+        st.insert!(place.local.index, place.fields, Empty::Moved(mspan))
+      end
+    in Operand::RefMut
+      check_mutation!(p, f, place, span, "lend {} for writing") if report
+    else
+    end
+  end
+
+  # Checks a move is allowed; returns whether the place is now empty.
+  def check_move!(p : Program, f : Function, pl : Place, span : Diagnostics::Span, into : Dest, report : Bool) : Bool
+    li = pl.local.index
+    kind = f.locals[li].kind
+    name = name_of(p, f, pl)
+    ty = p.place_ty(f, pl)
+    is_string = ty == Ty::Prim(Prim::String)
+    after = Diagnostics::Span.at(span.file, span.finish)
+    if pl.lent
+      if report && first!(li, "E0306")
+        binding : String? = nil
+        what = ""
+        src_pattern = false
+        if s = f.locals[li].source
+          src_pattern = s.pattern
+        end
+        if !pl.hand.nil?
+          what = "`#{name_of(p, f, pl)}` is lent to this block, so it can't be kept"
+        elsif pl.pattern
+          what = "this part of `#{bound_from(f, pl)}` is lent by the `case` pattern, so it can't be kept"
+        elsif src_pattern
+          src = Borrowck.unwrap_place(f.locals[li].source)
+          from = name_of(p, f, src)
+          if a = f.locals[li].name
+            # `if a = author`: say how to keep it.
+            if can_take(p, f, src)
+              binding = "keep a copy (`#{a}.clone`), or move the value out of `#{from}` where it's bound: `#{a} = #{from}.take!`"
+            else
+              binding = "keep a copy (`#{a}.clone`); `#{from}` is only borrowed here, so its value can't be moved out"
+            end
+            what = "`#{a}` is lent from `#{from}`, so it can't be kept"
+          else
+            what = "`#{from}` is lent where it's read, so a name bound to it can't keep it"
+          end
+        elsif !f.locals[li].source.nil?
+          src = Borrowck.unwrap_place(f.locals[li].source)
+          lf = lent_from(p, f, src)
+          what = "this #{lf[0]} of `#{lf[1]}` is lent where it's read, so it can't be kept"
+        elsif collection_in(p, f, pl)[0] >= 0
+          lf2 = lent_from(p, f, pl)
+          what = "this #{lf2[0]} of `#{lf2[1]}` is lent where it's read, so it can't be kept"
+        elsif pl.fields.includes?(DEREF)
+          what = "the value in `#{local_name(f, pl.local)}` is lent where it's read, so it can't be kept"
+        elsif pl.fields.includes?(INDEX)
+          what = "this element of `#{name}` is lent where it's read, so it can't be kept"
+        elsif kind == LocalKind::Lent
+          what = "`#{name}` is a constant, lent where it's read, so it can't be kept"
+        else
+          what = "`#{name}` is lent by a getter, so it can't be kept"
+        end
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0306, what, span)
+        d.label = "lent for this expression only"
+        if help = binding
+          d.fix!("keep a copy", after, ".clone", is_string ? Diagnostics::Applicability::Auto : Diagnostics::Applicability::Suggestion)
+          d.help = help
+        elsif is_string
+          d.fix!("keep a copy", after, ".clone", Diagnostics::Applicability::Auto)
+        else
+          d.fix!("keep a copy", after, ".clone", Diagnostics::Applicability::Suggestion)
+          d.help = "keep a copy (`.clone`; structs and classes get it from `@[Derive(Clone)]`), or read it where it's needed"
+        end
+        @diags << d
+      end
+      return false
+    end
+    borrowed = false
+    case kind
+    in LocalKind::Param(k) then borrowed = k != ParamKind::Own
+    in LocalKind::SelfParam(k) then borrowed = k != ParamKind::Own
+    else
+    end
+    if borrowed && is_capture(p, f, pl)
+      if report && first!(li, "E0303")
+        what = "move"
+        what = "return" if into == Dest::Return
+        what = "store" if into == Dest::Store
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0303, "can't #{what} `#{name}`: a proc only reads what it captures, so it can run again", span)
+        d.label = "captured by the proc"
+        if is_string
+          d.fix!("use a copy", after, ".clone", Diagnostics::Applicability::Suggestion)
+          d.help = "copy it with `.clone` (SPEC §8)"
+        else
+          d.help = "copy it, or give the proc a value it can copy (SPEC §8)"
+        end
+        @diags << d
+      end
+      return false
+    end
+    if borrowed
+      borrowed_move!(p, f, pl, span, into, report, ty, name, is_string) if report
+      return false
+    end
+    # Fields of a type with `finalize` stay put.
+    k = 0
+    while k < pl.fields.size
+      prefix = Place.new(local: pl.local, fields: pl.fields.first(k))
+      sidx = -1_i64
+      case p.place_ty(f, prefix)
+      in Ty::Struct(s) then sidx = s
+      else
+      end
+      if sidx >= 0 && !p.structs[sidx].finalizer.nil?
+        if report && first!(li, "E0311")
+          tn = p.structs[sidx].name
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0311, "can't move `#{name}` out of #{tn}: #{tn} has `finalize`, which needs all its fields", span)
+          d.fix!("use a copy", after, ".clone", Diagnostics::Applicability::Suggestion) if is_string
+          @diags << d
+        end
+        return false
+      end
+      k += 1
+    end
+    true
+  end
+
+  # `check_move` for a move out of a borrowed parameter or `self` (E0303,
+  # E0304, E0305).
+  private def borrowed_move!(p : Program, f : Function, pl : Place, span : Diagnostics::Span, into : Dest, report : Bool, ty : Ty, name : String, is_string : Bool) : Nil
+    li = pl.local.index
+    code = Diagnostics::Codes::E0303
+    msg = "can't move `#{name}` out: it's only borrowed"
+    if into == Dest::Return
+      code = Diagnostics::Codes::E0304
+      msg = "can't return `#{name}`: it's borrowed, and borrows end with the call"
+    elsif into == Dest::Store
+      code = Diagnostics::Codes::E0305
+      msg = "can't store `#{name}`: it's borrowed, and fields own their values"
+    end
+    after = Diagnostics::Span.at(span.file, span.finish)
+    ni = proc_note(p, span)
+    if ni >= 0 && first!(li, code)
+      base = Borrowck.text(f.locals[li].name)
+      kept = Hir::KeptBy.new
+      if k = p.proc_notes[ni].kept_by
+        kept = k.clone
+      end
+      holder = kept.phrase
+      noun = kept.noun
+      before = kept.before
+      copy = "#{base}_copy = #{base}.clone"
+      width = copy.bytesize + 2
+      d = Diagnostics::Diagnostic.at(code, "can't move `#{base}` into #{holder}: `#{base}` is borrowed, and the #{noun} must own what it captures", span)
+      d.label = "`#{base}` is captured here"
+      d.note!("a #{noun} is kept to run later, after this method's borrows end, so what it captures is moved in (SPEC §8)")
+      # A proc can't be copied: it owns its captures.
+      is_proc = false
+      case ty
+      in Ty::Dyn(x) then is_proc = p.dyns[x].name.includes?(" -> ")
+      else
+      end
+      if is_proc
+        d.help = "take ownership with `own #{base} : ...` (a proc can't be copied)"
+      else
+        extra = is_string ? "" : " (structs and classes get `clone` from `@[Derive(Clone)]`)"
+        d.help = "take ownership with `own #{base} : ...`, or capture a copy: `.clone` it before the #{noun}, and use the copy inside#{extra}:\n#{Borrowck.pad(copy, width)}#{before}\n#{Borrowck.pad("... #{base}_copy ...", width)}# inside the #{noun}, in place of `#{base}`"
+      end
+      fix : Array({Diagnostics::Span, String})? = nil
+      if !is_proc
+        if c = p.proc_notes[ni].copy_fix
+          fix = c.edits(base)
+        end
+      end
+      @diags << Borrowck.with_copy_fix(d, base, fix)
+    elsif first!(li, code)
+      owner = ""
+      is_self = false
+      case f.locals[li].kind
+      in LocalKind::SelfParam then is_self = true
+      else
+      end
+      base = Borrowck.text(f.locals[li].name)
+      if is_self
+        owner = "or consume `self` in an `into_` method"
+      elsif f.name == "spawned block"
+        # A fiber's capture: what it should own is passed in.
+        owner = "or pass it to the fiber to own: `s.spawn(#{base}) { |#{base}| ... }`"
+      else
+        owner = "or take ownership with `own #{base} : ...`"
+      end
+      d = Diagnostics::Diagnostic.at(code, msg, span)
+      d.label = "borrowed here"
+      if is_string
+        d.fix!("use a copy", after, ".clone", Diagnostics::Applicability::Suggestion)
+        d.help = "copy it with `.clone`, #{owner}"
+      else
+        d.help = "copy it, #{owner}"
+      end
+      @diags << d
+    end
+  end
+
+  # Changing (or lending for writing) something borrowed read-only.
+  def check_mutation!(p : Program, f : Function, pl : Place, span : Diagnostics::Span, verb : String) : Nil
+    li = pl.local.index
+    code = Diagnostics::Codes::E0307
+    if handed = pl.hand
+      if at = handed.offered
+        if first!(li, "E0307")
+          d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "it")}: the block doesn't take it `mut`", span)
+          d.secondary!(at, "only read here")
+          d.fix!("add `mut`", Diagnostics::Span.at(at.file, at.start), "mut ", Diagnostics::Applicability::Auto)
+          @diags << d
+        end
+        return
+      end
+    end
+    # Through a `Shared` handle: `borrow_mut` is checked at run time.
+    if pl.fields.includes?(DEREF)
+      if !pl.writable && first!(li, "E0307")
+        nm = local_name(f, pl.local)
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "it")}: `borrow` lends the value in `#{nm}` for reading", span)
+        d.help = "use `borrow_mut` to change it"
+        @diags << d
+      end
+      return
+    end
+    capture = is_capture(p, f, pl)
+    if capture && f.name != "spawned block"
+      if first!(li, "E0307")
+        name = name_of(p, f, pl)
+        kept = Hir::KeptBy.new
+        ei = env_note(p, f, pl.local)
+        if ei >= 0
+          if k = p.proc_notes[ei].kept_by
+            kept = k.clone
+          end
+        end
+        first_place = Place.new(local: pl.local, fields: pl.fields.first(1))
+        ty = p.place_ty(f, first_place)
+        tn = p.ty_name(ty)
+        var = name_of(p, f, first_place)
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: #{kept.phrase} can't change what it captured", span)
+        d.note!(kept.why_reads_only)
+        d.help = Hir::Program.shared_capture_help(var, tn, kept)
+        @diags << d
+      end
+      return
+    end
+    if capture
+      if first!(li, "E0307")
+        name = name_of(p, f, pl)
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: a proc only reads what it captures", span)
+        d.help = "change a copy inside the proc, or change it outside before making the proc (SPEC §8)"
+        @diags << d
+      end
+      return
+    end
+    kind = f.locals[li].kind
+    name = name_of(p, f, pl)
+    if pl.pattern
+      if first!(li, "E0307")
+        from = bound_from(f, pl)
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "it")}: a `case` pattern only lends part of `#{from}` for reading", span)
+        d.help = "change `#{from}` itself, or copy the part into a variable and change the copy"
+        @diags << d
+      end
+      return
+    end
+    src_pattern = false
+    if s = f.locals[li].source
+      src_pattern = s.pattern
+    end
+    if pl.lent && src_pattern
+      if first!(li, "E0307")
+        from = name_of(p, f, Borrowck.unwrap_place(f.locals[li].source))
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "it")}: a name for a lent value only reads `#{from}`", span)
+        d.help = "change `#{from}` itself, or copy it into a variable (`.clone`) and change the copy"
+        @diags << d
+      end
+      return
+    end
+    if pl.lent && !pl.writable && kind == LocalKind::Lent
+      if first!(li, "E0307")
+        if !f.locals[li].source.nil?
+          src = Borrowck.unwrap_place(f.locals[li].source)
+          lf = lent_from(p, f, src)
+          part = lf[0]
+          from = lf[1]
+          key = part == "value" ? "key" : "i"
+          whole = Place.local(pl.local)
+          # Changing part of a copy-type value: read it, change the copy,
+          # and write it back.
+          help = ""
+          if !pl.fields.empty? && p.is_copy(p.place_ty(f, whole))
+            help = "change a copy and write it back (`v = #{from}[#{key}]`, change `v`, then `#{from}[#{key}] = v`)"
+          else
+            help = "replace it instead (`#{from}[#{key}] = new_value`)"
+          end
+          an = part == "element" ? "n" : ""
+          d = Diagnostics::Diagnostic.at(code, "can't change a#{an} #{part} of `#{from}` through `[]`: indexing only lends it for reading", span)
+          d.help = help
+          @diags << d
+        else
+          d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: constants can't be changed", span)
+          d.help = "copy it into a variable with `.clone` and change the copy"
+          @diags << d
+        end
+      end
+      return
+    end
+    if pl.lent && !pl.writable
+      if first!(li, "E0307")
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: a getter only lends it for reading", span)
+        d.help = "declare the field with `property` to change it through a setter, or add a `!` method to the type"
+        @diags << d
+      end
+      return
+    end
+    case kind
+    in LocalKind::Param(k)
+      return if k != ParamKind::Read
+      base = Borrowck.text(f.locals[li].name)
+      if first!(li, "E0307")
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: `#{base}` is borrowed read-only", span)
+        d.help = "declare the parameter `mut #{base} : ...` (callers then write `mut` too), or `own #{base} : ...` to take ownership"
+        @diags << d
+      end
+    in LocalKind::SelfParam(k)
+      return if k != ParamKind::Read
+      method = f.name
+      if h = f.name.byte_rindex("#")
+        method = f.name.byte_slice(h + 1, f.name.bytesize - h - 1)
+      end
+      if first!(li, "E0307")
+        d = Diagnostics::Diagnostic.at(code, "can't #{verb.gsub_str("{}", "`#{name}`")}: `#{method}` borrows `self` read-only", span)
+        if method.ends_with?("?")
+          # A question can't change what it's asked about.
+          #
+          stem = method.byte_slice(0, method.bytesize - 1)
+          d.help = "a `?` method only reads `self`; rename it `#{stem}!` if asking may change it, or do the change first (call the `!` method before asking) or pass what it changes as a `mut` argument, so the question stays read-only"
+        else
+          d.help = "only methods ending in `!` change `self`; rename it `#{method}!`"
+        end
+        @diags << d
+      end
+    else
+    end
+  end
+
+  # The place a lent local points at (following chains of lends), or the
+  # place itself.
+  def lent_root(f : Function, pl : Place) : Place
+    cur = pl.clone
+    n = 0
+    while n < 64
+      next_place : Place? = nil
+      if f.locals[cur.local.index].kind == LocalKind::Lent
+        if s = f.locals[cur.local.index].source
+          next_place = s.clone
+        end
+      end
+      break if next_place.nil?
+      cur = Borrowck.unwrap_place(next_place)
+      n += 1
+    end
+    cur
+  end
+
+  # E0308: a place lent for writing and used another way in one statement.
+  def exclusivity!(p : Program, f : Function, s : Statement, span : Diagnostics::Span) : Nil
+    ops = s.operands
+    return if ops.size < 2
+    i = 0
+    while i < ops.size
+      pa = Borrowck.refmut_place(ops[i])
+      if !pa.nil?
+        pai = Borrowck.unwrap_place(pa)
+        ra = lent_root(f, pai)
+        j = 0
+        while j < ops.size
+          if i != j
+            pb = Borrowck.used_place(ops[j])
+            if !pb.nil?
+              pbi = Borrowck.unwrap_place(pb)
+              rb = lent_root(f, pbi)
+              b_mut = !Borrowck.refmut_place(ops[j]).nil?
+              lent_through = ra != pai
+              if (pai.overlaps(pbi) || (lent_through && ra.overlaps(rb))) && (j > i || !b_mut) && first!(pai.local.index, "E0308")
+                # Name what was lent, not a hidden interface-value
+                # temporary.
+                na = lent_through ? name_of(p, f, ra) : name_of(p, f, pai)
+                nb = lent_through ? name_of(p, f, rb) : name_of(p, f, pbi)
+                other = na == nb ? "" : " (as `#{nb}`)"
+                msg = ""
+                if b_mut
+                  msg = "`#{na}` is lent for writing twice in the same call"
+                elsif Borrowck.is_move(ops[j])
+                  msg = "`#{na}` is lent for writing and also moved#{other} in the same call"
+                else
+                  msg = "`#{na}` is lent for writing and also read#{other} in the same call"
+                end
+                d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0308, msg, span)
+                d.help = "pass different values, or copy one first; different fields of one value may be lent at once"
+                @diags << d
+              end
+            end
+          end
+          j += 1
+        end
+      end
+      i += 1
+    end
+  end
+
+  # Reports why a place is empty where it's used.
+  def report_empty!(p : Program, f : Function, place : Place, why : Empty, span : Diagnostics::Span) : Nil
+    li = place.local.index
+    name = name_of(p, f, place)
+    base = name
+    if n = f.locals[li].name
+      base = n
+    end
+    case why
+    in Empty::Unassigned
+      if first!(li, "E0302")
+        # `if (a = x) && (b = y)`: `b` is assigned only when `a` isn't nil
+        # (SPEC §4).
+        help = ""
+        if f.locals[li].binding
+          help = "`#{base}` is bound in a condition, so it has a value only where its part of the condition ran: use it in the branch taken when the whole `&&` is true (inside `||`, the other side may have made it true), or give it a value before the condition"
+        else
+          help = "give `#{base}` a value on every path before this point"
+        end
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0302, "`#{base}` may be used before it's assigned", span)
+        d.help = help
+        @diags << d
+      end
+    in Empty::ArenaEnded(at)
+      if first!(li, "E0701")
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0701, "`#{base}` was allocated in an arena block that has ended", span)
+        d.label = "used here"
+        d.secondary!(at, "the arena block ends here")
+        d.help = "keep a copy made inside the block (`.clone` into a variable from outside it), or use the value inside the block"
+        @diags << d
+      end
+    in Empty::Moved(at)
+      ni = proc_note(p, at)
+      if ni >= 0
+        if first!(li, "E0301")
+          fix : Array({Diagnostics::Span, String})? = nil
+          if c = p.proc_notes[ni].copy_fix
+            fix = c.edits(base)
+          end
+          d = Borrowck.moved_into_proc(base, at, span, p.proc_notes[ni].kept_by)
+          @diags << Borrowck.with_copy_fix(d, base, fix)
+        end
+      elsif first!(li, "E0301")
+        later = at.start >= span.start
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0301, "`#{name}` is used after being moved", span)
+        d.label = "used here"
+        d.secondary!(at, later ? "moved here, in an earlier iteration of the loop" : "moved here")
+        ty = p.place_ty(f, Place.local(place.local))
+        if ty == Ty::Prim(Prim::String)
+          # A copy where it first moved keeps both uses meaning what they
+          # say (`[{"a", now}, {"b", now}]`), so `rain fix` applies it; in
+          # a loop the move may be the mistake, so there it's only
+          # suggested.
+          how = later ? Diagnostics::Applicability::Suggestion : Diagnostics::Applicability::Auto
+          d.fix!("move a copy instead", Diagnostics::Span.at(at.file, at.finish), ".clone", how)
+        else
+          d.help = "use the new owner instead, or copy the value before moving it"
+        end
+        @diags << d
+      end
+    end
+  end
+
+  # Whether this (local, code) hasn't been reported yet; marks it reported.
+  def first!(local : Int64, code : String) : Bool
+    key = "#{local} #{code}"
+    return false if @reported.includes?(key)
+    @reported << key
+    true
+  end
+
+  # What a lent snapshot was read from, for messages: an element of an
+  # array, or a value of a `Hash`.
+  def lent_from(p : Program, f : Function, src : Place) : {String, String}
+    # A value in a hash or an element of a deque lent in place (`h[k] <<
+    # x`, SPEC §4): named by the collection.
+    c = collection_in(p, f, src)
+    if c[0] >= 0
+      up = Place.new(local: src.local, fields: src.fields.first(c[0]), lent: src.lent)
+      return {c[1] == "Hash" ? "value" : "element", name_of(p, f, up)}
+    end
+    if !src.fields.empty?
+      up = Place.new(local: src.local, fields: src.fields.first(src.fields.size - 1), lent: src.lent)
+      case p.place_ty(f, up)
+      in Ty::Struct(s)
+        return {"value", name_of(p, f, up)} if p.structs[s].name.starts_with?("Hash(")
+      else
+      end
+    end
+    {"element", name_of(p, f, src)}
+  end
+
+  # The proc made at `span`, if one is (its index in `proc_notes`, or -1).
+  def proc_note(p : Program, span : Diagnostics::Span) : Int64
+    i = 0
+    while i < p.proc_notes.size
+      return i if p.proc_notes[i].span == span
+      i += 1
+    end
+    -1_i64
+  end
+
+  # The proc whose environment local `l` is (its index, or -1).
+  def env_note(p : Program, f : Function, l : Local) : Int64
+    s = -1_i64
+    case f.locals[l.index].ty
+    in Ty::Struct(x) then s = x
+    else
+    end
+    return -1_i64 if s < 0
+    i = 0
+    while i < p.proc_notes.size
+      return i if p.proc_notes[i].env_struct == s
+      i += 1
+    end
+    -1_i64
+  end
+
+  # Whether a place is a proc's capture: a field of its environment,
+  # which is the proc's `self`.
+  def is_capture(p : Program, f : Function, pl : Place) : Bool
+    return false if pl.fields.empty?
+    case f.locals[pl.local.index].kind
+    in LocalKind::SelfParam
+    else
+      return false
+    end
+    case f.locals[pl.local.index].ty
+    in Ty::Struct(s) then p.structs[s].name.ends_with?(" env")
+    else
+      false
+    end
+  end
+
+  # Whether lent local `l` is a union made for a borrowing parameter from
+  # `src`: `src` holds one of its members, or a union of some of them.
+  def lent_as_union(p : Program, f : Function, l : Int64, src : Place) : Bool
+    case f.locals[l].ty
+    in Ty::Union(ms)
+      t = p.place_ty(f, src)
+      case t
+      in Ty::Union(inner) then inner != ms && inner.all? { |m| ms.includes?(m) }
+      else
+        ms.includes?(t)
+      end
+    else
+      false
+    end
+  end
+
+  # Whether this function may move a value out of `src` with `.take!`.
+  def can_take(p : Program, f : Function, src : Place) : Bool
+    owned = false
+    case f.locals[src.local.index].kind
+    in LocalKind::Var then owned = true
+    in LocalKind::Param(k) then owned = k == ParamKind::Own
+    in LocalKind::SelfParam(k) then owned = k == ParamKind::Own
+    else
+    end
+    nilable = false
+    nil_ty = Ty::Prim(Prim::Nil)
+    case p.place_ty(f, src)
+    in Ty::Union(ms) then nilable = ms.includes?(nil_ty)
+    else
+    end
+    owned && nilable && !src.fields.includes?(INDEX) && !src.fields.includes?(DEREF)
+  end
+
+  # The value a `case` pattern's name was bound from.
+  def bound_from(f : Function, pl : Place) : String
+    if s = f.locals[pl.local.index].source
+      return local_name(f, s.local)
+    end
+    local_name(f, pl.local)
+  end
+
+  # A local's name, or "the matched value" for a hidden one.
+  def local_name(f : Function, l : Local) : String
+    if n = f.locals[l.index].name
+      return n.clone
+    end
+    "the matched value"
+  end
+
+  # A place as source would write it: `name`, `@field`, `p.@x`.
+  # Where a place goes inside a core `Hash` or `Deque` (`h[k]` and `d[i]`
+  # lent in place): how many of its fields lead to the collection (-1 for
+  # none), and which it is. Not for `self`'s own fields (inside std/alloc).
+  def collection_in(p : Program, f : Function, pl : Place) : {Int64, String}
+    li = pl.local.index
+    if n = f.locals[li].name
+      return {-1_i64, ""} if n == "self"
+    end
+    ty = f.locals[li].ty.clone
+    found = {-1_i64, ""}
+    at = 0
+    while at < pl.fields.size
+      s = -1_i64
+      case ty
+      in Ty::Struct(x) then s = x
+      else
+      end
+      break if s < 0
+      if at + 1 < pl.fields.size && p.structs[s].name.starts_with?("Hash(")
+        found = {at.to_i64, "Hash"}
+      elsif at + 1 < pl.fields.size && p.structs[s].name.starts_with?("Deque(")
+        found = {at.to_i64, "Deque"}
+      end
+      ty = p.structs[s].fields[pl.fields[at]][1].clone
+      at += 1
+    end
+    found
+  end
+
+  # A temporary for messages: the value a call returned, as "the Hash
+  # `r.query` returned", with its type's short name and the call's text
+  # when it can be written (`r.query`); else "a temporary Hash". Nil for
+  # anything else.
+  def temp_desc(p : Program, f : Function, l : Int64) : {String, String, String?}?
+    return nil if !f.locals[l].name.nil? || f.locals[l].kind != LocalKind::Temp
+    full = p.ty_name(f.locals[l].ty)
+    ty = full
+    if k = full.byte_index("(")
+      ty = full.byte_slice(0, k)
+    end
+    out : {String, String, String?} = {"a temporary #{ty}", ty, nil}
+    if text = call_text(p, f, l, 0)
+      out = {"the #{ty} `#{text}` returned", ty, text}
+    end
+    out
+  end
+
+  # The call that made temporary `l`, as source would write it:
+  # `r.query`, `make().items`, `Point.origin`, `greet(...)`.
+  def call_text(p : Program, f : Function, l : Int64, depth : Int64) : String?
+    return nil if depth > 8
+    found : {FnId, Array(Operand)}? = nil
+    f.blocks.each do |b|
+      b.stmts.each do |x|
+        if found.nil?
+          case x.s
+          in Statement::Assign(d, rv)
+            if d.local.index == l && d.fields.empty?
+              case rv
+              in Rvalue::Call(c, ops)
+                case c
+                in Callee::Fn(fid) then found = {fid, ops.clone}
+                else
+                end
+              else
+              end
+            end
+          else
+          end
+        end
+      end
+    end
+    return nil if found.nil?
+    fid = found[0]
+    ops = found[1]
+    fname = p.funcs[fid.index].name
+    head = fname
+    rest = ops.size
+    if h = fname.byte_index("#")
+      method = fname.byte_slice(h + 1, fname.bytesize - h - 1)
+      return nil if ops.empty?
+      recv = ops[0].place
+      return nil if recv.nil?
+      ri = recv.local.index
+      r = ""
+      if f.locals[ri].name.nil? && f.locals[ri].kind == LocalKind::Temp
+        return nil if !recv.fields.empty?
+        inner = call_text(p, f, recv.local.index, depth + 1)
+        return nil if inner.nil?
+        r = inner
+      else
+        r = name_of(p, f, recv)
+      end
+      head = "#{r}.#{method}"
+      rest = ops.size - 1
+    end
+    return head if rest == 0
+    "#{head}(...)"
+  end
+
+  def name_of(p : Program, f : Function, pl : Place) : String
+    li = pl.local.index
+    name = "this value"
+    if n = f.locals[li].name
+      name = n
+    end
+    ty = f.locals[li].ty.clone
+    # A hash's or deque's insides are named by the collection.
+    stop = collection_in(p, f, pl)[0]
+    at = 0
+    pl.fields.each do |i|
+      break if at == stop
+      at += 1
+      s = -1_i64
+      case ty
+      in Ty::Struct(x) then s = x
+      else
+      end
+      break if s < 0
+      fname = p.structs[s].fields[i][0]
+      if name == "self" && is_capture(p, f, pl)
+        name = fname
+      elsif name == "self"
+        name = "@#{fname}"
+      elsif pl.lent
+        name = "#{name}.#{fname}"
+      else
+        name = "#{name}.@#{fname}"
+      end
+      ty = p.structs[s].fields[i][1].clone
+    end
+    name
+  end
+end
+
+# borrowck.rs's free functions and entry points.
+module Borrowck
+  # Checks every function for ownership errors.
+  def self.check(p : Program) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    Borrowck.check_each(p) { |_, _| true }.each { |x| out << x[1].clone }
+    out
+  end
+
+  # Like `check`, with the index of the function each diagnostic came
+  # from; the block says which functions to check (it gets the index too).
+  def self.check_each(p : Program, & : (Int64, Function) -> Bool) : Array({Int64, Diagnostics::Diagnostic})
+    out = [] of {Int64, Diagnostics::Diagnostic}
+    i = 0
+    while i < p.funcs.size
+      # An instance of generic code was checked as its check-only copy.
+      if !p.funcs[i].instance && !p.funcs[i].skipped && yield(i, p.funcs[i])
+        c = Checker.new(forwarded: Borrowck.forwarded(p.funcs[i]))
+        c.run!(p, p.funcs[i]).each { |d| out << {i, d.clone} }
+      end
+      i += 1
+    end
+    out
+  end
+
+  # Temporaries whose value goes on to the return value or into a field.
+  def self.forwarded(f : Function) : Hash(Int64, Dest)
+    out = {} of Int64 => Dest
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Statement::Assign(d, rv)
+          src = -1_i64
+          case rv
+          in Rvalue::Use(op)
+            case op
+            in Operand::Move(x, _) then src = x.fields.empty? ? x.local.index : -1_i64
+            in Operand::Copy(x) then src = x.fields.empty? ? x.local.index : -1_i64
+            else
+            end
+          else
+          end
+          if src >= 0 && f.locals[src].kind == LocalKind::Temp
+            if f.locals[d.local.index].kind == LocalKind::Return
+              out[src] = Dest::Return
+            elsif !d.fields.empty?
+              out[src] = Dest::Store if !out.has_key?(src)
+            end
+          end
+        else
+        end
+      end
+    end
+    out
+  end
+
+  # Whether `at` is inside `block`.
+  def self.within(at : Diagnostics::Span, block : Diagnostics::Span) : Bool
+    at.file == block.file && block.start <= at.start && at.finish <= block.finish
+  end
+
+  # Whether `d` is an E0308 inside `block`.
+  def self.said_in(d : Diagnostics::Diagnostic, block : Diagnostics::Span) : Bool
+    return false if d.code != "E0308"
+    if at = d.span
+      return Borrowck.within(at, block)
+    end
+    false
+  end
+
+  # The hand-outs that may be running after statement `s`.
+  def self.hand_step(mut running : Hir::SortedSet(Int64), s : Statement) : Nil
+    case s
+    in Statement::HandOut(id, _, _, _, _) then _ = running.add!(id)
+    in Statement::HandBack(id) then _ = running.delete!(id)
+    else
+    end
+  end
+
+  # Whether `r` was reached through hand-out `id`: it names a parameter of
+  # that block, or of one running inside it that was lent through it.
+  def self.through(hands : Hash(Int64, HandedOut), r : Place, id : Int64) : Bool
+    todo = [] of Int64
+    if h = r.hand
+      if o = h.out
+        todo << o
+      end
+    end
+    seen = [] of Int64
+    while o = todo.pop!
+      return true if o == id
+      if !seen.includes?(o)
+        seen << o
+        if x = hands[o]?
+          x.outer.each { |y| todo << y }
+        end
+      end
+    end
+    false
+  end
+
+  # The places a lent local was lent from, `p` first.
+  def self.lenders(f : Function, p : Place, copied : Array(Bool)) : Array(Place)
+    out = [p.clone]
+    while out.size < 64
+      li = out[out.size - 1].local.index
+      break if li < copied.size && copied[li]
+      if src = f.locals[li].source
+        out << src.clone
+      else
+        break
+      end
+    end
+    out
+  end
+
+  # What each `Statement::HandOut` hands to its block, by number.
+  def self.hands(f : Function) : Hash(Int64, HandedOut)
+    out = {} of Int64 => HandedOut
+    f.blocks.each do |bl|
+      bl.stmts.each do |st|
+        case st.s
+        in Statement::HandOut(id, method, names, ops, lent)
+          # Only what's lent for writing: another value the block reads may
+          # be read by anyone.
+          held = [] of Place
+          ops.each do |op|
+            if x = Borrowck.refmut_place(op)
+              Borrowck.lenders(f, x, [] of Bool).each { |y| held << y.clone }
+            end
+          end
+          lent.each { |x| Borrowck.lenders(f, x, [] of Bool).each { |y| held << y.clone } }
+          outer = [] of Int64
+          held.each do |x|
+            if h = x.hand
+              if o = h.out
+                outer << o
+              end
+            end
+          end
+          out[id] = HandedOut.new(method: method, names: names.clone, block: st.span, held: held, outer: outer)
+        else
+        end
+      end
+    end
+    out
+  end
+
+  # Which locals hold a copy-type element read by `[]`.
+  def self.copied(p : Program, f : Function) : Array(Bool)
+    out = [] of Bool
+    f.locals.size.times { out << false }
+    f.blocks.each do |bl|
+      bl.stmts.each do |st|
+        case st.s
+        in Statement::Assign(d, rv)
+          case rv
+          in Rvalue::Index
+            out[d.local.index] = true if d.fields.empty? && p.is_copy(f.locals[d.local.index].ty)
+          else
+          end
+        else
+        end
+      end
+    end
+    out
+  end
+
+  # The place an operand names, if it names one.
+  def self.op_place(op : Operand) : Place?
+    case op
+    in Operand::Copy(x) then x.clone
+    in Operand::Move(x, _) then x.clone
+    in Operand::Ref(x) then x.clone
+    in Operand::RefMut(x) then x.clone
+    else
+      nil
+    end
+  end
+
+  # Whether an operand lends for writing.
+  def self.is_refmut(op : Operand) : Bool = !Borrowck.refmut_place(op).nil?
+
+  # The places a statement changes, moves out of or drops, with a verb for
+  # messages.
+  def self.writes(s : Statement) : Array({Place, String})
+    out = [] of {Place, String}
+    s.operands.each do |op|
+      case op
+      in Operand::Move(x, _) then out << {x.clone, "move"}
+      in Operand::RefMut(x) then out << {x.clone, "change"}
+      else
+      end
+    end
+    case s
+    in Statement::Assign(d, _) then out << {d.clone, "assign to"}
+    in Statement::Drop(x, _, reason)
+      out << {x.clone, reason == DropReason::Overwrite ? "assign to" : "drop"}
+    in Statement::ScopeLeave(_, status, failed)
+      out << {status.clone, "assign to"}
+      failed.each do |fp|
+        if x = fp
+          out << {x.clone, "assign to"}
+        end
+      end
+    in Statement::ScopeEnter(x, _, _) then out << {x.clone, "assign to"}
+    else
+    end
+    out
+  end
+
+  # A block's successors.
+  def self.succs(t : Terminator) : Array(Int64)
+    case t
+    in Terminator::Goto(b) then [b.index]
+    in Terminator::If(_, a, b) then [a.index, b.index]
+    else
+      [] of Int64
+    end
+  end
+
+  # The blocks reachable from the entry in reverse postorder: outside
+  # loops, each comes after every block that leads to it, so a dataflow that
+  # takes the first block waiting visits each once. An `if`'s else side
+  # comes before its then side.
+  def self.block_order(f : Function) : Array(Int64)
+    seen = [] of Bool
+    f.blocks.size.times { seen << false }
+    out = [] of Int64
+    # Each block being visited, and how many successors it has visited.
+    stack = [0_i64]
+    nexts = [0_i64]
+    seen[0] = true
+    while !stack.empty?
+      top = stack.size - 1
+      after = Borrowck.succs(f.blocks[stack[top]].term)
+      if nexts[top] < after.size
+        s = after[nexts[top]]
+        nexts[top] += 1
+        if !seen[s]
+          seen[s] = true
+          stack << s
+          nexts << 0_i64
+        end
+      else
+        out << stack[top]
+        stack.pop!
+        nexts.pop!
+      end
+    end
+    out.reverse
+  end
+
+  # The reason the place may be empty: it, a field of it, or a value
+  # containing it (the first such entry in order).
+  def self.empty_overlapping(place : Place, st : PathMap(Empty)) : Empty?
+    li = place.local.index
+    i = st.first_of(li)
+    while i < st.size && st.locals[i] == li
+      if PathMap.starts_with(st.paths[i], place.fields) || PathMap.starts_with(place.fields, st.paths[i])
+        return st.vals[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  # The reason a strict prefix of the place may be empty.
+  def self.empty_ancestor(place : Place, st : PathMap(Empty)) : Empty?
+    li = place.local.index
+    k = 0
+    while k < place.fields.size
+      i = st.find(li, place.fields.first(k))
+      return st.vals[i] if i >= 0
+      k += 1
+    end
+    nil
+  end
+
+  # The span to report a use at: a move's own, else the statement's.
+  def self.op_span(op : Operand, stmt : Diagnostics::Span) : Diagnostics::Span
+    case op
+    in Operand::Move(_, s) then s
+    else
+      stmt
+    end
+  end
+
+  # The local of an operand's place, or -1.
+  def self.op_local(op : Operand) : Int64
+    case op
+    in Operand::Copy(x) then x.local.index
+    in Operand::Move(x, _) then x.local.index
+    in Operand::Ref(x) then x.local.index
+    in Operand::RefMut(x) then x.local.index
+    in Operand::Const then -1_i64
+    end
+  end
+
+  # `lent_elements`' `uses`: the operand's local if it's one of the lent
+  # locals, else -1.
+  def self.op_use(op : Operand, ids : Array(Bool)) : Int64
+    l = Borrowck.op_local(op)
+    return -1_i64 if l < 0 || !ids[l]
+    l
+  end
+
+  # The lent local a terminator reads, or -1.
+  def self.term_use(t : Terminator, ids : Array(Bool)) : Int64
+    case t
+    in Terminator::If(c, _, _) then Borrowck.op_use(c, ids)
+    in Terminator::Return(c) then Borrowck.op_use(c, ids)
+    else
+      -1_i64
+    end
+  end
+
+  # One statement of the backward liveness, from after it to before it.
+  def self.live_step(st : Statement, ids : Array(Bool), mut live : Hir::SortedSet(Int64)) : Nil
+    case st
+    in Statement::Assign(d, _)
+      live.delete!(d.local.index) if d.fields.empty?
+    else
+    end
+    st.operands.each do |op|
+      u = Borrowck.op_use(op, ids)
+      live.add!(u) if u >= 0
+    end
+  end
+
+  # The place of a `RefMut` operand.
+  def self.refmut_place(op : Operand) : Place?
+    case op
+    in Operand::RefMut(x) then x.clone
+    else
+      nil
+    end
+  end
+
+  # The place of a `Ref`, `RefMut` or `Move` operand.
+  def self.used_place(op : Operand) : Place?
+    case op
+    in Operand::Ref(x) then x.clone
+    in Operand::RefMut(x) then x.clone
+    in Operand::Move(x, _) then x.clone
+    else
+      nil
+    end
+  end
+
+  # Whether an operand is a move.
+  def self.is_move(op : Operand) : Bool
+    case op
+    in Operand::Move then true
+    else
+      false
+    end
+  end
+
+  # A place known to be there.
+  def self.unwrap_place(p : Place?) : Place
+    if x = p
+      return x.clone
+    end
+    panic("a place")
+  end
+
+  # A name known to be there (Rust's `unwrap_or_default`).
+  # E0313's help for a temporary of type `ty`: keep it in a local first,
+  # named after the method (`query = r.query`) or else the type (`w_value
+  # = w`), so it lives as long as the local. Help text, not a fix: moving
+  # the call out of its statement needs a name that's free and the
+  # statement's start, which the checker doesn't know.
+  def self.temp_help(ty : String, text : String?) : String
+    if t = text
+      call = t.clone
+      if k = t.byte_index("(")
+        call = t.byte_slice(0, k)
+      end
+      local = Borrowck.snake(ty)
+      if k = call.byte_rindex(".")
+        local = Borrowck.snake(call.byte_slice(k + 1))
+      end
+      local = "value" if local.empty? || local[0].ascii_number?
+      local = "#{local}_value" if local == call
+      return "keep it in a local first (`#{local} = #{t}`), so it lives as long as the local, or keep a copy of what you need (`.clone`)"
+    end
+    "keep it in a local first, so it lives as long as the local, or keep a copy of what you need (`.clone`)"
+  end
+
+  # A name in snake case for `temp_help`: `!` and `?` at the end left off,
+  # `_` before each capital after the first, other characters `_`.
+  def self.snake(w : String) : String
+    n = w.size
+    while n > 0 && (w[n - 1] == '!' || w[n - 1] == '?')
+      n -= 1
+    end
+    out = ""
+    i = 0
+    while i < n
+      c = w[i]
+      out += "_" if c.ascii_uppercase? && i > 0
+      if c.ascii_alphanumeric?
+        out += c.downcase.to_s
+      else
+        out += "_"
+      end
+      i += 1
+    end
+    out
+  end
+
+  def self.text(s : String?) : String
+    if x = s
+      return x.clone
+    end
+    ""
+  end
+
+  # Rust's `{s:<width$}`: `s` padded with spaces to `width` characters.
+  def self.pad(s : String, width : Int64) : String
+    out = s.clone
+    n = s.size
+    while n < width
+      out << " "
+      n += 1
+    end
+    out
+  end
+
+  # E0301 for a variable used after it moved into a proc: names what keeps
+  # the proc, if that's known, and how to keep using the variable.
+  def self.moved_into_proc(name : String, at : Diagnostics::Span, used : Diagnostics::Span, kept_by : Hir::KeptBy?) : Diagnostics::Diagnostic
+    kept = Hir::KeptBy.new
+    if k = kept_by
+      kept = k.clone
+    end
+    noun = kept.noun
+    before = kept.before
+    copy = "#{name}_copy = #{name}.clone"
+    width = copy.bytesize + 2
+    later = at.start >= used.start
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0301, "`#{name}` is used after it moved into #{kept.phrase}", used)
+    d.label = "used here"
+    if later
+      d.secondary!(at, "`#{name}` moved into the #{noun} here, in an earlier iteration of the loop")
+    else
+      d.secondary!(at, "`#{name}` moved into the #{noun} here")
+    end
+    d.note!(kept.why_owns)
+    d.help = "`.clone` it before the #{noun} and use the copy inside it, so `#{name}` stays yours (using `#{name}.clone` inside still captures `#{name}`):\n#{Borrowck.pad(copy, width)}#{before}\n#{Borrowck.pad("... #{name}_copy ...", width)}# inside the #{noun}, in place of `#{name}`"
+    d
+  end
+
+  # `rain fix`'s edits for a variable a proc captured (E0301, E0305): copy
+  # it before the statement that makes the proc and use the copy inside.
+  def self.with_copy_fix(own d : Diagnostics::Diagnostic, name : String, edits : Array({Diagnostics::Span, String})?) : Diagnostics::Diagnostic
+    if es = edits
+      list = [] of Diagnostics::Edit
+      es.each { |e| list << Diagnostics::Edit.new(span: e[0], replacement: e[1]) }
+      d.fix = Diagnostics::Fix.new(message: "copy `#{name}` before the statement and use `#{name}_copy` inside", edits: list, applicability: Diagnostics::Applicability::Auto)
+    end
+    d
+  end
+end

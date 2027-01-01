@@ -1,0 +1,325 @@
+require "./errors"
+require "./rule_text"
+require "./transition"
+require "./zone"
+require "./zone_file"
+require "./zone_table"
+
+struct Time
+  # A place's clocks: the offsets from UTC they have and had, and when they
+  # change. A copy is cheap: copies share what's known of the place.
+  #
+  # ```rain
+  # location = Time::Location.fixed(3600)
+  # location.name # => "+01:00"
+  # location.lookup(0).offset # => 3600
+  # ```
+  struct Location
+    private(drop) new
+
+    # Nil for UTC, so that most times need no memory.
+    @table : Shared(TimeZoneTable)? = nil
+
+    # The longest name `load` looks for.
+    private LONGEST_NAME = 128
+    # The name of the system's own zone, whose file doesn't say one.
+    private LOCAL = "Local"
+    # The system's setting, as a path.
+    private LOCAL_FILE = "/etc/localtime"
+    # Where systems keep their zones: Linux and the BSDs, some older systems,
+    # and the last two macOS.
+    private ZONE_FOLDERS = ["/usr/share/zoneinfo/", "/usr/share/lib/zoneinfo/", "/usr/lib/zoneinfo/", "/etc/zoneinfo/", "/var/db/timezone/zoneinfo/", "/usr/share/zoneinfo.default/"]
+
+    # Coordinated universal time.
+    #
+    # ```rain
+    # Time::Location.utc.name # => "UTC"
+    # ```
+    def self.utc : Location = Location.new
+
+    # A location whose clocks are always `offset` seconds east of UTC. Panics
+    # past -89,999 to 93,599 seconds, a little over a day.
+    #
+    # ```rain
+    # Time::Location.fixed("CET", 3600).name # => "CET"
+    # ```
+    def self.fixed(name : String, offset : Int64) : Location
+      panic("Invalid time zone offset: #{offset}") if !Location.offset?(offset)
+      Location.of(TimeZoneTable.fixed(name.clone, Zone.new(name.clone, offset, dst: false)))
+    end
+
+    # The same, named after the offset.
+    #
+    # ```rain
+    # Time::Location.fixed(-12600).name # => "-03:30"
+    # ```
+    def self.fixed(offset : Int64) : Location = Location.fixed(Zone.offset_text(offset, with_colon: true, with_seconds: false), offset)
+
+    # The location with this name in the time zone database, `Europe/Berlin`,
+    # from the system's files, or before them from the folder the
+    # environment's `TZDIR`, or else `ZONEINFO`, names. `UTC`, `Etc/UTC`,
+    # `GMT`, `Etc/GMT` and an empty name are UTC, and `Local` is
+    # `Location.local`.
+    #
+    # A name may come from anyone: one that no zone could have, such as
+    # `../passwd`, is an error before any file is looked for.
+    #
+    # ```rain
+    # Time::Location.load("Etc/UTC").is_a?(Time::Location) # => true
+    # Time::Location.load("../passwd").is_a?(Time::Location) # => false
+    # ```
+    def self.load(name : String) : Location | InvalidLocationNameError | InvalidTzDataError = name == LOCAL ? Location.local : Location.from_files(name)
+
+    # This computer's location: what the environment's `TZ` says, else the
+    # system's setting, else UTC. It's looked up at each call: keep the
+    # location to use it often.
+    #
+    # `TZ` can hold, each with or without a `:` first:
+    #
+    # - a zone's name, `Europe/Berlin`, or a rule, `EST5EDT,M3.2.0,M11.1.0`;
+    # - `/etc/localtime`, which means the system's setting, as without a `TZ`;
+    # - a path in one of the folders systems keep their zones in, such as
+    #   `/usr/share/zoneinfo/Europe/Berlin`, which means the zone with the
+    #   rest of the path as its name. The others are `/usr/share/lib/zoneinfo`,
+    #   `/usr/lib/zoneinfo`, `/etc/zoneinfo`, and macOS's
+    #   `/var/db/timezone/zoneinfo` and `/usr/share/zoneinfo.default`.
+    #
+    # Anything else is UTC, also any other path: no file is read for it.
+    #
+    # ```rain
+    # Time::Location.local.utc? # => true
+    # ```
+    def self.local : Location
+      return Location.system if !Os.env_has("TZ")
+      setting = Os.env_get("TZ")
+      setting = setting.byte_slice(1) if setting.starts_with?(":")
+      return Location.system if setting == LOCAL_FILE
+      if setting.starts_with?("/")
+        folder = ZONE_FOLDERS.find { |known| setting.starts_with?(known) } || return Location.utc
+        named = Location.from_files(setting.byte_slice(folder.bytesize))
+        return named.is_a?(Location) ? named : Location.utc
+      end
+      named = Location.from_files(setting)
+      return named if named.is_a?(Location)
+      rule = TimeRuleText.read(setting) || return Location.utc
+      table = TimeZoneTable.with_rule(LOCAL, [], [], rule) || return Location.utc
+      Location.of(table)
+    end
+
+    # The system's setting, whatever `TZ` says.
+    private def self.system : Location
+      location = Location.read_zoneinfo(LOCAL, Os.zone_data(""))
+      location.is_a?(Location) ? location : Location.utc
+    end
+
+    private def self.from_files(name : String) : Location | InvalidLocationNameError | InvalidTzDataError
+      case name
+      when "", "UTC", "Etc/UTC", "GMT", "Etc/GMT" then return Location.utc
+      end
+      return InvalidLocationNameError.new(name.clone) if !Location.zone_name?(name)
+      folder = Os.env_get("TZDIR")
+      folder = Os.env_get("ZONEINFO") if folder.empty?
+      if !folder.empty?
+        data = Os.read_bytes("#{folder}/#{name}")
+        return Location.read_zoneinfo(name, data) if Os.error == 0
+      end
+      data = Os.zone_data(name)
+      data.empty? ? InvalidLocationNameError.new(name.clone) : Location.read_zoneinfo(name, data)
+    end
+
+    # Whether `name` could be a zone's: parts of ASCII letters, digits and
+    # `_+-.` with a `/` between them, none empty and none with a `.` first.
+    private def self.zone_name?(name : String) : Bool
+      return false if name.bytesize > LONGEST_NAME
+      begins = true
+      name.each_byte do |byte|
+        char = byte.to_i64.chr
+        if char == '/'
+          return false if begins
+          begins = true
+        else
+          return false if !char.ascii_alphanumeric? && char != '_' && char != '+' && char != '-' && (char != '.' || begins)
+          begins = false
+        end
+      end
+      !begins
+    end
+
+    # The location a time zone file (TZif, RFC 9636, any version) describes.
+    # The bytes may come from anyone. Leap seconds in it are skipped: Unix
+    # time has none.
+    #
+    # ```rain
+    # here = Time::Location.read_zoneinfo("Here", [1_u8])
+    # here.is_a?(Time::Location) # => false
+    # ```
+    def self.read_zoneinfo(name : String, data : Array(UInt8)) : Location | InvalidTzDataError
+      table = TimeZoneFile.read(name, data) || return InvalidTzDataError.new("Malformed time zone information")
+      Location.of(table)
+    end
+
+    private(drop) def self.of(own table : TimeZoneTable) : Location = Location.new(Shared.new(table))
+
+    # Whether a zone can have this offset.
+    private(drop) def self.offset?(offset : Int64) : Bool = offset >= MIN_OFFSET && offset <= MAX_OFFSET
+
+    # A copy, which shares what it knows.
+    #
+    # ```rain
+    # Time::Location.fixed(60).clone.name # => "+00:01"
+    # ```
+    def clone : Location
+      table = @table
+      table.nil? ? Location.new : Location.new(table.share)
+    end
+
+    # The name it was asked for by.
+    #
+    # ```rain
+    # Time::Location.utc.name # => "UTC"
+    # ```
+    def name : String
+      table = @table
+      table.nil? ? "UTC" : table.borrow.name.clone
+    end
+
+    # A copy of every zone it has or had: those of its file in their order,
+    # then those only its yearly rule has.
+    #
+    # ```rain
+    # Time::Location.utc.zones.size # => 1
+    # ```
+    def zones : Array(Zone)
+      table = @table
+      table.nil? ? [Location.utc_zone] : table.borrow.zones.map { |zone| zone.clone }
+    end
+
+    # When its clocks changed, as far as its file lists it. The changes that
+    # come every year from then on aren't listed.
+    #
+    # ```rain
+    # Time::Location.utc.transitions.empty? # => true
+    # ```
+    def transitions : Array(ZoneTransition)
+      table = @table
+      table.nil? ? [] of ZoneTransition : table.borrow.transitions.map { |transition| transition }
+    end
+
+    # Whether it's UTC: its clocks never had another offset, and they call it
+    # UTC.
+    #
+    # ```rain
+    # Time::Location.utc.utc? # => true
+    # Time::Location.fixed("UTC", 3600).utc? # => false
+    # ```
+    def utc? : Bool
+      table = @table
+      table.nil? || table.borrow.utc?
+    end
+
+    # Whether it's this computer's own zone, as `Location.local` has it now.
+    #
+    # ```rain
+    # Time::Location.local.local? # => true
+    # ```
+    def local? : Bool = self == Location.local
+
+    # Whether its clocks never change, and never did.
+    #
+    # ```rain
+    # Time::Location.fixed(3600).fixed? # => true
+    # ```
+    def fixed? : Bool
+      table = @table
+      table.nil? || table.borrow.fixed?
+    end
+
+    # Whether both have the same name, zones and changes.
+    #
+    # ```rain
+    # Time::Location.fixed(3600) == Time::Location.fixed("+01:00", 3600) # => true
+    # ```
+    def ==(other : Location) : Bool
+      mine = @table
+      theirs = other.@table
+      if mine.nil?
+        theirs.nil? || theirs.borrow.plain_utc?
+      elsif theirs.nil?
+        mine.borrow.plain_utc?
+      else
+        mine.same?(theirs) || mine.borrow == theirs.borrow
+      end
+    end
+
+    # Whether they differ in any of those.
+    #
+    # ```rain
+    # Time::Location.fixed(3600) != Time::Location.utc # => true
+    # ```
+    def !=(other : Location) : Bool = !(self == other)
+
+    # Its name.
+    #
+    # ```rain
+    # Time::Location.utc.to_s # => "UTC"
+    # ```
+    def to_s : String = name
+
+    # Its name, for people.
+    #
+    # ```rain
+    # Time::Location.utc.inspect # => "#<Time::Location UTC>"
+    # ```
+    def inspect : String = "#<Time::Location #{name}>"
+
+    # The zone it's in at a moment, in seconds since 1970. Every moment has
+    # one: before the first change known it's the first zone, and after the
+    # last the rule its file ends with goes on for ever.
+    #
+    # ```rain
+    # Time::Location.fixed("CET", 3600).lookup(0).name # => "CET"
+    # ```
+    def lookup(unix_seconds : Int64) : Zone
+      table = @table
+      table.nil? ? Location.utc_zone : table.borrow.zone_at(unix_seconds)
+    end
+
+    # That zone's place in `zones`.
+    #
+    # ```rain
+    # Time::Location.utc.zone_index(0) # => 0
+    # ```
+    def zone_index(unix_seconds : Int64) : Int64
+      table = @table
+      table.nil? ? 0 : table.borrow.span(unix_seconds).index
+    end
+
+    # The first second of the stretch without a change that a moment is in,
+    # and the first one after it; `Int64::MIN` and `Int64::MAX` where no
+    # change begins or ends it.
+    #
+    # ```rain
+    # Time::Location.utc.zone_range(0) == [Int64::MIN, Int64::MAX] # => true
+    # ```
+    def zone_range(unix_seconds : Int64) : Array(Int64)
+      table = @table
+      return [Int64::MIN, Int64::MAX] if table.nil?
+      span = table.borrow.span(unix_seconds)
+      [span.from, span.to]
+    end
+
+    # Its offset at a moment.
+    private(drop) def offset_at(unix : Int64) : Int64
+      table = @table
+      table.nil? ? 0 : table.borrow.offset_at(unix)
+    end
+
+    # Looks for the moment its clock shows `wall`: see `TimeZoneTable#find`.
+    private(drop) def find(wall : Int64, not_before : Int64 = Int64::MIN) : TimeWallMatch
+      table = @table
+      table.nil? ? TimeWallMatch.new(wall, nil, 0) : table.borrow.find(wall, not_before)
+    end
+
+    private def self.utc_zone : Zone = Zone.new("UTC", 0, dst: false)
+  end
+end

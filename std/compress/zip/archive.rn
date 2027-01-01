@@ -1,0 +1,115 @@
+require "../bytes"
+require "../deflater"
+require "../errors"
+require "../lib"
+require "./dos_time"
+require "./ending"
+require "./entry"
+require "./record"
+require "./written"
+
+# What a zip writer has written, and the directory it will.
+private struct Archive
+  @io : Io
+  # How many bytes went before what comes next.
+  @offset : UInt64 = 0_u64
+  @directory : Array(UInt8) = [] of UInt8
+  @count : UInt64 = 0_u64
+  # Used for one entry after another, and made for the first that needs it.
+  @deflater : Array(Deflater) = [] of Deflater
+  # What went wrong writing. The archive has a hole then.
+  @failure : IoError? = nil
+  @closed : Bool = false
+
+  # An archive that `offset` bytes come before in the file, which count as
+  # its own.
+  def self.after(own io : Io, offset : UInt64) : Archive = Archive.new(io: io, offset: offset)
+
+  def add!(name : String, data : Array(UInt8), method : Zip::CompressionMethod, time : Time, extra : Array(UInt8), comment : String, descriptor : Bool) : IoError?
+    try ready
+    if extra.size > LONGEST
+      return IoError.new(IoError::Kind::InvalidInput, "A zip entry's extra field is #{extra.size} bytes, over #{LONGEST}", "")
+    end
+    fields = try own_fields(extra)
+    stored = method == Zip::CompressionMethod::Stored
+    packed = [] of UInt8
+    crc = stored ? crc_of_lent(data) : deflate!(data, mut packed)
+    date, clock = dos_time(time)
+    entry = Written.new(
+      name: name.clone,
+      comment: comment.clone,
+      extra: fields,
+      method: stored ? STORED_METHOD : DEFLATED_METHOD,
+      date: date,
+      clock: clock,
+      descriptor: descriptor,
+      crc: crc,
+      compressed: (stored ? data.size : packed.size).to_u64,
+      size: data.size.to_u64,
+      offset: @offset,
+    )
+    try entry.refusal
+    try send!(entry.local)
+    if stored
+      try send!(data)
+    else
+      try send!(packed)
+    end
+    try send!(entry.trailer)
+    entry.put_central(mut @directory)
+    @count += 1_u64
+    nil
+  end
+
+  private def deflate!(data : Array(UInt8), mut packed : Array(UInt8)) : UInt64
+    if @deflater.empty?
+      @deflater << Deflater.open(-1_i32, 0_i32, RAW_WINDOW)
+    else
+      @deflater[0].reset!
+    end
+    @deflater[0].whole!(data, mut packed, crc: true)
+  end
+
+  def close!(comment : String) : IoError?
+    return nil if @closed
+    try ready
+    if comment.bytesize > LONGEST
+      return IoError.new(IoError::Kind::InvalidInput, "A zip archive's comment is #{comment.bytesize} bytes, over #{LONGEST}", "")
+    end
+    # Readers look for the end record from the back, so they'd take one
+    # inside the comment for it.
+    ending = end_records(@count, @directory.size.to_u64, @offset, comment, wide: locator_last?)
+    # The comment's length, just before it, can be a part of one.
+    at = ending.size - comment.bytesize - END_SIZE + 1
+    while at < ending.size - 3 && !comment.empty?
+      if little(ending, at, 4) == END_SIGNATURE
+        return IoError.new(IoError::Kind::InvalidInput, "A zip archive's comment can't hold an end record", "")
+      end
+      at += 1
+    end
+    directory = replace(mut @directory, [] of UInt8)
+    try send!(directory)
+    @closed = true
+    @deflater.clear!
+    send!(ending)
+  end
+
+  # Whether the last entry's name, extra field or comment looks like a Zip64
+  # locator. Readers look for one just before the end record, so there has to
+  # be a real one then.
+  private def locator_last? : Bool
+    @directory.size >= LOCATOR_SIZE && little(@directory, @directory.size - LOCATOR_SIZE, 4) == LOCATOR_SIGNATURE
+  end
+
+  private def ready : IoError?
+    @closed ? closed_stream : copy_of(@failure)
+  end
+
+  private def send!(bytes : Array(UInt8)) : IoError?
+    return nil if bytes.empty?
+    error = @io.write(bytes)
+    @failure = copy_of(error)
+    @offset += bytes.size.to_u64
+    error
+  end
+end

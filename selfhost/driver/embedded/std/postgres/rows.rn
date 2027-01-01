@@ -1,0 +1,592 @@
+require "./errors"
+require "./bytes"
+require "./columns"
+require "./value"
+
+# Where a cell's bytes are in its batch, and the column it's in. `size` is
+# -1 for NULL.
+private struct Cell
+  getter from : Int64
+  getter size : Int64
+  getter column : Int64
+  getter type_oid : Int64
+end
+
+# The rows that came in one read, still as the server sent them. Rows
+# point into the batch they came in, so a row costs no memory of its own,
+# and a value is read out when it's asked for.
+private struct Batch
+  getter data : Array(UInt8)
+  # Two numbers for each cell of each row: where its bytes start, and how
+  # many they are (-1 for NULL).
+  getter cells : Array(Int32)
+  # The columns' names, and the numbers of their types.
+  getter heading : Shared(Heading)
+  getter types : Array(Int64)
+
+  # The cell of the row whose cells start at `first`; nil when the result
+  # has no such column, for which `no_column` is the error. (A union with
+  # the error itself would be made and dropped for each value read.)
+  def cell(first : Int64, column : Int64 | String) : Cell?
+    i = case column
+        in Int64 then column
+        in String then @heading.borrow.index(column) || return nil
+        end
+    return nil if i < 0 || i >= @types.size
+    at = (first + i) * 2
+    Cell.new(@cells[at].to_i64, @cells[at + 1].to_i64, i, @types[i])
+  end
+
+  def no_column(column : Int64 | String) : PostgresError
+    why = case column
+          in Int64 then "there's no column #{column}: the row has #{@types.size}, counted from 0"
+          in String then "there's no column named #{printable(column, 100).inspect}"
+          end
+    PostgresError.of(PostgresError::Kind::Value, why)
+  end
+
+  # How many bytes the values of the row whose cells start at `first` have.
+  def row_bytes(first : Int64) : Int64
+    total = 0
+    i = first
+    while i < first + @types.size
+      size = @cells[i * 2 + 1].to_i64
+      total += size if size > 0
+      i += 1
+    end
+    total
+  end
+
+  # The error for a cell that isn't `wanted`; the value isn't quoted.
+  private def mismatch(cell : Cell, wanted : String) : PostgresError
+    named = printable(@heading.borrow.columns[cell.column].name, 100)
+    PostgresError.of(PostgresError::Kind::Value, "column #{cell.column} (#{named.inspect}) isn't #{wanted}")
+  end
+
+  def int64(first : Int64, column : Int64 | String) : Int64 | Nil | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    return nil if cell.size < 0
+    parse_whole(@data, cell.from, cell.size) || return mismatch(cell, "a whole number that fits in an Int64")
+  end
+
+  def bool(first : Int64, column : Int64 | String) : Bool | Nil | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    return nil if cell.size < 0
+    if cell.type_oid == TYPE_BOOL
+      return true if cell.size == 1 && @data[cell.from] == 116_u8 # t
+      return false if cell.size == 1 && @data[cell.from] == 102_u8 # f
+    elsif n = parse_whole(@data, cell.from, cell.size)
+      return n != 0
+    end
+    mismatch(cell, "a BOOL or a whole number, which a Bool is read from")
+  end
+
+  def float64(first : Int64, column : Int64 | String) : Float64 | Nil | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    return nil if cell.size < 0
+    parse_float(@data, cell.from, cell.size) || return mismatch(cell, "a number")
+  end
+
+  def string(first : Int64, column : Int64 | String) : String | Nil | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    return nil if cell.size < 0
+    text = String.from_bytes(@data, cell.from, cell.size)
+    # A database with the encoding SQL_ASCII sends whatever it was given,
+    # and making a string replaces bytes that aren't UTF-8.
+    return mismatch(cell, "UTF-8 text; read it with `bytes`") if !same_bytes?(text, cell)
+    text
+  end
+
+  # Whether `text` still has the cell's bytes. ASCII needs no comparing,
+  # and most text is that.
+  private def same_bytes?(text : String, cell : Cell) : Bool
+    return false if text.bytesize != cell.size
+    return true if ascii_run?(@data, cell.from, cell.size)
+    text.bytes == slice_run(@data, cell.from, cell.size)
+  end
+
+  def bytes(first : Int64, column : Int64 | String) : Array(UInt8) | Nil | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    return nil if cell.size < 0
+    return slice_run(@data, cell.from, cell.size) if cell.type_oid != TYPE_BYTEA
+    read_bytea(@data, cell.from, cell.size) || return mismatch(cell, "a BYTEA in a form the server writes")
+  end
+
+  def value(first : Int64, column : Int64 | String) : Value | PostgresError
+    cell = cell(first, column) || return no_column(column)
+    case cell.type_oid
+    when TYPE_BOOL then try bool(first, cell.column)
+    when TYPE_INT2, TYPE_INT4, TYPE_INT8, TYPE_OID then try int64(first, cell.column)
+    when TYPE_FLOAT4, TYPE_FLOAT8 then try float64(first, cell.column)
+    when TYPE_BYTEA then try bytes(first, cell.column)
+    else
+      try string(first, cell.column)
+    end
+  end
+end
+
+# The whole number written in decimal digits, after a `-` if it's
+# negative; nil for anything else and for one an Int64 can't hold.
+private def parse_whole(data : Array(UInt8), from : Int64, size : Int64) : Int64?
+  at = from
+  stop = from + size
+  negative = at < stop && data[at] == 45_u8
+  at += 1 if negative
+  return nil if at == stop
+  # Below zero, where there's one number more.
+  v = 0
+  while at < stop
+    d = data[at] &- 48_u8
+    return nil if d > 9_u8
+    # Above this, ten times as much and a digit more still fits.
+    if v > -922_337_203_685_477_580
+      v = v &* 10 &- d.to_i64
+    else
+      tens = v.checked_mul(10) || return nil
+      v = tens.checked_sub(d.to_i64) || return nil
+    end
+    at += 1
+  end
+  return v if negative
+  v == Int64::MIN ? nil : -v
+end
+
+private POWERS_OF_TEN = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+# The number written as the server writes REAL, DOUBLE PRECISION and
+# NUMERIC values; nil for anything else. When the digits fit in 53 bits and
+# the power of ten is exact too, one division gives the nearest Float64;
+# otherwise the standard library's slower reading does.
+private def parse_float(data : Array(UInt8), from : Int64, size : Int64) : Float64?
+  at = from
+  stop = from + size
+  negative = at < stop && data[at] == 45_u8
+  at += 1 if negative
+  digits = 0
+  places = 0
+  pointed = false
+  mantissa = 0_u64
+  while at < stop
+    d = data[at] &- 48_u8
+    if d <= 9_u8
+      mantissa = mantissa &* 10_u64 &+ d.to_u64
+      digits += 1
+      places += 1 if pointed
+    elsif data[at] == 46_u8 && !pointed
+      pointed = true
+    else
+      break
+    end
+    at += 1
+  end
+  return special_float(data, from, size) if digits == 0
+  if at < stop
+    # An exponent: an `e`, maybe a sign, and digits to the end.
+    return nil if data[at] != 101_u8
+    at += 1
+    at += 1 if at < stop && (data[at] == 45_u8 || data[at] == 43_u8)
+    return nil if at == stop
+    while at < stop
+      return nil if data[at] < 48_u8 || data[at] > 57_u8
+      at += 1
+    end
+  elsif digits <= 15 && places <= 22
+    x = mantissa.to_f64 / POWERS_OF_TEN[places]
+    return negative ? -x : x
+  end
+  x = String.from_bytes(data, from, size).to_f64 || return nil
+  # A NUMERIC can be larger than any Float64: an infinity isn't its value.
+  x.finite? ? x : nil
+end
+
+private def special_float(data : Array(UInt8), from : Int64, size : Int64) : Float64?
+  return nil if size < 3 || size > 9
+  case String.from_bytes(data, from, size)
+  when "NaN" then 0.0 / 0.0
+  when "Infinity" then 1.0 / 0.0
+  when "-Infinity" then -1.0 / 0.0
+  else
+    nil
+  end
+end
+
+# The value of a hexadecimal digit as the server writes them; 16 for
+# another byte.
+private def nibble(b : UInt8) : Int64
+  return (b - 48_u8).to_i64 if b >= 48_u8 && b <= 57_u8
+  return (b - 87_u8).to_i64 if b >= 97_u8 && b <= 102_u8
+  16
+end
+
+# The bytes a BYTEA's text stands for, in either of the forms the setting
+# `bytea_output` picks: `\x` and two digits for each byte, or each byte as
+# itself, as `\\` or as `\` and three octal digits. Nil for other text.
+private def read_bytea(data : Array(UInt8), from : Int64, size : Int64) : Array(UInt8)?
+  out = [] of UInt8
+  stop = from + size
+  at = from
+  if size >= 2 && data[from] == 92_u8 && data[from + 1] == 120_u8
+    return nil if size % 2 == 1
+    out.resize!((size - 2) // 2, 0_u8)
+    at = from + 2
+    i = 0
+    while at < stop
+      both = nibble(data[at]) * 16 + nibble(data[at + 1])
+      return nil if nibble(data[at]) > 15 || nibble(data[at + 1]) > 15
+      out[i] = both.to_u8
+      i += 1
+      at += 2
+    end
+    return out
+  end
+  while at < stop
+    b = data[at]
+    if b != 92_u8
+      out << b
+      at += 1
+    elsif at + 1 < stop && data[at + 1] == 92_u8
+      out << 92_u8
+      at += 2
+    else
+      return nil if at + 3 >= stop
+      v = 0
+      3.times do |i|
+        d = data[at + 1 + i]
+        return nil if d < 48_u8 || d > 55_u8
+        v = v * 8 + (d - 48_u8).to_i64
+      end
+      return nil if v > 255
+      out << v.to_u8
+      at += 4
+    end
+  end
+  out
+end
+
+# Notes where each of the `count` cells of a row is, the message being
+# `data` from `from` up to `stop`; false when it isn't a row of so many.
+private def split_row(data : Array(UInt8), from : Int64, stop : Int64, count : Int64, mut cells : Array(Int32)) : Bool
+  return false if stop - from < 2 || big(data, from, 2) != count
+  at = from + 2
+  i = 0
+  while i < count
+    return false if stop - at < 4
+    size = signed(data, at)
+    at += 4
+    return false if size < -1 || size > stop - at
+    cells << at.to_i32
+    cells << size.to_i32
+    at += size if size > 0
+    i += 1
+  end
+  at == stop
+end
+
+# One row of a result. Columns are named by number, from 0, or by name
+# (the first column with that name, in the same case).
+#
+# Each reading method gives a `PostgresError` of kind `Value` when the
+# column isn't there, holds something else, or is NULL; its `_or_nil` twin
+# gives nil for NULL. Nothing is ever cut short to fit.
+#
+# A row keeps the bytes of the read it came in, up to 64 KiB (or its own
+# size when it's larger), as long as it's kept.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::Connection)
+#   _ = c.query!("select 42 as answer")
+#   row = c.next_row!
+#   if row.is_a?(Postgres::Row)
+#     row.int64("answer") # => 42
+#   end
+# end
+# ```
+struct Row
+  private(drop) new
+
+  @batch : Shared(Batch)
+  # The number of its first cell in the batch.
+  @first : Int64
+
+  # About how much memory it takes: its bytes, where each cell is, and
+  # itself.
+  private(drop) def cost : Int64
+    @batch.borrow.row_bytes(@first) + size * 8 + 32
+  end
+
+  # How many columns it has.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.size # => 1
+  #   end
+  # end
+  # ```
+  def size : Int64 = @batch.borrow.types.size
+
+  # The number of the first column named `name`; nil when there's none.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.column_index("answer") # => 0
+  #   end
+  # end
+  # ```
+  def column_index(name : String) : Int64? = @batch.borrow.heading.borrow.index(name)
+
+  # The name of column `index`; "" when there's no such column.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.column_name(0) # => "answer"
+  #   end
+  # end
+  # ```
+  def column_name(index : Int64) : String
+    return "" if index < 0 || index >= size
+    @batch.borrow.heading.borrow.columns[index].name.clone
+  end
+
+  # Whether the column is NULL; true too when there's no such column, since
+  # there's no value to read.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.null?("answer") # => true
+  #   end
+  # end
+  # ```
+  def null?(column : Int64 | String) : Bool
+    cell = @batch.borrow.cell(@first, column) || return true
+    cell.size < 0
+  end
+
+  private def null_error(column : Int64 | String) : PostgresError
+    named = case column
+            in Int64 then column.to_s
+            in String then printable(column, 100).inspect
+            end
+    PostgresError.of(PostgresError::Kind::Value, "column #{named} is NULL")
+  end
+
+  # The column as an `Int64`: a whole number from -2^63 up to 2^63 - 1, in a
+  # column of any type.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.int64("answer") # => 42
+  #   end
+  # end
+  # ```
+  def int64(column : Int64 | String) : Int64 | PostgresError
+    @batch.borrow.int64(@first, column) || null_error(column)
+  end
+
+  # The column as an `Int64`, as `int64` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.int64_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def int64_or_nil(column : Int64 | String) : Int64 | Nil | PostgresError = @batch.borrow.int64(@first, column)
+
+  # The column as a `Float64`: any number a `Float64` can hold, the nearest
+  # one it has.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 1.5 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.float64("answer") # => 1.5
+  #   end
+  # end
+  # ```
+  def float64(column : Int64 | String) : Float64 | PostgresError
+    @batch.borrow.float64(@first, column) || null_error(column)
+  end
+
+  # The column as a `Float64`, as `float64` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.float64_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def float64_or_nil(column : Int64 | String) : Float64 | Nil | PostgresError = @batch.borrow.float64(@first, column)
+
+  # The column as a `Bool`: a BOOL, or a whole number, false when it's 0.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select true as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.bool("answer") # => true
+  #   end
+  # end
+  # ```
+  def bool(column : Int64 | String) : Bool | PostgresError
+    found = @batch.borrow.bool(@first, column)
+    found.nil? ? null_error(column) : found
+  end
+
+  # The column as a `Bool`, as `bool` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.bool_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def bool_or_nil(column : Int64 | String) : Bool | Nil | PostgresError = @batch.borrow.bool(@first, column)
+
+  # The column as text: what the server writes for it, such as `2026-01-31
+  # 10:20:30` for a TIMESTAMP or `{1,2}` for an array. Bytes that aren't UTF-8
+  # are an error; `bytes` reads them.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.string("answer") # => "42"
+  #   end
+  # end
+  # ```
+  def string(column : Int64 | String) : String | PostgresError
+    @batch.borrow.string(@first, column) || null_error(column)
+  end
+
+  # The column as text, as `string` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.string_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def string_or_nil(column : Int64 | String) : String | Nil | PostgresError = @batch.borrow.string(@first, column)
+
+  # The column as bytes: a BYTEA's own, or those of the text `string` gives.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.bytes("answer") # => [52, 50]
+  #   end
+  # end
+  # ```
+  def bytes(column : Int64 | String) : Array(UInt8) | PostgresError
+    @batch.borrow.bytes(@first, column) || null_error(column)
+  end
+
+  # The column as bytes, as `bytes` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.bytes_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def bytes_or_nil(column : Int64 | String) : Array(UInt8) | Nil | PostgresError = @batch.borrow.bytes(@first, column)
+
+  # The column as the kind of value its type has (`Value` says which); nil
+  # when it's NULL.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Postgres::Row)
+  #     row.value("answer") # => 42
+  #   end
+  # end
+  # ```
+  def value(column : Int64 | String) : Value | PostgresError
+    @batch.borrow.value(@first, column)
+  end
+end

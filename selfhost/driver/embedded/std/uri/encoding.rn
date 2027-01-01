@@ -1,0 +1,283 @@
+# Percent-encoding (RFC 3986 §2.1) and the loops over bytes it's made of.
+#
+# Two things keep those loops fast. A question about a byte is a `case`
+# over ranges, which compiles to a few instructions without a branch. And
+# it's asked in the file that has the loop: the compiler doesn't inline a
+# function into another file of its drop, and a call for each byte takes
+# several times as long as the question. (Methods that take a block are
+# always inlined, so those here can be used anywhere.)
+
+# Whether the block holds for some byte of `text`. It looks at every byte,
+# since that way the CPU can look at many at once: it's faster than
+# stopping at the first for anything shorter than a page.
+private def any_byte?(text : String, & : UInt8 -> Bool) : Bool
+  found = 0_u8
+  text.each_byte { |b| found = found | (yield(b) ? 1_u8 : 0_u8) }
+  found == 1_u8
+end
+
+# Where in `from...to` the first byte is that the block holds for, or `to`.
+private def find_byte(text : String, from : Int64, to : Int64, & : UInt8 -> Bool) : Int64
+  i = from
+  while i < to
+    b = text.byte_at_or_nil(i)
+    break if b.nil? || yield(b)
+    i = i &+ 1
+  end
+  i
+end
+
+private def hex?(b : UInt8) : Bool
+  case b
+  when 48_u8..57_u8, 65_u8..70_u8, 97_u8..102_u8 then true
+  else
+    false
+  end
+end
+
+# What the hexadecimal digit `b` stands for, once `hex?` says it's one.
+private def hex_value(b : UInt8) : UInt8 = (b & 15_u8) &+ (b >> 6_u8) &* 9_u8
+
+private def hex_digit(value : UInt8) : UInt8 = value < 10_u8 ? value &+ 48_u8 : value &+ 55_u8
+
+# `text` with each byte the block refuses written as `%XX`. With `plus` a
+# space is written `+`, and the block isn't asked about it.
+private def escape(text : String, plus : Bool, & : UInt8 -> Bool) : String
+  out = [] of UInt8
+  out.resize!(text.bytesize * 3, 0_u8)
+  o = 0
+  text.each_byte do |b|
+    if plus && b == 32_u8
+      out[o] = 43_u8
+      o = o &+ 1
+    elsif yield(b)
+      out[o] = b
+      o = o &+ 1
+    else
+      out[o] = 37_u8
+      out[o &+ 1] = hex_digit(b >> 4_u8)
+      out[o &+ 2] = hex_digit(b & 15_u8)
+      o = o &+ 3
+    end
+  end
+  String.from_bytes(out, 0, o)
+end
+
+# Adds `text` to `out`, escaped as `escape` does.
+private def append(mut out : String, text : String, plus : Bool, & : UInt8 -> Bool)
+  if any_byte?(text) { |b| !yield(b) }
+    out << escape(text, plus) { |b| yield(b) }
+  else
+    out << text
+  end
+end
+
+# The bytes of `text` with each `%XX` the block accepts (it's given the
+# byte) replaced by the byte it stands for, and with `plus` each `+` by a
+# space. Any other `%` stays as it is.
+private def unescape(text : String, plus : Bool, & : UInt8 -> Bool) : Array(UInt8)
+  bytes = text.bytes
+  size = bytes.size
+  i = 0
+  # Where the next byte goes: always behind `i`, so nothing unread is lost.
+  o = 0
+  while i < size
+    b = bytes[i]
+    i = i &+ 1
+    if b == 37_u8 && i &+ 1 < size
+      high = bytes[i]
+      low = bytes[i &+ 1]
+      if hex?(high) && hex?(low)
+        value = (hex_value(high) << 4_u8) | hex_value(low)
+        if yield(value)
+          b = value
+          i = i &+ 2
+        end
+      end
+    elsif plus && b == 43_u8
+      b = 32_u8
+    end
+    bytes[o] = b
+    o = o &+ 1
+  end
+  bytes.resize!(o, 0_u8)
+  bytes
+end
+
+# Whether `text` has any of `A` to `Z`.
+private def capitals?(text : String) : Bool = any_byte?(text) { |b| b >= 65_u8 && b <= 90_u8 }
+
+# `text` with `A` to `Z` in lowercase. Other letters stay: `K`, the Kelvin
+# sign, is a `k` in lowercase, and a host must not turn into another.
+private def ascii_downcase(own text : String) : String
+  return text unless capitals?(text)
+  bytes = text.bytes
+  i = 0
+  while i < bytes.size
+    b = bytes[i]
+    bytes[i] = b >= 65_u8 && b <= 90_u8 ? b | 32_u8 : b
+    i += 1
+  end
+  String.from_bytes(bytes)
+end
+
+# Adds a name or value to a query, or to user information.
+private def write_form(mut out : String, text : String, plus : Bool) : Nil
+  append(mut out, text, plus) { |b| Uri.unreserved?(b) }
+end
+
+# Whether a name or value in a query may stand for something else than
+# what it is.
+private def encoded_form?(text : String) : Bool = any_byte?(text) { |b| b == 37_u8 || b == 43_u8 }
+
+# A name or value a query has written as `text`.
+private def decoded_form(own text : String) : String
+  encoded_form?(text) ? String.from_bytes(unescape(text, plus: true) { |_| true }) : text
+end
+
+struct Uri
+  # Whether `b` is one of RFC 3986's reserved characters, which separate
+  # the parts of a URI: `:/?#[]@` or `!$&'()*+,;=`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.reserved?(47_u8) # => true
+  # Uri.reserved?(97_u8) # => false
+  # ```
+  def self.reserved?(b : UInt8) : Bool = gen_delim?(b) || sub_delim?(b)
+
+  # Whether `b` is one of `:/?#[]@`, which separate one part from another.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.gen_delim?(63_u8) # => true
+  # ```
+  def self.gen_delim?(b : UInt8) : Bool
+    case b
+    when 58_u8, 47_u8, 63_u8, 35_u8, 91_u8, 93_u8, 64_u8 then true
+    else
+      false
+    end
+  end
+
+  # Whether `b` is one of `!$&'()*+,;=`, which may separate pieces inside
+  # a part.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.sub_delim?(38_u8) # => true
+  # ```
+  def self.sub_delim?(b : UInt8) : Bool
+    case b
+    when 33_u8, 36_u8, 38_u8..44_u8, 59_u8, 61_u8 then true
+    else
+      false
+    end
+  end
+
+  # Whether `b` never needs encoding: a letter, a digit or one of `-._~`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.unreserved?(126_u8) # => true
+  # Uri.unreserved?(37_u8) # => false
+  # ```
+  def self.unreserved?(b : UInt8) : Bool
+    case b
+    when 65_u8..90_u8, 97_u8..122_u8, 48_u8..57_u8, 45_u8..46_u8, 95_u8, 126_u8 then true
+    else
+      false
+    end
+  end
+
+  # `text` for use as a path: everything but unreserved characters and `/`
+  # is percent-encoded.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.encode_path("/a b/ü") # => "/a%20b/%C3%BC"
+  # ```
+  def self.encode_path(text : String) : String = encode(text) { |b| b == 47_u8 || unreserved?(b) }
+
+  # `text` for use as one segment of a path: everything but unreserved
+  # characters is percent-encoded, `/` too.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.encode_path_segment("a/b c") # => "a%2Fb%20c"
+  # ```
+  def self.encode_path_segment(text : String) : String = encode_www_form(text, space_to_plus: false)
+
+  # `text` for use as a name or value in a query or a form: everything but
+  # unreserved characters is percent-encoded, and a space is `+` (`%20`
+  # without `space_to_plus`).
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.encode_www_form("a b&c") # => "a+b%26c"
+  # Uri.encode_www_form("a b&c", space_to_plus: false) # => "a%20b%26c"
+  # ```
+  def self.encode_www_form(text : String, space_to_plus : Bool = true) : String
+    return text.clone unless any_byte?(text) { |b| !unreserved?(b) }
+    escape(text, space_to_plus) { |b| unreserved?(b) }
+  end
+
+  # `text` percent-encoded but for the ASCII bytes the block accepts.
+  # Bytes of other characters are always encoded. With `space_to_plus`
+  # every space is `+`, whatever the block says.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.encode("a=b c&d") { |b| b == 61_u8 || Uri.unreserved?(b) } # => "a=b%20c%26d"
+  # ```
+  def self.encode(text : String, space_to_plus : Bool = false, & : UInt8 -> Bool) : String
+    escape(text, space_to_plus) { |b| b < 128_u8 && yield(b) }
+  end
+
+  # `text` with each `%XX` replaced by the byte it stands for; a `%`
+  # without two hexadecimal digits stays. Bytes that aren't UTF-8 become
+  # U+FFFD. `+` stays unless `plus_to_space` is set.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.decode("a%20b+c") # => "a b+c"
+  # Uri.decode("100%") # => "100%"
+  # ```
+  def self.decode(text : String, plus_to_space : Bool = false) : String
+    # A `+` that stays only costs time here.
+    return text.clone unless encoded_form?(text)
+    String.from_bytes(unescape(text, plus_to_space) { |_| true })
+  end
+
+  # `decode`, but the block, given an ASCII byte, says whether its `%XX`
+  # stays as it's written. Bytes of other characters are always decoded.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # # A `/` stays encoded, so the path keeps its segments.
+  # Uri.decode("a%2Fb%20c") { |b| b == 47_u8 } # => "a%2Fb c"
+  # ```
+  def self.decode(text : String, plus_to_space : Bool = false, & : UInt8 -> Bool) : String
+    String.from_bytes(unescape(text, plus_to_space) { |b| b > 127_u8 || !yield(b) })
+  end
+
+  # A name or value read from a query or a form: `decode` with `+` as a
+  # space (unless `plus_to_space` is false).
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.decode_www_form("a+b%26c") # => "a b&c"
+  # ```
+  def self.decode_www_form(text : String, plus_to_space : Bool = true) : String = decode(text, plus_to_space)
+end

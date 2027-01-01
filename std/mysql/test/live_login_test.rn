@@ -1,0 +1,351 @@
+# Every way of logging in to a real MySQL 8 server, and TLS.
+require "./helper"
+require "./live"
+require "mysql"
+
+# Passwords at the edges: as long as the nonce and longer, and not ASCII.
+PASSWORDS = ["secret", "exactly-20-bytes-xx.", "longer than the twenty bytes of the nonce, by quite some way; and then more", "pässwörd-日本語-🔑-ñ", "a%2Fb:c@d'e\"f\\g h"]
+
+def quote(password : String) : String = "'" + password.gsub("\\", "\\\\").gsub("'", "\\'") + "'"
+
+# The whole of caching_sha2_password, for a way of logging in that isn't
+# known to the server yet: without its cache the server needs the password
+# itself, which a plain connection refuses to send. After a full login the
+# proof is enough, on any connection.
+def full_then_fast(server : Options, name : String, way : Options -> Options, line : String)
+  admin = connected(server)
+  PASSWORDS.each do |password|
+    account!(mut admin, name, "identified with caching_sha2_password by #{quote(password)}")
+    _ = run!(mut admin, "flush privileges")
+    plain = plain_as(server, name, password)
+    refused = attempt(plain)
+    assert(refused.starts_with?("Auth 0: caching_sha2_password can't send the password without TLS"))
+    assert(!refused.includes?(password))
+    # In full. It's what fills the cache.
+    assert_eq(attempt(way.call(plain)), "in by caching_sha2_password, #{line}")
+    # The fast path: the same connection as was refused.
+    assert_eq(attempt(plain), "in by caching_sha2_password, plain")
+    # And the fast path along the way just used.
+    assert_eq(attempt(way.call(plain)), "in by caching_sha2_password, #{line}")
+    _ = run!(mut admin, "flush privileges")
+    assert(attempt(plain).starts_with?("Auth 0: "))
+    # A wrong password, with the account cached and not.
+    wrong = way.call(plain)
+    wrong.password = password + "x"
+    assert(attempt(wrong).starts_with?("Server 1045: Access denied for user '#{name}'"))
+    assert_eq(attempt(way.call(plain)), "in by caching_sha2_password, #{line}")
+    assert(attempt(wrong).starts_with?("Server 1045: Access denied for user '#{name}'"))
+    assert(!attempt(wrong).includes?(password))
+  end
+  _ = run!(mut admin, "drop user #{name}")
+end
+
+test "live: caching_sha2_password in full over TLS, then fast" do
+  if server = live
+    full_then_fast(server, "sha2_tls", ->(o : Options) { secured(o) }, "tls")
+  end
+end
+
+def secured(o : Options) : Options
+  s = o.clone
+  s.ssl_mode = SslMode::VerifyIdentity
+  s.ssl_ca = FOLDER + "ca.pem"
+  s
+end
+
+test "live: caching_sha2_password in full over a Unix socket, then fast" do
+  if server = live
+    path = unix_as(server, "x", "x").socket.clone
+    full_then_fast(server, "sha2_unix", ->(o : Options) { on_socket(o, path) }, "unix")
+  end
+end
+
+def on_socket(o : Options, path : String?) : Options
+  s = o.clone
+  s.socket = path.clone
+  s
+end
+
+test "live: caching_sha2_password in full by RSA with the key in a file, then fast" do
+  if server = live
+    file = key_file(server)
+    full_then_fast(server, "sha2_file", ->(o : Options) { with_key(o, file) }, "plain")
+  end
+end
+
+def with_key(o : Options, file : String) : Options
+  s = o.clone
+  s.server_public_key = file.clone
+  s
+end
+
+test "live: caching_sha2_password in full by RSA with the key asked for, then fast" do
+  if server = live
+    full_then_fast(server, "sha2_ask", ->(o : Options) { asking(o) }, "plain")
+  end
+end
+
+def asking(o : Options) : Options
+  s = o.clone
+  s.get_server_public_key = true
+  s
+end
+
+test "live: a key file of another server's key is refused by the server" do
+  if server = live
+    admin = connected(server)
+    account!(mut admin, "sha2_wrongkey", "identified with caching_sha2_password by 'secret'")
+    said = attempt(with_key(plain_as(server, "sha2_wrongkey", "secret"), FOLDER + "server.pub"))
+    assert(said.starts_with?("Server "))
+    _ = run!(mut admin, "drop user sha2_wrongkey")
+  end
+end
+
+test "live: accounts without a password" do
+  if server = live
+    admin = connected(server)
+    ["caching_sha2_password", "sha256_password"].each do |plugin|
+      account!(mut admin, "nopass", "identified with #{plugin} by ''")
+      _ = run!(mut admin, "flush privileges")
+      assert_eq(attempt(plain_as(server, "nopass", "")), "in by #{plugin}, plain")
+      assert_eq(attempt(secure_as(server, "nopass", "")), "in by #{plugin}, tls")
+      assert_eq(attempt(unix_as(server, "nopass", "")), "in by #{plugin}, unix")
+      # One that's given anyway is wrong.
+      assert(attempt(secure_as(server, "nopass", "x")).starts_with?("Server 1045: "))
+      # And none where there is one.
+      account!(mut admin, "nopass", "identified with #{plugin} by 'secret'")
+      assert(attempt(secure_as(server, "nopass", "")).starts_with?("Server 1045: "))
+      assert(attempt(plain_as(server, "nopass", "")).starts_with?("Server 1045: "))
+    end
+    _ = run!(mut admin, "drop user nopass")
+  end
+end
+
+test "live: sha256_password over TLS, a Unix socket and by RSA" do
+  if server = live
+    admin = connected(server)
+    file = key_file(server)
+    PASSWORDS.each do |password|
+      account!(mut admin, "sha256", "identified with sha256_password by #{quote(password)}")
+      plain = plain_as(server, "sha256", password)
+      assert(attempt(plain).starts_with?("Auth 0: sha256_password can't send the password"))
+      assert_eq(attempt(secure_as(server, "sha256", password)), "in by sha256_password, tls")
+      # To this method a Unix socket is a line like any other.
+      socket = unix_as(server, "sha256", password)
+      assert(attempt(socket).starts_with?("Auth 0: sha256_password can't send the password"))
+      assert_eq(attempt(asking(socket)), "in by sha256_password, unix")
+      assert_eq(attempt(with_key(socket, file)), "in by sha256_password, unix")
+      assert_eq(attempt(with_key(plain, file)), "in by sha256_password, plain")
+      assert_eq(attempt(asking(plain)), "in by sha256_password, plain")
+      wrong = plain
+      wrong.password = "wrong"
+      assert(attempt(asking(wrong)).starts_with?("Server 1045: "))
+    end
+    _ = run!(mut admin, "drop user sha256")
+  end
+end
+
+test "live: a password too long for RSA is an error, and TLS takes it" do
+  if server = live
+    admin = connected(server)
+    password = "0123456789" * 24
+    account!(mut admin, "sha2_long", "identified with caching_sha2_password by '#{password}'")
+    said = attempt(asking(plain_as(server, "sha2_long", password)))
+    assert(said.starts_with?("Auth 0: the password can't be encrypted with the server's public key"))
+    assert_eq(attempt(secure_as(server, "sha2_long", password)), "in by caching_sha2_password, tls")
+    _ = run!(mut admin, "drop user sha2_long")
+  end
+end
+
+# ----- TLS -----
+
+# The connection's TLS as both sides see it: whether, the version the
+# server gives, and that they agree on the cipher.
+def tls_seen(options : Options) : String
+  c = Mysql.connect(options)
+  case c
+  in Connection then both_views(c)
+  in MysqlError then "#{c.kind}: #{c.message}"
+  in Cancelled then "cancelled"
+  end
+end
+
+def both_views(own connection : Connection) : String
+  c = connection
+  version = one!(mut c, "show session status like 'Ssl_version'")
+  cipher = one!(mut c, "show session status like 'Ssl_cipher'")
+  same = cipher == c.cipher ? "same cipher" : "server says #{cipher}, client #{c.cipher}"
+  "#{c.tls?} #{version} #{same}#{c.cipher.empty? ? ", none" : ""}"
+end
+
+def with_mode(o : Options, mode : SslMode, ca : String?) : Options
+  s = o.clone
+  s.ssl_mode = mode
+  s.ssl_ca = ca.clone
+  s
+end
+
+# Sets what the server uses for new TLS connections.
+def reload!(mut admin : Connection, versions : String, certificate : String)
+  folder = Dir.current
+  if folder.is_a?(String)
+    _ = run!(mut admin, "set global tls_version = '#{versions}'")
+    _ = run!(mut admin, "set global ssl_cert = '#{folder}/#{FOLDER}#{certificate}.pem'")
+    _ = run!(mut admin, "set global ssl_key = '#{folder}/#{FOLDER}#{certificate}.key'")
+    _ = run!(mut admin, "alter instance reload tls")
+  end
+end
+
+test "live: every SslMode with TLS 1.3 and with TLS 1.2" do
+  if server = live
+    admin = connected(server)
+    account!(mut admin, "tls_modes", "identified by 'secret'")
+    base = secure_as(server, "tls_modes", "secret")
+    # Fills the cache, so a plain connection can log in too.
+    assert_eq(attempt(base), "in by caching_sha2_password, tls")
+    good = FOLDER + "ca.pem"
+    bad = FOLDER + "other.pem"
+    ["TLSv1.3", "TLSv1.2"].each do |version|
+      reload!(mut admin, version, "server")
+      seen = "true #{version} same cipher"
+      assert_eq(tls_seen(with_mode(base, SslMode::Disabled, nil)), "false  same cipher, none")
+      # These two encrypt, and don't look at whose certificate it is.
+      [SslMode::Preferred, SslMode::Required].each do |mode|
+        assert_eq(tls_seen(with_mode(base, mode, nil)), seen)
+        assert_eq(tls_seen(with_mode(base, mode, bad)), seen)
+      end
+      [SslMode::VerifyCa, SslMode::VerifyIdentity].each do |mode|
+        assert_eq(tls_seen(with_mode(base, mode, good)), seen)
+        assert(tls_seen(with_mode(base, mode, bad)).starts_with?("Tls: TLS handshake failed: certificate verify failed"))
+        # The system's authorities didn't sign it either.
+        if !(ENV["SSL_CERT_FILE"]? || "").ends_with?("fixtures/mysql/ca.pem")
+          assert(tls_seen(with_mode(base, mode, nil)).starts_with?("Tls: "))
+        end
+      end
+    end
+    reload!(mut admin, "TLSv1.2,TLSv1.3", "server")
+    _ = run!(mut admin, "drop user tls_modes")
+  end
+end
+
+test "live: the certificate's names" do
+  if server = live
+    admin = connected(server)
+    account!(mut admin, "tls_names", "identified by 'secret'")
+    base = secure_as(server, "tls_names", "secret")
+    # A name and an address, both of which it has.
+    ["localhost", "127.0.0.1"].each do |host|
+      o = base.clone
+      o.host = host
+      assert_eq(attempt(o), "in by caching_sha2_password, tls")
+    end
+    ["elsewhere", "no_names"].each do |certificate|
+      reload!(mut admin, "TLSv1.2,TLSv1.3", certificate)
+      ["localhost", "127.0.0.1"].each do |host|
+        o = base.clone
+        o.host = host
+        assert(attempt(o).starts_with?("Tls 0: TLS handshake failed: certificate verify failed"))
+        o.ssl_mode = SslMode::VerifyCa
+        assert_eq(attempt(o), "in by caching_sha2_password, tls")
+      end
+    end
+    reload!(mut admin, "TLSv1.2,TLSv1.3", "server")
+    assert_eq(attempt(base), "in by caching_sha2_password, tls")
+    _ = run!(mut admin, "drop user tls_names")
+  end
+end
+
+test "live: TLS over a Unix socket when it's asked for" do
+  if server = live
+    admin = connected(server)
+    account!(mut admin, "tls_unix", "identified by 'secret'")
+    o = unix_as(server, "tls_unix", "secret")
+    assert_eq(tls_seen(o), "false  same cipher, none")
+    o.ssl_mode = SslMode::Preferred
+    assert_eq(tls_seen(o), "false  same cipher, none")
+    o.ssl_mode = SslMode::Required
+    assert_eq(tls_seen(o), "true TLSv1.3 same cipher")
+    _ = run!(mut admin, "drop user tls_unix")
+  end
+end
+
+test "live: accounts that require TLS, and a certificate of the client's" do
+  if server = live
+    admin = connected(server)
+    account!(mut admin, "needs_tls", "identified by 'secret' require ssl")
+    account!(mut admin, "needs_cert", "identified by 'secret' require x509")
+    account!(mut admin, "needs_name", "identified by 'secret' require subject '/CN=mysql_next client'")
+    assert_eq(attempt(secure_as(server, "needs_tls", "secret")), "in by caching_sha2_password, tls")
+    refused = attempt(plain_as(server, "needs_tls", "secret"))
+    assert(refused.starts_with?("Server 1045: "))
+    ["needs_cert", "needs_name"].each do |name|
+      o = secure_as(server, name, "secret")
+      assert(attempt(o).starts_with?("Server 1045: "))
+      o.ssl_cert = FOLDER + "client.pem"
+      o.ssl_key = FOLDER + "client.key"
+      ["TLSv1.3", "TLSv1.2"].each do |version|
+        reload!(mut admin, version, "server")
+        assert_eq(tls_seen(o), "true #{version} same cipher")
+      end
+      reload!(mut admin, "TLSv1.2,TLSv1.3", "server")
+    end
+    # A key that isn't the certificate's.
+    o = secure_as(server, "needs_cert", "secret")
+    o.ssl_cert = FOLDER + "client.pem"
+    o.ssl_key = FOLDER + "server.key"
+    assert(attempt(o).starts_with?("Tls 0: reading ssl_key: "))
+    ["needs_tls", "needs_cert", "needs_name"].each { |name| run!(mut admin, "drop user #{name}") }
+  end
+end
+
+# ----- what the driver doesn't speak -----
+
+test "live: methods the driver doesn't have, first or second" do
+  if server = live
+    admin = connected(server)
+    # Test plugins that come with the server. One wants the password as it
+    # is, the other a method of its own.
+    found = admin.exec!("install plugin cleartext_plugin_server soname 'auth_test_plugin.so'")
+    again = admin.exec!("install plugin test_plugin_server soname 'auth_test_plugin.so'")
+    if one!(mut admin, "select count(*) from information_schema.plugins where plugin_name in ('cleartext_plugin_server', 'test_plugin_server')") != "2"
+      STDERR.puts("skipped: the server has no test plugins (#{found.is_a?(MysqlError)}, #{again.is_a?(MysqlError)})")
+      return
+    end
+    {"cleartext_plugin_server" => "mysql_clear_password", "test_plugin_server" => "auth_test_plugin"}.each do |plugin, wanted|
+      account!(mut admin, "odd", "identified with #{plugin} as 'secret'")
+      [plain_as(server, "odd", "secret"), secure_as(server, "odd", "secret"), unix_as(server, "odd", "secret")].each do |o|
+        assert_eq(attempt(o), "Auth 0: the server asks for a login method this driver doesn't have: \"#{wanted}\"")
+      end
+      _ = run!(mut admin, "set global authentication_policy = '*,*'")
+      account!(mut admin, "two_steps", "identified with caching_sha2_password by 'first' and identified with #{plugin} as 'secret'")
+      [secure_as(server, "two_steps", "first"), unix_as(server, "two_steps", "first")].each do |o|
+        assert_eq(attempt(o), "Auth 0: the account needs a second login method after the password, which this driver doesn't have: \"#{wanted}\"")
+      end
+      assert(attempt(secure_as(server, "two_steps", "wrong")).starts_with?("Server 1045: "))
+      _ = run!(mut admin, "set global authentication_policy = '*,,'")
+    end
+    _ = run!(mut admin, "drop user odd")
+    _ = run!(mut admin, "drop user two_steps")
+    _ = run!(mut admin, "uninstall plugin cleartext_plugin_server")
+    _ = run!(mut admin, "uninstall plugin test_plugin_server")
+  end
+end
+
+test "live: the server's own reasons not to log in" do
+  if server = live
+    o = server.clone
+    o.database = "no_such_database"
+    assert_eq(attempt(o), "Server 1049: Unknown database 'no_such_database'")
+    assert(attempt(secure_as(server, "nobody_here", "x")).starts_with?("Server 1045: "))
+  end
+end
+
+test "live: nothing listens there" do
+  if server = live
+    o = server
+    o.port = 1
+    assert(attempt(o).starts_with?("Connect 0: connecting to "))
+    o.socket = "/nonexistent/mysql.sock"
+    assert(attempt(o).starts_with?("Connect 0: connecting to /nonexistent/mysql.sock: "))
+  end
+end

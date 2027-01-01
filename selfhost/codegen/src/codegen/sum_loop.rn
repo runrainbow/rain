@@ -1,0 +1,434 @@
+# crates/codegen_llvm/src/sum_loop.rs: summing loops, `while i < a.size`
+# loops whose body only adds `a[i]` to an `Int64` total and steps `i` by
+# one (`a.each { |v| total += v }` and `a.sum { |v| v }` inline to the
+# same shape).
+#
+# Every `+` there is checked (SPEC §4), and a check after each element
+# keeps LLVM from vectorizing the sum. So before the loop's header, the
+# generated code tries to take 256 elements at once: when the index is in
+# range for all of them, the total is within ±2^62 and every element
+# within ±2^54, no partial sum can overflow, so their wrapping sum, which
+# LLVM vectorizes, is exactly what the checked additions would compute.
+# Otherwise, or when an element is too big, the next 256 elements run as
+# written, so an overflow still panics at the same element with the same
+# message. The block's loop asks LLVM for two-element vectors, four at a
+# time (`!9005`). After a block of elements the next element always runs
+# as written too: it sets the body's other locals to what the last
+# iteration leaves in them.
+#
+# Rust's free functions are `SumLoops`'; its `matches` is
+# `SumLoops.match_at`, its `FnGen::sum_fast_path` is
+# `Gen#sum_fast_path!`.
+
+require "hir"
+require "mir"
+require "./ir"
+
+# A summing loop, found by `SumLoops.find`.
+@[Derive(Clone)]
+struct SumLoop
+  # The loop's header block (`i < a.size`).
+  property header : Int64 = 0
+  # The index local.
+  property index : Mir::Local = Mir::Local.new(0)
+  # The total.
+  property total : Mir::Local = Mir::Local.new(0)
+  # The array (an `Array(Int64)` place).
+  property array : Mir::Place = Mir::Place.local(Mir::Local.new(0))
+end
+
+# What a local holds during one iteration, as far as the match goes.
+@[Derive(Eq, Clone)]
+enum SumVal
+  # Unknown (not written yet this iteration, or anything else).
+  Unknown
+  # The index at the start of the iteration.
+  Index
+  # The index plus one.
+  Next
+  # The element at the index.
+  Elem
+  # The total plus the element.
+  Sum
+end
+
+# sum_loop.rs's free functions.
+module SumLoops
+  # Elements taken at once.
+  CHUNK = 256_i64
+
+  # Whether local `l` is an `Int64`.
+  def self.is_int64(f : Mir::Function, l : Mir::Local) : Bool = Ir.is_prim(f.locals[l.index].ty, Mir::Prim::Int64)
+
+  # A whole local (no fields): its index, or -1.
+  def self.whole(pl : Mir::Place) : Int64 = pl.fields.empty? ? pl.local.index : -1_i64
+
+  # The summing loops of `f`, by header block.
+  def self.find(p : Mir::Program, f : Mir::Function) : Array(SumLoop)
+    preds = [] of Int64
+    f.blocks.size.times { preds << 0_i64 }
+    f.blocks.each do |b|
+      Ir.succs(b.term).each { |t| preds[t] = preds[t] + 1 }
+    end
+    out = [] of SumLoop
+    h = 0
+    while h < f.blocks.size
+      if s = SumLoops.match_at(p, f, h, preds)
+        out << s
+      end
+      h += 1
+    end
+    out
+  end
+
+  # The header's first statement, `len = a.size`: `{len, a}`.
+  private def self.size_stmt(s : Mir::Statement) : {Mir::Place, Mir::Place}?
+    case s
+    in Mir::Statement::Assign(lp, rv)
+      case rv
+      in Mir::Rvalue::Call(callee, args)
+        if SumLoops.callee_is(callee, "array", "size") && args.size == 1
+          case args[0]
+          in Mir::Operand::Ref(a) then return {lp.clone, a.clone}
+          else
+          end
+        end
+      else
+      end
+    else
+    end
+    nil
+  end
+
+  # Whether a callee is `Array(op)` (`kind` "array") or
+  # `Intrinsic(Int64, op)` ("int64").
+  private def self.callee_is(c : Mir::Callee, kind : String, op : String) : Bool
+    case c
+    in Mir::Callee::Array(o) then return kind == "array" && o == op
+    in Mir::Callee::Intrinsic(t, o) then return kind == "int64" && t == Mir::Prim::Int64 && o == op
+    else
+    end
+    false
+  end
+
+  # The header's second statement, `c = i < len`: `{c, i, len}`.
+  private def self.lt_stmt(s : Mir::Statement) : {Mir::Place, Mir::Place, Mir::Place}?
+    case s
+    in Mir::Statement::Assign(cp, rv)
+      case rv
+      in Mir::Rvalue::Call(callee, args)
+        if SumLoops.callee_is(callee, "int64", "<") && args.size == 2
+          ip = SumLoops.copy_place(args[0])
+          lp2 = SumLoops.copy_place(args[1])
+          if a = ip
+            if b = lp2
+              return {cp.clone, a.clone, b.clone}
+            end
+          end
+        end
+      else
+      end
+    else
+    end
+    nil
+  end
+
+  # The place an `Operand::Copy` reads, or nil.
+  private def self.copy_place(o : Mir::Operand) : Mir::Place?
+    case o
+    in Mir::Operand::Copy(pl) then return pl.clone
+    else
+    end
+    nil
+  end
+
+  # The place an `Operand::Ref` lends, or nil.
+  private def self.ref_place(o : Mir::Operand) : Mir::Place?
+    case o
+    in Mir::Operand::Ref(pl) then return pl.clone
+    else
+    end
+    nil
+  end
+
+  # The header's end, `if c then body else exit`: `{c, body}`.
+  private def self.if_term(t : Mir::Terminator) : {Mir::Place, Int64}?
+    case t
+    in Mir::Terminator::If(c, body, _)
+      if cp = SumLoops.copy_place(c)
+        return {cp, body.index}
+      end
+    else
+    end
+    nil
+  end
+
+  # Whether `pl` is an `Array(Int64)`.
+  private def self.int64_array(p : Mir::Program, f : Mir::Function, pl : Mir::Place) : Bool
+    case p.place_ty(f, pl)
+    in Mir::Ty::Array(e) then return Ir.is_prim(e.value, Mir::Prim::Int64)
+    else
+    end
+    false
+  end
+
+  # Whether an operand is the constant `1` of type `Int64`.
+  private def self.const_one(o : Mir::Operand) : Bool
+    case o
+    in Mir::Operand::Const(c)
+      case c
+      in Mir::Const::Int(v, t) then return t == Mir::Prim::Int64 && !v.negative && v.magnitude == 1_u64
+      else
+      end
+    else
+    end
+    false
+  end
+
+  # Rust's `matches`: the summing loop whose header is block `h`, if it is
+  # one.
+  def self.match_at(p : Mir::Program, f : Mir::Function, h : Int64, preds : Array(Int64)) : SumLoop?
+    # The header: `len = a.size; c = i < len; if c then body else exit`.
+    return nil if f.blocks[h].stmts.size != 2
+    first = SumLoops.size_stmt(f.blocks[h].stmts[0].s)
+    return nil if first.nil?
+    lp = first[0]
+    array = first[1].clone
+    # An `Array(Int64)`, not reached through another array's element or a
+    # `Shared` handle.
+    return nil if !array.indices.empty? || array.fields.includes?(Mir::DEREF)
+    return nil if !SumLoops.int64_array(p, f, array)
+    len = SumLoops.whole(lp)
+    return nil if len < 0
+    second = SumLoops.lt_stmt(f.blocks[h].stmts[1].s)
+    return nil if second.nil?
+    cp = second[0]
+    ip = second[1]
+    lp2 = second[2]
+    index = SumLoops.whole(ip)
+    return nil if index < 0
+    l2 = SumLoops.whole(lp2)
+    return nil if l2 < 0 || l2 != len
+    term = SumLoops.if_term(f.blocks[h].term)
+    return nil if term.nil?
+    c = term[0]
+    body = term[1]
+    wc = SumLoops.whole(c)
+    wcp = SumLoops.whole(cp)
+    return nil if wc < 0 || wcp < 0 || wc != wcp
+    # The body: a chain of blocks, each entered only from the one before,
+    # ending in a jump back to the header.
+    chain = [] of Int64
+    b = body
+    while true
+      return nil if b == h || preds[b] != 1 || chain.includes?(b)
+      chain << b
+      next_b = SumLoops.goto_of(f.blocks[b].term)
+      return nil if next_b < 0
+      break if next_b == h
+      b = next_b
+    end
+    # Follow what each local holds through one iteration.
+    val = [] of SumVal
+    f.locals.size.times { val << SumVal::Unknown }
+    val[index] = SumVal::Index
+    total = -1_i64
+    sums = 0
+    at = array.index(Mir::Local.new(index))
+    chain.each do |cb|
+      f.blocks[cb].stmts.each do |st|
+        step = SumLoops.step(f, st.s, array, at, index, len, total, val)
+        return nil if step[0] < 0
+        if step[1] >= 0
+          total = step[1]
+          sums += 1
+        end
+        val[step[0]] = step[2]
+      end
+    end
+    return nil if total < 0
+    return nil if sums != 1 || val[index] != SumVal::Next || val[total] != SumVal::Sum
+    SumLoop.new(header: h, index: Mir::Local.new(index), total: Mir::Local.new(total), array: array)
+  end
+
+  # Where a block jumps with `Goto`, or -1.
+  private def self.goto_of(t : Mir::Terminator) : Int64
+    case t
+    in Mir::Terminator::Goto(to) then return to.index
+    else
+    end
+    -1
+  end
+
+  # Rust's `read`: what an operand holds during the iteration.
+  private def self.read(val : Array(SumVal), o : Mir::Operand, at : Mir::Place) : SumVal
+    pl = SumLoops.copy_place(o)
+    if pl.nil?
+      pl = SumLoops.ref_place(o)
+    end
+    if q = pl
+      l = SumLoops.whole(q)
+      return val[l] if l >= 0
+      if q == at && q.indices.size == 1 && val[q.indices[0].index] == SumVal::Index
+        return SumVal::Elem
+      end
+    end
+    SumVal::Unknown
+  end
+
+  # One statement of the body: `{local written, new total or -1, what
+  # it holds now}`, or a negative local when the loop doesn't match. A
+  # `CheckIndex` writes nothing: it gives back the index's own value.
+  private def self.step(f : Mir::Function, s : Mir::Statement, array : Mir::Place, at : Mir::Place, index : Int64, len : Int64, total : Int64, val : Array(SumVal)) : {Int64, Int64, SumVal}
+    bad = {-1_i64, -1_i64, SumVal::Unknown}
+    case s
+    in Mir::Statement::CheckIndex(a, i)
+      if ap = SumLoops.ref_place(a)
+        if ap == array
+          return bad if SumLoops.read(val, i, at) != SumVal::Index
+          return {index, -1_i64, val[index]}
+        end
+      end
+      return bad
+    in Mir::Statement::Assign(dp, rv)
+      d = SumLoops.whole(dp)
+      return bad if d < 0
+      return bad if !SumLoops.is_int64(f, Mir::Local.new(d)) || d == array.local.index || d == len
+      r = SumLoops.rvalue(rv, array, at, index, total, val)
+      v = r[0]
+      return bad if v == SumVal::Unknown
+      new_total = r[1]
+      # The index is written only with the index plus one, the total only
+      # with the sum.
+      return bad if d == index && v != SumVal::Next
+      t = new_total >= 0 ? new_total : total
+      return bad if t >= 0 && d == t && v != SumVal::Sum
+      return {d, new_total, v}
+    else
+    end
+    bad
+  end
+
+  # What an assigned value holds, and the total it found (or -1); Unknown
+  # when the loop doesn't match.
+  private def self.rvalue(rv : Mir::Rvalue, array : Mir::Place, at : Mir::Place, index : Int64, total : Int64, val : Array(SumVal)) : {SumVal, Int64}
+    bad = {SumVal::Unknown, -1_i64}
+    case rv
+    in Mir::Rvalue::Use(o) then return {SumLoops.read(val, o, at), -1_i64}
+    in Mir::Rvalue::Index(a, i, nilable, field)
+      if ap = SumLoops.ref_place(a)
+        if ap == array && !nilable && field.nil?
+          return bad if SumLoops.read(val, i, at) != SumVal::Index
+          return {SumVal::Elem, -1_i64}
+        end
+      end
+      return bad
+    in Mir::Rvalue::Call(callee, args)
+      return bad if !SumLoops.callee_is(callee, "int64", "+")
+      return bad if args.size != 2
+      rx = SumLoops.read(val, args[0], at)
+      ry = SumLoops.read(val, args[1], at)
+      if rx == SumVal::Index && SumLoops.const_one(args[1])
+        return {SumVal::Next, -1_i64}
+      end
+      if total < 0 && ((rx == SumVal::Unknown && ry == SumVal::Elem) || (rx == SumVal::Elem && ry == SumVal::Unknown))
+        # The first read of the total: whatever isn't the element.
+        tp = rx == SumVal::Unknown ? SumLoops.copy_or_ref(args[0]) : SumLoops.copy_or_ref(args[1])
+        if q = tp
+          t = SumLoops.whole(q)
+          return bad if t < 0 || t == index || val[t] != SumVal::Unknown
+          return {SumVal::Sum, t}
+        end
+      end
+      return bad
+    else
+    end
+    bad
+  end
+
+  # Rust's `Operand::place`: the place any operand but a constant names.
+  private def self.copy_or_ref(o : Mir::Operand) : Mir::Place?
+    if q = o.place
+      return q
+    end
+    nil
+  end
+end
+
+struct Gen
+  # The fast path in front of a summing loop's header (see this file's
+  # header); it falls through to `bbH.loop`, the header as written.
+  # `%sumH` counts the elements left to run as written before the next
+  # try.
+  def sum_fast_path!(p : Mir::Program, f : Mir::Function, s : SumLoop) : Nil
+    h = s.header
+    @allocas << "  %sum#{h} = alloca i64\n  store i64 0, ptr %sum#{h}\n"
+    scalar = "bb#{h}.loop"
+    ia = addr!(p, f, Mir::Place.local(s.index))
+    ta = addr!(p, f, Mir::Place.local(s.total))
+    aa = addr!(p, f, s.array)
+    st = Ir::STR
+    k = SumLoops::CHUNK
+    # Bounds for the conservative test: |total| <= 2^62, |x| <= 2^54.
+    tb = 4611686018427387904_u64
+    xb = 18014398509481984_u64
+    t2 = "-9223372036854775808"
+    x2 = 36028797018963968_u64
+    hdr = Ir::HEADER
+    elt = Ir::ELEMENT
+    code = <<-CODE
+      %sum#{h}.b = load i64, ptr %sum#{h}
+      %sum#{h}.z = icmp eq i64 %sum#{h}.b, 0
+      br i1 %sum#{h}.z, label %sum#{h}.try, label %sum#{h}.count
+    sum#{h}.count:
+      %sum#{h}.b1 = sub i64 %sum#{h}.b, 1
+      store i64 %sum#{h}.b1, ptr %sum#{h}
+      br label %#{scalar}
+    sum#{h}.try:
+      %sum#{h}.i = load i64, ptr #{ia}
+      %sum#{h}.t = load i64, ptr #{ta}
+      %sum#{h}.lp = getelementptr inbounds #{st}, ptr #{aa}, i32 0, i32 1
+      %sum#{h}.len = load i64, ptr %sum#{h}.lp#{hdr}
+      %sum#{h}.rem = sub i64 %sum#{h}.len, %sum#{h}.i
+      %sum#{h}.c1 = icmp sge i64 %sum#{h}.i, 0
+      %sum#{h}.c2 = icmp sgt i64 %sum#{h}.rem, #{k}
+      %sum#{h}.tt = add i64 %sum#{h}.t, #{tb}
+      %sum#{h}.c3 = icmp ult i64 %sum#{h}.tt, #{t2}
+      %sum#{h}.c12 = and i1 %sum#{h}.c1, %sum#{h}.c2
+      %sum#{h}.ok = and i1 %sum#{h}.c12, %sum#{h}.c3
+      br i1 %sum#{h}.ok, label %sum#{h}.go, label %sum#{h}.slow
+    sum#{h}.slow:
+      store i64 #{k}, ptr %sum#{h}
+      br label %#{scalar}
+    sum#{h}.go:
+      %sum#{h}.bp = getelementptr inbounds #{st}, ptr #{aa}, i32 0, i32 0
+      %sum#{h}.buf = load ptr, ptr %sum#{h}.bp#{hdr}
+      %sum#{h}.base = getelementptr inbounds i64, ptr %sum#{h}.buf, i64 %sum#{h}.i
+      br label %sum#{h}.body
+    sum#{h}.body:
+      %sum#{h}.k = phi i64 [ 0, %sum#{h}.go ], [ %sum#{h}.k1, %sum#{h}.body ]
+      %sum#{h}.s = phi i64 [ 0, %sum#{h}.go ], [ %sum#{h}.s1, %sum#{h}.body ]
+      %sum#{h}.m = phi i64 [ 0, %sum#{h}.go ], [ %sum#{h}.m1, %sum#{h}.body ]
+      %sum#{h}.p = getelementptr inbounds i64, ptr %sum#{h}.base, i64 %sum#{h}.k
+      %sum#{h}.x = load i64, ptr %sum#{h}.p#{elt}
+      %sum#{h}.s1 = add i64 %sum#{h}.s, %sum#{h}.x
+      %sum#{h}.xx = add i64 %sum#{h}.x, #{xb}
+      %sum#{h}.m1 = or i64 %sum#{h}.m, %sum#{h}.xx
+      %sum#{h}.k1 = add nuw nsw i64 %sum#{h}.k, 1
+      %sum#{h}.e = icmp eq i64 %sum#{h}.k1, #{k}
+      br i1 %sum#{h}.e, label %sum#{h}.end, label %sum#{h}.body, !llvm.loop !9005
+    sum#{h}.end:
+      %sum#{h}.big = icmp uge i64 %sum#{h}.m1, #{x2}
+      br i1 %sum#{h}.big, label %sum#{h}.slow, label %sum#{h}.done
+    sum#{h}.done:
+      %sum#{h}.t1 = add nsw i64 %sum#{h}.t, %sum#{h}.s1
+      store i64 %sum#{h}.t1, ptr #{ta}
+      %sum#{h}.i1 = add nuw nsw i64 %sum#{h}.i, #{k}
+      store i64 %sum#{h}.i1, ptr #{ia}
+      br label %#{scalar}
+    #{scalar}:
+    CODE
+    @out << code
+    @out << "\n"
+  end
+end

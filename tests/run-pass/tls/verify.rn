@@ -1,0 +1,126 @@
+# timeout: 120
+# What a client and server accept: a certificate from a CA the client
+# doesn't trust is refused, unless it checks nothing (`VerifyMode::None`);
+# an IP address is checked against the certificate's addresses; a server
+# that requires client certificates (`ForcePeer`) refuses a client without
+# one and takes one signed by the CA it trusts.
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+def outcome(r : Tls::Socket | Tls::TlsError | Cancelled) : String
+  case r
+  in Tls::Socket then "connected"
+  in Tls::TlsError
+    m = r.message.downcase
+    if m.includes?("unable to get local issuer certificate")
+      "refused: untrusted issuer"
+    elsif m.includes?("ip address mismatch")
+      "refused: wrong address"
+    elsif m.includes?("peer did not return a certificate") || m.includes?("certificate required")
+      "refused: no client certificate"
+    elsif m.includes?("alert unknown ca")
+      "refused by the client: unknown CA"
+    elsif m.includes?("alert bad certificate")
+      "refused by the client: bad certificate"
+    else
+      "refused: #{r.message}"
+    end
+  in Cancelled then "cancelled"
+  end
+end
+
+def text_of(r : String | Cancelled) : String
+  case r
+  in String then r.clone
+  in Cancelled then "cancelled"
+  end
+end
+
+# One connection: the server's side and the client's, then a line each way
+# if both connected.
+def pair(server : Tls::Context, client : Tls::Context, name : String?) : String | IoError | Cancelled | TimeoutError
+  listener = try TcpListener.bind("127.0.0.1", 0)
+  port = listener.port
+  scope(timeout: 120.seconds) do |s|
+    srv = s.spawn do
+      tcp = try listener.accept
+      r = Tls::Socket.server(tcp, server)
+      text = outcome(r)
+      if r.is_a?(Tls::Socket)
+        line = try r.read!(100)
+        text = line.empty? ? "#{text}, then the client went away" : "#{text}, got #{line.strip}"
+        try r.write!("bye\n")
+      end
+      text
+    end
+    cli = s.spawn(port) do |p|
+      tcp = try TcpStream.connect("127.0.0.1", p)
+      r = Tls::Socket.client(tcp, client, name)
+      text = outcome(r)
+      if r.is_a?(Tls::Socket)
+        try r.write!("hi\n")
+        line = r.read!(100)
+        text = case line
+               in String then line.empty? ? "#{text}, then the server closed" : "#{text}, got #{line.strip}"
+               in IoError then "#{text}, then the server refused it: #{line.message.downcase.includes?("certificate required") ? "certificate required" : line.message.clone}"
+               in Cancelled then "cancelled"
+               end
+      end
+      text
+    end
+    c = cli.wait
+    v = srv.wait
+    "  server: #{text_of(v)}\n  client: #{text_of(c)}"
+  end
+end
+
+def context(server : Bool, cert : String?) : Tls::Context | Tls::TlsError | IoError
+  ctx = try (server ? Tls::Context.server : Tls::Context.client)
+  if c = cert
+    try ctx.certificate_chain!(FIXTURES + c + ".pem")
+    try ctx.private_key!(FIXTURES + c + ".key")
+  end
+  ctx
+end
+
+def run : Nil | Tls::TlsError | IoError | Cancelled | TimeoutError
+  trusting = try context(server: false, cert: nil)
+  try trusting.ca_certificates!(FIXTURES + "ca.pem")
+  localhost = try context(server: true, cert: "localhost")
+  untrusted = try context(server: true, cert: "untrusted")
+
+  puts "a server whose CA isn't trusted:"
+  puts try pair(untrusted, trusting, "localhost")
+
+  puts "the same, checking nothing:"
+  careless = try context(server: false, cert: nil)
+  careless.verify_mode = Tls::VerifyMode::None
+  puts try pair(untrusted, careless, "localhost")
+
+  puts "an IP address in the certificate:"
+  puts try pair(localhost, trusting, "127.0.0.1")
+  puts "one that isn't:"
+  puts try pair(localhost, trusting, "127.0.0.2")
+
+  strict = try context(server: true, cert: "localhost")
+  strict.verify_mode = Tls::VerifyMode::ForcePeer
+  try strict.ca_certificates!(FIXTURES + "ca.pem")
+  puts "a server that wants a client certificate, from a client without one:"
+  puts try pair(strict, trusting, "localhost")
+  puts "and from one with a certificate it trusts:"
+  holder = try context(server: false, cert: "client")
+  try holder.ca_certificates!(FIXTURES + "ca.pem")
+  puts try pair(strict, holder, "localhost")
+  nil
+end
+
+r = run
+puts r.nil? ? "done" : "failed"
+case r
+in Tls::TlsError then puts r.message
+in IoError then puts r.message
+in Cancelled then puts "cancelled"
+in TimeoutError then puts "timed out"
+in Nil then nil
+end

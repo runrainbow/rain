@@ -1,0 +1,148 @@
+require "../http"
+require "./errors"
+require "./text"
+require "./url"
+
+# The largest body that's copied behind the head and sent in one call with
+# it. A second call costs more than copying that much.
+private MAX_JOINED = 16_384
+
+# A checked request's head, as it's sent.
+private struct Head
+  getter text : String
+  # Whether it asks the server to close the connection after answering.
+  getter last : Bool
+end
+
+# Whether sending `method` twice does what sending it once does (RFC 9110
+# §9.2.2), so a request whose fate isn't known may be sent again. A method
+# this doesn't know may do anything.
+private def idempotent?(method : String) : Bool
+  case method
+  when "GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE" then true
+  else
+    false
+  end
+end
+
+# Whether a request of `method` says its body's length when it has none: a
+# server may refuse one of these without (RFC 9110 §8.6).
+private def takes_body?(method : String) : Bool = method == "POST" || method == "PUT" || method == "PATCH"
+
+# The value of the `host` header for `port` at `host`. Over a Unix socket
+# there's no host to name, and `localhost` is what servers there expect.
+private def host_field(host : String, port : Int64, secure : Bool, local : Bool) : String
+  return "localhost" if local
+  # A zone means nothing to the server (RFC 6874 §1).
+  name = host.includes?(":") ? "[" + without_zone(host) + "]" : host.clone
+  port == (secure ? 443 : 80) ? name : "#{name}:#{port}"
+end
+
+# The head of a request with `size` bytes of body, or why it can't be
+# sent. Everything that goes into it is checked here, so nothing a caller
+# passes on from its own users can end a line early and add a header or a
+# request of theirs.
+private def make_head(method : String, target : String, host : String, headers : Hash(String, String), size : Int64) : Head | ClientError
+  return ClientError.new("Not an HTTP method: #{quoted_token(method)}") if !token?(method)
+  try check_target(method, target)
+  if size > 0 && (method == "CONNECT" || method == "TRACE")
+    # A proxy that refuses a CONNECT may read what follows as a request.
+    return ClientError.new("A #{method} request can't carry a body")
+  end
+  given = try check_headers(headers, size)
+  text = method + " "
+  text << target
+  text << " HTTP/1.1\r\n"
+  # First, as RFC 9110 §7.2 asks.
+  if !given.includes?("host")
+    text << "host: "
+    text << host
+    text << "\r\n"
+  end
+  text << "user-agent: Rain\r\n" if !given.includes?("user-agent")
+  last = false
+  headers.each do |name, value|
+    text << name
+    text << ": "
+    text << value
+    text << "\r\n"
+    last = true if same_word?(name, "connection") && lists?(value, "close")
+  end
+  if (size > 0 || takes_body?(method)) && !given.includes?("content-length")
+    text << "content-length: "
+    text << size.to_s
+    text << "\r\n"
+  end
+  text << "\r\n"
+  Head.new(text, last)
+end
+
+private def check_target(method : String, target : String) : Nil | ClientError
+  return not_visible(target) if !visible?(target)
+  if method == "CONNECT"
+    host = target.byte_slice(0, target.byte_rindex(":") || 0)
+    port = target.byte_slice(host.bytesize + 1)
+    # An IPv6 address stands in brackets, and nothing else does.
+    bracketed = host.starts_with?("[") && host.ends_with?("]")
+    host = host.byte_slice(1, host.bytesize - 2) if bracketed
+    return nil if host?(host) && bracketed == host.includes?(":") && !port.empty? && !read_port(port).nil?
+    return ClientError.new("A CONNECT request's target is a host and a port: #{quoted_url(target)}")
+  end
+  return nil if target.starts_with?("/") || method == "OPTIONS" && target == "*"
+  ClientError.new("A request target starts with a slash: #{quoted_url(target)}")
+end
+
+# The names of `headers` in lowercase, or what's wrong with one of them.
+private def check_headers(headers : Hash(String, String), size : Int64) : Set(String) | ClientError
+  given = Set(String).new
+  headers.each do |name, value|
+    return ClientError.new("Not a header name: #{quoted_token(name)}") if !token?(name)
+    # Values aren't shown: one may be a password or a token, and a message
+    # ends up in a log.
+    return ClientError.new("The #{name} header's value can't hold control characters") if !without_controls?(value)
+    plain = name.downcase
+    return ClientError.new("The #{plain} header is given twice (a name is the same in any case)") if given.includes?(plain)
+    if plain == "transfer-encoding"
+      return ClientError.new("A request's body is sent with its length: leave out transfer-encoding")
+    elsif plain == "content-length" && value != size.to_s
+      return ClientError.new("The content-length given isn't the body's (#{size})")
+    end
+    given << plain
+  end
+  given
+end
+
+# Whether a header's comma-separated `value` has `option` (in lowercase)
+# in it.
+private def lists?(value : String, option : String) : Bool
+  value.split(",").any? { |part| same_word?(without_blanks(part), option) }
+end
+
+# `text` without the spaces and tabs around it (`strip` takes off more).
+private def without_blanks(text : String) : String
+  from = 0
+  stop = text.bytesize
+  while from < stop && space_or_tab?(text.byte_at(from))
+    from += 1
+  end
+  while stop > from && space_or_tab?(text.byte_at(stop - 1))
+    stop -= 1
+  end
+  text.byte_slice(from, stop - from)
+end
+
+# Sends a request: its head and its body, which is `body` or `bytes`,
+# whichever isn't empty.
+private def send_request(conn : Http::Connection, head : String, body : String, bytes : Array(UInt8), deadline : Duration?) : Nil | IoError | Cancelled
+  size = body.bytesize + bytes.size
+  if size > MAX_JOINED
+    try conn.write(head, deadline: deadline)
+    bytes.empty? ? conn.write(body, deadline: deadline) : conn.write_bytes(bytes, deadline: deadline)
+  elsif bytes.empty?
+    body.empty? ? conn.write(head, deadline: deadline) : conn.write(head + body, deadline: deadline)
+  else
+    whole = head.bytes
+    whole.concat!(bytes.clone)
+    conn.write_bytes(whole, deadline: deadline)
+  end
+end

@@ -1,0 +1,248 @@
+# Authenticated encryption with AES-256-GCM (NIST SP 800-38D) through
+# OpenSSL's EVP calls. One safe API,
+# not a low-level cipher
+# (or AES-CBC).
+
+require "./lib"
+require "./error"
+
+# A key for AES-256-GCM, which encrypts data and signs it in one step:
+# `seal` gives bytes that only the key's holder can read, and `open`
+# gives them back only if nothing changed them. A random nonce is made
+# for each `seal` and kept at the front of what it returns, so a caller
+# never picks one (using one twice with a key would let an attacker forge
+# messages and read their XOR), and `open` checks the tag before it
+# returns anything (no plaintext from forged data).
+#
+# Sealed data is the 12-byte nonce, the ciphertext (as long as the
+# plaintext) and the 16-byte tag. `aad`, associated data, is signed but
+# not encrypted or included: pass the same to `open` (a cookie's name, a
+# record's id) so sealed data can't be moved to where it doesn't belong.
+#
+# Random 96-bit nonces are safe for 2^32 seals with one key (NIST SP
+# 800-38D §8.3); past that, make a new key. Hardware AES (AES-NI, ARMv8's
+# AES instructions) is constant-time; OpenSSL uses it wherever the CPU
+# has it.
+#
+# Its copy of the key is wiped (`Array#wipe!`) when it's dropped, as are
+# the copies `seal` and `open` make for OpenSSL and the plaintext copies
+# they hold. That's partial: the bytes `from_key` was given are the
+# caller's to wipe, and OpenSSL's own key schedule, freed with its
+# context, isn't wiped by this code.
+#
+#
+# ```rain
+# require "crypto"
+#
+# key = Crypto::Aes256Gcm.from_key(Crypto::Aes256Gcm.random_key)
+# if key.is_a?(Crypto::Aes256Gcm)
+#   sealed = key.seal("attack at dawn".bytes)
+#   if sealed.is_a?(Array(UInt8))
+#     back = key.open(sealed)
+#     back.is_a?(Array(UInt8)) && String.from_bytes(back) == "attack at dawn" # => true
+#   end
+# end
+# ```
+struct Aes256Gcm
+  # Made only by `from_key`, which checks the key's size.
+  private new
+
+  # A key's size in bytes.
+  KEY_SIZE = 32_i64
+  # The nonce's size in bytes, at the start of sealed data.
+  NONCE_SIZE = 12_i64
+  # The tag's size in bytes, at the end of sealed data.
+  TAG_SIZE = 16_i64
+  # The longest plaintext or associated data `seal` takes (OpenSSL counts
+  # in `int`s).
+  MAX_SIZE = 2_147_483_647_i64 - 16
+
+  # The tag calls of `EVP_CIPHER_CTX_ctrl` (EVP_CTRL_AEAD_GET_TAG and
+  # EVP_CTRL_AEAD_SET_TAG).
+  private GET_TAG = 0x10_i32
+  private SET_TAG = 0x11_i32
+
+  @key : Array(UInt8)
+
+  # 32 bytes from the system's secure random source: a new key. Keep it
+  # secret, and keep it if what it seals must be read later.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # Crypto::Aes256Gcm.random_key.size # => 32
+  # Crypto::Aes256Gcm.random_key != Crypto::Aes256Gcm.random_key # => true
+  # ```
+  def self.random_key : Array(UInt8) = Random.secure_bytes(KEY_SIZE)
+
+  # A key from its 32 bytes: a `CryptoError` for any other size. (A
+  # password isn't a key: derive one with `Pkcs5.pbkdf2_hmac`.)
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # Crypto::Aes256Gcm.from_key(("k" * 32).bytes).is_a?(Crypto::Aes256Gcm) # => true
+  # Crypto::Aes256Gcm.from_key(("k" * 16).bytes).is_a?(Crypto::CryptoError) # => true
+  # ```
+  def self.from_key(key : Array(UInt8)) : Aes256Gcm | CryptoError
+    return CryptoError.new("Invalid key size: AES-256 takes 32 bytes, not #{key.size}") if key.size != KEY_SIZE
+    Aes256Gcm.new(key.clone)
+  end
+
+  # Wipes the key.
+  def finalize
+    @key.wipe!
+  end
+
+  # `plaintext` encrypted and signed with a new random nonce, as the
+  # nonce, the ciphertext and the tag; `aad` is signed too. Sealing the
+  # same plaintext twice gives different bytes. A `CryptoError` if either
+  # is over `MAX_SIZE` bytes or OpenSSL fails.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Aes256Gcm.from_key(("k" * 32).bytes)
+  # if key.is_a?(Crypto::Aes256Gcm)
+  #   a = key.seal("hi".bytes, aad: "user 7".bytes)
+  #   b = key.seal("hi".bytes, aad: "user 7".bytes)
+  #   a.is_a?(Array(UInt8)) && a.size == 12 + 2 + 16 # => true
+  #   a.is_a?(Array(UInt8)) && b.is_a?(Array(UInt8)) && a != b # => true
+  # end
+  # ```
+  def seal(plaintext : Array(UInt8), aad : Array(UInt8) = [] of UInt8) : Array(UInt8) | CryptoError
+    return CryptoError.new("AES-GCM: the plaintext is over #{MAX_SIZE} bytes") if plaintext.size > MAX_SIZE
+    return CryptoError.new("AES-GCM: the associated data is over #{MAX_SIZE} bytes") if aad.size > MAX_SIZE
+    nonce = Random.secure_bytes(NONCE_SIZE)
+    key = @key.clone
+    input = plaintext.clone
+    extra = aad.clone
+    out = Aes256Gcm.zeros(plaintext.size)
+    tag = Aes256Gcm.zeros(TAG_SIZE)
+    ok = false
+    unsafe do
+      ctx = LibCrypto.evp_cipher_ctx_new
+      if ctx != 0
+        n = 0_i32
+        good = LibCrypto.evp_encrypt_init(ctx, LibCrypto.evp_aes_256_gcm, 0_u64, key.to_unsafe, nonce.to_unsafe) == 1
+        good = LibCrypto.evp_encrypt_aad(ctx, 0_u64, pointerof(n), extra.to_unsafe, extra.size.to_i32) == 1 if good && !extra.empty?
+        good = LibCrypto.evp_encrypt_update(ctx, out.to_unsafe, pointerof(n), input.to_unsafe, input.size.to_i32) == 1 && n.to_i64 == input.size if good && !input.empty?
+        # GCM writes nothing at the end; the buffer is the tag's, unused.
+        good = LibCrypto.evp_encrypt_final(ctx, tag.to_unsafe, pointerof(n)) == 1 && n == 0 if good
+        good = LibCrypto.evp_cipher_ctx_ctrl(ctx, Aes256Gcm::GET_TAG, TAG_SIZE.to_i32, tag.to_unsafe) == 1 if good
+        ok = good
+        LibCrypto.evp_cipher_ctx_free(ctx)
+      end
+      LibCrypto.err_clear_error unless ok
+    end
+    key.wipe!
+    input.wipe!
+    return CryptoError.new("AES-GCM: OpenSSL couldn't encrypt") unless ok
+    sealed = nonce
+    out.each { |b| sealed << b }
+    tag.each { |b| sealed << b }
+    sealed
+  end
+
+  # The plaintext of what `seal` made with this key and the same `aad`,
+  # or a `CryptoError` if the data was changed, cut, made with another key
+  # or another `aad` (the tag doesn't match; which of these isn't said),
+  # or is shorter than a nonce and a tag. Nothing decrypted is returned
+  # unless the tag matched.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Aes256Gcm.from_key(("k" * 32).bytes)
+  # if key.is_a?(Crypto::Aes256Gcm)
+  #   sealed = key.seal("hi".bytes, aad: "user 7".bytes)
+  #   if sealed.is_a?(Array(UInt8))
+  #     key.open(sealed, aad: "user 7".bytes) == "hi".bytes # => true
+  #     key.open(sealed, aad: "user 8".bytes).is_a?(Crypto::CryptoError) # => true
+  #     sealed[12] = sealed[12] ^ 1_u8
+  #     key.open(sealed, aad: "user 7".bytes).is_a?(Crypto::CryptoError) # => true
+  #   end
+  # end
+  # ```
+  def open(sealed : Array(UInt8), aad : Array(UInt8) = [] of UInt8) : Array(UInt8) | CryptoError
+    return CryptoError.new("AES-GCM: the data doesn't open") if sealed.size < NONCE_SIZE + TAG_SIZE
+    return CryptoError.new("AES-GCM: the data doesn't open") if sealed.size > MAX_SIZE || aad.size > MAX_SIZE
+    size = sealed.size - NONCE_SIZE - TAG_SIZE
+    nonce = sealed[0, NONCE_SIZE]
+    input = sealed[NONCE_SIZE, size]
+    tag = sealed[NONCE_SIZE + size, TAG_SIZE]
+    key = @key.clone
+    extra = aad.clone
+    out = Aes256Gcm.zeros(size)
+    rest = Aes256Gcm.zeros(TAG_SIZE)
+    ok = false
+    unsafe do
+      ctx = LibCrypto.evp_cipher_ctx_new
+      if ctx != 0
+        n = 0_i32
+        good = LibCrypto.evp_decrypt_init(ctx, LibCrypto.evp_aes_256_gcm, 0_u64, key.to_unsafe, nonce.to_unsafe) == 1
+        good = LibCrypto.evp_decrypt_aad(ctx, 0_u64, pointerof(n), extra.to_unsafe, extra.size.to_i32) == 1 if good && !extra.empty?
+        good = LibCrypto.evp_decrypt_update(ctx, out.to_unsafe, pointerof(n), input.to_unsafe, input.size.to_i32) == 1 && n.to_i64 == input.size if good && !input.empty?
+        good = LibCrypto.evp_cipher_ctx_ctrl(ctx, Aes256Gcm::SET_TAG, TAG_SIZE.to_i32, tag.to_unsafe) == 1 if good
+        # The tag is checked here; until it passes, `out` isn't returned.
+        good = LibCrypto.evp_decrypt_final(ctx, rest.to_unsafe, pointerof(n)) == 1 && n == 0 if good
+        ok = good
+        LibCrypto.evp_cipher_ctx_free(ctx)
+      end
+      LibCrypto.err_clear_error unless ok
+    end
+    key.wipe!
+    unless ok
+      # What was decrypted before the tag failed is wiped, not returned.
+      out.wipe!
+      return CryptoError.new("AES-GCM: the data doesn't open")
+    end
+    out
+  end
+
+  # `seal` for a string's bytes.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Aes256Gcm.from_key(("k" * 32).bytes)
+  # if key.is_a?(Crypto::Aes256Gcm)
+  #   sealed = key.seal_string("hi")
+  #   sealed.is_a?(Array(UInt8)) && key.open_string(sealed) == "hi" # => true
+  # end
+  # ```
+  def seal_string(plaintext : String, aad : String = "") : Array(UInt8) | CryptoError
+    plain = plaintext.bytes
+    sealed = seal(plain, aad.bytes)
+    plain.wipe!
+    sealed
+  end
+
+  # `open` for sealed text: a `CryptoError` also when the plaintext isn't
+  # UTF-8.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Aes256Gcm.from_key(("k" * 32).bytes)
+  # if key.is_a?(Crypto::Aes256Gcm)
+  #   sealed = key.seal([0xff_u8])
+  #   sealed.is_a?(Array(UInt8)) && key.open_string(sealed).is_a?(Crypto::CryptoError) # => true
+  # end
+  # ```
+  def open_string(sealed : Array(UInt8), aad : String = "") : String | CryptoError
+    plain = try open(sealed, aad.bytes)
+    text = String.from_bytes(plain)
+    utf8 = text.bytes == plain
+    plain.wipe!
+    return CryptoError.new("AES-GCM: the plaintext isn't UTF-8") unless utf8
+    text
+  end
+
+  # `n` zero bytes.
+  private def self.zeros(n : Int64) : Array(UInt8)
+    out = [] of UInt8
+    out.resize!(n, 0_u8)
+    out
+  end
+end

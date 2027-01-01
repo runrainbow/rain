@@ -1,0 +1,79 @@
+require "./lib"
+
+# zlib's side of one stream being decompressed. It owns C memory, which goes
+# with it.
+private struct Inflater
+  @strm : UInt64
+  # What the last `run!` took from the input and added to the output.
+  getter used : Int64 = 0
+  getter made : Int64 = 0
+
+  def self.open(window_bits : Int32) : Inflater
+    strm = new_stream
+    code = OK
+    unsafe do
+      code = LibZ.inflate_init2(strm, window_bits, ZLIB_VERSION, sizeof(LibZ::ZStream).to_i32)
+      LibZ.free(strm) if code != OK
+    end
+    panic("zlib can't start inflating (#{code})") if code != OK
+    Inflater.new(strm)
+  end
+
+  def finalize
+    unsafe do
+      _ = LibZ.inflate_end(@strm)
+      LibZ.free(@strm)
+    end
+  end
+
+  # Makes it ready for another stream of the same kind.
+  def reset!
+    unsafe do
+      _ = LibZ.inflate_reset(@strm)
+    end
+  end
+
+  # Decompresses from `input`, bytes `from` up to `stop`, into the `room`
+  # bytes of `out` at `at`: as much as either allows. Whether the stream
+  # ended; `used` and `made` say how far it came. If neither moved, there
+  # must be more input.
+  #
+  # When bad data follows good, the good comes first and the error with the
+  # next call.
+  def run!(mut input : Array(UInt8), from : Int64, stop : Int64, mut out : Array(UInt8), at : Int64, room : Int64) : Bool | IoError
+    panic("inflate out of range") if from < 0 || from > stop || stop > input.size || at < 0 || room < 1 || at > out.size - room
+    take = Math.min(stop - from, CALL_MAX)
+    give = Math.min(room, CALL_MAX)
+    z = empty_stream
+    code = OK
+    size = sizeof(LibZ::ZStream).to_u64
+    unsafe do
+      LibZ.load(pointerof(z), @strm, size)
+      z.next_in = address(mut input) + from.to_u64
+      z.avail_in = take.to_u32
+      z.next_out = address(mut out) + at.to_u64
+      z.avail_out = give.to_u32
+      LibZ.store(@strm, pointerof(z), size)
+      # It's told to finish though it may not be able to: a stream that ends
+      # within the call then needs no 32 KB window, and one that doesn't
+      # goes on as it would have.
+      code = LibZ.inflate(@strm, FINISH)
+      LibZ.load(pointerof(z), @strm, size)
+    end
+    @used = take - z.avail_in.to_i64
+    @made = give - z.avail_out.to_i64
+    return true if code == STREAM_END
+    return false if code == OK || code == NO_PROGRESS || @made > 0
+    return IoError.invalid_data("Compressed data needs a dictionary") if code == NEEDS_DICTIONARY
+    return IoError.other("Out of memory") if code == MEMORY_ERROR
+    IoError.invalid_data("deflate: #{message(z.msg, code)}")
+  end
+
+  # What zlib says about the error it returned.
+  private def message(address : UInt64, code : Int32) : String
+    return "error #{code}" if address == 0
+    unsafe do
+      String.from_c(LibZ.text_at(address, 1_u64, 0_u64))
+    end
+  end
+end

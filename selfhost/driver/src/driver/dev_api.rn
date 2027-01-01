@@ -1,0 +1,258 @@
+# crates/driver/src/dev_api.rs: the HTTP side of `rain dev --api`: JSON
+# over HTTP on `127.0.0.1` at a port the system picks.
+#
+# Every request must send `Authorization: Bearer <token>`, where the token
+# is random and written, with the port and this process's id, to
+# `.rain/dev-api.json` next to the program (readable only by its owner).
+# A request with an `Origin` header comes from a web page and is refused,
+# and so is one whose `Host` isn't `127.0.0.1:PORT` or `localhost:PORT`.
+# Request lines and headers are bounded before the token is checked, and
+# so is the number of connections at once.
+#
+# How the port differs: Rust's threads are detached fibers and its
+# `mpsc` reply channel a `Channel(ApiAnswer)`; Rain's channels have no
+# timeout, so a request waits for the program's loop to answer (Rust
+# gives up after 60 seconds with 504). `.rain` can't be checked to be this
+# user's (a program can't ask a file's owner, PORTING.md gap 44): it must
+# be a folder, not a symlink, that others can't write to. A body that
+# isn't JSON gets std `json`'s error text, where Rust gives serde_json's.
+require "json"
+require "./dev_events"
+require "./iface"
+require "./cache"
+require "./native_dev"
+
+# Where the API listens, once started (Rust's `Api`).
+struct DevApi
+  # The port on 127.0.0.1.
+  property port : Int64
+  # The file holding the port and token.
+  property file : String
+end
+
+# dev_api.rs's functions.
+module DevApiServer
+  # Connections answered at once, at most.
+  MAX_CONNECTIONS = 32
+  # The longest request line or header line, and the most headers.
+  MAX_LINE = 8192
+  MAX_HEADERS = 64
+
+  # Whether two strings are equal, in time that doesn't depend on where
+  # they differ.
+  #
+  # ```rain
+  # DevApiServer.same_secret("Bearer abc", "Bearer abc") # => true
+  # DevApiServer.same_secret("Bearer ab", "Bearer abc") # => false
+  # ```
+  def self.same_secret(a : String, b : String) : Bool
+    return false if a.bytesize != b.bytesize
+    acc = 0_u8
+    i = 0
+    while i < a.bytesize
+      acc = acc | (a.byte_at(i) ^ b.byte_at(i))
+      i += 1
+    end
+    acc == 0_u8
+  end
+
+  # `.rain`, made if missing: a real folder (not a symlink) that no one
+  # else can write to; why not, if it isn't.
+  def self.private_folder(folder : String) : String?
+    info = File.info(folder, follow_symlinks: false)
+    if info.is_a?(IoError)
+      return info.message.clone if info.kind != IoError::Kind::NotFound
+      if e = Dir.mkdir(folder, 0o700)
+        return e.message.clone
+      end
+      info = File.info(folder, follow_symlinks: false)
+      return info.message.clone if info.is_a?(IoError)
+    end
+    if !info.directory? || (info.permissions & 0o022) != 0
+      return "#{folder} must be a folder of yours that others can't write to (not a symlink)"
+    end
+    nil
+  end
+
+  # Starts the API for a program in `dir`: requests go to `events`.
+  def self.start(dir : String, events : DevMailbox) : DevApi | String
+    fd = Net.listen("127.0.0.1", 0)
+    return Net.error_message(fd) if fd < 0
+    port = Net.local_port(fd)
+    token = Random.secure_hex(16)
+    folder = Cache.join(dir, ".rain")
+    if why = DevApiServer.private_folder(folder)
+      Net.close(fd)
+      return why
+    end
+    file = Cache.join(folder, "dev-api.json")
+    _ = File.delete(file)
+    v = JsonValue::Obj([{"version", JsonValue::Int(1)}, {"port", JsonValue::Int(port)}, {"token", JsonValue::Str(token)}, {"pid", JsonValue::Int(Process.pid)}])
+    if e = File.write(file, "#{v.to_s}\n", perm: 0o600)
+      Net.close(fd)
+      return e.message.clone
+    end
+    open = Shared.new(Atomic(Int64).new(0))
+    ev = events.share
+    spawn_detached do
+      while true
+        c = Net.accept(fd)
+        if c >= 0
+          if open.borrow.add(1) >= DevApiServer::MAX_CONNECTIONS
+            _ = open.borrow.sub(1)
+            Net.close(c)
+          else
+            count = open.share
+            e2 = ev.share
+            t = token
+            spawn_detached do
+              DevApiServer.serve(c, t, port, e2)
+              Net.close(c)
+              _ = count.borrow.sub(1)
+            end
+          end
+        elsif c == -1
+          break if Net.wait_readable(fd)
+        end
+      end
+    end
+    DevApi.new(port: port, file: file)
+  end
+
+  # Answers one HTTP request on `conn`.
+  def self.serve(conn : Int64, token : String, port : Int64, events : DevMailbox) : Nil
+    r = LineReader.new(fd: conn)
+    deadline = Os.clock_mono + 10_000_000_000
+    line = DevApiServer.read_line(mut r, deadline)
+    return if line.nil?
+    parts = [] of String
+    line.split(" ").each { |p| parts << p.strip if !p.strip.empty? }
+    method = parts.size > 0 ? parts[0] : ""
+    path = parts.size > 1 ? parts[1] : ""
+    length = 0_i64
+    authorized = false
+    from_browser = false
+    other_host = false
+    headers = 0
+    while true
+      headers += 1
+      return if headers > DevApiServer::MAX_HEADERS
+      hl = DevApiServer.read_line(mut r, deadline)
+      return if hl.nil?
+      h = hl.rstrip
+      break if h.empty?
+      if colon = h.byte_index(":")
+        name = h.byte_slice(0, colon).strip.downcase
+        value = h.byte_slice(colon + 1, h.bytesize - colon - 1).strip
+        if name == "content-length"
+          length = 9223372036854775807_i64
+          if n = value.to_u64
+            length = n.to_i64 if n < 9223372036854775807_u64
+          end
+        elsif name == "authorization"
+          authorized = DevApiServer.same_secret(value, "Bearer #{token}")
+        elsif name == "origin"
+          from_browser = true
+        elsif name == "host"
+          other_host = value != "127.0.0.1:#{port}" && value != "localhost:#{port}"
+        end
+      end
+    end
+    if length > 1048576
+      DevApiServer.respond(conn, ApiAnswer.new(status: 413, body: DevApiServer.error("the body is over 1 MiB")))
+      return
+    end
+    body = r.read_exact!(length)
+    return if body.nil?
+    answer = ApiAnswer.new(status: 0, body: JsonValue::Null)
+    if from_browser || other_host
+      answer = ApiAnswer.new(status: 403, body: DevApiServer.error("requests from web pages are refused"))
+    elsif !authorized
+      answer = ApiAnswer.new(status: 401, body: DevApiServer.error("send `Authorization: Bearer <token>`, with the token from .rain/dev-api.json"))
+    else
+      parsed : Json::Any? = nil
+      if !body.empty?
+        v = Json.parse(String.from_bytes(body))
+        if v.is_a?(Json::ParseError)
+          DevApiServer.respond(conn, ApiAnswer.new(status: 400, body: DevApiServer.error("the body isn't JSON: #{v.message}")))
+          return
+        end
+        parsed = v
+      end
+      reply = Channel(ApiAnswer).new(capacity: 1)
+      events.push(DevEvent::Api(ApiRequest.new(method: method, path: path, body: parsed, reply: reply.share)))
+      got = reply.receive
+      if got.is_a?(ApiAnswer)
+        answer = got
+      else
+        answer = ApiAnswer.new(status: 504, body: DevApiServer.error("the program didn't answer"))
+      end
+    end
+    DevApiServer.respond(conn, answer)
+  end
+
+  # One line of at most `MAX_LINE` bytes, with its newline; nil for a
+  # longer one, the end, or the deadline.
+  private def self.read_line(mut r : LineReader, deadline : Int64) : String?
+    while true
+      i = r.at
+      while i < r.buf.size
+        if r.buf[i] == 10_u8
+          return nil if i - r.at + 1 > DevApiServer::MAX_LINE
+          line = String.from_bytes(r.buf, r.at, i + 1 - r.at)
+          r.at = i + 1
+          return line
+        end
+        i += 1
+      end
+      return nil if r.buf.size - r.at >= DevApiServer::MAX_LINE
+      return nil if Net.wait_until(r.fd, write: false, deadline: deadline) != 0
+      data = Net.read_bytes(r.fd, 4096)
+      if data.empty?
+        # Nothing yet (the poller woke early), or the end.
+        return nil if Net.status != -1
+      end
+      data.each { |b| r.buf << b }
+    end
+    nil
+  end
+
+  # `{"error": message}`.
+  def self.error(message : String) : JsonValue = JsonValue::Obj([{"error", JsonValue::Str(message.clone)}])
+
+  # Writes the answer.
+  def self.respond(conn : Int64, a : ApiAnswer) : Nil
+    text = a.body.to_s
+    reason = "Error"
+    reason = "OK" if a.status == 200
+    reason = "Bad Request" if a.status == 400
+    reason = "Unauthorized" if a.status == 401
+    reason = "Forbidden" if a.status == 403
+    reason = "Not Found" if a.status == 404
+    reason = "Conflict" if a.status == 409
+    reason = "Content Too Large" if a.status == 413
+    out = "HTTP/1.1 #{a.status} #{reason}\r\nContent-Type: application/json\r\nContent-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n#{text}"
+    _ = DevAgent.write(conn, out.bytes)
+  end
+
+  # A JSON value from std `json`'s, as serde_json holds it (objects print
+  # with sorted keys).
+  def self.from_any(a : Json::Any) : JsonValue
+    case a
+    in Json::Any::Null then return JsonValue::Null
+    in Json::Any::Bool(v) then return JsonValue::Boolean(v)
+    in Json::Any::Int(v) then return JsonValue::Int(v)
+    in Json::Any::Float(v) then return JsonValue::Int(v.to_i64)
+    in Json::Any::String(v) then return JsonValue::Str(v)
+    in Json::Any::Array(v)
+      items = [] of JsonValue
+      v.each { |x| items << DevApiServer.from_any(x) }
+      return JsonValue::Arr(items)
+    in Json::Any::Object(v)
+      entries = [] of {String, JsonValue}
+      v.each { |k, x| entries << {k, DevApiServer.from_any(x)} }
+      return JsonValue::Obj(entries)
+    end
+    JsonValue::Null
+  end
+end

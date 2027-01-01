@@ -1,0 +1,91 @@
+# The calls most programs make, against a real server.
+require "postgres"
+require "./helper"
+require "./live"
+
+test "logs in over TLS and over the Unix socket" do
+  server = live || return
+  c = connected(server)
+  assert(c.tls?)
+  assert(c.cipher.starts_with?("TLS_"))
+  assert(!c.unix?)
+  assert(c.process_id > 0)
+  assert_eq(one!(mut c, "show server_version"), c.server_version)
+  assert_eq(one!(mut c, "select pg_backend_pid()"), c.process_id.to_s)
+  c.close!
+  assert(!c.usable?)
+  u = connected(by_socket(server))
+  assert(u.unix? && !u.tls?)
+  assert_eq(u.cipher, "")
+  assert_eq(one!(mut u, "select 'in'"), "in")
+end
+
+test "query!, next_row!, exec! and query_all! with values" do
+  c = connected(live || return)
+  _ = run!(mut c, "create temp table people (id bigserial primary key, name text not null, age int, score float8, raw bytea, ok bool)")
+  r = run!(mut c, "insert into people (name, age, score, raw, ok) values ($1, $2, $3, $4, $5)", ["Ada", 36, 1.5, [0_u8, 255_u8], true] of Value)
+  assert_eq(r.tag, "INSERT 0 1")
+  assert_eq(r.affected_rows, 1)
+  assert(!r.rows?)
+  _ = run!(mut c, "insert into people (name) values ($1), ($2)", ["Robert'); drop table people;--", "Zoë \u{1F600}"] of Value)
+  q = c.query!("select id, name, age, score, raw, ok from people order by id")
+  assert(q.is_a?(Result) && q.rows? && q.columns.size == 6 && q.column_index("score") == 3)
+  row = c.next_row!
+  assert(row.is_a?(Row) && row.int64("id") == 1 && row.string("name") == "Ada" && row.int64(2) == 36)
+  assert(row.is_a?(Row) && row.float64("score") == 1.5 && row.bytes("raw") == [0_u8, 255_u8] && row.bool("ok") == true)
+  row = c.next_row!
+  assert(row.is_a?(Row) && row.string("name") == "Robert'); drop table people;--" && row.null?("age") && row.int64_or_nil("age").nil?)
+  assert(row.is_a?(Row) && row.int64("age").is_a?(PostgresError))
+  assert(c.rows_pending?)
+  assert(c.next_row!.is_a?(Row))
+  assert(c.next_row!.nil?)
+  assert(!c.rows_pending?)
+  back = rows!(mut c, "insert into people (name) values ('x') returning id", [] of Value)
+  assert(back[0].int64(0) == 4)
+  assert_eq(run!(mut c, "update people set age = 1 where id > $1 returning id", [1] of Value).affected_rows, 3)
+  assert_eq(run!(mut c, "").tag, "")
+end
+
+test "transactions through exec!" do
+  c = connected(live || return)
+  _ = run!(mut c, "create temp table t (n int unique)")
+  assert(!c.in_transaction?)
+  assert_eq(run!(mut c, "begin").tag, "BEGIN")
+  assert(c.in_transaction? && !c.transaction_failed?)
+  _ = run!(mut c, "insert into t values (1)")
+  e = refused!(mut c, "insert into t values (1)")
+  assert(e.server?)
+  assert_eq(e.sql_state, "23505")
+  assert_eq(e.constraint, "t_n_key")
+  assert_eq(e.table, "t")
+  assert_eq(e.severity, "ERROR")
+  assert_eq(e.detail, "Key (n)=(1) already exists.")
+  assert(c.usable? && c.in_transaction? && c.transaction_failed?)
+  assert_eq(refused!(mut c, "select 1").sql_state, "25P02")
+  assert_eq(run!(mut c, "commit").tag, "ROLLBACK")
+  assert(!c.in_transaction? && !c.transaction_failed?)
+  assert_eq(one!(mut c, "select count(*) from t"), "0")
+  _ = run!(mut c, "begin")
+  _ = run!(mut c, "insert into t values (2)")
+  assert_eq(run!(mut c, "commit").tag, "COMMIT")
+  assert_eq(one!(mut c, "select n from t"), "2")
+end
+
+test "prepared statements and ping!" do
+  c = connected(live || return)
+  s = c.prepare!("select $1::int + $2")
+  assert(s.is_a?(Postgres::Statement) && s.param_count == 2 && s.column_count == 1)
+  if s.is_a?(Postgres::Statement)
+    5.times do |i|
+      r = c.execute!(s, [i, 10] of Value)
+      assert(r.is_a?(Result))
+      row = c.next_row!
+      assert(row.is_a?(Row) && row.int64(0) == i + 10)
+    end
+    assert(c.execute!(s, [1] of Value).is_a?(PostgresError))
+    assert(c.close_statement!(s).nil?)
+    assert(c.ping!.nil?)
+    gone = c.execute!(s, [1, 2] of Value)
+    assert(gone.is_a?(PostgresError) && gone.sql_state == "26000" && c.usable?)
+  end
+end

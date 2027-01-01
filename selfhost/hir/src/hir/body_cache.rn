@@ -1,0 +1,121 @@
+# crates/hir/src/lib.rs's `BodyCache` and `StrippedBodies` traits, as
+# data the checker consults.
+#
+# How the port differs: Rust's caches are trait objects the checker calls
+# back (`rain check`'s `CheckCache`, the `Fingerprint` probe, `rain dump
+# hir --no-bodies`'s `SkipBodies`). Here the driver works out what its
+# cache would answer once every signature is resolved (Rust's `start`,
+# between `Check.begin` and `Check.bodies`) and hands the answers over in
+# a `BodyCache`:
+#
+# - `skip(key, span, map)`: `skip_all` (`SkipBodies`), or the key is
+#   in `reusable` with the record's text hash, which must equal today's
+#   (`today`, or for `main` and tests the hash of the text at `span`);
+# - `load!`: `bodies`, the saved body of each key whose record holds,
+#   decoded with `names`;
+# - `must_check`: `must_check` (builds);
+# - `needs`: `needs_of`.
+#
+# `stripped` is `InputDrop::stripped` by input drop: the bodies of a drop
+# loaded from its interface file, by key.
+
+require "diagnostics"
+require "digest"
+require "./program"
+require "./codec"
+
+# What a cache tells the checker (Rust's `Option<&dyn BodyCache>`, with
+# `active` for `Some`), and the stripped bodies of drops loaded from
+# interface files.
+#
+# ```rain
+# c = BodyCache.skipping
+# c.skip("app|f/0", Diagnostics::Span.at(0, 0), Diagnostics::SourceMap.new) # => true
+# BodyCache.new.active # => false
+# ```
+struct BodyCache
+  # There is a cache.
+  property active : Bool = false
+  # Every body can be left out (`SkipBodies`).
+  property skip_all : Bool = false
+  # Keys whose saved record can be used, with its text hash.
+  property reusable : Hash(String, String) = {} of String => String
+  # Today's text hash of each function with a definition, by key.
+  property today : Hash(String, String) = {} of String => String
+  # Every body must end up in the program (builds).
+  property must_check : Bool = false
+  # Saved bodies, loaded instead of checked (builds), by key.
+  property bodies : Hash(String, Array(UInt8)) = {} of String => Array(UInt8)
+  # What lowering needed of each key last time.
+  property needs_of : Hash(String, Array(String)) = {} of String => Array(String)
+  # By input drop: the bodies saved in its interface file, by key, for a
+  # drop loaded from one (Rust's `InputDrop::stripped`).
+  property stripped : Array(Hash(String, Array(UInt8))?) = [] of Hash(String, Array(UInt8))?
+  # Names for loading bodies into the program being checked.
+  property names : NameIndex = NameIndex.new
+
+  # `rain dump hir --no-bodies`'s cache: every body is left out.
+  def self.skipping : BodyCache = BodyCache.new(active: true, skip_all: true)
+
+  # The hash of the source text under `span` (check_cache.rs's
+  # `text_hash`): the first 10 bytes of its SHA-256, in hex.
+  def self.text_hash(map : Diagnostics::SourceMap, span : Diagnostics::Span) : String
+    BodyCache.hash(map.snippet(span))
+  end
+
+  # A short hex hash (check_cache.rs's `hash`).
+  #
+  # ```rain
+  # BodyCache.hash("") # => "e3b0c44298fc1c149afb"
+  # ```
+  def self.hash(text : String) : String = Digest::Sha256.hexdigest(text).byte_slice(0, 20)
+
+  # Whether the body of the function with this key, written at `span`,
+  # can be left out.
+  def skip(key : String, span : Diagnostics::Span, map : Diagnostics::SourceMap) : Bool
+    return true if @skip_all
+    if h = @reusable[key]?
+      if t = @today[key]?
+        return h == t
+      end
+      return h == BodyCache.text_hash(map, span)
+    end
+    false
+  end
+
+  # For a body that can be left out: its saved checked form, loaded into
+  # `prog` (builds).
+  def load!(key : String, span : Diagnostics::Span, mut prog : Program) : Body?
+    return nil if !@must_check
+    if bytes = @bodies[key]?
+      return @names.decode!(mut prog, bytes, span)
+    end
+    nil
+  end
+
+  # The keys of the functions lowering needed when it last lowered `key`.
+  def needs(key : String) : Array(String)
+    if v = @needs_of[key]?
+      return v.clone
+    end
+    [] of String
+  end
+
+  # Whether input drop `d` was loaded from its interface file.
+  def stripped?(d : Int64) : Bool
+    return false if d >= @stripped.size
+    !@stripped[d].nil?
+  end
+
+  # The body saved under `key` in input drop `d`'s interface file, loaded
+  # into `prog`.
+  def load_stripped!(d : Int64, key : String, span : Diagnostics::Span, mut prog : Program) : Body?
+    return nil if d >= @stripped.size
+    if s = @stripped[d]
+      if bytes = s[key]?
+        return @names.decode!(mut prog, bytes, span)
+      end
+    end
+    nil
+  end
+end

@@ -1,0 +1,149 @@
+require "./rule_text"
+require "./transition"
+require "./zone"
+require "./zone_table"
+
+# One block of a time zone file, TZif (RFC 9636): how much of everything it
+# has, and where. The bytes can come from anyone: every count is checked
+# against the size of the file before anything is read, and every place in it
+# before it's used.
+private struct TimeZoneFile
+  # Bytes before a block of data: the name of the format, its version, 15
+  # unused ones and six counts.
+  HEADER_SIZE = 44
+  # What a transition's byte can point at. More zones than that would only
+  # take up memory.
+  MOST_ZONES = 256
+
+  @start : Int64
+  # Bytes a moment takes: 4 in the first block, 8 in the second.
+  @moment_size : Int64
+  @transition_count : Int64
+  @zone_count : Int64
+  @names_size : Int64
+  @leap_count : Int64
+  @flag_count : Int64
+
+  # What's in the file, or nil if it's malformed.
+  def self.read(name : String, data : Array(UInt8)) : TimeZoneTable?
+    first = try TimeZoneFile.block(data, 0, 4)
+    # Version 1 is a zero, the later ones digits. One yet to come is read as
+    # the last one known: versions only add.
+    version = data[4]
+    return first.table(name, data, "") if version == 0_u8
+    return nil if version < 50_u8
+    # The first block is for readers of version 1. The same follows in full,
+    # and then the rule for later times.
+    second = try TimeZoneFile.block(data, first.finish, 8)
+    second.table(name, data, try TimeZoneFile.footer(data, second.finish))
+  end
+
+  # The block whose header is at `at`, if all of it is in the file.
+  private(drop) def self.block(data : Array(UInt8), at : Int64, moment_size : Int64) : TimeZoneFile?
+    return nil if data.size - at < HEADER_SIZE
+    # "TZif"
+    return nil if data[at] != 84_u8 || data[at + 1] != 90_u8 || data[at + 2] != 105_u8 || data[at + 3] != 102_u8
+    utc_flags = TimeZoneFile.number(data, at + 20, 4)
+    standard_flags = TimeZoneFile.number(data, at + 24, 4)
+    zones = TimeZoneFile.number(data, at + 36, 4)
+    return nil if zones == 0 || (utc_flags != 0 && utc_flags != zones) || (standard_flags != 0 && standard_flags != zones)
+    block = TimeZoneFile.new(
+      start: at + HEADER_SIZE,
+      moment_size: moment_size,
+      transition_count: TimeZoneFile.number(data, at + 32, 4),
+      zone_count: zones,
+      names_size: TimeZoneFile.number(data, at + 40, 4),
+      leap_count: TimeZoneFile.number(data, at + 28, 4),
+      flag_count: utc_flags + standard_flags,
+    )
+    block.finish <= data.size ? block : nil
+  end
+
+  private def zones_start : Int64 = @start + @transition_count * (@moment_size + 1)
+
+  private def names_start : Int64 = zones_start + @zone_count * 6
+
+  # Where the block ends. The counts are of 32 bits, so none of this comes
+  # near an overflow.
+  def finish : Int64 = names_start + @names_size + @leap_count * (@moment_size + 4) + @flag_count
+
+  # What the block and the rule after it say, or nil if something is wrong.
+  # Without a rule, the last transition's zone stays.
+  def table(name : String, data : Array(UInt8), rule : String) : TimeZoneTable?
+    zones = try read_zones(data)
+    transitions = try read_transitions(data)
+    return TimeZoneTable.with_rule(name.clone, zones, transitions, try TimeRuleText.read(rule)) if !rule.empty?
+    last = transitions.empty? ? 0_i64 : transitions[transitions.size - 1].index
+    TimeZoneTable.new(name.clone, zones, transitions, last)
+  end
+
+  private def read_zones(data : Array(UInt8)) : Array(Time::Location::Zone)?
+    return nil if @zone_count > MOST_ZONES
+    zones = [] of Time::Location::Zone
+    at = zones_start
+    while at < names_start
+      offset = TimeZoneFile.number(data, at, 4)
+      offset -= 0x1_0000_0000 if offset >= 0x8000_0000
+      summer = data[at + 4]
+      return nil if !Time::Location.offset?(offset) || summer > 1_u8
+      name = try read_name(data, data[at + 5].to_i64)
+      zones << Time::Location::Zone.new(name, offset, dst: summer == 1_u8)
+      at += 6
+    end
+    zones
+  end
+
+  # The name that begins `index` bytes into the names and ends before a zero.
+  # It gets printed, so nothing but visible ASCII and spaces may be in it.
+  private def read_name(data : Array(UInt8), index : Int64) : String?
+    start = names_start + index
+    finish = names_start + @names_size
+    at = start
+    while at < finish && at - start <= TimeRuleReader::LONGEST_NAME
+      byte = data[at]
+      return String.from_bytes(data, start, at - start) if byte == 0_u8
+      return nil if byte < 32_u8 || byte > 126_u8
+      at += 1
+    end
+    nil
+  end
+
+  private def read_transitions(data : Array(UInt8)) : Array(Time::Location::ZoneTransition)?
+    transitions = [] of Time::Location::ZoneTransition
+    indices = @start + @transition_count * @moment_size
+    last = Int64::MIN
+    i = 0_i64
+    while i < @transition_count
+      at = TimeZoneFile.number(data, @start + i * @moment_size, @moment_size)
+      at -= 0x1_0000_0000 if @moment_size == 4 && at >= 0x8000_0000
+      index = data[indices + i].to_i64
+      return nil if index >= @zone_count || (i > 0 && at <= last)
+      transitions << Time::Location::ZoneTransition.new(at, index)
+      last = at
+      i += 1
+    end
+    transitions
+  end
+
+  # The text between the two line ends at `at`.
+  private(drop) def self.footer(data : Array(UInt8), at : Int64) : String?
+    return nil if at >= data.size || data[at] != 10_u8
+    finish = at + 1
+    while finish < data.size
+      return String.from_bytes(data, at + 1, finish - at - 1) if data[finish] == 10_u8
+      finish += 1
+    end
+    nil
+  end
+
+  # The number in `size` bytes, the highest first; with eight it's signed.
+  private(drop) def self.number(data : Array(UInt8), at : Int64, size : Int64) : Int64
+    number = 0_i64
+    i = at
+    while i < at + size
+      number = (number << 8) | data[i].to_i64
+      i += 1
+    end
+    number
+  end
+end

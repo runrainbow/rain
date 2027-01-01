@@ -1,0 +1,624 @@
+# crates/driver/src/testing.rs: what `rain test` adds to a program's own
+# `test` blocks (SPEC §16): doc tests, and running only the tests a
+# change affects.
+#
+# **Doc tests.** Each ` ```rain ` block in a `#` comment above a public
+# declaration of the main drop is a test named `doc: NAME (FILE:LINE)`.
+# Its lines run in order; a line `expr # => value` checks that `expr`,
+# written like `inspect`, is `value`. The tests are built as a file that
+# sees the whole drop, and errors in it point back at the doc comment.
+#
+# **Affected tests.** After a run, each test's record holds a hash of
+# everything it can reach and whether it passed. `rain test --affected`
+# runs only tests that are new, failed last time, or whose hash changed.
+#
+# How the port differs: Rust's `DocTests` keeps `(FileId, u32, u32)` per
+# generated line; the port keeps `Diagnostics::Span?`. `Reach` borrows the
+# program and the source map in Rust; the port passes them to `hash!`.
+# One thing waits for stage 5b's merge (marked SEAM): `add_doc_tests`
+# doesn't recompute the main drop's interface hashes (iface.rs's
+# `hashes`, only used with interface files).
+require "diagnostics"
+require "syntax"
+require "hir"
+require "digest"
+require "json"
+require "./paths"
+require "./drop"
+require "./core"
+require "./cache"
+require "./native"
+require "./main_build"
+require "./doclint"
+
+# The generated doc-test file, and where each of its lines came from.
+@[Derive(Clone)]
+struct DocTests
+  # The generated file.
+  property file : Int64
+  # For each line (0-based): the doc comment's code on that line.
+  property lines : Array(Diagnostics::Span?) = [] of Diagnostics::Span?
+
+  # A span in the generated file as the doc comment's code it came from.
+  def map(map : Diagnostics::SourceMap, s : Diagnostics::Span) : Diagnostics::Span
+    return s if s.file != @file
+    line = map.line_col(s.file, s.start).line - 1
+    if line >= 0 && line < @lines.size
+      if l = @lines[line]
+        return l
+      end
+    end
+    s
+  end
+
+  # A diagnostic with its spans moved to the doc comments.
+  def map_diagnostic(map : Diagnostics::SourceMap, mut d : Diagnostics::Diagnostic) : Nil
+    if s = d.span
+      d.span = self.map(map, s)
+    end
+    moved = [] of Diagnostics::Label
+    d.secondary.each { |l| moved << Diagnostics::Label.new(span: self.map(map, l.span), message: l.message) }
+    d.secondary = moved
+    if f = d.fix
+      # A fix inside generated code can't be applied.
+      inside = false
+      f.edits.each { |e| inside = true if e.span.file == @file }
+      d.fix = nil if inside
+    end
+    nil
+  end
+
+  # Whether a span is inside the generated checking helpers.
+  private def helper?(map : Diagnostics::SourceMap, s : Diagnostics::Span) : Bool
+    return false if s.file != @file
+    line = map.line_col(s.file, s.start).line - 1
+    return true if line < 0 || line >= @lines.size
+    @lines[line].nil?
+  end
+
+  # A panic with its location and stack moved to the doc comments; frames
+  # inside the generated checking helpers are left out.
+  def map_panic(map : Diagnostics::SourceMap, mut p : RawPanic) : Nil
+    while p.stack.size > 1 && helper?(map, p.stack[0][1])
+      p.stack.delete_at!(0)
+      p.span = p.stack[0][1]
+    end
+    p.span = self.map(map, p.span)
+    moved = [] of {String, Diagnostics::Span}
+    p.stack.each { |fr| moved << {fr[0], self.map(map, fr[1])} }
+    p.stack = moved
+    nil
+  end
+end
+
+# testing.rs's functions.
+module Testing
+  # The name doc tests call to check a value.
+  EXPECT_FN = "rain_doc_expect"
+
+  # A string as a Rain literal.
+  #
+  # ```rain
+  # Testing.literal("ab") == "\"ab\"" # => true
+  # ```
+  def self.literal(s : String) : String
+    out = "\""
+    chars = s.chars
+    i = 0
+    while i < chars.size
+      c = chars[i]
+      if c == '"'
+        out << "\\\""
+      elsif c == '\\'
+        out << "\\\\"
+      elsif c == '\n'
+        out << "\\n"
+      elsif c == '\t'
+        out << "\\t"
+      elsif c == '#' && i + 1 < chars.size && chars[i + 1] == '{'
+        out << "\\#"
+      else
+        out << c.to_s
+      end
+      i += 1
+    end
+    out << "\""
+    out
+  end
+
+  # The name a declaration line declares, or nil for a private one.
+  #
+  # ```rain
+  # Testing.declared_name("  def self.total(x)") # => "total"
+  # Testing.declared_name("private def x").nil? # => true
+  # ```
+  def self.declared_name(line : String) : String?
+    l = line.lstrip
+    return nil if l.starts_with?("private ")
+    ["abstract ", "override "].each do |kw|
+      l = l.byte_slice(kw.bytesize, l.bytesize - kw.bytesize) if l.starts_with?(kw)
+    end
+    ["def self.", "def ", "struct ", "class ", "module ", "enum ", "lib "].each do |kw|
+      if l.starts_with?(kw)
+        l = l.byte_slice(kw.bytesize, l.bytesize - kw.bytesize)
+        break
+      end
+    end
+    # An operator's name (`<=>`, `==`, `<<`) is made of characters that end
+    # any other name.
+    operator = l.starts_with?("=") || l.starts_with?("<")
+    name = ""
+    l.each_char do |c|
+      break if c == '(' || c == ' '
+      break if !operator && (c == ':' || c == '=' || c == '<')
+      name << c.to_s
+    end
+    return nil if name.empty?
+    name
+  end
+
+  # Adds the doc tests of the main drop's public declarations to the
+  # project, as a file of `test` blocks; nil if there are none.
+  def self.add_doc_tests!(mut project : Project) : DocTests?
+    return nil if project.drops.empty?
+    return nil if project.drops[0].std
+    src = Testing.doc_test_source(project.map, project.drops[0].files, "")
+    return nil if src.nil?
+    text = src[0]
+    id = project.map.add!("(doc tests)", text)
+    parsed = Syntax::Parser.parse(id, text)
+    parsed.errors.each { |d| project.diagnostics << d.clone }
+    requires = project.drops[0].files.map { |f| f.path }
+    drop_requires = [] of String
+    project.drops[0].files.each { |f| f.drop_requires.each { |r| drop_requires << r } }
+    drop_requires.sort!
+    drop_requires = drop_requires.uniq
+    project.drops[0].files << DropFile.new(id: id, path: "(doc tests)", ast: parsed.file.clone, requires: requires, drop_requires: drop_requires)
+    # SEAM (stage 5b): Rust recomputes the main drop's interface hashes
+    # here when the project was loaded for checking (iface.rs `hashes`).
+    DocTests.new(file: id, lines: src[1].clone)
+  end
+
+  # The standard library's doc tests (`rain test --std-docs NAME`): a
+  # project whose only drop is a generated file of the doc examples of
+  # the prelude (`core`) or of a standard drop, which sees them as a
+  # program does.
+  def self.std_doc_project(name : String, mut project : Project) : DocTests?
+    map = Diagnostics::SourceMap.new
+    found_lib : LoadedDrop? = nil
+    diagnostics = [] of Diagnostics::Diagnostic
+    if name == "core"
+      got = CoreLib.load(mut map)
+      found_lib = got[0].clone
+      diagnostics = got[1].clone
+    else
+      std = CoreLib.load_std_drop(name, mut map)
+      return nil if std.nil?
+      found_lib = std[0].clone
+      diagnostics = std[1].clone
+    end
+    return nil if found_lib.nil?
+    the_lib = found_lib.clone
+    prelude = name == "core" ? "" : "require \"#{name}\"\n"
+    src = Testing.doc_test_source(map, the_lib.files, prelude)
+    return nil if src.nil?
+    text = src[0]
+    missing = DocLint.missing_examples(map, the_lib.files)
+    id = map.add!("(doc tests of #{name})", text)
+    parsed = Syntax::Parser.parse(id, text)
+    missing.each { |d| diagnostics << d.clone }
+    parsed.errors.each { |d| diagnostics << d.clone }
+    # The drop, and the standard drops it requires itself.
+    reqs = [] of String
+    if name != "core"
+      reqs << name.clone
+      the_lib.files.each do |f|
+        f.drop_requires.each { |d| reqs << d if !reqs.includes?(d) }
+      end
+    end
+    file = DropFile.new(id: id, path: "(doc tests of #{name})", ast: parsed.file.clone, requires: [] of String, drop_requires: reqs)
+    drops = [LoadedDrop.new(name: "std_docs", namespace: "StdDocs", files: [file])]
+    if name != "core"
+      wanted = [] of String
+      the_lib.files.each { |f| f.drop_requires.each { |d| wanted << d } }
+      drops << the_lib.clone
+      while !wanted.empty?
+        dep = ""
+        if dd = wanted.pop!
+          dep = dd
+        end
+        next if drops.any? { |d| d.name == dep }
+        more = CoreLib.load_std_drop(dep, mut map)
+        return nil if more.nil?
+        more[1].each { |d| diagnostics << d.clone }
+        more[0].files.each { |f| f.drop_requires.each { |d| wanted << d } }
+        drops << more[0].clone
+      end
+    end
+    project = Project.new(map: map, drops: drops, diagnostics: diagnostics)
+    DocTests.new(file: id, lines: src[1].clone)
+  end
+
+  # The doc tests of `files` as Rain source (after `prelude`), and where
+  # each of its lines came from; nil if there are none.
+  def self.doc_test_source(map : Diagnostics::SourceMap, files : Array(DropFile), prelude : String) : {String, Array(Diagnostics::Span?)}?
+    text = "#{prelude}private def #{Testing::EXPECT_FN}(x : T, expected : String) forall T\nend\nprivate def #{Testing::EXPECT_FN}_text(actual : String, expected : String)\nend\n"
+    lines = [] of Diagnostics::Span?
+    text.lines.size.times { lines << nil }
+    any = false
+    files.each do |f|
+      src = map.file(f.id)
+      body_text = src.text
+      starts = [0_i64]
+      k = 0
+      while k < body_text.bytesize
+        starts << k + 1 if body_text.byte_at(k) == 10_u8
+        k += 1
+      end
+      n = starts.size
+      # Lines that are only a comment.
+      full = [] of Bool
+      n.times { full << false }
+      f.ast.comments.each do |c|
+        cs = c.span.start
+        # partition_point(starts, s <= cs) - 1
+        lo = 0_i64
+        hi = n
+        while lo < hi
+          mid = (lo + hi) // 2
+          if starts[mid] <= cs
+            lo = mid + 1
+          else
+            hi = mid
+          end
+        end
+        line = lo - 1
+        if line >= 0 && body_text.byte_slice(starts[line], cs - starts[line]).strip.empty?
+          full[line] = true
+        end
+      end
+      i = 0_i64
+      while i < n
+        if !(full[i] && Testing.line_at(body_text, starts, i).strip == "# ```rain")
+          i += 1
+          next
+        end
+        open = i
+        body = [] of Int64
+        i += 1
+        while i < n && full[i] && Testing.line_at(body_text, starts, i).strip != "# ```"
+          body << i
+          i += 1
+        end
+        # The declaration it documents: the first line after the comment
+        # it's in.
+        d = i
+        while d < n && (full[d] || Testing.line_at(body_text, starts, d).strip.starts_with?("@["))
+          d += 1
+        end
+        next if d >= n
+        declared = Testing.declared_name(Testing.line_at(body_text, starts, d))
+        next if declared.nil?
+        dname = declared
+        any = true
+        title = "doc: #{dname} (#{src.name}:#{open + 1})"
+        text << "\ntest #{Testing.literal(title)} do\n"
+        # The `test` line stands for the block's opening line.
+        o = starts[open]
+        ol = Testing.line_at(body_text, starts, open)
+        opening : Diagnostics::Span? = Diagnostics::Span.new(file: f.id, start: o + ol.bytesize - ol.lstrip.bytesize, finish: o + ol.bytesize)
+        lines << nil
+        lines << opening
+        body.each do |l|
+          raw = Testing.line_at(body_text, starts, l)
+          hash = 0_i64
+          if h = raw.byte_index("#")
+            hash = h
+          end
+          code_start = hash + 1
+          if code_start < raw.bytesize && raw.byte_at(code_start) == 32_u8
+            code_start += 1
+          end
+          cs2 = code_start > raw.bytesize ? raw.bytesize : code_start
+          code = raw.byte_slice(cs2, raw.bytesize - cs2)
+          # A `require` in an example is for readers.
+          next if code.lstrip.starts_with?("require ")
+          base = starts[l]
+          range : Diagnostics::Span? = Diagnostics::Span.new(file: f.id, start: base + code_start, finish: base + raw.bytesize)
+          if kk = code.byte_rindex("# => ")
+            expr = code.byte_slice(0, kk).rstrip
+            expected = code.byte_slice(kk + 5, code.bytesize - kk - 5).strip
+            text << "  #{Testing::EXPECT_FN}(#{expr}, #{Testing.literal(expected)})\n"
+          else
+            text << "  #{code}\n"
+          end
+          lines << range
+        end
+        text << "end\n"
+        lines << nil
+      end
+    end
+    return nil if !any
+    {text, lines}
+  end
+
+  # Line `i` of `text` without its newline.
+  private def self.line_at(text : String, starts : Array(Int64), i : Int64) : String
+    s = starts[i]
+    e = i + 1 < starts.size ? starts[i + 1] - 1 : text.bytesize
+    e = s if e < s
+    text.byte_slice(s, e - s)
+  end
+
+  # A short hex hash.
+  #
+  # ```rain
+  # Testing.hash("").size # => 20
+  # ```
+  def self.hash(text : String) : String = Digest::Sha256.hexdigest(text).byte_slice(0, 20)
+end
+
+# Hashes of what each test can reach (Rust's `Reach`). The tables of
+# methods by name and of function keys, and each function's calls and
+# text hash, are made once for the program, not once per test.
+struct Reach
+  @print : String
+  # Methods by name and arity (`NAME/N`), for calls through interfaces.
+  @by_name : Hash(String, Array(Int64)) = {} of String => Array(Int64)
+  @keys : Array(String) = [] of String
+  # Per function, once looked at: what it may call.
+  @calls : Array(Array(Int64)?) = [] of Array(Int64)?
+  # Per function, once looked at: the constants it reads.
+  @consts : Array(Array(Int64)) = [] of Array(Int64)
+  # Per function, once looked at: its key and its text's hash ("" when
+  # it has no text).
+  @parts : Array(String?) = [] of String?
+
+  # For the tests of `p`, with the declarations' fingerprint `print`.
+  def self.make(p : Hir::Program, print : String) : Reach
+    r = Reach.new(print: print.clone)
+    r.fill!(p)
+    r
+  end
+
+  # Builds the tables.
+  def fill!(p : Hir::Program) : Nil
+    i = 0
+    while i < p.funcs.size
+      k = "#{p.funcs[i].name}/#{p.funcs[i].params.size}"
+      if list = @by_name[k]?
+        l2 = list.clone
+        l2 << i
+        @by_name[k] = l2
+      else
+        @by_name[k] = [i]
+      end
+      @calls << nil
+      @consts << [] of Int64
+      @parts << nil
+      i += 1
+    end
+    @keys = p.func_keys
+    nil
+  end
+
+  # Every method named like function `f` with its arity.
+  private def same_name(p : Hir::Program, f : Int64) : Array(Int64)
+    if l = @by_name["#{p.funcs[f].name}/#{p.funcs[f].params.size}"]?
+      return l.clone
+    end
+    [] of Int64
+  end
+
+  # What `f` may call, and the constants it reads, once.
+  private def calls!(p : Hir::Program, f : Int64) : Nil
+    return if !@calls[f].nil?
+    calls = [] of Int64
+    consts = [] of Int64
+    case p.funcs[f].body
+    in Code(b) then Reach.walk(b.expr, mut calls, mut consts)
+    in Abstract then same_name(p, f).each { |x| calls << x }
+    else
+      nil
+    end
+    p.funcs[f].params.each do |prm|
+      if d = prm.default
+        Reach.walk(d, mut calls, mut consts)
+      end
+    end
+    out = [] of Int64
+    calls.each do |c|
+      # A method of an abstract class may be overridden.
+      case p.funcs[c].owner
+      in Instance(t)
+        if p.types[t.index].is_abstract
+          same_name(p, c).each { |x| out << x }
+        end
+      else
+        nil
+      end
+      out << c
+    end
+    consts.sort!
+    @calls[f] = out
+    @consts[f] = consts.uniq
+    nil
+  end
+
+  # The calls and constants under `e`.
+  def self.walk(e : Hir::Expr, mut calls : Array(Int64), mut consts : Array(Int64)) : Nil
+    case e.kind
+    in Call(func, _, _, _, _) then calls << func.index
+    in Const(c) then consts << c.index
+    else
+      nil
+    end
+    e.each_child { |c| Reach.walk(c, mut calls, mut consts) }
+    nil
+  end
+
+  # `f`'s key and its text's hash, if it has text.
+  private def part!(p : Hir::Program, map : Diagnostics::SourceMap, f : Int64) : String?
+    if got = @parts[f]
+      return got.empty? ? nil : got.clone
+    end
+    text = ""
+    if f < p.def_spans.size
+      if s = p.def_spans[f]
+        text = "#{@keys[f]} #{Testing.hash(map.snippet(s))}"
+      end
+    end
+    @parts[f] = text
+    return nil if text.empty?
+    text
+  end
+
+  # A hash of everything test function `test` can reach: the text of each
+  # function it may call, directly or not, and of the constants they
+  # read, with the declarations' fingerprint.
+  def hash!(p : Hir::Program, map : Diagnostics::SourceMap, test : Hir::FuncId) : String
+    seen = [] of Bool
+    p.funcs.size.times { seen << false }
+    consts = [] of Int64
+    todo = [test.index]
+    while !todo.empty?
+      f = 0_i64
+      if ff = todo.pop!
+        f = ff
+      end
+      next if seen[f]
+      seen[f] = true
+      calls!(p, f)
+      @consts[f].each { |c| consts << c }
+      if cs = @calls[f]
+        cs.each { |c| todo << c }
+      end
+    end
+    parts = [] of String
+    i = 0
+    while i < seen.size
+      if seen[i]
+        if pt = part!(p, map, i)
+          parts << pt
+        end
+      end
+      i += 1
+    end
+    consts.sort!
+    consts.uniq.each do |c|
+      k = p.consts[c].span
+      text = map.file(k.file).text
+      start = k.start
+      stop = text.bytesize
+      if n = text.byte_index("\n\n", start)
+        stop = n
+      end
+      parts << "const #{p.consts[c].name} #{Testing.hash(text.byte_slice(start, stop - start))}"
+    end
+    parts.sort!
+    Testing.hash("#{Cache.compiler_id}\n#{@print}\n#{parts.join("\n")}")
+  end
+end
+
+# The records of the last `rain test` run: per test, its reach hash and
+# whether it passed (Rust's `TestCache`).
+struct TestCache
+  @file : String
+  # Test names, sorted, with their hash and result.
+  @names : Array(String) = [] of String
+  @hashes : Array(String) = [] of String
+  @passed : Array(Bool) = [] of Bool
+
+  # The cache of the project at `path`.
+  def self.open(path : String) : TestCache
+    root = Drops.project_root(path)
+    if Paths.dir?(root)
+      if m = Drops.find_manifest(root)
+        if par = Paths.parent(m)
+          root = par
+        end
+      end
+    end
+    abs = root
+    if canon = Paths.canonicalize(root)
+      abs = canon
+    end
+    file = Paths.join(Paths.join(Native.cache_dir, "test"), "#{Testing.hash(abs)}.json")
+    tc = TestCache.new(file: file)
+    tc.load!
+    tc
+  end
+
+  # Reads the file, if it's there and readable.
+  def load! : Nil
+    text = File.read(@file)
+    return if text.is_a?(IoError)
+    v = Json.parse(text)
+    return if v.is_a?(Json::ParseError)
+    Cache.used(@file)
+    if tests = v["tests"]?
+      if h = tests.as_h_or_nil
+        h.each do |k, r|
+          hh = r["hash"]?
+          ok = r["passed"]?
+          if hv = hh
+            if okv = ok
+              hs = hv.as_s_or_nil
+              ob = okv.as_bool_or_nil
+              if hs2 = hs
+                set!(k, hs2, ob == true) if !ob.nil?
+              end
+            end
+          end
+        end
+      end
+    end
+    nil
+  end
+
+  # Records one test, keeping the names sorted.
+  private def set!(name : String, hash : String, passed : Bool) : Nil
+    at = 0
+    while at < @names.size && @names[at] < name
+      at += 1
+    end
+    if at < @names.size && @names[at] == name
+      @hashes[at] = hash.clone
+      @passed[at] = passed
+    else
+      @names.insert!(at, name.clone)
+      @hashes.insert!(at, hash.clone)
+      @passed.insert!(at, passed)
+    end
+    nil
+  end
+
+  # Whether a test must run: it's new, failed last time, or reaches
+  # something that changed.
+  def affected(name : String, reach : String) : Bool
+    i = @names.index(name)
+    return true if i.nil?
+    !@passed[i] || @hashes[i] != reach
+  end
+
+  # Records this run's results; tests that didn't run keep theirs.
+  def save!(results : Array({String, String, Bool})) : Nil
+    results.each { |r| set!(r[0], r[1], r[2]) }
+    out = "{\"tests\":{"
+    i = 0
+    while i < @names.size
+      out << "," if i > 0
+      out << "#{Diagnostics::Render.json_string(@names[i])}:{\"hash\":#{Diagnostics::Render.json_string(@hashes[i])},\"passed\":#{@passed[i]}}"
+      i += 1
+    end
+    out << "},\"version\":1}"
+    if dir = Paths.parent(@file)
+      _ = Dir.mkdir_p(dir)
+    end
+    tmp = "#{@file}.#{Process.pid}.tmp"
+    if File.write(tmp, out).is_a?(Nil)
+      _ = File.rename(tmp, @file)
+    end
+    nil
+  end
+end

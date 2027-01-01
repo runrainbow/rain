@@ -1,0 +1,276 @@
+require "./copy"
+require "./entry"
+require "./path"
+
+# Files and folders as a shell's commands handle them: `cp`, `mv`, `rm_r`,
+# `mkdir_p` and the rest. Each does one thing to one path and gives nil when
+# it worked, or the `IoError` that stopped it.
+
+# Makes `path` the working directory, of the whole program.
+#
+# ```rain
+# require "file_utils"
+#
+# FileUtils.cd("/tmp").nil? # => true
+# ```
+def cd(path : String) : IoError? = Dir.cd(path)
+
+# Runs the block with `path` as the working directory, then changes back.
+# Gives the block's value.
+#
+# ```rain
+# require "file_utils"
+#
+# FileUtils.cd("/") { 5 } # => 5
+# ```
+def cd(path : String, & : () -> T) : IoError | T forall T
+  Dir.cd(path) { yield }
+end
+
+# The working directory.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.cd("/")
+# FileUtils.pwd # => "/"
+# ```
+def pwd : String | IoError = Dir.current
+
+# Whether two files hold the same bytes; false if either can't be read.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = File.write("/tmp/a", "same")
+# _ = File.write("/tmp/b", "same")
+# FileUtils.cmp("/tmp/a", "/tmp/b") # => true
+# ```
+def cmp(filename1 : String, filename2 : String) : Bool = File.same_content?(filename1, filename2)
+
+# Sets a file's access and modification times, to now unless `time` is
+# given, making an empty file if there's none.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.touch("/tmp/marker")
+# File.size("/tmp/marker") # => 0
+# ```
+def touch(path : String, time : Time = Time.utc) : IoError? = File.touch(path, time)
+
+# Copies a file's contents and permissions to `dest`, or into it under the
+# same name if it's a folder. A file already there is written over in place,
+# through a link if it is one.
+#
+# Refuses, before anything is written, a file that is already the
+# destination (also under another name or through a link), a folder (`cp_r`
+# copies those), and a pipe, socket or device, which it doesn't open. The
+# set-user-ID bit and its kin aren't copied: the copy belongs to whoever
+# makes it. Nor are times, access lists and macOS's attributes, such as the
+# mark that a file was downloaded.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = File.write("/tmp/a", "text")
+# _ = FileUtils.cp("/tmp/a", "/tmp/b")
+# File.read("/tmp/b") # => "text"
+# FileUtils.cp("/tmp/a", "/tmp/a").is_a?(IoError) # => true
+# ```
+def cp(src_path : String, dest : String) : IoError?
+  target = path_in(dest, src_path)
+  source = try Entry.of(src_path, follow: true)
+  return source.refusal("a folder, which `cp_r` copies") if source.type == File::Type::Directory
+  existing = Entry.of(target, follow: true)
+  if existing.is_a?(Entry)
+    return onto_itself(src_path, target) if existing.same?(source)
+    return existing.refusal("not a file") if existing.type != File::Type::File
+  end
+  copy_file(source, target, fresh: existing.is_a?(IoError))
+end
+
+# Copies a file, a link or a folder with everything in it to `dest`, or into
+# it under the same name if it's a folder. A folder already there gets what
+# it lacks, and files and links there are replaced, never written through.
+# Links inside are copied as links; `src_path` itself may be one, and what
+# it points to is copied. Permissions are kept, as
+# in `cp`.
+#
+# Refuses to copy something onto itself, or a folder into itself (also
+# through a link), before anything is written. A pipe, socket or device
+# inside is an error, and isn't opened. After any other error, what was
+# copied until then stays.
+#
+# A link that someone swaps in for a folder while it runs is noticed and is
+# an error, but not every time. Swapped back and forth fast enough, one in
+# the source can get a few files from elsewhere copied, and one in the
+# destination can get files elsewhere replaced by ones from the source. So
+# don't run this with more rights than those who can change either folder
+# have. (`rm_r` has no such gap.)
+#
+# ```rain
+# require "file_utils"
+#
+# _ = Dir.mkdir_p("/tmp/site/css")
+# _ = File.write("/tmp/site/css/a.css", "a {}")
+# _ = FileUtils.cp_r("/tmp/site", "/tmp/copy")
+# File.read("/tmp/copy/css/a.css") # => "a {}"
+# FileUtils.cp_r("/tmp/site", "/tmp/site/css").is_a?(IoError) # => true
+# ```
+def cp_r(src_path : String, dest_path : String) : IoError?
+  target = path_in(dest_path, src_path)
+  source = try Entry.of(src_path, follow: true)
+  return onto_itself(src_path, target) if same_place?(src_path, target)
+  try refuse_inside(source, target) if source.type == File::Type::Directory
+  copy_tree(source, target)
+end
+
+# Makes a hard link: `dest_path`, or the source's name in it if it's a
+# folder, becomes another name of the same file.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = File.write("/tmp/a", "text")
+# _ = FileUtils.ln("/tmp/a", "/tmp/b")
+# File.read("/tmp/b") # => "text"
+# ```
+def ln(src_path : String, dest_path : String) : IoError? = File.link(src_path, path_in(dest_path, src_path))
+
+# Makes a symbolic link to `src_path` at `dest_path`, or in it if it's a
+# folder. The link holds `src_path` as it's written, so a relative one is
+# looked up from the folder the link is in.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.ln_s("a", "/tmp/link")
+# File.readlink("/tmp/link") # => "a"
+# ```
+def ln_s(src_path : String, dest_path : String) : IoError? = File.symlink(src_path, path_in(dest_path, src_path))
+
+# `ln_s`, replacing a file or link already there, in one step: there's
+# always one or the other. A folder there is an error and stays.
+#
+# As in the shell, a link to a folder at `dest_path` counts as that folder:
+# the new link goes into it. To switch such a link to another folder, make
+# the new one under another name and `mv` it over the old.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.ln_sf("v1.txt", "/tmp/current.txt")
+# _ = FileUtils.ln_sf("v2.txt", "/tmp/current.txt")
+# File.readlink("/tmp/current.txt") # => "v2.txt"
+# ```
+def ln_sf(src_path : String, dest_path : String) : IoError?
+  put(path_in(dest_path, src_path)) { |temporary| File.symlink(src_path, temporary) }
+end
+
+# Makes a folder, with the permissions in `mode` less the umask.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.mkdir("/tmp/new")
+# Dir.exists?("/tmp/new") # => true
+# ```
+def mkdir(path : String, mode : Int64 = 0o777) : IoError? = Dir.mkdir(path, mode)
+
+# Makes a folder and those above it that are missing. One that's there
+# already is fine.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = FileUtils.mkdir_p("/tmp/a/b/c")
+# Dir.exists?("/tmp/a/b/c") # => true
+# ```
+def mkdir_p(path : String, mode : Int64 = 0o777) : IoError? = Dir.mkdir_p(path, mode)
+
+# Renames a file or folder to `dest_path`, replacing a file there, but never
+# a folder with anything in it. A folder's name means the folder, not a
+# place inside it.
+#
+# To another disk it copies, as `cp_r` does, under a temporary name beside
+# `dest_path`, then removes the source. If the copy fails, the source is
+# whole and `dest_path` as it was.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = File.write("/tmp/a", "text")
+# _ = FileUtils.mv("/tmp/a", "/tmp/b")
+# File.read("/tmp/b") # => "text"
+# File.exists?("/tmp/a") # => false
+# ```
+def mv(src_path : String, dest_path : String) : IoError?
+  # With a `/` after it, a link's name means the folder it points to.
+  bare = without_end_slashes(src_path)
+  failed = File.rename(bare.empty? ? src_path.clone : bare, dest_path)
+  return failed if failed.nil? || failed.kind != IoError::Kind::CrossDevice
+  move_by_copy(src_path, dest_path)
+end
+
+# Deletes a file or a link.
+#
+# ```rain
+# require "file_utils"
+#
+# FileUtils.rm("/tmp/missing").is_a?(IoError) # => true
+# ```
+def rm(path : String) : IoError? = File.delete(path)
+
+# Deletes a file or a link if it can, and says nothing if it can't.
+#
+# ```rain
+# require "file_utils"
+#
+# FileUtils.rm_f("/tmp/missing")
+# ```
+def rm_f(path : String)
+  _ = File.delete(path)
+end
+
+# Deletes a file, a link (never what it points at), or a folder and
+# everything in it.
+#
+# Refuses a path that names no file or folder of its own: `/`, an empty one,
+# and one that ends in `.` or `..`. Such a path is more likely a mistake
+# than meant.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = Dir.mkdir_p("/tmp/a/b/c")
+# _ = FileUtils.rm_r("/tmp/a")
+# Dir.exists?("/tmp/a") # => false
+# FileUtils.rm_r("/tmp/..").is_a?(IoError) # => true
+# ```
+def rm_r(path : String) : IoError?
+  bare = without_end_slashes(path)
+  return invalid("Error deleting '#{path}': it doesn't name a file or folder", path) if [".", "..", "/", ""].includes?(File.basename(bare))
+  failure(Os.remove_tree(bare), "Error deleting", path)
+end
+
+# `rm_r` that says nothing about what it couldn't delete.
+#
+# ```rain
+# require "file_utils"
+#
+# FileUtils.rm_rf("/tmp/missing")
+# ```
+def rm_rf(path : String)
+  _ = rm_r(path)
+end
+
+# Deletes an empty folder.
+#
+# ```rain
+# require "file_utils"
+#
+# _ = Dir.mkdir("/tmp/empty")
+# FileUtils.rmdir("/tmp/empty").nil? # => true
+# ```
+def rmdir(path : String) : IoError? = Dir.delete(path)

@@ -1,0 +1,368 @@
+require "./support"
+
+# Runs `steps` on a file and on the model, and compares what each call gives
+# and where the position is.
+def play(path : String, steps : Array(UInt8), mode : String)
+  start = "one\ntwo\n\nfour é\n" * 30
+  done(File.write(path, start))
+  file = opened(path, mode)
+  m = Model.new(bytes: start.bytes)
+  # The descriptor's number, once it's been asked for.
+  lent = -1
+  steps.each_with_index do |step, i|
+    n = step.to_i64 // 16
+    case step.to_i64 % 16
+    when 0, 1, 2, 3
+      assert_eq(line(file.gets(chomp: false)), m.line!)
+    when 4
+      data = [(65 + i % 26).to_u8, 10_u8][0, 1 + n % 2]
+      done(file.write(data))
+      m.write!(data, mode == "a+")
+      assert(bytes(File.read_bytes(path)) == m.bytes)
+    when 5
+      assert_eq(bytes(file.read_bytes(n)), m.read!(n))
+    when 6
+      b = file.read_byte
+      assert_eq(b.is_a?(UInt8) ? [b] : [] of UInt8, m.read!(1))
+    when 7
+      if n <= m.at
+        done(file.unread(n))
+        m.at = m.at - n
+      else
+        assert(file.unread(n).is_a?(IoError))
+      end
+    when 8
+      assert_eq(number(file.seek(n, 0)), n)
+      m.at = n
+    when 9
+      to = m.at + n - 8
+      r = file.seek(n - 8, 1)
+      assert(to < 0 ? r.is_a?(IoError) : number(r) == to)
+      m.at = to if to >= 0
+    when 10
+      assert_eq(number(file.seek(-n, 2)), m.bytes.size - n)
+      m.at = m.bytes.size - n
+    when 11
+      done(file.truncate(n * 20 + 16))
+      m.bytes.resize!(n * 20 + 16, 0_u8)
+    when 12
+      assert_eq(number(file.size), m.bytes.size)
+    when 13
+      done(n % 2 == 0 ? file.flock_unlock : file.fsync)
+    when 14
+      lent = file.fd if n == 0
+    else
+      r = file.read_char
+      if r.is_a?(Char)
+        assert_eq(m.read!(r.bytesize), r.to_s.bytes)
+      else
+        # In the middle of a character, or at the end.
+        m.at = number(file.pos)
+      end
+    end
+    # Its owner sees the program's position, then and later.
+    assert_eq(Os.fd_seek(lent, 0, 1), m.at) if lent >= 0
+    assert_eq(number(file.pos), m.at)
+  end
+end
+
+property "a file does what an array and a number do" do |steps : Array(UInt8), append : Bool|
+  play("/tmp/model", steps, append ? "a+" : "r+")
+  true
+end
+
+property "a real file too" do |steps : Array(UInt8), append : Bool|
+  dir = real_dir
+  play(File.join(dir, "model"), steps, append ? "a+" : "r+")
+  delete_all(dir)
+  true
+end
+
+test "modes" do
+  path = "/tmp/modes"
+  assert(File.open(path, "r").is_a?(IoError))
+  assert(File.open(path, "r+").is_a?(IoError))
+  done(opened(path, "a").print("1"))
+  done(opened(path, "ab").print("2"))
+  assert_eq(text(File.read(path)), "12")
+  done(opened(path, "r+").print("3"))
+  assert_eq(text(File.read(path)), "32")
+  f = opened(path, "rb+")
+  _ = f.seek(0, 2)
+  done(f.print("4"))
+  assert_eq(number(f.rewind), 0)
+  assert_eq(text(f.read), "324")
+  f = opened(path, "ba+")
+  assert_eq(text(f.read), "324")
+  _ = f.rewind
+  done(f.print("5"))
+  assert_eq(text(File.read(path)), "3245")
+  f = opened(path, "wb")
+  assert_eq(text(File.read(path)), "")
+  assert(f.read_bytes(1).is_a?(IoError))
+  assert(f.gets.is_a?(IoError))
+  assert(opened(path).print("x").is_a?(IoError))
+  assert_eq(text(opened(path, "w+").read), "")
+  ["", "x", "rw", "w ", "+", "r++", "R", "r\n"].each do |mode|
+    r = ->(m : String) { File.open("/tmp/modes", m).is_a?(IoError) }.call_catching(mode)
+    assert(r.is_a?(Panic) && r.message.includes?("invalid file mode #{mode.inspect}"))
+  end
+end
+
+test "permissions that don't fit are refused" do
+  [-1, 0o10000, 0o200644, 1 << 32, (1 << 32) + 0o644, Int64::MIN, Int64::MAX].each do |perm|
+    r = File.open("/tmp/perm", "w", perm)
+    assert(r.is_a?(IoError) && r.kind == IoError::Kind::InvalidInput)
+    assert(!File.exists?("/tmp/perm"))
+    assert(File.write("/tmp/perm", "x", perm: perm).is_a?(IoError))
+    assert(File.chmod("/tmp", perm).is_a?(IoError))
+    assert(Dir.mkdir("/tmp/perm", perm).is_a?(IoError))
+    assert(Dir.mkdir_p("/tmp/perm/a", perm).is_a?(IoError))
+    assert(Dir.mkdir_p("/tmp", perm).is_a?(IoError))
+    assert(!Dir.exists?("/tmp/perm"))
+  end
+end
+
+test "messages" do
+  assert_eq(refused(File.write("/tmp/no/x", "")), "Error opening file with mode 'w': '/tmp/no/x': No such file or directory")
+  r = File.read("/tmp/x\e[2J\ny")
+  assert(r.is_a?(IoError) && r.not_found? && r.path == "/tmp/x\e[2J\ny")
+  assert(r.is_a?(IoError) && r.message == "Error opening file with mode 'r': '/tmp/x\\e[2J\\ny': No such file or directory")
+  r = File.read("/tmp")
+  assert(r.is_a?(IoError) && r.message == "Error reading file: '/tmp': Is a directory")
+  assert_eq(refused(File.rename("/tmp/a", "/tmp/b")), "Error renaming file: '/tmp/a' -> '/tmp/b': No such file or directory")
+  assert_eq(refused(File.link("/tmp/a", "/tmp/b")), "Error creating link: '/tmp/a' -> '/tmp/b': No such file or directory")
+  assert_eq(refused(File.symlink("a", "/tmp/no/b")), "Error creating symlink: 'a' -> '/tmp/no/b': No such file or directory")
+  assert_eq(refused(File.delete("/tmp/a")), "Error deleting file: '/tmp/a': No such file or directory")
+  assert_eq(refused(File.chmod("/tmp/a", 0o600)), "Error changing permissions: '/tmp/a': No such file or directory")
+  assert_eq(refused(File.utime(Time.unix(1), Time.unix(1), "/tmp/a")), "Error setting time on file: '/tmp/a': No such file or directory")
+  r = File.readlink("/tmp")
+  assert(r.is_a?(IoError) && r.message.starts_with?("Cannot read link: '/tmp': "))
+  r = File.realpath("/tmp/a")
+  assert(r.is_a?(IoError) && r.message.starts_with?("Error resolving real path: '/tmp/a': "))
+  info = File.info("/tmp/a")
+  assert(info.is_a?(IoError) && info.message.starts_with?("Unable to get file info: '/tmp/a': "))
+  size = File.size("/tmp/a")
+  assert(size.is_a?(IoError) && size.message.starts_with?("Unable to get file info: '/tmp/a': "))
+end
+
+test "a NUL never makes a path shorter" do
+  done(File.write("/tmp/a", "secret"))
+  bad = "/tmp/a\0b"
+  assert(File.read(bad).is_a?(IoError))
+  assert(File.read_bytes(bad).is_a?(IoError))
+  assert(File.read_lines(bad).is_a?(IoError))
+  assert(File.open(bad).is_a?(IoError))
+  assert(File.info(bad).is_a?(IoError))
+  assert(File.size(bad).is_a?(IoError))
+  assert(File.readlink(bad).is_a?(IoError))
+  assert(File.realpath(bad).is_a?(IoError))
+  assert(!File.exists?(bad) && !File.file?(bad) && !File.readable?(bad) && !File.same_content?(bad, "/tmp/a"))
+  [
+    File.write(bad, "x"),
+    File.delete(bad),
+    File.chmod(bad, 0o600),
+    File.touch(bad),
+    File.copy(bad, "/tmp/c"),
+    File.copy("/tmp/a", bad),
+    File.rename(bad, "/tmp/c"),
+    File.rename("/tmp/a", "/tmp/c\0"),
+    File.symlink("/tmp/a\0", "/tmp/c"),
+    File.symlink("/tmp/a", "/tmp/c\0"),
+    File.link(bad, "/tmp/c"),
+    File.link("/tmp/a", "/tmp/c\0d"),
+    Dir.mkdir("/tmp/c\0d"),
+    Dir.mkdir_p("/tmp/c\0d/e"),
+    Dir.delete("/tmp/c\0d"),
+    Dir.cd("/tmp\0x"),
+  ].each { |r| assert(!r.nil? && r.kind == IoError::Kind::InvalidInput) }
+  assert(Dir.children("/tmp\0").is_a?(IoError) && !Dir.empty?("/tmp\0"))
+  assert_eq(names(Dir.children("/tmp")), ["a"])
+  assert_eq(text(File.read("/tmp/a")), "secret")
+end
+
+test "a closed file" do
+  done(File.write("/tmp/a", "a\nb\n"))
+  f = opened("/tmp/a", "r+")
+  assert_eq(line(f.gets), "a")
+  done(f.close!)
+  done(f.close!)
+  assert(f.closed?)
+  assert_eq(f.fd, -1)
+  assert(f.gets.is_a?(IoError))
+  assert(f.read.is_a?(IoError))
+  assert(f.read_byte.is_a?(IoError))
+  assert(f.read_char.is_a?(IoError))
+  assert(f.pos.is_a?(IoError))
+  assert(f.seek(0).is_a?(IoError))
+  assert(f.unread(1).is_a?(IoError))
+  assert(f.size.is_a?(IoError))
+  assert(f.truncate.is_a?(IoError))
+  assert(f.print("x").is_a?(IoError))
+  assert(f.fsync.is_a?(IoError))
+  assert(f.flock_shared.is_a?(IoError))
+  assert(f.flock_unlock.is_a?(IoError))
+  assert_eq(text(File.read("/tmp/a")), "a\nb\n")
+end
+
+test "seeks and counts from outside" do
+  done(File.write("/tmp/a", "one\ntwo\n"))
+  f = opened("/tmp/a")
+  assert_eq(line(f.gets), "one")
+  [[-5, 1], [Int64::MIN, 1], [Int64::MIN, 0], [-1, 0], [-9, 2], [0, 3], [2, -1], [2, 1 << 32], [0, Int64::MAX]].each do |pair|
+    r = f.seek(pair[0], pair[1])
+    assert(r.is_a?(IoError) && r.message.starts_with?("Unable to seek: "))
+    assert_eq(number(f.pos), 4)
+  end
+  assert(f.unread(-1).is_a?(IoError))
+  assert(f.unread(5).is_a?(IoError))
+  assert(f.unread(Int64::MAX).is_a?(IoError))
+  assert(f.unread(Int64::MIN).is_a?(IoError))
+  assert(f.truncate(-1).is_a?(IoError))
+  assert_eq(bytes(f.read_bytes(Int64::MIN)), [] of UInt8)
+  assert_eq(line(f.gets), "two")
+end
+
+test "size is the open file's, whatever its path names" do
+  done(File.write("/tmp/a", "12345"))
+  f = opened("/tmp/a")
+  done(File.rename("/tmp/a", "/tmp/b"))
+  assert_eq(number(f.size), 5)
+  done(File.write("/tmp/a", "1"))
+  assert_eq(number(f.size), 5)
+  done(File.delete("/tmp/b"))
+  assert_eq(number(f.size), 5)
+end
+
+test "what comes after the end was reached is found" do
+  done(File.write("/tmp/log", "one\nha"))
+  f = opened("/tmp/log")
+  assert_eq(line(f.gets), "one")
+  assert_eq(line(f.gets), "ha")
+  assert_eq(line(f.gets), nil)
+  done(File.write("/tmp/log", "lf\n", mode: "a"))
+  assert_eq(line(f.gets), "lf")
+end
+
+test "a lock shows what changed before it" do
+  done(File.write("/tmp/a", "one\ntwo\n"))
+  f = opened("/tmp/a", "r+")
+  assert_eq(line(f.gets), "one")
+  done(File.write("/tmp/a", "one\nNEW\n"))
+  r = f.flock_exclusive { line(f.gets) }
+  assert(r.is_a?(String) && r == "NEW")
+end
+
+test "a lock's block lets go however it ends" do
+  done(File.write("/tmp/a", ""))
+  f = opened("/tmp/a")
+  g = opened("/tmp/a")
+  busy = g.flock_exclusive(blocking: false)
+  assert(busy.is_a?(Nil))
+  r = f.flock_shared(blocking: false)
+  assert(r.is_a?(IoError) && r.kind == IoError::Kind::Busy && r.message == "Error applying file lock: file is already locked")
+  assert_eq(r.is_a?(IoError) ? r.path : "", "/tmp/a")
+  done(g.flock_unlock)
+  early(f)
+  assert(g.flock_exclusive(blocking: false).is_a?(Nil))
+  done(g.flock_unlock)
+  p = ->(path : String) do
+    h = opened(path)
+    _ = h.flock_exclusive { path.size > 0 ? panic("in the block") : 0 }
+    0
+  end
+  assert(p.call_catching("/tmp/a").is_a?(Panic))
+  assert(g.flock_exclusive(blocking: false).is_a?(Nil))
+  # A panic with the `File` still open: only the lock goes.
+  done(g.flock_unlock)
+  both = f.flock_shared { g.flock_shared(blocking: false).is_a?(Nil) }
+  assert(both.is_a?(Bool) && both)
+end
+
+def early(f : File)
+  _ = f.flock_exclusive do
+    return if !f.closed?
+    0
+  end
+end
+
+test "waiting for a lock" do
+  done(File.write("/tmp/a", ""))
+  f = opened("/tmp/a")
+  g = opened("/tmp/a")
+  assert(g.flock_exclusive.is_a?(Nil))
+  order = Shared.new([] of String)
+  _ = scope do |s|
+    s.spawn(order.share) do |shared|
+      _ = f.flock_exclusive
+      shared.borrow_mut << "second"
+      nil
+    end
+    _ = sleep(30.milliseconds)
+    order.borrow_mut << "first"
+    _ = g.flock_unlock
+    nil
+  end
+  assert_eq(order.borrow.clone, ["first", "second"])
+  late = scope(timeout: 50.milliseconds) do |s|
+    s.spawn { g.flock_shared }
+    nil
+  end
+  assert(late.is_a?(TimeoutError))
+end
+
+test "threads that use one file lose and repeat nothing" do
+  dir = real_dir
+  path = File.join(dir, "numbers")
+  done(File.write(path, (0...40_000).to_a.map { |n| n.to_s }.join("\n") + "\n"))
+  assert_eq(sums_of_lines(opened(path)).sum { |n| n }, 40_000 * 39_999 // 2)
+  f = opened(path, "w")
+  _ = (0...4).to_a.par_map do |k|
+    1000.times { |n| done(f.puts("#{k * 1000 + n}")) }
+    k
+  end
+  assert_eq(names(File.read_lines(path)).sum { |t| t.to_i64 || panic(t) }, 4000 * 3999 // 2)
+  delete_all(dir)
+end
+
+test "blocks" do
+  assert_eq(refused(File.open("/tmp/a", "w") { |f| f.print("a\r\nb") }.is_a?(IoError) ? IoError.other("x") : IoError.other("y")), "y")
+  assert_eq(first_of("/tmp/a"), "a")
+  assert_eq(names(File.read_lines("/tmp/a")), ["a", "b"])
+  assert_eq(names(File.read_lines("/tmp/a", chomp: false)), ["a\r\n", "b"])
+  assert(File.each_line("/tmp/none") { |l| panic(l) }.is_a?(IoError))
+  assert(File.open("/tmp/none") { |f| f.closed? }.is_a?(IoError))
+  assert(File.each_line("/tmp") { |l| panic(l) }.is_a?(IoError))
+end
+
+def first_of(path : String) : String
+  _ = File.each_line(path) { |line| return line.clone }
+  "none"
+end
+
+test "a file far bigger than what's asked of it" do
+  done(File.write("/tmp/big", "x" * 3_000_000))
+  f = opened("/tmp/big")
+  assert_eq(bytes(f.read_bytes(2_500_000)).size, 2_500_000)
+  assert_eq(bytes(f.read_bytes(2_500_000)).size, 500_000)
+  assert_eq(number(f.rewind), 0)
+  assert_eq(text(f.read).bytesize, 3_000_000)
+  assert_eq(number(f.rewind), 0)
+  whole = line(f.gets)
+  assert_eq(whole.nil? ? 0 : whole.bytesize, 3_000_000)
+  assert(f.read_fully(Int64::MAX).is_a?(IoError))
+end
+
+test "inspect" do
+  f = opened("/tmp/a\u{202E}\"b", "w")
+  assert_eq(f.inspect, "#<File:/tmp/a\\u202E\"b>")
+end
+
+test "a dropped file lets go of its descriptor" do
+  File.use_real
+  20_000.times do |_n|
+    f = opened("/dev/null")
+    assert(!f.closed?)
+    assert(File.open("/dev/null") { |g| g.fd > 0 }.is_a?(Bool))
+  end
+end

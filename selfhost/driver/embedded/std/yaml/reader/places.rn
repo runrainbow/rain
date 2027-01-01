@@ -1,0 +1,181 @@
+require "../bytes"
+require "../error"
+require "../reader"
+
+private struct Reader
+  private(drop) def failed? : Bool = !@wrong.empty?
+
+  # Stops, unless it has. `what` is wrong at byte `at`.
+  private(drop) def stop!(what : String, at : Int64) : Nil
+    return if failed?
+    @wrong = what.clone
+    @wrong_at = at
+    @at = @text.bytesize
+  end
+
+  # The error it stopped at. Its place is only worked out here.
+  private(drop) def error : ParseError
+    line = 1
+    # A byte order mark is no character of the first line.
+    first = @text.bytes_at?(0, BYTE_ORDER_MARK) ? BYTE_ORDER_MARK.bytesize : 0
+    at = first
+    while at < @wrong_at
+      if break?(byte_of(@text, at))
+        after = after_break(at)
+        break if after > @wrong_at
+        at = after
+        first = at
+        line += 1
+      else
+        at += 1
+      end
+    end
+    column = @text.byte_slice(first, @wrong_at - first).size + 1
+    ParseError.new(message: "#{@wrong} at line #{line}, column #{column}", line: line, column: column)
+  end
+
+  # Goes to what comes next, past white space, line breaks and comments.
+  # The byte there, or 0 where the document ends: at the text's end or at a
+  # `---` or `...` that begins a line.
+  private(drop) def next! : UInt8
+    while b = @text.byte_at_or_nil(@at)
+      if b == SPACE
+        @at = @at &+ 1
+      elsif break?(b)
+        new_line!(@at)
+      elsif b == TAB
+        @tab = @at if @tab < 0
+        @at = @at &+ 1
+      elsif b == HASH && (@at == @line || blank?(byte_of(@text, @at &- 1)))
+        @at = line_end(@at)
+      else
+        return @at == @line && marker?(@at) ? 0_u8 : b
+      end
+    end
+    0_u8
+  end
+
+  # Goes on after what was read, at byte `at` of the line it's in.
+  private(drop) def took!(at : Int64) : Nil
+    @at = at
+    @broke = false
+    @tab = -1
+  end
+
+  # Goes past the line break at byte `at`.
+  private(drop) def new_line!(at : Int64) : Nil
+    @at = after_break(at)
+    @line = @at
+    @broke = true
+    @tab = -1
+  end
+
+  # Goes to the line's end; stops if there's more than a comment on it.
+  private(drop) def rest_of_line!(what : String) : Nil
+    line = @line
+    b = next!
+    stop!("did not find expected line break after #{what}", @at) if @line == line && @at < @text.bytesize
+  end
+
+  # By how many spaces the line is indented that `next!` found something
+  # on, as the first thing there.
+  private(drop) def indent : Int64 = (@tab < 0 ? @at : @tab) &- @line
+
+  # Whether the line that begins at `at` begins with `---` or `...`, and
+  # nothing right after it.
+  private(drop) def marker?(at : Int64) : Bool
+    b = byte_of(@text, at)
+    return false if b != MINUS && b != POINT
+    byte_of(@text, at &+ 1) == b && byte_of(@text, at &+ 2) == b && blank?(byte_of(@text, at &+ 3))
+  end
+
+  # Whether a collection's indicator is at `@at`: `b`, with white space
+  # after it.
+  private(drop) def indicator?(b : UInt8) : Bool = byte_of(@text, @at) == b && blank?(byte_of(@text, @at &+ 1))
+
+  # Where the text goes on after the line break at `at`.
+  private(drop) def after_break(at : Int64) : Int64
+    byte_of(@text, at) == CARRIAGE_RETURN && byte_of(@text, at &+ 1) == LINE_FEED ? at &+ 2 : at &+ 1
+  end
+
+  # Where the line break after `at` is, or the text's end.
+  private(drop) def line_end(at : Int64) : Int64
+    i = at
+    while b = @text.byte_at_or_nil(i)
+      break if break?(b)
+      i = i &+ 1
+    end
+    i
+  end
+
+  # Where the first byte from `at` on is that's no space or tab.
+  private(drop) def white_end(at : Int64) : Int64
+    i = at
+    while b = @text.byte_at_or_nil(i)
+      break if b != SPACE && b != TAB
+      i = i &+ 1
+    end
+    i
+  end
+
+  # Where the first byte from `at` on is that's no space.
+  private(drop) def spaces_end(at : Int64) : Int64
+    i = at
+    while b = @text.byte_at_or_nil(i)
+      break if b != SPACE
+      i = i &+ 1
+    end
+    i
+  end
+
+  # Something is on the line where only a comment may follow a value.
+  private(drop) def after_value! : Nil
+    stop!(indicator?(COLON) ? NO_MAPPING : "found unexpected text after a value", @at)
+  end
+end
+
+# Whether every byte of `text` is a line break, a tab or printable ASCII,
+# as in most YAML. There's no branch for each byte, so the compiler looks at
+# many at once.
+private def ordinary?(text : String) : Bool
+  others = 0_u8
+  text.each_byte do |b|
+    others = others | (b >= 127_u8 || b < SPACE && b != LINE_FEED && b != TAB && b != CARRIAGE_RETURN ? 1_u8 : 0_u8)
+  end
+  others == 0_u8
+end
+
+# Where the first control character of `text` is that YAML allows nowhere,
+# not even in quotes, or -1.
+private def control_in(text : String) : Int64
+  at = 0
+  while b = text.byte_at_or_nil(at)
+    return at if b < SPACE && !break?(b) && b != TAB
+    at = at &+ 1
+  end
+  -1
+end
+
+# Where the first character from `from` on is that's allowed in quotes
+# only, or -1: U+007F to U+009F, U+2028, U+2029, U+FEFF, U+FFFE and U+FFFF.
+# YAML 1.2 allows U+0085, U+2028 and U+2029 anywhere, but they end a line in
+# YAML 1.1: a comment of ours could be a key of another reader's.
+private def odd_from(text : String, from : Int64) : Int64
+  at = from
+  while b = text.byte_at_or_nil(at)
+    if b >= 127_u8
+      return at if b == 127_u8
+      second = byte_of(text, at + 1)
+      return at if b == 0xC2_u8 && second < 0xA0_u8
+      return at if b == 0xE2_u8 && second == 0x80_u8 && (byte_of(text, at + 2) | 1_u8) == 0xA9_u8
+      if b == 0xEF_u8
+        third = byte_of(text, at + 2)
+        return at if second == 0xBB_u8 && third == 0xBF_u8 || second == 0xBF_u8 && third >= 0xBE_u8
+      end
+    end
+    at = at &+ 1
+  end
+  -1
+end
+
+private NO_MAPPING = "mapping values are not allowed in this context"

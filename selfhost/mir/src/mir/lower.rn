@@ -1,0 +1,857 @@
+# crates/mir/src/lower.rs, part 1 of 10: lowering the checked program to
+# MIR. Rust lines 1-505: `Lty`, `too_big`, the entry points (`lower`,
+# `lower_for_check`, `lower_only`, `lower_only_with_stubs`), `run`,
+# `check_value_sizes`, `symbol`, `self_kind_of`, `self_kind`,
+# `param_kind`, the jobs and the `Lowerer` itself, `prim`.
+#
+# Every use of a value is classified by its context (SPEC §1): assigning,
+# storing, returning and `own` arguments consume (move, or copy for copy
+# types); ordinary parameters, `puts`, interpolation and operators
+# borrow; `mut` arguments and the receivers of methods that may change
+# `self` borrow mutably. Drops are inserted at returns, after each
+# statement for its temporaries, and before overwriting a value whose
+# type needs dropping. Generic code is monomorphized from a worklist, and
+# each generic function is also lowered once with its parameters left
+# opaque (`Function#check_only`), for the ownership checker.
+#
+# The other parts:
+#
+# - lower_types.rn (part 2): concrete types, unions and their order,
+#   names, MIR types, struct, interface and proc instances (506-960);
+# - lower_fns.rn (part 3): the worklist, instances, union methods,
+#   externs, names, and lowering each kind of function: ordinary,
+#   endless, procs, spawned blocks, getters, constants (961-1715);
+# - lower_builder.rn (part 4): `Use`, `Val`, `LowerScope` (Rust's
+#   `Scope`), `Yieldee`, `Run` and the `Builder`'s state; blocks, locals,
+#   assignment, operands, `scope`, spawning, threads, arenas, regions
+#   (1716-2510);
+# - lower_place.rn (part 5): procs, interface values, places, indexes,
+#   lent bindings, conditions, statements (2511-3058);
+# - lower_flow.rn (part 6): returns, drops, `yield`, inlining methods
+#   that yield, anchors (3059-3578);
+# - lower_ops.rn (part 7): `Array`, `StaticArray`, `Shared`, `Hash` and
+#   `Deque` operations (3579-4167);
+# - lower_value.rn (part 8): `value`, every expression (4168-4716);
+# - lower_convert.rn (part 9): conversions to unions, lent conversions,
+#   iterator chains (4717-5123);
+# - lower_call.rn (part 10): calls, dispatch, `call_resolved`, and the
+#   free functions at the end of the file (5124-5919).
+#
+# How the port is shaped (as stage 2's body checker, PORTING.md):
+#
+# - Rust's `Builder` borrows the `Lowerer` while one function is lowered;
+#   builders never nest. The port keeps the builder's state in the
+#   lowerer (`Lowerer#b`, a `Builder`): Rust's `self.l.x` in a builder
+#   method is `@x` (or `x!`), and the builder's own `self.x` is `@b.x`.
+#   Every builder method is a `Lowerer` method. Two names clash: the
+#   builder's `ty` is `bty!` and its `lty` is `blty`. Each place Rust
+#   makes a `Builder` sets `@b = Builder.make(...)` and takes its locals
+#   and blocks out afterwards.
+# - The lowerer owns the checked program (`@hir`): Rust's `self.hir.ty(id)`
+#   and `func(id)` are `@hir.types[id.index]` and `@hir.funcs[id.index]`.
+#   A `!` method can't be given part of `@hir` (it would lend `self` while
+#   changing it), so what's lowered is cloned out of it first: a
+#   function's body when its job starts, a proc's or spawned block's
+#   expression into its job, an inlined method's body, a parameter's
+#   default. Methods that take Rust's `&hir::FuncDef` take its
+#   `Hir::FuncId` instead.
+# - Rust's `&'p hir::Expr` parameters are borrowed `Hir::Expr`s;
+#   `Option<&'p hir::Expr>` is the `Box(Hir::Expr)?` the tree holds
+#   (`recv`), `&'p [Option<hir::Expr>]` is `Array(Hir::Expr?)`. What Rust
+#   keeps by reference across calls is cloned: a scope's checked locals
+#   (`LowerScope#hir_locals`), the block an inlined method yields to
+#   (`Yieldee#arg`).
+# - Rust's `borrowing` set holds expressions by address; the port keys a
+#   proc expression by its span and local range (`Lowerer.proc_key`).
+# - Rust's `at_region(region, span, |b| ...)` is `region_enter!(region,
+#   span)`, which returns the window to restore (nil when unchanged), the
+#   lowering, then `region_leave!(saved, span)`.
+# - The maps Rust only looks things up in (instances of structs,
+#   functions, interfaces, vtables and procs) are `Hash`es keyed by the
+#   types' text (`Lty#key`), since an `Array` isn't `Hashable`.
+# - Rust's `u32` and `usize` are `Int64`.
+# - Rust's `LTy` is `Lty` (E0202: two capitals in a row), and its derived
+#   `Ord` isn't derived (an enum holding an `Array` of itself can't derive
+#   `Compare` or `Hash`); `order` is the one ordering lowering uses.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./layout"
+require "./lower_types"
+require "./lower_fns"
+require "./lower_builder"
+require "./lower_place"
+require "./lower_flow"
+require "./lower_ops"
+require "./lower_value"
+require "./lower_convert"
+require "./lower_lent"
+require "./lower_call"
+require "./lower_contracts"
+
+# A concrete type during lowering: generic parameters replaced by their
+# arguments (or left opaque in check-only copies), unions in canonical
+# order.
+#
+# ```rain
+# Lty::Int(16).key # => "#16"
+# ```
+@[Derive(Eq, Clone)]
+enum Lty
+  Named(id : Hir::TypeId)
+  App(id : Hir::TypeId, args : Array(Lty))
+  Union(members : Array(Lty))
+  Opaque(param : Hir::ParamId)
+  # A proc type: parameters, then the return type last; and which
+  # parameters are `mut`.
+  Proc(all : Array(Lty), muts : Array(Bool))
+  # An integer type argument (SPEC §5): what an integer parameter stands
+  # for.
+  Int(value : Int64)
+
+  # No Rust method: a text naming the type exactly, for the `Hash`
+  # tables Rust keys by `Lty` (`N3`, `A3(N1,N2)`, `U(N1,N2)`, `O4`,
+  # `P-m(N1,N2)`, whose marks say which parameters are `mut`, `#16`).
+  def key : String
+    case self
+    in Named(id) then "N#{id.index}"
+    in App(id, args) then "A#{id.index}(#{Lty.keys(args)})"
+    in Union(ms) then "U(#{Lty.keys(ms)})"
+    in Opaque(p) then "O#{p.index}"
+    in Proc(all, muts) then Lty.proc_key(all, muts)
+    in Int(v) then "##{v}"
+    end
+  end
+
+  # A proc type's key.
+  def self.proc_key(all : Array(Lty), muts : Array(Bool)) : String = "P#{muts.map { |m| m ? "m" : "-" }.join}(#{Lty.keys(all)})"
+
+  # The keys of several types, comma-separated.
+  def self.keys(ts : Array(Lty)) : String = ts.map { |t| t.key }.join(",")
+end
+
+# A proc's body to lower as a function (SPEC §8): `self` is its
+# environment struct, which holds the captures in order.
+@[Derive(Clone)]
+struct ProcJob
+  # The proc expression (Rust borrows it from the checked program).
+  property expr : Hir::Expr
+  # The checked locals of the body it was written in.
+  property hir_locals : Array(Hir::LocalDef) = [] of Hir::LocalDef
+  # What generic parameters stand for.
+  property env : Hir::SortedMap(Hir::ParamId, Lty) = Hir::SortedMap(Hir::ParamId, Lty).new
+  # Its environment struct.
+  property env_struct : Int64
+  # Its drop.
+  property drop : Int64
+  # `Function#parent`.
+  property parent : {FnId, Int64}? = nil
+end
+
+# A spawned block to lower as a function (SPEC §9): its captures, then
+# the values moved in, are its parameters.
+@[Derive(Clone)]
+struct SpawnJob
+  # The `Spawn` (or `ParMap`, `Detach`) expression.
+  property expr : Hir::Expr
+  # The checked locals of the body it was written in.
+  property hir_locals : Array(Hir::LocalDef) = [] of Hir::LocalDef
+  # What generic parameters stand for.
+  property env : Hir::SortedMap(Hir::ParamId, Lty) = Hir::SortedMap(Hir::ParamId, Lty).new
+  # Its drop.
+  property drop : Int64
+  # `Function#parent`.
+  property parent : {FnId, Int64}? = nil
+end
+
+# A function to lower.
+@[Derive(Clone)]
+struct Job
+  # The checked function.
+  property func : Hir::FuncId
+  # Arguments for its generic parameters (`Program#generic_params`).
+  property targs : Array(Lty) = [] of Lty
+  # Its MIR id.
+  property id : FnId
+  # The check-only copy.
+  property check_only : Bool = false
+end
+
+# The lowerer: the checked program, the program being made, and the
+# builder of the function being lowered (`b`).
+struct Lowerer
+  # With `lower_only`: the functions to lower.
+  property only : Hir::SortedSet(Hir::FuncId)? = nil
+  # The types whose plain name another type has first
+  # (`Lower.second_of_a_name`).
+  property second_of_a_name : Set(Int64) = Set(Int64).new
+  # The checked program (Rust borrows it).
+  property hir : Hir::Program
+  # Struct instances: the struct and its type arguments (`Lty#key` of
+  # `Lty::App(id, args)`), to the MIR index.
+  property structs : Hash(String, Int64) = {} of String => Int64
+  # Function instances: `"F<id> <Lty.keys(targs)>"`, to the MIR id.
+  property fns : Hash(String, FnId) = {} of String => FnId
+  # Functions waiting to be lowered.
+  property queue : Deque(Job) = Deque(Job).new
+  # The functions, by MIR id; nil until lowered.
+  property funcs : Array(Function?) = [] of Function?
+  # C functions called so far: HIR extern index to MIR index (Rust's
+  # `externs.0`), and the MIR list (`externs.1`).
+  property extern_ids : Hash(Int64, Int64) = {} of Int64 => Int64
+  property extern_list : Array(ExternFn) = [] of ExternFn
+  # Interfaces used as values: the interface and its type arguments (the
+  # `Lty#key` of `Lty::App`), to the MIR index; and each one's abstract
+  # methods, in slot order.
+  property dyns : Hash(String, Int64) = {} of String => Int64
+  property dyn_slots : Array(Array(Hir::FuncId)) = [] of Array(Hir::FuncId)
+  # The interfaces' defaults that some type replaces (`Lower.replaced_defaults`):
+  # slots too.
+  property replaced : Set(Int64) = Set(Int64).new
+  # Implementations: the type and the interface (`"<key> <dyn>"`), to the
+  # MIR index.
+  property vtables : Hash(String, Int64) = {} of String => Int64
+  # Proc types as interfaces with one `call` slot (`Lty.keys(all)`).
+  # How many structs `struct_index!` is in the middle of, and those it
+  # found nothing to drop in meanwhile.
+  property making_structs : Int64 = 0
+  property unsettled : Array(Int64) = [] of Int64
+  property proc_dyns : Hash(String, Int64) = {} of String => Int64
+  # Proc bodies waiting in the queue, by function id.
+  property proc_jobs : Hash(Int64, ProcJob) = {} of Int64 => ProcJob
+  # Spawned blocks waiting in the queue, by function id.
+  property spawn_jobs : Hash(Int64, SpawnJob) = {} of Int64 => SpawnJob
+  # Interface methods compiled for a union `Self` (SPEC §5), waiting in
+  # the queue: their ids.
+  property union_jobs : Set(Int64) = Set(Int64).new
+  # The HIR function whose code the job being lowered comes from.
+  property current : Hir::FuncId? = nil
+  # Procs and spawned blocks waiting in the queue: the HIR function whose
+  # code made them.
+  property child_origins : Hash(Int64, Hir::FuncId?) = {} of Int64 => Hir::FuncId?
+  # Each lowered function's origin, by function id.
+  property origins : Hash(Int64, Hir::FuncId) = {} of Int64 => Hir::FuncId
+  # How many problems lowering has found so far.
+  property found : Int64 = 0
+  # `lower_for_check`: check-only copies of unchanged code are stubs.
+  property stub_unchanged : Bool = false
+  # `LowerLent.views` of each function's body, by function.
+  property views : Hash(Int64, Array(Bool)) = {} of Int64 => Array(Bool)
+  # The program being made.
+  property out : Program = Program.new
+  # The function being lowered (Rust's `Builder`, which borrows the
+  # lowerer; see lower_builder.rn).
+  property b : Builder
+
+  # Rust's `Lowerer::new`.
+  def self.make(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId)?) : Lowerer
+    span = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+    replaced = Lower.replaced_defaults(p)
+    second = Lower.second_of_a_name(p)
+    Lowerer.new(only: only, hir: p, replaced: replaced, second_of_a_name: second, b: Builder.make(span, Hir::SortedMap(Hir::ParamId, Lty).new, check: false))
+  end
+
+  # A proc expression's key in `Builder#borrowing` (Rust keys it by its
+  # address): its span and its locals' range.
+  def self.proc_key(e : Hir::Expr) : String
+    lo = -1_i64
+    hi = -1_i64
+    case e.kind
+    in Hir::ExprKind::Proc(_, _, _, locals, _, _, _)
+      lo = locals[0]
+      hi = locals[1]
+    else
+    end
+    "#{e.span.file} #{e.span.start} #{e.span.finish} #{lo} #{hi}"
+  end
+
+  # The program, after lowering (Rust's `std::mem::take(&mut l.out)`).
+  def take_out! : Program = replace(mut @out, Program.new)
+
+  # Every non-generic function, a check-only copy of each generic one,
+  # then the constants' initializers, and the program's tables.
+  def run!(stubs : Hir::SortedSet(Hir::FuncId)) : Program
+    # Every non-generic function, in declaration order (so ids are
+    # stable), and a check-only copy of each generic one.
+    ids = lt_ids(stubs)
+    k = 0
+    while k < ids.size
+      id = ids[k]
+      k += 1
+      i = id.index
+      next if !lt_is_code(i)
+      # A method that yields only runs inlined at its calls; its body is
+      # checked once as a check-only copy.
+      if @hir.generic_params(id).empty? && @hir.funcs[i].block.nil?
+        instance!(id, [] of Lty)
+      else
+        fid = FnId.new(@funcs.size)
+        @funcs << nil
+        @queue.push!(Job.new(func: id, id: fid, check_only: true))
+      end
+    end
+    globals = [] of LtGlobal
+    ci = 0
+    while ci < @hir.consts.size
+      if !@hir.consts[ci].value.nil?
+        fid = FnId.new(@funcs.size)
+        @funcs << nil
+        globals << LtGlobal.new(name: @hir.consts[ci].name, fid: fid, drop: @hir.consts[ci].drop, ty: @hir.consts[ci].ty, index: ci, span: @hir.consts[ci].span)
+      end
+      ci += 1
+    end
+    drain!
+    gi = 0
+    while gi < globals.size
+      g = globals[gi]
+      gi += 1
+      if !@only.nil?
+        # Unchanged: the running program's initializer stays.
+        @funcs[g.fid.index] = Function.new(symbol: Lower.symbol(@hir.drops[g.drop], "const #{g.name}", 0), name: "const #{g.name}", params: 0, ret: Ty::Prim(Prim::Nil), drop: g.drop, check_only: true, instance: false, skipped: true, span: g.span)
+        @out.globals << {g.name, g.fid}
+        next
+      end
+      found = @found
+      value = lt_const_value(g.index)
+      f = const_fn!(g.drop, g.name, g.ty, value, g.span)
+      @out.diag_fns << g.fid if @found > found
+      @funcs[g.fid.index] = f
+      @out.globals << {g.name, g.fid}
+      # A constant may use generic code too.
+      drain!
+    end
+    taken = replace(mut @funcs, [] of Function?)
+    taken.reverse!
+    all = [] of Function
+    while !taken.empty?
+      x = taken.delete_at!(taken.size - 1)
+      panic("every queued function is lowered") if x.nil?
+      all << x
+    end
+    @out.funcs = all
+    check_value_sizes!
+    origins = [] of Hir::FuncId?
+    n = 0
+    while n < @out.funcs.size
+      origins << @origins[n]?
+      n += 1
+    end
+    @out.origins = origins
+    @out.missing.sort!
+    @out.missing = lt_dedup_funcs(@out.missing)
+    if m = @hir.main
+      @out.main = @fns[Lowerer.fn_key(m, [] of Lty)]?
+    end
+    # The entry file's statements are a function named `main`, and so may a
+    # method be (`def main`). Theirs is the one symbol without an arity, so
+    # no method can share it.
+    if mf = @out.main
+      s = Lower.symbol(@hir.drops[@out.funcs[mf.index].drop], "main", 0)
+      @out.funcs[mf.index].symbol = s.byte_slice(0, s.bytesize - ".0".bytesize)
+    end
+    @out.embeds = @hir.embeds.clone
+    @out.externs = replace(mut @extern_list, [] of ExternFn)
+    @out.links = @hir.links.clone
+    @out.link_flags = @hir.link_flags.clone
+    @out.link_uses = @hir.link_uses.clone
+    drops = [] of DropInfo
+    d = 0
+    while d < @hir.drops.size
+      deps = @hir.drop_deps[d].clone
+      if c = @hir.core_drop
+        deps << c if c != d
+      end
+      drops << DropInfo.new(name: @hir.drops[d], files: @hir.drop_files[d].clone, deps: deps, core: lt_is_core(d))
+      d += 1
+    end
+    @out.drops = drops
+    @out.tests = lt_tests
+    @out.exports = lt_exports
+    @out.test_describe = lt_describes
+    # Two tests may share a name (each runs on its own); their functions
+    # get distinct symbols, numbered in order, for native test binaries.
+    seen = {} of String => Int64
+    tn = 0
+    while tn < @out.tests.size
+      ti = @out.tests[tn].func.index
+      tn += 1
+      sym = @out.funcs[ti].symbol
+      count = 1_i64
+      if had = seen[sym]?
+        count = had + 1
+      end
+      seen[sym] = count
+      @out.funcs[ti].symbol = "#{sym}.#{count - 1}" if count > 1
+    end
+    # A proc's or spawned block's symbol is its parent's and its place
+    # there, not its id: ids number the whole program's functions, so a
+    # library's objects could define `procN`s another program's
+    # instances are numbered too.
+    # Parents come first.
+    fi = 0
+    while fi < @out.funcs.size
+      if pn = @out.funcs[fi].parent
+        if pn[0].index < fi
+          parent = @out.funcs[pn[0].index].symbol
+          @out.funcs[fi].symbol = "#{parent}.block#{pn[1]}.#{@out.funcs[fi].params}"
+        end
+      end
+      fi += 1
+    end
+    take_out!
+  end
+
+  # `run!`'s functions to start from: `only` and then the stubs it
+  # doesn't hold, or every function.
+  private def lt_ids(stubs : Hir::SortedSet(Hir::FuncId)) : Array(Hir::FuncId)
+    ids = [] of Hir::FuncId
+    if o = @only
+      o.each { |x| ids << x }
+      stubs.each { |x| ids << x if !o.includes?(x) }
+    else
+      @hir.funcs.size.times { |i| ids << Hir::FuncId.new(i) }
+    end
+    ids
+  end
+
+  # Whether function `i`'s body is code.
+  private def lt_is_code(i : Int64) : Bool
+    case @hir.funcs[i].body
+    in Hir::FuncBody::Code then true
+    else
+      false
+    end
+  end
+
+  # A copy of constant `i`'s value (it has one).
+  private def lt_const_value(i : Int64) : Hir::Expr
+    if v = @hir.consts[i].value
+      return v.clone
+    end
+    panic("a constant with a value")
+  end
+
+  # Whether drop `d` is the core library.
+  private def lt_is_core(d : Int64) : Bool
+    if c = @hir.core_drop
+      return c == d
+    end
+    false
+  end
+
+  # A sorted list without repeats.
+  private def lt_dedup_funcs(a : Array(Hir::FuncId)) : Array(Hir::FuncId)
+    out = [] of Hir::FuncId
+    a.each { |x| out << x if out.empty? || out[out.size - 1] != x }
+    out
+  end
+
+  # The program's tests whose functions were lowered.
+  private def lt_tests : Array(TestEntry)
+    out = [] of TestEntry
+    @hir.tests.each do |t|
+      if f = @fns[Lowerer.fn_key(t.func, [] of Lty)]?
+        out << TestEntry.new(name: t.name, func: f, drop: t.drop, span: t.span)
+      end
+    end
+    out
+  end
+
+  # The `@[Export]` functions that were lowered, with their C names.
+  private def lt_exports : Array({FnId, String})
+    out = [] of {FnId, String}
+    @hir.exports.each do |e|
+      if f = @fns[Lowerer.fn_key(e.func, [] of Lty)]?
+        out << {f, e.name}
+      end
+    end
+    out
+  end
+
+  # Each property test's function and the one that prints its inputs.
+  private def lt_describes : Array({FnId, FnId})
+    out = [] of {FnId, FnId}
+    @hir.tests.each do |t|
+      if f = @fns[Lowerer.fn_key(t.func, [] of Lty)]?
+        if dd = t.describe
+          if g = @fns[Lowerer.fn_key(dd, [] of Lty)]?
+            out << {f, g}
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # E0516 at each function whose locals hold a value type over 2 GiB
+  # (`Layout::MAX_VALUE_SIZE`), each such type once.
+  def check_value_sizes! : Nil
+    seen = Hir::SortedSet(Int64).new
+    reported = Set(String).new
+    found = [] of LtTooBig
+    i = 0
+    while i < @out.funcs.size
+      if !@out.funcs[i].check_only && !@out.funcs[i].skipped
+        tys = [] of Ty
+        @out.funcs[i].locals.each { |l| tys << l.ty.clone }
+        tys << @out.funcs[i].ret.clone
+        tys.each do |t|
+          if big = Layout.too_big(@out, t, mut seen)
+            name = @out.ty_name(big[0])
+            if !reported.includes?(name)
+              reported << name
+              found << LtTooBig.new(index: i, fname: @out.funcs[i].name, span: @out.funcs[i].span, name: name, size: big[1])
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    found.each do |b|
+      shown = b.name
+      chars = b.name.chars
+      if chars.size > 100
+        shown = ""
+        80.times { |k| shown << chars[k].to_s }
+        shown << "..."
+      end
+      size = Layout.show_bytes(b.size)
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0516, "`#{b.fname}` is made for `#{shown}`, which would be #{size}, over the 2 GiB a value may be", b.span)
+      d.label = "generic code made with a value type over 2 GiB"
+      d.note!("a value lives on the stack or inside another value (an `Array`'s elements too), and no stack holds more than 2 GiB")
+      d.help = "call it with smaller types: keep big values on the heap, in an `Array` of smaller parts"
+      @out.diags << d
+      @out.diag_fns << FnId.new(b.index)
+    end
+  end
+end
+
+# A constant whose initializer `run!` lowers (Rust's tuple).
+@[Derive(Clone)]
+private struct LtGlobal
+  getter name : String
+  getter fid : FnId
+  getter drop : Int64
+  getter ty : Hir::Ty
+  # Its index in `Hir::Program#consts`.
+  getter index : Int64
+  getter span : Diagnostics::Span
+end
+
+# A function `check_value_sizes!` reports (Rust's tuple).
+private struct LtTooBig
+  getter index : Int64
+  getter fname : String
+  getter span : Diagnostics::Span
+  getter name : String
+  getter size : UInt64
+end
+
+# lower.rs's free functions (the ones at the end of the file are in
+# lower_call.rn).
+module Lower
+  # How deep type arguments may nest, and how many types they may be made
+  # of, before a generic function's instance is taken for one that makes
+  # ever bigger ones (E0423).
+  MAX_TYPE_DEPTH = 64_i64
+  MAX_TYPE_SIZE = 4096_i64
+
+  # Whether a type nests deeper than `MAX_TYPE_DEPTH` or is made of more
+  # than `MAX_TYPE_SIZE` types.
+  def self.too_big(t : Lty) : Bool
+    size = [0_i64]
+    Lower.lt_walk(t, 1, mut size)
+  end
+
+  # `too_big`'s `walk`: stops counting at the limit.
+  private def self.lt_walk(t : Lty, depth : Int64, mut size : Array(Int64)) : Bool
+    size[0] = size[0] + 1
+    return true if depth > Lower::MAX_TYPE_DEPTH || size[0] > Lower::MAX_TYPE_SIZE
+    case t
+    in Lty::Named, Lty::Opaque, Lty::Int then false
+    in Lty::App(_, args)
+      args.each { |a| return true if Lower.lt_walk(a, depth + 1, mut size) }
+      false
+    in Lty::Proc(args, _)
+      args.each { |a| return true if Lower.lt_walk(a, depth + 1, mut size) }
+      false
+    in Lty::Union(ms)
+      ms.each { |m| return true if Lower.lt_walk(m, depth, mut size) }
+      false
+    end
+  end
+
+  # Lowers a program that checked without errors.
+  def self.lower(own p : Hir::Program) : Program
+    Lower.lower_some(p, nil, Hir::SortedSet(Hir::FuncId).new)
+  end
+
+  # Lowers a program for `rain check`, which only checks it: generic code
+  # whose ownership result the check cache kept gets only a stub.
+  def self.lower_for_check(own p : Hir::Program) : Program
+    l = Lowerer.make(p, nil)
+    l.stub_unchanged = true
+    l.run!(Hir::SortedSet(Hir::FuncId).new)
+  end
+
+  # `lower_for_check`, giving the checked program back in `back` (Rust's
+  # lowering borrows it; `rain check` saves records from it afterwards).
+  # Lowering only reads the program.
+  def self.lower_for_check_keep(own p : Hir::Program, mut back : Hir::Program) : Program
+    l = Lowerer.make(p, nil)
+    l.stub_unchanged = true
+    mir = l.run!(Hir::SortedSet(Hir::FuncId).new)
+    back = replace(mut l.hir, Hir::Program.new)
+    mir
+  end
+
+  # `lower`, giving the checked program back in `back` (builds keep it
+  # for the backend and the check cache).
+  def self.lower_keep(own p : Hir::Program, mut back : Hir::Program) : Program
+    l = Lowerer.make(p, nil)
+    mir = l.run!(Hir::SortedSet(Hir::FuncId).new)
+    back = replace(mut l.hir, Hir::Program.new)
+    mir
+  end
+
+  # Lowers only the functions in `only` (`rain dev` after an edit).
+  def self.lower_only(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId)) : Program
+    Lower.lower_some(p, only, Hir::SortedSet(Hir::FuncId).new)
+  end
+
+  # `lower_only`, giving the checked program back in `back`.
+  def self.lower_only_keep(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId), mut back : Hir::Program) : Program
+    l = Lowerer.make(p, only)
+    mir = l.run!(Hir::SortedSet(Hir::FuncId).new)
+    back = replace(mut l.hir, Hir::Program.new)
+    mir
+  end
+
+  # `lower_only`, with `stubs` in the program too as stubs.
+  def self.lower_only_with_stubs(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId), stubs : Hir::SortedSet(Hir::FuncId)) : Program
+    Lower.lower_some(p, only, stubs)
+  end
+
+  # Rust's `lower_some`.
+  def self.lower_some(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId)?, stubs : Hir::SortedSet(Hir::FuncId)) : Program
+    l = Lowerer.make(p, only)
+    l.run!(stubs)
+  end
+
+  # A function's linker symbol: `rn.` + drop + `.` + name + `.` + arity,
+  # with anything but ASCII letters, digits and `_` escaped as `$xx`. The
+  # program's own statements are `rn.` + drop + `.main`, without an arity.
+  def self.symbol(drop : String, name : String, params : Int64) : String
+    s = "rn."
+    Lower.lt_symbol_part(mut s, drop)
+    s << "."
+    Lower.lt_symbol_part(mut s, name)
+    s << ".#{params}"
+    s
+  end
+
+  # One part of a symbol, escaped.
+  private def self.lt_symbol_part(mut s : String, part : String) : Nil
+    hex = "0123456789abcdef"
+    i = 0
+    while i < part.bytesize
+      b = part.byte_at(i)
+      alnum = (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
+      if alnum || b == 95_u8
+        s << part.byte_slice(i, 1)
+      else
+        hi = (b // 16_u8).to_i64
+        lo = (b % 16_u8).to_i64
+        s << "$"
+        s << hex.byte_slice(hi, 1)
+        s << hex.byte_slice(lo, 1)
+      end
+      i += 1
+    end
+  end
+
+  # How method `f` treats `self`: from its name, and every method an
+  # iterator gets from `Iterator` takes it (SPEC §1.11).
+  def self.self_kind_of(hir : Hir::Program, f : Hir::FuncId) : ParamKind
+    return ParamKind::Own if hir.takes_self(f)
+    Lower.self_kind(hir.funcs[f.index].name)
+  end
+
+  # A type's name with its drop's namespace, if source code would write
+  # that.
+  def self.plain_type_name(hir : Hir::Program, id : Hir::TypeId) : String
+    d = hir.types[id.index].drop
+    name = hir.types[id.index].name
+    if hir.main_drop != d && hir.core_drop != d && d < hir.namespaces.size
+      ns = hir.namespaces[d]
+      return "#{ns}::#{name}" if name != ns && !name.starts_with?("#{ns}::")
+    end
+    name.clone
+  end
+
+  # The types whose plain name (`plain_type_name`) another type has first:
+  # the core library's come first, then the other drops', the main drop's
+  # last. So a library's names don't depend on the program, and two types
+  # never share a name: their drop and clone helpers, and generic
+  # functions made for them, would be shared too, and free or read one as
+  # if it were the other.
+  def self.second_of_a_name(hir : Hir::Program) : Set(Int64)
+    out = Set(Int64).new
+    seen = Set(String).new
+    [0, 1, 2].each do |rank|
+      i = 0
+      while i < hir.types.size
+        d = hir.types[i].drop
+        r = 1
+        if hir.core_drop == d
+          r = 0
+        elsif hir.main_drop == d
+          r = 2
+        end
+        if r == rank
+          name = Lower.plain_type_name(hir, Hir::TypeId.new(i))
+          out << i if seen.includes?(name)
+          seen << name
+        end
+        i += 1
+      end
+    end
+    out
+  end
+
+  # The method type `t` inherits from an abstract class in place of
+  # `orig`, a method with a body in one of that class's ancestors or an
+  # interface: the nearest ancestor's, unless `orig`'s owner is nearer.
+  def self.inherited(hir : Hir::Program, t : Hir::TypeId, orig : Hir::FuncId) : Hir::FuncId?
+    owner = Hir::TypeId.new(0)
+    case hir.funcs[orig.index].owner
+    in Hir::Owner::Instance(o) then owner = o
+    else
+      return nil
+    end
+    name = hir.funcs[orig.index].name
+    arity = hir.funcs[orig.index].params.size
+    yields = !hir.funcs[orig.index].block.nil?
+    hir.types[t.index].includes.each do |inc|
+      if h = hir.head(inc)
+        m = h[0]
+        return nil if m == owner
+        if hir.types[m.index].is_class
+          if fs = hir.types[m.index].methods[name]?
+            fs.each do |f|
+              abstract_one = false
+              case hir.funcs[f.index].body
+              in Hir::FuncBody::Abstract then abstract_one = true
+              else
+              end
+              return f if !abstract_one && hir.funcs[f.index].params.size == arity && hir.funcs[f.index].block.nil? != yields
+            end
+          end
+        end
+      end
+    end
+    nil
+  end
+
+  # The interfaces' defaults (methods with a body) that some type replaces
+  # with its own method or one it inherits: a call through an interface
+  # value looks these up in the value's type, as it does the abstract
+  # ones. Every other default is compiled once and called directly. One
+  # that takes a block, is generic, mentions `Self` or uses up `self`
+  # can't be looked up (SPEC §5).
+  def self.replaced_defaults(hir : Hir::Program) : Set(Int64)
+    out = Set(Int64).new
+    # By module: its defaults that could be.
+    able = {} of Int64 => Array(Hir::FuncId)
+    i = 0
+    while i < hir.types.size
+      t = Hir::TypeId.new(i)
+      i += 1
+      next if hir.types[t.index].kind == Hir::TypeKind::Module
+      hir.types[t.index].includes.each do |inc|
+        if h = hir.head(inc)
+          m = h[0].index
+          able[m] = Lower.replaceable(hir, h[0]) if !able.has_key?(m)
+          able[m].each do |d|
+            if !out.includes?(d.index)
+              name = hir.funcs[d.index].name
+              arity = hir.funcs[d.index].params.size
+              own = false
+              if fs = hir.types[t.index].methods[name]?
+                own = fs.any? { |f| hir.funcs[f.index].params.size == arity && hir.funcs[f.index].block.nil? }
+              end
+              out << d.index if own || !Lower.inherited(hir, t, d).nil?
+            end
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # Module `m`'s defaults that a call could look up in a value's type.
+  private def self.replaceable(hir : Hir::Program, m : Hir::TypeId) : Array(Hir::FuncId)
+    out = [] of Hir::FuncId
+    me = hir.types[m.index].self_param || return out
+    hir.types[m.index].methods.values.each do |fs|
+      fs.each do |d|
+        code = false
+        case hir.funcs[d.index].body
+        in Hir::FuncBody::Code, Hir::FuncBody::Missing then code = true
+        else
+        end
+        if code && hir.funcs[d.index].block.nil? && hir.funcs[d.index].type_params.empty? && !hir.takes_self(d)
+          named = hir.mentions(hir.funcs[d.index].ret, Hir::Ty::Param(me))
+          named = true if hir.funcs[d.index].params.any? { |p| hir.mentions(p.ty, Hir::Ty::Param(me)) }
+          out << d if !named
+        end
+      end
+    end
+    out
+  end
+
+  # How a method treats `self`, from its name (SPEC §1.10).
+  def self.self_kind(name : String) : ParamKind
+    setter = name.ends_with?("=") && name != "==" && name != "!=" && name != "<=" && name != ">=" && name != "==="
+    if name.starts_with?("into_")
+      ParamKind::Own
+    elsif name.ends_with?("!") || setter || name == "<<" || name == "finalize"
+      ParamKind::Mut
+    else
+      ParamKind::Read
+    end
+  end
+
+  # A parameter's mode as a `ParamKind`.
+  def self.param_kind(m : Syntax::Mode) : ParamKind
+    case m
+    in Syntax::Mode::Borrow then ParamKind::Read
+    in Syntax::Mode::Mut then ParamKind::Mut
+    in Syntax::Mode::Own then ParamKind::Own
+    end
+  end
+
+  # A checked primitive as a MIR one (never a generic primitive).
+  def self.prim(p : Hir::Prim) : Prim
+    case p
+    in Hir::Prim::Int32 then Prim::Int32
+    in Hir::Prim::Int64 then Prim::Int64
+    in Hir::Prim::Int8 then Prim::Int8
+    in Hir::Prim::Int16 then Prim::Int16
+    in Hir::Prim::UInt8 then Prim::UInt8
+    in Hir::Prim::UInt16 then Prim::UInt16
+    in Hir::Prim::UInt32 then Prim::UInt32
+    in Hir::Prim::UInt64 then Prim::UInt64
+    in Hir::Prim::Float32 then Prim::Float32
+    in Hir::Prim::Float64 then Prim::Float64
+    in Hir::Prim::Bool then Prim::Bool
+    in Hir::Prim::Char then Prim::Char
+    in Hir::Prim::Nil then Prim::Nil
+    in Hir::Prim::String then Prim::String
+    else
+      panic("generic primitives are always applied")
+    end
+  end
+end

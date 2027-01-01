@@ -1,0 +1,56 @@
+# HTTPS: whom the secret is sent to. Run from the drop's folder, for the
+# certificates.
+require "http"
+require "tls"
+require "./helper"
+
+CERTIFICATES = "../tests/fixtures/tls/"
+
+# What a client that trusts the tests' authority gets from a server with
+# `name`'s certificate, and how many requests that server was sent.
+def over_tls(name : String, host : String = "localhost", trust : Bool = true, scheme : String = "https") : String
+  context = Tls::Context.server(CERTIFICATES + name + ".pem", CERTIFICATES + name + ".key")
+  panic("no server context") if !context.is_a?(Tls::Context)
+  listener = TcpListener.bind("127.0.0.1", 0)
+  panic("can't listen") if listener.is_a?(IoError)
+  port = listener.port
+  count = Shared.new(Atomic.new(0))
+  asked = count.share
+  server = Http::Server.new do |req|
+    _ = asked.borrow.add(1)
+    Http::Response.text(req.path == "/oauth2/token" ? GOOD : "{}")
+  end
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn { server.serve(listener, tls: context) }
+    s.spawn do
+      trusted = Tls::Context.client
+      if trusted.is_a?(Tls::Context)
+        _ = trusted.ca_certificates!(CERTIFICATES + "ca.pem")
+        client = Client.new(host.clone, "id", "secret", port: port, scheme: scheme.clone, tls: trust ? trusted.share : nil, timeout: 5.seconds)
+        Finished.new(show(client.get_access_token_using_client_credentials))
+      else
+        Finished.new("no context")
+      end
+    end
+    nil
+  end
+  told = r.is_a?(Finished) ? r.message : "?"
+  "#{told.split(":")[0]} #{count.borrow.get}"
+end
+
+test "a server is asked only once it has shown who it is" do
+  assert_eq(over_tls("localhost"), "token abc, refresh - 1")
+  assert_eq(over_tls("localhost", host: "127.0.0.1"), "token abc, refresh - 1")
+  # For another name, by another authority, and by one that only the test trusts.
+  assert_eq(over_tls("a.test"), "TLS 0")
+  assert_eq(over_tls("untrusted"), "TLS 0")
+  assert_eq(over_tls("localhost", trust: false), "TLS 0")
+end
+
+test "a server without TLS isn't sent anything readable" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    show(Client.new("127.0.0.1", "id", "secret", port: port, timeout: 500.milliseconds).get_access_token_using_resource_owner_credentials("ann", "hunter2"))
+  })
+  assert_eq(all[all.size - 1], "timed out")
+  assert(!all[0].includes?("POST") && !all[0].includes?("hunter2"))
+end

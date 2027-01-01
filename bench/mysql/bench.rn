@@ -1,0 +1,132 @@
+# The MySQL driver, one task a run: `bench TASK SOCKET ROUNDS`. Prints the
+# task's seconds and a checksum of what it read, which `run.py` compares
+# with the C client's (bench.c does the same work).
+require "mysql"
+
+def options(socket : String) : Mysql::Options
+  Mysql::Options.new(socket: socket.clone, user: "bench", password: "bench", database: "bench", io_timeout: 120.seconds, max_packet: 134_217_728)
+end
+
+# A new connection each time: the login and the close.
+def connects(socket : String, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  i = 0
+  while i < n
+    c = try Mysql.connect(options(socket))
+    c.close!
+    i += 1
+  end
+  n
+end
+
+def pings(mut c : Mysql::Connection, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  i = 0
+  while i < n
+    try c.ping!
+    i += 1
+  end
+  n
+end
+
+# One row by its key, through a statement prepared once.
+def point_selects(mut c : Mysql::Connection, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  s = try c.prepare!("select id, name, score from people where id = ?")
+  sum = 0
+  i = 0
+  while i < n
+    try c.execute!(s, [i * 7919 % 200_000 + 1] of Mysql::Value)
+    while row = try c.next_row!
+      sum += try (row.int64(0)) + (try row.string(1)).bytesize
+    end
+    i += 1
+  end
+  sum
+end
+
+# Every column of every row, `text` as a text query or prepared.
+def scan(mut c : Mysql::Connection, n : Int64, text : Bool) : Int64 | Mysql::MysqlError | Cancelled
+  sum = 0
+  s = try c.prepare!("select id, name, score, made, note from people")
+  i = 0
+  while i < n
+    if text
+      try c.query!("select id, name, score, made, note from people")
+    else
+      try c.execute!(s)
+    end
+    while row = try c.next_row!
+      sum += try (row.int64(0)) + (try row.string(1)).bytesize + (try row.float64(2)).to_i64
+      sum += (try row.string(3)).bytesize
+      if note = try row.string_or_nil(4)
+        sum += note.bytesize
+      end
+    end
+    i += 1
+  end
+  sum
+end
+
+# Rows added one statement at a time, in one transaction, then undone.
+def inserts(mut c : Mysql::Connection, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  s = try c.prepare!("insert into scratch (name, score, note) values (?, ?, ?)")
+  try c.exec!("start transaction")
+  sum = 0
+  i = 0
+  while i < n
+    r = try c.execute!(s, ["person #{i}", i.to_f64 / 4.0, nil] of Mysql::Value)
+    sum += r.affected_rows
+    i += 1
+  end
+  try c.exec!("rollback")
+  sum
+end
+
+# A 32 MiB value, over MySQL's 16 MiB packet limit, there and back.
+def blobs(mut c : Mysql::Connection, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  blob = ("x" * 33_554_432).bytes
+  s = try c.prepare!("select ?")
+  sum = 0
+  i = 0
+  while i < n
+    try c.execute!(s, [blob.clone] of Mysql::Value)
+    while row = try c.next_row!
+      sum += (try row.bytes(0)).size
+    end
+    i += 1
+  end
+  sum
+end
+
+def run(task : String, socket : String, n : Int64) : Int64 | Mysql::MysqlError | Cancelled
+  return connects(socket, n) if task == "connect"
+  c = try Mysql.connect(options(socket))
+  r = case task
+      when "ping" then try pings(mut c, n)
+      when "point" then try point_selects(mut c, n)
+      when "text" then try scan(mut c, n, text: true)
+      when "binary" then try scan(mut c, n, text: false)
+      when "insert" then try inserts(mut c, n)
+      when "blob" then try blobs(mut c, n)
+      else
+        -1
+      end
+  c.close!
+  r
+end
+
+def main : Nil
+  args = Os.args
+  task = args[0]
+  rounds = args[2].to_i64 || 1
+  out = ""
+  took = Time.measure do
+    r = run(task, args[1], rounds)
+    out = case r
+          in Int64 then r.to_s
+          in Mysql::MysqlError then "error: #{r}"
+          in Cancelled then "error: cancelled"
+          end
+  end
+  puts "#{took.total_seconds} #{out}"
+end
+
+main

@@ -1,0 +1,229 @@
+require "../file"
+require "./open_file"
+
+# How much of a file `copy` and `same_content?` hold at once.
+private COPY_PIECE = 262_144
+
+# The permission bits without set-user, set-group and sticky.
+private PLAIN_BITS = 0o777
+
+# Whole files.
+struct File
+  # A file's contents as text (invalid UTF-8 becomes U+FFFD).
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "read-example")
+  # _ = File.write(path, "hello")
+  # File.read(path) # => "hello"
+  # File.read(path + ".missing").is_a?(IoError) # => true
+  # _ = File.delete(path)
+  # ```
+  def self.read(path : String) : String | IoError
+    text = Os.read_file(path)
+    Os.error > 0 ? unreadable(path) : text
+  end
+
+  # A file's contents as bytes.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "bytes-example")
+  # _ = File.write(path, "hi")
+  # File.read_bytes(path) # => [104, 105]
+  # _ = File.delete(path)
+  # ```
+  def self.read_bytes(path : String) : Array(UInt8) | IoError
+    bytes = Os.read_bytes(path)
+    Os.error > 0 ? unreadable(path) : bytes
+  end
+
+  # Why a whole file couldn't be read. A folder can be opened, not read;
+  # nearly everything else fails at the opening.
+  private def self.unreadable(path : String) : IoError
+    code = Os.error
+    folder = IoError.kind_of(code) == IoError::Kind::IsADirectory
+    IoError.from_errno(code, folder ? "Error reading file" : "Error opening file with mode 'r'", path)
+  end
+
+  # A file's lines, without their line endings if `chomp`.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "lines-example")
+  # _ = File.write(path, "a\r\nb")
+  # File.read_lines(path) # => ["a", "b"]
+  # File.read_lines(path, chomp: false) # => ["a\r\n", "b"]
+  # _ = File.delete(path)
+  # ```
+  def self.read_lines(path : String, chomp : Bool = true) : Array(String) | IoError
+    lines = [] of String
+    file = try open_to_read(path)
+    try file.each_line(chomp) { |line| lines << line }
+    lines
+  end
+
+  # Runs the block with each line, without its line ending, reading the
+  # file as it goes.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "each-line-example")
+  # _ = File.write(path, "a\nb\n")
+  # seen = [] of String
+  # File.each_line(path) { |line| seen << line } # => nil
+  # seen # => ["a", "b"]
+  # _ = File.delete(path)
+  # ```
+  def self.each_line(path : String, & : String -> Nil) : Nil | IoError
+    file = try open_to_read(path)
+    text = try file.some_lines
+    while !text.empty?
+      from = 0
+      while from < text.bytesize
+        stop = text.byte_index("\n", from) || text.bytesize
+        # A `\r` belongs to the ending only if a `\n` is there.
+        cr = stop > from && stop < text.bytesize && text.byte_at(stop - 1) == 13_u8
+        yield text.byte_slice(from, stop - from - (cr ? 1 : 0))
+        from = stop + 1
+      end
+      text = try file.some_lines
+    end
+    nil
+  end
+
+  # Writes text to a file, opened as `open` does.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "write-text-example")
+  # File.write(path, "one\n") # => nil
+  # File.write(path, "two\n", mode: "a") # => nil
+  # File.read(path) # => "one\ntwo\n"
+  # _ = File.delete(path)
+  # ```
+  def self.write(path : String, content : String, mode : String = "w", perm : Int64 = 0o644) : Nil | IoError
+    write_bytes(path, content.bytes, mode, perm)
+  end
+
+  # Writes bytes to a file, opened as `open` does.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "write-bytes-example")
+  # File.write_bytes(path, [104_u8, 105_u8]) # => nil
+  # File.read(path) # => "hi"
+  # _ = File.delete(path)
+  # ```
+  def self.write_bytes(path : String, content : Array(UInt8), mode : String = "w", perm : Int64 = 0o644) : Nil | IoError
+    file = try open(path, mode, perm)
+    try file.write(content)
+    # Some systems find out only now that the disk is full.
+    file.close!
+  end
+
+  # Copies a file's contents and permission bits (not set-user, set-group
+  # and sticky) to `dst`, which is made if missing and overwritten if not. A
+  # symlink at either path is followed. While it runs, `dst` never has a
+  # permission `src` hasn't. A file copied onto itself, by whatever path,
+  # stays as it is. If `src` can't be read at all (a folder), `dst` isn't
+  # touched; after a later error it holds a part of the copy. Something
+  # other than a file at `dst`, such as `/dev/null`, gets only the contents.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "copy-example")
+  # _ = File.write(path, "hello")
+  # File.copy(path, path + ".2") # => nil
+  # File.read(path + ".2") # => "hello"
+  # _ = File.delete(path)
+  # _ = File.delete(path + ".2")
+  # ```
+  def self.copy(src : String, dst : String) : Nil | IoError
+    # From here on everything is about the two open files, whatever somebody
+    # puts at their paths meanwhile.
+    input = Os.open_read(src)
+    return IoError.from_errno(-input, "Error opening file with mode 'r'", src) if input < 0
+    from = File.around(input, src)
+    mine = Os.fd_info(input)
+    return IoError.from_errno(Os.error, "Unable to get file info", src) if mine.empty?
+    piece = try from.read_bytes(COPY_PIECE)
+
+    allowed = mine[4] & PLAIN_BITS
+    # Not emptied yet: this may be `src` itself.
+    fd = Os.open_write(dst, CREATE, allowed)
+    return IoError.from_errno(-fd, "Error opening file with mode 'w'", dst) if fd < 0
+    to = File.around(fd, dst)
+    theirs = Os.fd_info(fd)
+    return IoError.from_errno(Os.error, "Unable to get file info", dst) if theirs.empty?
+    return nil if same_file?(mine, theirs)
+
+    plain = theirs[0] == 1
+    # On macOS, opening `/dev/stdout` gives the program's own output, which
+    # may be in the middle of a log. So what's cut off at the end is what
+    # comes after the copy, and only in a file that was opened afresh.
+    afresh = plain && Os.fd_seek(fd, 0, 1) == 0
+    try empty!(dst) if afresh && piece.empty? && theirs[1] > 0
+    narrow = theirs[4] & allowed
+    try outcome(Os.fd_chmod(fd, narrow), "Error changing permissions", dst) if plain && narrow != theirs[4]
+    # Written over what's there and cut at the end, so that a `dst` that is
+    # `src` after all (swapped in just before the look at it) only gets its
+    # own bytes again.
+    failed : IoError? = nil
+    while !piece.empty? && failed.nil?
+      if e = to.write(piece)
+        failed = e
+        break
+      end
+      case more = from.read_bytes(COPY_PIECE)
+      in Array(UInt8) then piece = more
+      in IoError then failed = more
+      end
+    end
+    if plain
+      # Also after an error: what was there before mustn't look like the
+      # rest of the copy.
+      ended = afresh ? Os.fd_seek(fd, 0, 1) : 0
+      cut = ended > 0 && theirs[1] > ended ? to.truncate(ended) : nil
+      failed = failed || cut
+      failed = failed || outcome(Os.fd_chmod(fd, allowed), "Error changing permissions", dst) if narrow != allowed
+    end
+    closed = to.close!
+    failed || closed
+  end
+
+  # Empties a file that a copy of nothing goes to, by opening it once more.
+  # That does nothing to a log that `/dev/stdout` stands for (see `copy`).
+  private def self.empty!(path : String) : Nil | IoError
+    fd = Os.open_write(path, TRUNCATE, 0)
+    return IoError.from_errno(-fd, "Error truncating file", path) if fd < 0
+    outcome(Os.fd_close(fd), "Error closing file", path)
+  end
+
+  # Whether two answers of `Os.file_info` are about one file. A system
+  # without file numbers gives 0, which says nothing.
+  private def self.same_file?(a : Array(Int64), b : Array(Int64)) : Bool
+    a[5] == b[5] && a[6] == b[6] && a[6] != 0
+  end
+
+  # Whether two paths name regular files with the same bytes; false if
+  # either can't be read.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "same-example")
+  # _ = File.write(path, "hello")
+  # File.same_content?(path, path) # => true
+  # File.same_content?(path, Dir.tempdir) # => false
+  # _ = File.delete(path)
+  # ```
+  def self.same_content?(a : String, b : String) : Bool
+    # Only a regular file is opened: opening a pipe waits for its writer.
+    one = info(a)
+    two = info(b)
+    return false if one.is_a?(IoError) || two.is_a?(IoError)
+    return false if !one.file? || !two.file? || one.size != two.size
+    left = open(a)
+    right = open(b)
+    return false if left.is_a?(IoError) || right.is_a?(IoError)
+    while true
+      x = left.read_bytes(COPY_PIECE)
+      y = right.read_bytes(COPY_PIECE)
+      return false if x.is_a?(IoError) || y.is_a?(IoError) || x != y
+      return true if x.empty?
+    end
+    false
+  end
+end

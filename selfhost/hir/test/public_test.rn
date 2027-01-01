@@ -1,0 +1,166 @@
+# public.rs's tests (crates/hir/src/public.rs, `mod tests`), ported, with
+# the Rust tests' expected lists, and more on the view itself.
+
+require "diagnostics"
+require "syntax"
+
+private def pub_files(src : String) : Array(Hir::ViewFile)
+  p = Syntax::Parser.parse(0, src)
+  if !p.errors.empty?
+    panic("unexpected errors: #{p.errors.map { |e| "#{e.code} #{e.message}" }.join("; ")}")
+  end
+  [Hir::ViewFile.new(tree: p.file.clone, id: 0, text: src.clone)]
+end
+
+private def pub_left(src : String) : Array(String) = Hir::Public.left_out(pub_files(src))
+
+test "helpers only the drop calls are left out" do
+  src = <<-SRC
+    class Conn
+      @open : Bool = false
+
+      def commit! : Nil
+        finish!(true)
+      end
+
+      private(drop) def finish!(ok : Bool) : Nil
+        @open = ok
+      end
+
+      private def reset! : Nil
+        @open = false
+      end
+    end
+
+    private def scale(n : Int64) : Int64 = n * 2
+
+    private LIMIT = 3
+
+    private alias Count = Int64
+
+    private struct Unused
+      getter n : Count
+    end
+
+    def twice(n : Int64) : Int64
+      scale(n) + LIMIT
+    end
+
+    test "scales" do
+      assert_eq(scale(2), 4)
+    end
+
+    SRC
+  assert_eq(pub_left(src), ["Count", "LIMIT", "Unused", "finish!", "reset!", "scale"])
+end
+
+test "what other drops compile keeps what it names" do
+  src = <<-SRC
+    struct Meter
+      getter count : Int64 = 0
+      @state : State = State.new(0)
+
+      # Inlined into callers in other drops.
+      def each_tick!(n : Int64, & : Int64 -> Nil) : Nil
+        yield shown(n)
+      end
+
+      # Monomorphized in other drops.
+      def total(xs : Array(T)) : Int64 forall T
+        xs.size + base
+      end
+
+      # A default is copied into each call.
+      def step(by : Int64 = default_step) : Int64
+        by
+      end
+
+      # A one-line body is compiled here: what it calls isn't reached.
+      def doubled(n : Int64) : Int64 = twice(n)
+
+      private def twice(n : Int64) : Int64 = n * 2
+
+      private(drop) def shown(n : Int64) : Int64 = n
+
+      private def base : Int64 = 1
+
+      private def default_step : Int64 = 1
+
+      private def unrelated : Int64 = 2
+    end
+
+    # A field's type is part of the layout, and so are its fields' types.
+    private struct State
+      @inner : Inner
+    end
+
+    private struct Inner
+      @n : Int64 = 0
+    end
+
+    module Greets
+      def greet : String = "hi \#{name_of}"
+
+      # Included into other drops' types: always kept.
+      private def name_of : String = "x"
+    end
+
+    struct Box(T)
+      @v : T
+
+      def get : T = pick
+
+      private def pick : T = @v
+    end
+
+    SRC
+  assert_eq(pub_left(src), ["twice", "unrelated"])
+end
+
+test "the view is the stripped tree less what's left out" do
+  src = "private def a : Int64\n  1\nend\n\ndef b : Int64\n  a + 1\nend\n\nputs(b)\n\ntest \"t\" do\n  b\nend\n"
+  v = Hir::Public.public_view(pub_files(src))
+  assert_eq(v.size, 1)
+  assert_eq(Syntax::Dump.file(v[0]), "(def b () : Int64)")
+end
+
+test "operators, interpolation and assignment reach their methods" do
+  # `x += 1` calls `+`, `a[0]` calls `[]`, `"#{v}"` calls `to_s`, `x.y = 1`
+  # calls `y=`, `!=` calls `==`.
+  src = <<-SRC
+    struct S
+      # Monomorphized in other drops: its whole text counts.
+      def f(x : T) : Int64 forall T
+        a = 1
+        a += 2
+        c.y = 1
+        s = "\#{v}"
+        list[0] if a != 2
+      end
+
+      private def +(o : Int64) : Int64 = o
+
+      private def [](i : Int64) : Int64 = i
+
+      private def y=(v : Int64) : Nil
+      end
+
+      private def ==(o : Int64) : Bool = true
+
+      private def -(o : Int64) : Int64 = o
+    end
+
+    SRC
+  assert_eq(pub_left(src), ["-"])
+end
+
+test "names are drop-wide" do
+  a = "private def helper : Int64 = 1\n"
+  b = "def run(n : Int64 = helper) : Int64\n  n\nend\n"
+  pa = Syntax::Parser.parse(0, a)
+  pb = Syntax::Parser.parse(1, b)
+  files = [Hir::ViewFile.new(tree: pa.file.clone, id: 0, text: a), Hir::ViewFile.new(tree: pb.file.clone, id: 1, text: b)]
+  assert(Hir::Public.left_out(files).empty?)
+  only_a = [Hir::ViewFile.new(tree: pa.file.clone, id: 0, text: a)]
+  assert_eq(Hir::Public.left_out(only_a), ["helper"])
+end

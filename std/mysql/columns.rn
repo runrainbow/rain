@@ -1,0 +1,265 @@
+require "./errors"
+require "./bytes"
+
+# The column types' numbers in the protocol that the driver has to tell
+# apart.
+private TYPE_FLOAT = 4
+private TYPE_DOUBLE = 5
+private TYPE_DATE = 10
+private TYPE_BIT = 16
+private TYPE_JSON = 245
+
+private FLAG_NOT_NULL = 1
+private FLAG_UNSIGNED = 32
+private FLAG_ZEROFILL = 64
+
+# The character set number that means bytes, not text.
+private CHARSET_BINARY = 63
+
+# How a prepared statement's result holds a type's values: a number of
+# bytes when it's always the same, else one of these.
+private SHAPE_COUNTED = 0
+private SHAPE_DATE = -1
+private SHAPE_TIME = -2
+private SHAPE_NULL = -3
+private SHAPE_UNKNOWN = -4
+
+# One column of a result, as the server describes it.
+#
+# ```rain
+# require "mysql"
+#
+# c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Mysql::Connection)
+#   r = c.query!("select 1 as one")
+#   if r.is_a?(Mysql::Result)
+#     r.columns[0].name # => "one"
+#   end
+# end
+# ```
+@[Derive(Clone, Eq, Debug)]
+struct Column
+  private(drop) new
+
+  # The name the query gives the column: its alias, if it has one.
+  getter name : String
+  # The table's name or alias in the query; "" for an expression.
+  getter table : String
+  # The table's database; "" for an expression.
+  getter database : String
+  # The protocol's number for the type; `type_name` is its name.
+  getter type_code : Int64
+  # The protocol's column flags, as bits.
+  getter flags : Int64
+  # The number of the column's character set and collation (63 is binary).
+  getter charset : Int64
+  # Digits after the decimal point, also of a time's seconds; 31 when the
+  # number of them varies.
+  getter decimals : Int64
+  # The most bytes a value may take as text.
+  getter length : Int64
+
+  # Whether it's a number that's never negative.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select cast(1 as unsigned)")
+  #   if r.is_a?(Mysql::Result)
+  #     r.columns[0].unsigned? # => true
+  #   end
+  # end
+  # ```
+  def unsigned? : Bool = @flags & FLAG_UNSIGNED != 0
+
+  # Whether the server says it's never NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select 1")
+  #   if r.is_a?(Mysql::Result)
+  #     r.columns[0].not_null? # => true
+  #   end
+  # end
+  # ```
+  def not_null? : Bool = @flags & FLAG_NOT_NULL != 0
+
+  # Whether its values are bytes rather than text: BINARY, VARBINARY, the
+  # BLOB types, BIT and spatial values. Numbers, dates and JSON aren't,
+  # whatever character set the server gives them.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select x'00ff'")
+  #   if r.is_a?(Mysql::Result)
+  #     r.columns[0].binary? # => true
+  #   end
+  # end
+  # ```
+  def binary? : Bool
+    return true if @type_code == TYPE_BIT
+    @charset == CHARSET_BINARY && @type_code != TYPE_JSON && @type_code != 0 && @type_code != 246 && shape_of(@type_code) == SHAPE_COUNTED
+  end
+
+  # The type's name in MySQL's documentation, without its MYSQL_TYPE_:
+  # "LONGLONG" for BIGINT, "NEWDECIMAL" for DECIMAL, "VAR_STRING" for
+  # VARCHAR. "UNKNOWN" for a number that has none.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   r = c.query!("select 1.5")
+  #   if r.is_a?(Mysql::Result)
+  #     r.columns[0].type_name # => "NEWDECIMAL"
+  #   end
+  # end
+  # ```
+  def type_name : String
+    case @type_code
+    when 0 then "DECIMAL"
+    when 1 then "TINY"
+    when 2 then "SHORT"
+    when 3 then "LONG"
+    when 4 then "FLOAT"
+    when 5 then "DOUBLE"
+    when 6 then "NULL"
+    when 7 then "TIMESTAMP"
+    when 8 then "LONGLONG"
+    when 9 then "INT24"
+    when 10 then "DATE"
+    when 11 then "TIME"
+    when 12 then "DATETIME"
+    when 13 then "YEAR"
+    when 14 then "NEWDATE"
+    when 15 then "VARCHAR"
+    when 16 then "BIT"
+    when 17 then "TIMESTAMP2"
+    when 18 then "DATETIME2"
+    when 19 then "TIME2"
+    when 20 then "TYPED_ARRAY"
+    when 242 then "VECTOR"
+    when 243 then "INVALID"
+    when 244 then "BOOL"
+    when 245 then "JSON"
+    when 246 then "NEWDECIMAL"
+    when 247 then "ENUM"
+    when 248 then "SET"
+    when 249 then "TINY_BLOB"
+    when 250 then "MEDIUM_BLOB"
+    when 251 then "LONG_BLOB"
+    when 252 then "BLOB"
+    when 253 then "VAR_STRING"
+    when 254 then "STRING"
+    when 255 then "GEOMETRY"
+    else
+      "UNKNOWN"
+    end
+  end
+
+  # How its values are read.
+  private(drop) def form : Form
+    whole = case @type_code
+            when 1, 2, 3, 8, 9, 13 then true
+            else
+              false
+            end
+    # A display width is at most 255; a server could claim any number.
+    padded = @flags & FLAG_ZEROFILL == 0 ? 0 : (@length > 255 ? 255 : @length)
+    Form.new(type_code: @type_code, shape: shape_of(@type_code), whole: whole, unsigned: unsigned?, binary: binary?, decimals: @decimals, padded: padded)
+  end
+
+  # The column a definition message describes, `scan` being at its start;
+  # nil when it isn't one.
+  private(drop) def self.read(data : Array(UInt8), own scan : Scan) : Column?
+    walk = scan
+    # The catalog's name, which is always the same.
+    catalog = walk.length!(data)
+    walk.skip!(catalog)
+    database = walk.text!(data)
+    table = walk.text!(data)
+    # The table's and the column's own names, behind any aliases.
+    real_table = walk.length!(data)
+    walk.skip!(real_table)
+    name = walk.text!(data)
+    real_name = walk.length!(data)
+    walk.skip!(real_name)
+    walk.fail! if walk.length!(data) < 12
+    charset = walk.int!(data, 2)
+    length = walk.int!(data, 4)
+    type_code = walk.int!(data, 1)
+    flags = walk.int!(data, 2)
+    decimals = walk.int!(data, 1)
+    return nil if walk.failed
+    Column.new(name: name, table: table, database: database, type_code: type_code, flags: flags, charset: charset, decimals: decimals, length: length)
+  end
+end
+
+# How a prepared statement's result holds a type's values.
+private def shape_of(type_code : Int64) : Int64
+  case type_code
+  when 1 then 1
+  when 2, 13 then 2
+  when 3, 4, 9 then 4
+  when 5, 8 then 8
+  when 6 then SHAPE_NULL
+  when 7, 10, 12 then SHAPE_DATE
+  when 11 then SHAPE_TIME
+  when 0, 15, 16, 242, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255 then SHAPE_COUNTED
+  else
+    SHAPE_UNKNOWN
+  end
+end
+
+# What reading a column's values takes to know, with nothing in it that
+# costs anything to copy: each batch of rows has its own.
+@[Derive(Clone)]
+private struct Form
+  getter type_code : Int64
+  getter shape : Int64
+  # Whether the values are whole numbers: the INT types and YEAR.
+  getter whole : Bool
+  getter unsigned : Bool
+  getter binary : Bool
+  getter decimals : Int64
+  # How many digits a whole number is filled up to with zeros.
+  getter padded : Int64
+end
+
+# A result's columns, shared by the result and all its rows.
+private struct Heading
+  getter columns : Array(Column)
+  getter forms : Array(Form)
+  # Where each name is, made only when there are many: looking through a
+  # few is quicker.
+  @places : Hash(String, Int64)
+
+  def self.of(own columns : Array(Column)) : Heading
+    forms = columns.map { |c| c.form }
+    places = {} of String => Int64
+    if columns.size > 12
+      columns.each_with_index { |c, i| places[c.name] = i unless places.has_key?(c.name) }
+    end
+    Heading.new(columns, forms, places)
+  end
+
+  # The number of the first column named `name`.
+  def index(name : String) : Int64?
+    return @places[name]? if !@places.empty?
+    i = 0
+    while i < @columns.size
+      return i if @columns[i].name == name
+      i += 1
+    end
+    nil
+  end
+end

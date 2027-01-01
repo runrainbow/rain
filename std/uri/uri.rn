@@ -1,0 +1,430 @@
+# URIs and URLs (`require "uri"`): reading and writing them (RFC 3986),
+# relative references, percent and form encoding, query parameters
+# (`Uri::Params`) and Punycode (`Uri::Punycode`).
+#
+# Parsing refuses what two programs could read in two ways, since that's
+# how a check on one URL ends up with a request to another: a backslash
+# before the query, control characters, a host with a delimiter in it.
+#
+# ```rain
+# require "uri"
+#
+# u = Uri.parse("https://example.com/search?q=rain#top")
+# if u.is_a?(Uri)
+#   u.host # => "example.com"
+#   u.path # => "/search"
+#   u.to_s # => "https://example.com/search?q=rain#top"
+# end
+# ```
+require "json"
+require "./encoding"
+require "./host"
+require "./params"
+require "./parser"
+require "./punycode"
+require "./resolve"
+require "./writing"
+
+# A URI, or a relative reference to one, in its parts. A part that isn't
+# there is nil (`path` is then ""), which is not the same as an empty one:
+# `http://h/?` has the query "", `http://h/` none.
+#
+# `host`, `user` and `password` are decoded; `path`, `query` and
+# `fragment` are kept as written, since decoding them whole would lose
+# where their pieces end.
+#
+# ```rain
+# require "uri"
+#
+# u = Uri.new(scheme: "https", host: "example.com", path: "/a b")
+# u.to_s # => "https://example.com/a%20b"
+# ```
+@[Derive(Clone)]
+struct Uri
+  include Equatable
+  include Hashable
+  include Inspectable
+
+  # The scheme, lowercase if it was parsed: `https`.
+  property scheme : String? = nil
+  # The host as it was given: `host` adds the brackets an IPv6 address may
+  # lack, since the generated `new` can't.
+  setter host : String? = nil
+  # The port, if one was written.
+  property port : Int64? = nil
+  # The path as written; "" if there's none.
+  property path : String = ""
+  # What follows `?`, as written.
+  property query : String? = nil
+  # The user, decoded.
+  property user : String? = nil
+  # The password, decoded.
+  property password : String? = nil
+  # What follows `#`, as written.
+  property fragment : String? = nil
+
+  # The host, decoded, with an IPv6 address in brackets; "" for an
+  # authority without a host (`file:///etc`), nil without an authority.
+  #
+  # `Uri.parse` puts the host of an `http`, `https`, `ws`, `wss` or `ftp`
+  # URI in lowercase, so it can be compared with a list of names. It keeps
+  # the capitals of any other URI's host, as `new` and `host=` do for all:
+  # `normalize` lowers those. A final dot always stays, though `localhost.`
+  # is the same host as `localhost`. To keep requests away from private
+  # addresses no list of names will do: use `Http::Client`'s
+  # `deny_private`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.parse("http://LocalHost/A")
+  # u.is_a?(Uri) ? u.host : nil # => "localhost"
+  # Uri.new(host: "::1").host # => "[::1]"
+  # Uri.new(path: "/a").host # => nil
+  # ```
+  def host : String?
+    h = @host
+    return nil if h.nil?
+    bare_ipv6?(h) ? "[" + h + "]" : h.clone
+  end
+
+  # The host without the brackets around an IPv6 address: what to connect
+  # to.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "[::1]").hostname # => "::1"
+  # ```
+  def hostname : String?
+    h = @host
+    h.nil? ? nil : Uri.unwrap_ipv6(h)
+  end
+
+  # `host` without brackets around it, if it has them.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.unwrap_ipv6("[::1]") # => "::1"
+  # Uri.unwrap_ipv6("example.com") # => "example.com"
+  # ```
+  def self.unwrap_ipv6(host : String) : String
+    return host.clone unless host.starts_with?("[") && host.ends_with?("]")
+    host.byte_slice(1, host.bytesize - 2)
+  end
+
+  # Whether it has a scheme.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(scheme: "http", host: "h").absolute? # => true
+  # ```
+  def absolute? : Bool = !@scheme.nil?
+
+  # Whether it has no scheme, so it means something only next to another
+  # URI. It may still name a host: `//evil.example/` is relative.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(path: "a/b").relative? # => true
+  # ```
+  def relative? : Bool = @scheme.nil?
+
+  # Whether what follows the scheme isn't a hierarchy of names, as in
+  # `mailto:a@b.example`: no host, and a path that doesn't start with `/`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(scheme: "mailto", path: "a@b.example").opaque? # => true
+  # ```
+  def opaque? : Bool = !@scheme.nil? && @host.nil? && !@path.starts_with?("/")
+
+  # The user and password, form-encoded: `user:password`; nil without a
+  # user.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(user: "a b", password: "c:d").userinfo # => "a+b:c%3Ad"
+  # ```
+  def userinfo : String?
+    return nil if @user.nil?
+    out = ""
+    write_userinfo(mut out)
+    out
+  end
+
+  private def write_userinfo(mut out : String) : Nil
+    user = @user
+    return if user.nil?
+    write_form(mut out, user, plus: true)
+    if password = @password
+      out << ":"
+      write_form(mut out, password, plus: true)
+    end
+  end
+
+  # User information, host and port as they're written between `//` and
+  # the path; nil if there's none of them.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "h", port: 8080, user: "u").authority # => "u@h:8080"
+  # ```
+  def authority : String?
+    return nil unless authority?
+    out = ""
+    write_authority(mut out)
+    out
+  end
+
+  # Whether there's anything to write between `//` and the path.
+  private def authority? : Bool = !@host.nil? || !@user.nil? || !@port.nil?
+
+  private def write_authority(mut out : String) : Nil
+    if !@user.nil?
+      write_userinfo(mut out)
+      out << "@"
+    end
+    if h = @host
+      write_host(mut out, h)
+    end
+    if port = @port
+      out << ":"
+      out << port.to_s
+    end
+  end
+
+  # The URI as text. What would read back as another part is
+  # percent-encoded, so parsing it gives the same parts: `?` in a path, `/`
+  # in a host, a line break anywhere. For the same reason `./` goes before
+  # a relative path that starts like a scheme and `/.` before a path that
+  # starts like a host. A user or port without a host is written after `//`
+  # all the same (and reads back with the host `""`); a password without a
+  # user isn't written.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(scheme: "http", host: "h", path: "/a?b").to_s # => "http://h/a%3Fb"
+  # Uri.new(path: "//evil.example").to_s # => "/.//evil.example"
+  # Uri.new(path: "javascript:x").to_s # => "./javascript:x"
+  # ```
+  def to_s : String
+    out = ""
+    if (scheme = @scheme) && !scheme.empty?
+      write_scheme(mut out, scheme)
+      out << ":"
+    end
+    if authority?
+      out << "//"
+      write_authority(mut out)
+      out << "/" unless @path.empty? || @path.starts_with?("/")
+    elsif @path.starts_with?("//")
+      out << "/."
+    elsif out.empty? && colon_in_first_segment?(@path)
+      out << "./"
+    end
+    write_path(mut out, @path, ascii: false)
+    if query = @query
+      out << "?"
+      write_query(mut out, query, ascii: false)
+    end
+    if fragment = @fragment
+      out << "#"
+      write_fragment(mut out, fragment)
+    end
+    out
+  end
+
+  # The path and query for an HTTP request line, in ASCII: nothing in them
+  # can end the line or start another part. `/` for an empty path, unless
+  # the URI is opaque; no `?` for an empty query.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "h", query: "a=1").request_target # => "/?a=1"
+  # Uri.new(path: "/a\r\nHost: evil").request_target # => "/a%0D%0AHost:%20evil"
+  # ```
+  def request_target : String
+    out = ""
+    out << "/" if !@path.starts_with?("/") && (!@host.nil? || (@path.empty? && !opaque?))
+    write_path(mut out, @path, ascii: true)
+    if (query = @query) && !query.empty?
+      out << "?"
+      write_query(mut out, query, ascii: true)
+    end
+    out
+  end
+
+  # The query's parameters; none without a query. A query with more than
+  # `Params::MAX_FIELDS` is refused.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # p = Uri.new(query: "a=1&b=2").query_params
+  # p.is_a?(Uri::Params) ? p["b"] : "" # => "2"
+  # ```
+  def query_params : TooManyFields | Params
+    query = @query
+    query.nil? ? Params.new : Params.parse(query)
+  end
+
+  # Replaces the query with `params`; without any it's empty.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.new(path: "/a")
+  # u.query_params = Uri::Params.from({"q" => ["a b"]})
+  # u.to_s # => "/a?q=a+b"
+  # ```
+  def query_params=(params : Params)
+    @query = params.to_s
+  end
+
+  # The port a scheme uses when none is written, or nil if it's not one of
+  # the common ones. Letter case doesn't matter.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.default_port("HTTPS") # => 443
+  # Uri.default_port("mailto") # => nil
+  # ```
+  def self.default_port(scheme : String) : Int64?
+    case ascii_downcase(scheme.clone)
+    when "http", "ws" then 80
+    when "https", "wss" then 443
+    when "ftp" then 21
+    when "ftps" then 990
+    when "sftp", "ssh", "scp" then 22
+    when "telnet" then 23
+    when "gopher" then 70
+    when "pop" then 110
+    when "nfs" then 111
+    when "imap" then 143
+    when "snmp" then 161
+    when "ldap" then 389
+    when "ldaps" then 636
+    when "rtsp" then 554
+    when "redis" then 6379
+    else
+      nil
+    end
+  end
+
+  # Whether every part is the same. `HTTP://H/` and `http://h/` differ:
+  # compare what `normalize` gives.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "a") == Uri.new(host: "a") # => true
+  # Uri.new(host: "a") == Uri.new(host: "A") # => false
+  # ```
+  def ==(other : Uri) : Bool
+    @path == other.@path && @scheme == other.@scheme && same_authority?(other) && @query == other.@query && @fragment == other.@fragment
+  end
+
+  # Whether some part differs.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "a") != Uri.new(host: "b") # => true
+  # ```
+  def !=(other : Uri) : Bool = !(self == other)
+
+  private def same_authority?(other : Uri) : Bool
+    @port == other.@port && @user == other.@user && @password == other.@password && (@host == other.@host || host == other.host)
+  end
+
+  # Adds every part to a hasher.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(host: "a").hash == Uri.new(host: "a").hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    h.add!(@scheme)
+    h.add!(host)
+    h.add!(@port)
+    h.add!(@path)
+    h.add!(@query)
+    h.add!(@user)
+    h.add!(@password)
+    h.add!(@fragment)
+  end
+
+  # The parts, for debugging. The password is shown.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(path: "/a").inspect # => "Uri(scheme: nil, host: nil, port: nil, path: \"/a\", query: nil, user: nil, password: nil, fragment: nil)"
+  # ```
+  def inspect : String
+    "Uri(scheme: #{@scheme.inspect}, host: #{host.inspect}, port: #{@port.inspect}, path: #{@path.inspect}, query: #{@query.inspect}, user: #{@user.inspect}, password: #{@password.inspect}, fragment: #{@fragment.inspect})"
+  end
+
+  # Writes the URI as a JSON string.
+  #
+  # ```rain
+  # require "uri"
+  # require "json"
+  #
+  # b = Json::Builder.new
+  # Uri.new(path: "/a").to_json(mut b)
+  # b.to_s # => "\"/a\""
+  # ```
+  def to_json(mut b : Json::Builder)
+    b.string!(to_s)
+  end
+
+  # The URI as a JSON string.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.new(path: "/a").to_json # => "\"/a\""
+  # ```
+  def to_json : String = Json.quote(to_s)
+
+  # The URI a JSON string holds.
+  #
+  # ```rain
+  # require "uri"
+  # require "json"
+  #
+  # u = Uri.from_json_any(Json::Any::String("/a?b"))
+  # u.is_a?(Uri) ? u.path : "" # => "/a"
+  # Uri.from_json_any(Json::Any::Int(1)).is_a?(Json::ParseError) # => true
+  # ```
+  def self.from_json_any(any : Json::Any) : Uri | Json::ParseError
+    text = any.as_s_or_nil
+    return Json::ParseError.about("expected a string holding a URI") if text.nil?
+    uri = Uri.parse(text)
+    uri.is_a?(ParseError) ? Json::ParseError.about(uri.message) : uri
+  end
+
+  # The URI a JSON document that's one string holds.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.from_json("\"http://h/\"")
+  # u.is_a?(Uri) ? u.host : nil # => "h"
+  # ```
+  def self.from_json(text : String) : Uri | Json::ParseError
+    Uri.from_json_any(try Json.parse(text))
+  end
+end

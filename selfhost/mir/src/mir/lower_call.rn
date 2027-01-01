@@ -1,0 +1,774 @@
+# crates/mir/src/lower.rs, part 10 of 10: calls (Rust lines 5124-5919:
+# `call` through the end): calls, methods that yield, dispatch on a
+# receiver's concrete type, `call_resolved` (built-in operations,
+# intrinsics, C functions, interface slots, ordinary calls), and the
+# free functions at the end of the file (`short_circuits`,
+# `is_place_expr`, `value_span`, `prim_table_op`, `PTR_OPS`, `NET_OPS`,
+# `intrinsic_name`, in `module LowerCall`). See lower.rn for how the port
+# is shaped.
+#
+# Rust's `f = hir.func(func)` borrow is read in place
+# (`@hir.funcs[func.index]`), and `match &f.body` is `ll_body(func)`: the
+# variant's number and payload, so no part of `@hir` is lent while the
+# arms lower. A parameter's (or field's) default is cloned out of `@hir`
+# (`ll_default`, `ll_field_default`) before it's lowered.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+
+struct Lowerer
+  def call!(func : Hir::FuncId, recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), targs : Array(Hir::Ty), block : Box(Hir::BlockArg)?, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    if !chain_end(func, ty)
+      return call_inner!(func, recv, args, targs, block, ty, span)
+    end
+    mark_chain!(recv, args)
+    @b.chains << [] of Operand
+    v = call_inner!(func, recv, args, targs, block, ty, span)
+    if held = @b.chains.pop!
+      push!(Statement::Hold(held), span) if !held.empty?
+    end
+    v
+  end
+
+  def call_inner!(func : Hir::FuncId, recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), targs : Array(Hir::Ty), block : Box(Hir::BlockArg)?, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    ltargs = [] of Lty
+    targs.each { |t| ltargs << blty(t) }
+    if b = block
+      # An interface's method that yields, called on a generic receiver:
+      # the concrete type's method is inlined, as any other method that
+      # yields.
+      if d = yield_dispatch!(func, ltargs)
+        return inline!(d[0], d[1].clone, recv, args, b.value, ty, span)
+      end
+      return inline!(func, ltargs, recv, args, b.value, ty, span)
+    end
+    # An interface's method runs the concrete type's own method when it
+    # has one, else the interface's default.
+    if t = ll_instance_owner(func)
+      if s = @hir.types[t.index].self_param
+        genv = ll_genv(func, ltargs)
+        if st = genv[s]?
+          opaque = false
+          case st
+          in Lty::Opaque then opaque = true
+          else
+          end
+          if !opaque && !is_dyn(st)
+            name = @hir.funcs[func.index].name.clone
+            if found = dispatch!(st, name, @hir.funcs[func.index].params.size, func)
+              f2 = found[0]
+              getter = ll_body(f2)[0] == LL_GETTER
+              v = call_resolved!(f2, found[1].clone, recv, args, ty, span)
+              # Through an interface the caller owns the result, so a
+              # getter's lent field is copied (SPEC §5).
+              return getter ? owned_copy!(v, ty, span) : v
+            end
+          end
+        end
+      end
+    end
+    call_resolved!(func, ltargs, recv, args, ty, span)
+  end
+
+  def yield_dispatch!(func : Hir::FuncId, ltargs : Array(Lty)) : {Hir::FuncId, Array(Lty)}?
+    t = ll_instance_owner(func)
+    return nil if t.nil?
+    s = @hir.types[t.index].self_param
+    return nil if s.nil?
+    genv = ll_genv(func, ltargs)
+    st = genv[s]?
+    return nil if st.nil?
+    case st
+    in Lty::Opaque then return nil
+    else
+    end
+    return nil if is_dyn(st)
+    name = @hir.funcs[func.index].name.clone
+    dispatch!(st, name, @hir.funcs[func.index].params.size, func)
+  end
+
+  def owned_copy!(own v : Val, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    mty = bty!(ty)
+    return v if mty != Ty::Prim(Prim::String)
+    op = adapt(v, Use::Borrow, span)
+    temp_of!(Rvalue::Call(Callee::Intrinsic(Prim::String, "clone"), [op]), ty, span)
+  end
+
+  # The method a call on a value of concrete type `st` runs.
+  def dispatch!(st : Lty, name : String, arity : Int64, orig : Hir::FuncId) : {Hir::FuncId, Array(Lty)}?
+    id = Hir::TypeId.new(0)
+    args = [] of Lty
+    case st
+    in Lty::Named(x) then id = x
+    in Lty::App(x, a)
+      id = x
+      args = a.clone
+    else
+      return nil
+    end
+    # `count` and `count { ... }` have the same arity: match whether the
+    # method yields too.
+    yields = !@hir.funcs[orig.index].block.nil?
+    if v = @hir.types[id.index].methods[name]?
+      v.each do |f|
+        if @hir.funcs[f.index].params.size == arity && @hir.funcs[f.index].block.nil? != yields
+          return {f, args}
+        end
+      end
+    end
+    if ll_body(orig)[0] != LL_ABSTRACT
+      if f = Lower.inherited(@hir, id, orig)
+        return {f, [ll_same(st)]}
+      end
+      return nil
+    end
+    env = Hir::SortedMap(Hir::ParamId, Lty).new
+    i = 0
+    @hir.types[id.index].params.each do |p|
+      env[p] = args[i].clone if i < args.size
+      i += 1
+    end
+    includes = @hir.types[id.index].includes
+    includes.each do |inc|
+      li = lty(inc, env)
+      m = Hir::TypeId.new(0)
+      margs = [] of Lty
+      skip = false
+      case li
+      in Lty::Named(x) then m = x
+      in Lty::App(x, a)
+        m = x
+        margs = a.clone
+      else
+        skip = true
+      end
+      next if skip
+      if v = @hir.types[m.index].methods[name]?
+        v.each do |f|
+          if @hir.funcs[f.index].params.size == arity && @hir.funcs[f.index].block.nil? != yields && ll_body(f)[0] != LL_ABSTRACT
+            targs = [ll_same(st)]
+            margs.each { |x| targs << x.clone }
+            return {f, targs}
+          end
+        end
+      end
+    end
+    nil
+  end
+
+  def call_resolved!(func : Hir::FuncId, own ltargs : Array(Lty), recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    body = ll_body(func)
+    tag = body[0]
+    # A method of an abstract class called on one of its values: the
+    # value's own implementation, through its vtable.
+    if !@b.check && (tag == LL_CODE || tag == LL_GETTER || tag == LL_MISSING)
+      slot = dyn_slot!(func, ltargs)
+      if slot.nil?
+        if r = recv
+          slot = dyn_slot_on!(func, r.value.ty)
+        end
+      end
+      if ds = slot
+        ops = [] of Operand
+        if r = recv
+          u = Lower.self_kind_of(@hir, func) == ParamKind::Mut ? Use::Mutate : Use::Borrow
+          ops << operand!(r.value, u)
+        end
+        # The value behind an interface may keep what the call makes
+        # anywhere: outside any arena block here (see `may_share`).
+        saved = region_enter!(0, span)
+        ll_args!(func, args, mut ops)
+        out = temp_of!(Rvalue::Call(Callee::Dyn(ds[0], ds[1]), ops), ty, span)
+        region_leave!(saved, span)
+        return out
+      end
+    end
+    if tag == LL_CONSTRUCTOR
+      return ll_constructor!(Hir::TypeId.new(body[1]), ltargs, args, ty, span)
+    end
+    if tag == LL_GETTER
+      i = body[1]
+      if gr = recv
+        p = place_or_temp!(gr.value).field(i)
+        p.lent = true
+        p.writable = is_property(func, i)
+        return Val::Place(p)
+      end
+      panic("getter has a receiver")
+    end
+    if tag == LL_SETTER
+      if sr = recv
+        base = place_or_temp!(sr.value)
+        p = base.field(body[1])
+        # Made where the field lives, as `@field = value` is.
+        reg = region_of(p)
+        saved = region_enter!(reg, span)
+        v = Operand::Const(Const::Nil)
+        if x = args[0]
+          v = operand!(x, Use::Consume)
+        else
+          panic("setter argument")
+        end
+        region_leave!(saved, span)
+        assign!(p, Rvalue::Use(v), span)
+        # A public setter keeps the type's invariant.
+        if owner = ll_instance_owner(func)
+          if inv = @hir.invariants[owner]?
+            call_invariant!(inv, ltargs, base, span) if !@hir.funcs[func.index].is_private
+          end
+        end
+        return Val::Const(Const::Nil)
+      end
+      panic("setter has a receiver")
+    end
+    if tag == LL_INTRINSIC
+      return ll_intrinsic!(func, ltargs, recv, args, ty, span)
+    end
+    if tag == LL_EXTERN
+      # `pointerof(x)` and `array.to_unsafe` lend their variable or array
+      # to C for writing.
+      ops = [] of Operand
+      args.each do |a|
+        if x = a
+          case x.kind
+          in Hir::ExprKind::PointerOf(id) then ops << Operand::RefMut(local(id))
+          in Hir::ExprKind::ArrayPointer(arr)
+            p = place_or_temp!(arr.value)
+            ops << Operand::RefMut(p)
+          else
+            ops << operand!(x, Use::Borrow)
+          end
+        end
+      end
+      idx = extern_index!(body[1], func)
+      return temp_of!(Rvalue::Call(Callee::Extern(idx), ops), ty, span)
+    end
+    # Code, Missing, Abstract.
+    callee = ll_callee!(func, ltargs, tag)
+    ops = [] of Operand
+    region = @b.window
+    if r = recv
+      u = Use::Borrow
+      case Lower.self_kind_of(@hir, func)
+      in ParamKind::Own then u = Use::Consume
+      in ParamKind::Mut then u = Use::Mutate
+      in ParamKind::Read then u = Use::Borrow
+      end
+      op = operand!(r.value, u)
+      # A method changing its receiver may keep its arguments there:
+      # they're made where it lives.
+      case op
+      in Operand::RefMut(p)
+        rp = region_of(p)
+        region = rp if rp < region
+      else
+      end
+      ops << op
+    end
+    # Inside an arena block, a call may also keep what it makes in a `mut`
+    # argument, or in a value reached through a handle or an interface
+    # value it's given (a proc may capture a `Shared`): it runs where
+    # those live, the function's own level for a handle (SPEC §10;
+    # security review 2026-10-30).
+    if region > 0
+      if r = recv
+        rt = bty!(r.value.ty)
+        region = 0 if @out.may_share(rt)
+      end
+      i = 0
+      args.each do |a|
+        if x = a
+          if Lower.param_kind(@hir.funcs[func.index].params[i].mode) == ParamKind::Mut
+            ar = arg_region(x)
+            region = ar if ar < region
+          end
+          xt = bty!(x.ty)
+          region = 0 if @out.may_share(xt)
+        end
+        i += 1
+      end
+    end
+    # The call runs in the window as well: what it adds to the receiver
+    # is allocated where the receiver lives.
+    saved = region_enter!(region, span)
+    ll_args!(func, args, mut ops)
+    out = temp_of!(Rvalue::Call(callee, ops), ty, span)
+    region_leave!(saved, span)
+    out
+  end
+
+  # `FuncBody`'s variants, as `ll_body` numbers them.
+  LL_CODE = 0_i64
+  LL_INTRINSIC = 1_i64
+  LL_CONSTRUCTOR = 2_i64
+  LL_GETTER = 3_i64
+  LL_SETTER = 4_i64
+  LL_MISSING = 5_i64
+  LL_EXTERN = 6_i64
+  LL_ABSTRACT = 7_i64
+
+  # A function's body kind and its payload (the constructor's type, the
+  # getter's or setter's field, the extern's index; 0 otherwise).
+  private def ll_body(func : Hir::FuncId) : {Int64, Int64}
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Code then {LL_CODE, 0_i64}
+    in Hir::FuncBody::Intrinsic then {LL_INTRINSIC, 0_i64}
+    in Hir::FuncBody::Constructor(id) then {LL_CONSTRUCTOR, id.index}
+    in Hir::FuncBody::Getter(i) then {LL_GETTER, i}
+    in Hir::FuncBody::Setter(i) then {LL_SETTER, i}
+    in Hir::FuncBody::Missing then {LL_MISSING, 0_i64}
+    in Hir::FuncBody::Extern(e) then {LL_EXTERN, e}
+    in Hir::FuncBody::Abstract then {LL_ABSTRACT, 0_i64}
+    end
+  end
+
+  # A copy of `t` (`t.clone` where `case` has narrowed it).
+  private def ll_same(t : Lty) : Lty = t.clone
+
+  # The type of an instance method's owner.
+  private def ll_instance_owner(func : Hir::FuncId) : Hir::TypeId?
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t) then t
+    else
+      nil
+    end
+  end
+
+  # The type of a class method's owner.
+  private def ll_class_owner(func : Hir::FuncId) : Hir::TypeId?
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Class(t) then t
+    else
+      nil
+    end
+  end
+
+  # The type owning a method, instance or class.
+  private def ll_any_owner(func : Hir::FuncId) : Hir::TypeId?
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t) then t
+    in Hir::Owner::Class(t) then t
+    in Hir::Owner::Free then nil
+    end
+  end
+
+  # Whether type `t` is primitive `p`.
+  private def ll_is_prim(t : Hir::TypeId?, p : Hir::Prim) : Bool
+    if x = t
+      return @hir.types[x.index].kind == Hir::TypeKind::Primitive(p)
+    end
+    false
+  end
+
+  # Whether type `t` is the core library's type named `name`.
+  private def ll_core_named(t : Hir::TypeId?, name : String) : Bool
+    if x = t
+      return false if @hir.types[x.index].name != name
+      if c = @hir.core_drop
+        return @hir.types[x.index].drop == c
+      end
+    end
+    false
+  end
+
+  # What the generic parameters of `func` stand for.
+  private def ll_genv(func : Hir::FuncId, ltargs : Array(Lty)) : Hir::SortedMap(Hir::ParamId, Lty)
+    genv = Hir::SortedMap(Hir::ParamId, Lty).new
+    i = 0
+    @hir.generic_params(func).each do |p|
+      genv[p] = ltargs[i].clone if i < ltargs.size
+      i += 1
+    end
+    genv
+  end
+
+  # A parameter's default, cloned out of the program.
+  private def ll_default(func : Hir::FuncId, i : Int64) : Hir::Expr?
+    if d = @hir.funcs[func.index].params[i].default
+      return d.clone
+    end
+    nil
+  end
+
+  # A field's default, cloned out of the program.
+  private def ll_field_default(t : Hir::TypeId, i : Int64) : Hir::Expr?
+    if d = @hir.types[t.index].fields[i].default
+      return d.clone
+    end
+    nil
+  end
+
+  # Each argument (or its parameter's default) as the parameter takes it.
+  private def ll_args!(func : Hir::FuncId, args : Array(Hir::Expr?), mut ops : Array(Operand)) : Nil
+    i = 0
+    args.each do |a|
+      u = Use::Borrow
+      case Lower.param_kind(@hir.funcs[func.index].params[i].mode)
+      in ParamKind::Own then u = Use::Consume
+      in ParamKind::Mut then u = Use::Mutate
+      in ParamKind::Read then u = Use::Borrow
+      end
+      if x = a
+        ops << operand!(x, u)
+      elsif d = ll_default(func, i)
+        ops << operand!(d, u)
+      else
+        ops << Operand::Const(Const::Nil)
+      end
+      i += 1
+    end
+  end
+
+  # `FuncBody::Constructor`.
+  private def ll_constructor!(t : Hir::TypeId, own ltargs : Array(Lty), args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    # Defaults may name the struct's parameters: give them this instance's
+    # type arguments while they're lowered.
+    saved = @b.scopes[@b.lex].env.clone
+    i = 0
+    @hir.types[t.index].params.each do |p|
+      @b.scopes[@b.lex].env[p] = ltargs[i].clone if i < ltargs.size
+      i += 1
+    end
+    ops = [] of Operand
+    i = 0
+    args.each do |a|
+      if x = a
+        ops << operand!(x, Use::Consume)
+      elsif d = ll_field_default(t, i)
+        ops << operand!(d, Use::Consume)
+      else
+        ops << Operand::Const(Const::Nil)
+      end
+      i += 1
+    end
+    @b.scopes[@b.lex].env = saved
+    s = struct_index!(t, ltargs.clone)
+    v = temp_of!(Rvalue::Struct(s, ops), ty, span)
+    # A type with an invariant checks it on each new value.
+    if inv = @hir.invariants[t]?
+      case v
+      in Val::Place(p) then call_invariant!(inv, ltargs, p, span)
+      else
+      end
+    end
+    v
+  end
+
+  # The callee of a call to code (or a body left out, or an abstract
+  # method).
+  private def ll_callee!(func : Hir::FuncId, own ltargs : Array(Lty), tag : Int64) : Callee
+    return Callee::Check if @b.check
+    return Callee::Fn(instance!(func, ltargs)) if tag != LL_ABSTRACT
+    # Through an interface value: its type's own method.
+    owner = ll_instance_owner(func)
+    panic("abstract methods are instance methods") if owner.nil?
+    s = @hir.types[owner.index].self_param
+    panic("an interface") if s.nil?
+    pos = -1_i64
+    i = 0
+    @hir.generic_params(func).each do |p|
+      pos = i if pos < 0 && p == s
+      i += 1
+    end
+    panic("Self is a parameter") if pos < 0
+    st = ltargs[pos].clone
+    # A union of types that have it (SPEC §5): a function running the
+    # method of the member it holds.
+    case st
+    in Lty::Union then return Callee::Fn(union_instance!(func, ltargs.clone))
+    else
+    end
+    d = -1_i64
+    case mir_ty!(st)
+    in Ty::Dyn(x) then d = x
+    else
+      panic("abstract `#{@hir.funcs[func.index].name}` reached without a concrete type: #{ll_same(st).key}")
+    end
+    slot = -1_i64
+    i = 0
+    @dyn_slots[d].each do |g|
+      slot = i if slot < 0 && g == func
+      i += 1
+    end
+    panic("an abstract method has a slot") if slot < 0
+    Callee::Dyn(d, slot)
+  end
+
+  # `FuncBody::Intrinsic`: the built-in operations, by owner.
+  private def ll_intrinsic!(func : Hir::FuncId, own ltargs : Array(Lty), recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    inst = ll_instance_owner(func)
+    cls = ll_class_owner(func)
+    any = ll_any_owner(func)
+    fname = @hir.funcs[func.index].name.clone
+    if ll_core_named(inst, "Hash")
+      if hr = recv
+        return hash_index!(func, hr.value, args, ltargs, ty, span)
+      end
+      panic("a receiver")
+    end
+    if ll_core_named(inst, "Deque")
+      if dr = recv
+        return deque_op!(func, dr.value, args, ltargs, ty, span)
+      end
+      panic("a receiver")
+    end
+    if ll_is_prim(cls, Hir::Prim::Scheduler)
+      if !["sleep", "current", "park", "unpark", "cancelled?"].includes?(fname)
+        panic("unknown Scheduler method #{fname}")
+      end
+      ops = [] of Operand
+      args.each do |a|
+        if x = a
+          ops << operand!(x, Use::Borrow)
+        end
+      end
+      return temp_of!(Rvalue::Call(Callee::Sched(fname), ops), ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::Pointer) || (fname == "from_c" && ll_is_prim(cls, Hir::Prim::String))
+      panic("unknown Pointer method #{fname}") if !LowerCall.ptr_ops.includes?(fname)
+      ops = [] of Operand
+      if r = recv
+        # `p.value = x` changes what it points at, not `p`.
+        ops << operand!(r.value, Use::Borrow)
+      end
+      args.each do |a|
+        if x = a
+          ops << operand!(x, Use::Consume)
+        end
+      end
+      return temp_of!(Rvalue::Call(Callee::Ptr(fname), ops), ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::Lock)
+      if !["new", "acquire", "release", "poisoned?", "clear_poison"].includes?(fname)
+        panic("unknown Lock method #{fname}")
+      end
+      ops = [] of Operand
+      if r = recv
+        ops << operand!(r.value, Use::Borrow)
+      end
+      return temp_of!(Rvalue::Call(Callee::Lock(fname), ops), ty, span)
+    end
+    if ll_is_prim(cls, Hir::Prim::Net)
+      panic("unknown Net method #{fname}") if !LowerCall.net_ops.includes?(fname)
+      # A `mut` parameter (`receive_from`'s buffer and address) is lent
+      # for writing.
+      ops = [] of Operand
+      i = 0
+      args.each do |a|
+        if x = a
+          u = Lower.param_kind(@hir.funcs[func.index].params[i].mode) == ParamKind::Mut ? Use::Mutate : Use::Borrow
+          ops << operand!(x, u)
+        end
+        i += 1
+      end
+      return temp_of!(Rvalue::Call(Callee::Net(fname), ops), ty, span)
+    end
+    if table = LowerCall.prim_table_op(@hir, func)
+      name = table.name
+      ops = [] of Operand
+      if r = recv
+        ops << operand!(r.value, Use::Borrow)
+      end
+      args.each do |a|
+        if x = a
+          ops << operand!(x, Use::Borrow)
+        end
+      end
+      return temp_of!(Rvalue::Call(Callee::Os(name), ops), ty, span)
+    end
+    if ll_is_prim(cls, Hir::Prim::Os)
+      name = ""
+      if o = Mir.os_op(fname)
+        name = o.name
+      else
+        panic("unknown Os method #{fname}")
+      end
+      ops = [] of Operand
+      args.each do |a|
+        if x = a
+          ops << operand!(x, Use::Borrow)
+        end
+      end
+      return temp_of!(Rvalue::Call(Callee::Os(name), ops), ty, span)
+    end
+    if ll_is_prim(cls, Hir::Prim::Arena)
+      return temp_of!(Rvalue::Call(Callee::ArenaNew, [] of Operand), ty, span)
+    end
+    if any.nil? && fname == "replace"
+      return ll_replace!(args, ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::Atomic)
+      if !["new", "get", "set", "add", "sub", "swap", "compare_and_set"].includes?(fname)
+        panic("unknown Atomic method #{fname}")
+      end
+      ops = [] of Operand
+      if r = recv
+        ops << operand!(r.value, Use::Borrow)
+      end
+      args.each do |a|
+        if x = a
+          u = fname == "new" ? Use::Consume : Use::Borrow
+          ops << operand!(x, u)
+        end
+      end
+      return temp_of!(Rvalue::Call(Callee::Atomic(fname), ops), ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::Shared) || ll_is_prim(any, Hir::Prim::Weak)
+      return shared_op!(func, recv, args, ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::StaticArray)
+      return static_array_op!(func, recv, args, ty, span)
+    end
+    if ll_is_prim(any, Hir::Prim::Array)
+      if ar = recv
+        return array_op!(func, ar.value, args, ty, span)
+      end
+      panic("array methods have a receiver")
+    end
+    owner = Prim::Nil
+    if t = any
+      case @hir.types[t.index].kind
+      in Hir::TypeKind::Primitive(p) then owner = Lower.prim(p)
+      else
+      end
+    end
+    ops = [] of Operand
+    if r = recv
+      # `String#<<` appends in place (and `clear!` empties it there);
+      # integer `<<` shifts.
+      u = owner == Prim::String && (fname == "<<" || fname == "clear!") ? Use::Mutate : Use::Borrow
+      ops << operand!(r.value, u)
+    end
+    # `s << more` grows `s` where it lives.
+    region = @b.window
+    if !ops.empty?
+      case ops[0]
+      in Operand::RefMut(p) then region = region_of(p)
+      else
+      end
+    end
+    saved = region_enter!(region, span)
+    args.each do |a|
+      if x = a
+        ops << operand!(x, Use::Borrow)
+      end
+    end
+    out = temp_of!(Rvalue::Call(Callee::Intrinsic(owner, LowerCall.intrinsic_name(fname)), ops), ty, span)
+    region_leave!(saved, span)
+    out
+  end
+
+  # `replace(mut place, value)`.
+  private def ll_replace!(args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    # The first two arguments given (Rust's `args.iter().flatten()`).
+    first = -1_i64
+    second = -1_i64
+    i = 0
+    args.each do |a|
+      if !a.nil?
+        if first < 0
+          first = i
+        elsif second < 0
+          second = i
+        end
+      end
+      i += 1
+    end
+    panic("a place") if first < 0
+    region = 0_i64
+    place = Operand::Const(Const::Nil)
+    if target = args[first]
+      region = arg_region(target)
+      place = operand!(target, Use::Mutate)
+    end
+    # The new value is made where the place lives.
+    saved = region_enter!(region, span)
+    panic("a value") if second < 0
+    value = Operand::Const(Const::Nil)
+    if v = args[second]
+      value = operand!(v, Use::Consume)
+    end
+    out = temp_of!(Rvalue::Call(Callee::Replace, [place, value]), ty, span)
+    region_leave!(saved, span)
+    out
+  end
+end
+
+# lower.rs's free functions at the end of the file.
+module LowerCall
+  # Whether a condition has `&&` or `||` at its top (through `!`).
+  def self.short_circuits(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::And, Hir::ExprKind::Or then true
+    in Hir::ExprKind::Not(x) then LowerCall.short_circuits(x.value)
+    else
+      false
+    end
+  end
+
+  # Whether an expression names a place in the source.
+  def self.is_place_expr(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Local, Hir::ExprKind::SelfRef then true
+    in Hir::ExprKind::Field(recv, _) then LowerCall.is_place_expr(recv.value)
+    else
+      false
+    end
+  end
+
+  # Where an expression's value comes from: a block's is its last
+  # statement's.
+  def self.value_span(e : Hir::Expr) : Diagnostics::Span
+    case e.kind
+    in Hir::ExprKind::Block(v)
+      return e.span if v.empty?
+      LowerCall.value_span(v[v.size - 1])
+    else
+      e.span
+    end
+  end
+
+  # The table operation behind an intrinsic method of `String`, `Int32`
+  # or `Float64`, if it is one.
+  def self.prim_table_op(hir : Hir::Program, fid : Hir::FuncId) : OsOp?
+    t = Hir::TypeId.new(0)
+    case hir.funcs[fid.index].owner
+    in Hir::Owner::Instance(x) then t = x
+    in Hir::Owner::Class(x) then t = x
+    in Hir::Owner::Free then return nil
+    end
+    prefix = ""
+    case hir.types[t.index].kind
+    in Hir::TypeKind::Primitive(p)
+      if p == Hir::Prim::String
+        prefix = "str"
+      elsif p == Hir::Prim::Int32
+        prefix = "i32"
+      elsif p == Hir::Prim::Float64
+        prefix = "f64"
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+    Mir.prim_op(prefix, hir.funcs[fid.index].name)
+  end
+
+  # `Pointer`'s operations and `String.from_c`.
+  def self.ptr_ops : Array(String) = ["null", "null?", "value", "value=", "[]", "[]=", "+", "==", "!=", "address", "from_c"]
+
+  # `Net`'s operations (std/os/net.rn).
+  def self.net_ops : Array(String) = ["listen", "local_port", "accept", "connect", "connect_ip", "connect_result", "resolve", "read", "read_bytes", "status", "write", "write_bytes", "close", "wait_readable", "wait_writable", "wait_until", "error_message", "listen_unix", "connect_unix", "unix_pair", "socket_file_id", "remove_socket_file", "listen_reuse_port", "peer_address", "peek_state", "bind_udp", "bind_udp_reuse_port", "receive_from", "send_to", "duplicate"]
+
+  # An intrinsic method's name as Rust's table has it, or `?`.
+  def self.intrinsic_name(name : String) : String
+    names = ["+", "-", "*", "/", "//", "%", "**", "&+", "&-", "&*", "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "saturating_add", "saturating_sub", "saturating_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "<=>", "~", "to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64", "to_f32", "to_f64", "bits", "to_bits", "from_bits", "to_s", "floor", "ceil", "round", "round_even", "sqrt", "trunc", "abs", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "cbrt", "hypot", "copysign", "fma", "ldexp_raw", "erf", "erfc", "gamma", "lgamma", "bessel_j0", "bessel_j1", "bessel_jn", "bessel_y0", "bessel_y1", "bessel_yn", "ord", "size", "bytesize", "clone", "[]", "split", "split_str", "lines", "chars", "bytes", "from_bytes", "includes_str?", "starts_with_str?", "ends_with?", "strip", "downcase", "upcase", "lowercase?", "uppercase?", "letter?", "number?", "bytes_hash", "bytes_hash_seeded", "hash_key", "index_of", "clear!"]
+    return name.clone if names.includes?(name)
+    "?"
+  end
+end

@@ -1,0 +1,614 @@
+require "./details"
+require "./grammar"
+require "./instant"
+
+private BAD_NAME = "Invalid cookie name"
+private BAD_VALUE = "Invalid cookie value"
+private BAD_PATH = "Invalid cookie path"
+private BAD_DOMAIN = "Invalid cookie domain"
+private BAD_EXTENSION = "Invalid cookie extension"
+private BAD_MAX_AGE = "Invalid max_age"
+
+# Why a cookie can't be made or changed.
+#
+# ```rain
+# e = Http::Cookie.create("a b", "1")
+# e.is_a?(Http::CookieError) ? e.message : "" # => "Invalid cookie name"
+# ```
+struct CookieError
+  include Error
+
+  getter message : String
+end
+
+# One HTTP cookie: a name, a value and the attributes a server sends with
+# them. Only `create` and the parsers make one, and each `...!` method that
+# would leave something a header can't carry returns an error and changes
+# nothing; so `to_set_cookie_header` always writes one line with just the
+# attributes the cookie has.
+#
+# A name that starts with `__Secure-` or `__Host-`, in any case, promises
+# that the cookie is secure, and for `__Host-` that it has path `/` and no
+# domain. Browsers refuse a cookie that breaks the promise, and so does
+# this.
+#
+# ```rain
+# c = Http::Cookie.create("id", "a1", path: "/", http_only: true)
+# if c.is_a?(Http::Cookie)
+#   c.to_set_cookie_header # => "id=a1; path=/; HttpOnly"
+#   c.to_cookie_header # => "id=a1"
+# end
+# ```
+@[Derive(Clone)]
+struct Cookie
+  # When a browser sends the cookie with a request that comes from another
+  # site: `Strict` never, `Lax` only when the user follows a link, `None`
+  # always (which browsers take only from a secure cookie).
+  #
+  # ```rain
+  # Http::Cookie::SameSite::Lax.to_s # => "Lax"
+  # ```
+  @[Derive(Eq)]
+  enum SameSite
+    None
+    Strict
+    Lax
+  end
+
+  # The longest `max-age` read from a header, in seconds: 400 days, the
+  # longest a browser keeps a cookie (RFC 6265bis §5.5).
+  MAX_AGE_LIMIT = 34_560_000
+
+  private new
+
+  # The name: an RFC 9110 token. Case counts.
+  getter name : String
+  # The value, as it's sent: nothing is encoded or decoded.
+  getter value : String
+  @created : Instant
+  # The rest, on the heap, since a request's cookies have none of it and
+  # are then a third of the size to move about. Nil is all of it unset.
+  @details : Box(Details)? = nil
+
+  # A cookie, or what's wrong with it. For a name with a prefix, `secure`
+  # left out is true, and `path` left out is `/` for `__Host-`.
+  #
+  # Everything is checked as it is: a value with other characters needs
+  # encoding first, and `extension` can't be an attribute that has a
+  # parameter of its own here.
+  #
+  # ```rain
+  # c = Http::Cookie.create("__Host-id", "a1")
+  # c.is_a?(Http::Cookie) ? c.to_s : c.message # => "__Host-id=a1; path=/; Secure"
+  # e = Http::Cookie.create("id", "a1; Domain=example.com")
+  # e.is_a?(Http::CookieError) ? e.message : "" # => "Invalid cookie value"
+  # ```
+  def self.create(name : String, value : String, path : String? = nil, own expires : Time? = nil, domain : String? = nil, secure : Bool? = nil, http_only : Bool = false, samesite : SameSite? = nil, extension : String? = nil, own max_age : Duration? = nil, own creation_time : Time = Time.utc) : CookieError | Cookie
+    bad = misfit(name, value, path, domain, extension, max_age)
+    return CookieError.new(bad) unless bad.nil?
+    details = Box.new(Details.new(
+      path: path.clone,
+      domain: domain.clone,
+      extension: extension.clone,
+      max_age: max_age,
+      expires: expires.nil? ? nil : Instant.of(expires),
+      samesite: samesite,
+      http_only: http_only,
+      secure: secure,
+    ))
+    prefix = Prefix.of(name)
+    if prefix != Prefix::Plain
+      details.value.fill_for!(prefix)
+      broken = details.value.broken_rule(prefix)
+      return CookieError.new(broken) unless broken.nil?
+    end
+    new(name: name.clone, value: value.clone, created: Instant.of(creation_time), details: details)
+  end
+
+  # The cookies of a request's `cookie` header, in order, repeated names
+  # included. What isn't a pair with a valid name and value is skipped.
+  # Double quotes around a whole value aren't part of it; nothing else is
+  # decoded, since a decoded name could turn into a `__Host-` one.
+  #
+  # ```rain
+  # cookies = Http::Cookie.parse_cookies("a=1; b=\"2 3\"; oops; c=%20")
+  # cookies.map { |c| c.value } # => ["1", "2 3", "%20"]
+  # ```
+  def self.parse_cookies(header : String) : Array(Cookie)
+    cookies = [] of Cookie
+    now = Instant.of(Time.utc)
+    parts = Parts.new
+    while part = parts.next!(header)
+      value = pair_value(header, part) || next
+      cookies << from_pair(header, part.name, value, now)
+    end
+    cookies
+  end
+
+  # The cookie of a response's `set-cookie` line, or nil if the line has
+  # none, or breaks the rules of the name's prefix. An attribute that can't
+  # be read is as if it weren't there; of a repeated one the last that can
+  # be read counts. A `max-age` over `MAX_AGE_LIMIT` is read as that.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Path=/; Max-Age=60; Secure")
+  # c.nil? ? nil : c.max_age # => 00:01:00
+  # Http::Cookie.parse_set_cookie("__Host-id=a1; Path=/").nil? # => true
+  # ```
+  def self.parse_set_cookie(header : String) : Cookie?
+    parts = Parts.new
+    first = parts.next!(header) || return nil
+    value = pair_value(header, first) || return nil
+    details = Details.new
+    while part = parts.next!(header)
+      details.read!(header, part)
+    end
+    prefix = Prefix.of(header, first.name.from)
+    # `create` makes a prefixed cookie secure itself; a line has to say so.
+    return nil if prefix != Prefix::Plain && details.secure.nil?
+    details.fill_for!(prefix)
+    return nil unless details.broken_rule(prefix).nil?
+    new(name: first.name.of(header), value: value.of(header), created: Instant.of(Time.utc), details: Box.new(details))
+  end
+
+  # Whether `create` takes `name`: one or more of the letters, digits and
+  # marks of an RFC 9110 token.
+  #
+  # ```rain
+  # Http::Cookie.valid_name?("__Host-id") # => true
+  # Http::Cookie.valid_name?("a=b") # => false
+  # ```
+  def self.valid_name?(name : String) : Bool = name_in?(name, Span.all(name))
+
+  # Whether `create` takes `value`: printable ASCII and spaces, without
+  # `"`, `,`, `;` and `\`. Encode anything else first (`Base64` does).
+  #
+  # ```rain
+  # Http::Cookie.valid_value?("a b") # => true
+  # Http::Cookie.valid_value?("a;b") # => false
+  # ```
+  def self.valid_value?(value : String) : Bool = value_in?(value, Span.all(value))
+
+  # When it was made: what `max_age` counts from.
+  #
+  # ```rain
+  # c = Http::Cookie.create("a", "1", creation_time: Time.unix(60))
+  # c.is_a?(Http::Cookie) ? c.creation_time.to_unix : 0 # => 60
+  # ```
+  def creation_time : Time = @created.to_time
+
+  # Requests under this path get the cookie; nil is the path it was set
+  # from.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Path=/shop")
+  # c.nil? ? nil : c.path # => "/shop"
+  # ```
+  def path : String?
+    details = @details
+    details.nil? ? nil : details.value.path.clone
+  end
+
+  # This host and those under it get the cookie; nil is only the host that
+  # set it.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Domain=.Example.com")
+  # c.nil? ? nil : c.domain # => "example.com"
+  # ```
+  def domain : String?
+    details = @details
+    details.nil? ? nil : details.value.domain.clone
+  end
+
+  # An attribute there's no field for, such as `Partitioned`.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Priority=High")
+  # c.nil? ? nil : c.extension # => "Priority=High"
+  # ```
+  def extension : String?
+    details = @details
+    details.nil? ? nil : details.value.extension.clone
+  end
+
+  # How long to keep it, from `creation_time`; it counts before `expires`.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Max-Age=60")
+  # c.nil? ? nil : c.max_age # => 00:01:00
+  # ```
+  def max_age : Duration?
+    details = @details
+    details.nil? ? nil : details.value.max_age
+  end
+
+  # When to drop it. With neither this nor `max_age`, a browser drops it
+  # when it's closed.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; Expires=Thu, 01 Jan 1970 00:01:00 GMT")
+  # !c.nil? && c.expires == Time.unix(60) # => true
+  # ```
+  def expires : Time?
+    details = @details || return nil
+    at = details.value.expires
+    at.nil? ? nil : at.to_time
+  end
+
+  # Changes when to drop it; nil for no such time.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.expires = Time.unix(60)
+  #   c.to_s # => "id=a1; expires=Thu, 01 Jan 1970 00:01:00 GMT"
+  # end
+  # ```
+  def expires=(own expires : Time?)
+    details = details_copy
+    details.expires = expires.nil? ? nil : Instant.of(expires)
+    @details = Box.new(details)
+  end
+
+  # Whether it's kept from a page's scripts.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; HttpOnly")
+  # !c.nil? && c.http_only # => true
+  # ```
+  def http_only : Bool
+    details = @details
+    !details.nil? && details.value.http_only
+  end
+
+  # Changes whether it's kept from a page's scripts.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.http_only = true
+  #   c.to_s # => "id=a1; HttpOnly"
+  # end
+  # ```
+  def http_only=(http_only : Bool)
+    details = details_copy
+    details.http_only = http_only
+    @details = Box.new(details)
+  end
+
+  # Which requests from other sites carry it; nil leaves it to the browser.
+  #
+  # ```rain
+  # c = Http::Cookie.parse_set_cookie("id=a1; SameSite=Strict")
+  # c.nil? ? nil : c.samesite # => Strict
+  # ```
+  def samesite : SameSite?
+    details = @details
+    details.nil? ? nil : details.value.samesite
+  end
+
+  # Changes which requests from other sites carry it.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.samesite = Http::Cookie::SameSite::Lax
+  #   c.to_s # => "id=a1; SameSite=Lax"
+  # end
+  # ```
+  def samesite=(samesite : SameSite?)
+    details = details_copy
+    details.samesite = samesite
+    @details = Box.new(details)
+  end
+
+  # Whether browsers send it only over HTTPS.
+  #
+  # ```rain
+  # c = Http::Cookie.create("__Secure-id", "a1")
+  # c.is_a?(Http::Cookie) && c.secure # => true
+  # ```
+  def secure : Bool
+    details = @details
+    !details.nil? && details.value.secure == true
+  end
+
+  # Changes the name. A new prefix sets what was left out, as in `create`.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.name!("__Host-id").nil? # => true
+  #   c.to_s # => "__Host-id=a1; path=/; Secure"
+  # end
+  # ```
+  def name!(name : String) : CookieError?
+    return CookieError.new(BAD_NAME) unless Cookie.valid_name?(name)
+    details = details_copy
+    details.fill_for!(Prefix.of(name))
+    put!(name.clone, details)
+  end
+
+  # Changes the value.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.value!("b2").nil? # => true
+  #   c.value!("b;2").nil? # => false
+  #   c.value # => "b2"
+  # end
+  # ```
+  def value!(value : String) : CookieError?
+    return CookieError.new(BAD_VALUE) unless Cookie.valid_value?(value)
+    @value = value.clone
+    nil
+  end
+
+  # Changes the path; nil for none.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.path!("/shop").nil? # => true
+  #   c.to_s # => "id=a1; path=/shop"
+  # end
+  # ```
+  def path!(path : String?) : CookieError?
+    return CookieError.new(BAD_PATH) unless Cookie.path_fits?(path)
+    details = details_copy
+    details.path = path.clone
+    put!(@name, details)
+  end
+
+  # Changes the domain; nil for none.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.domain!("example.com").nil? # => true
+  #   c.domain!("example.com/").nil? # => false
+  #   c.to_s # => "id=a1; domain=example.com"
+  # end
+  # ```
+  def domain!(domain : String?) : CookieError?
+    return CookieError.new(BAD_DOMAIN) unless Cookie.domain_fits?(domain)
+    details = details_copy
+    details.domain = domain.clone
+    put!(@name, details)
+  end
+
+  # Changes whether it's sent only over HTTPS.
+  #
+  # ```rain
+  # c = Http::Cookie.create("__Secure-id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.secure!(secure: false).nil? # => false
+  #   c.secure # => true
+  # end
+  # ```
+  def secure!(secure : Bool) : CookieError?
+    details = details_copy
+    details.secure = secure
+    put!(@name, details)
+  end
+
+  # Changes the extension: one attribute that has no field here, as it's
+  # written. Nil for none.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", secure: true)
+  # if c.is_a?(Http::Cookie)
+  #   c.extension!("Partitioned").nil? # => true
+  #   c.to_s # => "id=a1; Secure; Partitioned"
+  # end
+  # ```
+  def extension!(extension : String?) : CookieError?
+    return CookieError.new(BAD_EXTENSION) unless Cookie.extension_fits?(extension)
+    details = details_copy
+    details.extension = extension.clone
+    put!(@name, details)
+  end
+
+  # Changes how long it's kept, from its `creation_time`; nil for no limit,
+  # zero to have it dropped at once. It can't be negative.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.max_age!(1.hour).nil? # => true
+  #   c.to_s # => "id=a1; max-age=3600"
+  # end
+  # ```
+  def max_age!(own max_age : Duration?) : CookieError?
+    return CookieError.new(BAD_MAX_AGE) unless Cookie.max_age_fits?(max_age)
+    details = details_copy
+    details.max_age = max_age
+    put!(@name, details)
+  end
+
+  # Makes it one that, sent to a browser, deletes the browser's: empty and
+  # long expired. The path and domain must be those it was set with.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # if c.is_a?(Http::Cookie)
+  #   c.expire!
+  #   c.to_s # => "id=; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0"
+  # end
+  # ```
+  def expire!
+    details = details_copy
+    details.expires = Instant.new(seconds: 0, nanosecond: 0)
+    details.max_age = Duration.zero
+    @value = ""
+    @details = Box.new(details)
+  end
+
+  # When it stops being valid: `max_age` after `creation_time`, else
+  # `expires`, else nil.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", max_age: 60.seconds, creation_time: Time.unix(0))
+  # c.is_a?(Http::Cookie) && c.expiration_time == Time.unix(60) # => true
+  # ```
+  def expiration_time : Time?
+    age = max_age
+    return expires if age.nil?
+    creation_time + age
+  end
+
+  # Whether it's no longer valid at `time_reference`, now when left out. A
+  # `max_age` of zero is expired whatever the time.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", expires: Time.unix(60))
+  # if c.is_a?(Http::Cookie)
+  #   c.expired? # => true
+  #   c.expired?(Time.unix(59)) # => false
+  # end
+  # ```
+  def expired?(time_reference : Time = Time.utc) : Bool
+    age = max_age
+    return true if !age.nil? && age.zero?
+    ends = expiration_time
+    !ends.nil? && ends <= time_reference
+  end
+
+  # The value of a `set-cookie` header: the pair, then each attribute the
+  # cookie has. A value with a space at an end is written in double quotes:
+  # a browser drops such spaces, but keeps quotes and what's in them, and
+  # `parse_cookies` takes the quotes off.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", secure: true, samesite: Http::Cookie::SameSite::Lax)
+  # c.is_a?(Http::Cookie) ? c.to_set_cookie_header : "" # => "id=a1; Secure; SameSite=Lax"
+  # ```
+  def to_set_cookie_header : String
+    out = ""
+    if @value.starts_with?(" ") || @value.ends_with?(" ")
+      out << "#{@name}=\"#{@value}\""
+    else
+      write_pair(mut out)
+    end
+    if details = @details
+      details.value.write(mut out)
+    end
+    out
+  end
+
+  # The cookie as a client sends it back: `name=value`.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", path: "/")
+  # c.is_a?(Http::Cookie) ? c.to_cookie_header : "" # => "id=a1"
+  # ```
+  def to_cookie_header : String
+    out = ""
+    write_pair(mut out)
+    out
+  end
+
+  private(drop) def write_pair(mut out : String) : Nil
+    out << @name
+    out << "="
+    out << @value
+  end
+
+  # The same as `to_set_cookie_header`.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1", path: "/")
+  # c.is_a?(Http::Cookie) ? c.to_s : "" # => "id=a1; path=/"
+  # ```
+  def to_s : String = to_set_cookie_header
+
+  # For debugging. It shows the value, which may be a secret.
+  #
+  # ```rain
+  # c = Http::Cookie.create("id", "a1")
+  # c.is_a?(Http::Cookie) ? c.inspect : "" # => "Http::Cookie[\"id=a1\"]"
+  # ```
+  def inspect : String = "Http::Cookie[#{to_s.inspect}]"
+
+  # Whether both have the same name, value and attributes. `max_age` and
+  # `creation_time` don't count: they differ each time one line is read.
+  #
+  # ```rain
+  # a = Http::Cookie.parse_set_cookie("id=a1; Path=/")
+  # b = Http::Cookie.parse_set_cookie("id=a1; path=/; Max-Age=60")
+  # !a.nil? && !b.nil? && a == b # => true
+  # ```
+  def ==(other : Cookie) : Bool
+    @name == other.@name && @value == other.@value && details_copy.same?(other.details_copy)
+  end
+
+  # Whether they differ in what `==` compares.
+  #
+  # ```rain
+  # a = Http::Cookie.parse_set_cookie("id=a1")
+  # b = Http::Cookie.parse_set_cookie("id=a1; Secure")
+  # !a.nil? && !b.nil? && a != b # => true
+  # ```
+  def !=(other : Cookie) : Bool = !(self == other)
+
+  # ----- making one -----
+
+  # Where the value is, without quotes, in a header's part that is a
+  # cookie's name and value; nil for one that isn't.
+  private(drop) def self.pair_value(header : String, part : Part) : Span?
+    value = (part.value || return nil).unquote(header)
+    name_in?(header, part.name) && value_in?(header, value) ? value : nil
+  end
+
+  # The cookie of a name and value found in a header, and checked. A
+  # `cookie` header says nothing more, but a browser has a prefixed cookie
+  # only if a server gave it what the prefix asks for, so that is filled in.
+  private(drop) def self.from_pair(header : String, name : Span, value : Span, now : Instant) : Cookie
+    prefix = Prefix.of(header, name.from)
+    new(name: name.of(header), value: value.of(header), created: now.clone, details: prefix == Prefix::Plain ? nil : asked_by(prefix))
+  end
+
+  # The details a prefix asks for, and no others.
+  private def self.asked_by(prefix : Prefix) : Box(Details)?
+    details = Details.new
+    details.fill_for!(prefix)
+    Box.new(details)
+  end
+
+  private def details_copy : Details
+    details = @details
+    details.nil? ? Details.new : details.value.clone
+  end
+
+  # Takes on `name` and `details`, unless they break a prefix's rule.
+  private def put!(own name : String, own details : Details) : CookieError?
+    broken = details.broken_rule(Prefix.of(name))
+    return CookieError.new(broken) unless broken.nil?
+    @name = name
+    @details = Box.new(details)
+    nil
+  end
+
+  # ----- the rules -----
+
+  # The first of `create`'s arguments that a cookie can't have. It's apart
+  # since each `return` of an error in `create` costs every call.
+  private def self.misfit(name : String, value : String, path : String?, domain : String?, extension : String?, max_age : Duration?) : String?
+    return BAD_NAME unless valid_name?(name)
+    return BAD_VALUE unless valid_value?(value)
+    return BAD_PATH unless path_fits?(path)
+    return BAD_DOMAIN unless domain_fits?(domain)
+    return BAD_EXTENSION unless extension_fits?(extension)
+    max_age_fits?(max_age) ? nil : BAD_MAX_AGE
+  end
+
+  private def self.path_fits?(path : String?) : Bool = path.nil? || path_in?(path, Span.all(path))
+
+  private def self.domain_fits?(domain : String?) : Bool = domain.nil? || domain_in?(domain, Span.all(domain))
+
+  private def self.extension_fits?(extension : String?) : Bool = extension.nil? || extension?(extension)
+
+  private def self.max_age_fits?(max_age : Duration?) : Bool = max_age.nil? || !max_age.negative?
+end

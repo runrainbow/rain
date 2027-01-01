@@ -1,0 +1,267 @@
+require "tls"
+
+# What an HTTP server or client talks over: a plain TCP connection, a TLS
+# one (HTTPS), or a Unix domain socket (Docker's and Firecracker's APIs). Its calls wait the way `TcpStream`'s do and work
+# through a read-only borrow, so over TCP or a Unix socket a WebSocket can
+# read in one fiber while another sends. A TLS connection can't be used by
+# two fibers at once (`Tls::Socket#read!`): it's lent to one call at a
+# time, so a call while another fiber waits inside one panics (R0109, a
+# borrow held across a blocking call).
+#
+# ```rain
+# require "http"
+#
+# Http::Connection.connect("not a host", 80, nil).is_a?(IoError) # => true
+# ```
+struct Connection
+  @io : TcpStream | Shared(Tls::Socket) | UnixStream
+
+  # A plain connection.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     Http::Connection.tcp(tcp).tls? # => false
+  #   end
+  # end
+  # ```
+  def self.tcp(own stream : TcpStream) : Connection = Connection.new(stream)
+
+  # A TLS connection.
+  #
+  # ```rain
+  # require "http"
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   tls = Tls::Socket.connect("not a host", 443, ctx)
+  #   if tls.is_a?(Tls::Socket)
+  #     Http::Connection.tls(tls).tls? # => true
+  #   end
+  # end
+  # ```
+  def self.tls(own socket : Tls::Socket) : Connection = Connection.new(Shared.new(socket))
+
+  # A connection over a Unix domain socket.
+  #
+  # ```rain
+  # require "http"
+  #
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   a, b = pair
+  #   Http::Connection.unix(a).tls? # => false
+  # end
+  # ```
+  def self.unix(own stream : UnixStream) : Connection = Connection.new(stream)
+
+  # Connects to the server listening on the Unix socket at `path`.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::Connection.connect_unix("/nonexistent/rain.sock").is_a?(IoError) # => true
+  # ```
+  def self.connect_unix(path : String) : Connection | IoError
+    s = try UnixStream.connect(path)
+    Connection.new(s)
+  end
+
+  # Connects to `host:port`, over TLS with `tls` (sending and checking
+  # `host` as the server's name) or in plain text without it.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::Connection.connect("not a host", 443, nil).is_a?(IoError) # => true
+  # ```
+  def self.connect(host : String, port : Int64, tls : Tls::Context?) : Connection | Tls::TlsError | IoError | Cancelled
+    tcp = try TcpStream.connect(host, port)
+    if ctx = tls
+      socket = try Tls::Socket.client(tcp, ctx, host.clone)
+      Connection.new(Shared.new(socket))
+    else
+      Connection.new(tcp)
+    end
+  end
+
+  # Connects to `address` itself, not to a name: over TLS with `tls`,
+  # sending and checking `host` as the server's name (SNI and the
+  # certificate), or in plain text without it. What `Http::Client` uses
+  # with `deny_private: true`, after checking the address (SPEC §14, "IP
+  # addresses and the SSRF guard").
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   if a = IpAddress.parse("127.0.0.1")
+  #     c = Http::Connection.connect_ip(a, listener.port, nil, "example.com")
+  #     c.is_a?(Http::Connection) # => true
+  #   end
+  # end
+  # ```
+  def self.connect_ip(address : IpAddress, port : Int64, tls : Tls::Context?, host : String) : Connection | Tls::TlsError | IoError | Cancelled
+    tcp = try TcpStream.connect_ip(address, port)
+    if ctx = tls
+      socket = try Tls::Socket.client(tcp, ctx, host.clone)
+      Connection.new(Shared.new(socket))
+    else
+      Connection.new(tcp)
+    end
+  end
+
+  # Whether it's a TLS connection.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     Http::Connection.tcp(tcp).tls? # => false
+  #   end
+  # end
+  # ```
+  def tls? : Bool = @io.is_a?(Shared(Tls::Socket))
+
+  # The name a TLS client asked for (SNI); nil on plain connections.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     Http::Connection.tcp(tcp).hostname.nil? # => true
+  #   end
+  # end
+  # ```
+  def hostname : String?
+    case @io
+    in TcpStream then nil
+    in Shared(Tls::Socket) then @io.borrow.hostname
+    in UnixStream then nil
+    end
+  end
+
+  # The handle of the TLS context the handshake ended on (the one the
+  # server-name proc picked); nil on plain connections. Drop-private: the
+  # server compares it with the context a request's host picks; other
+  # drops have no use for the raw handle.
+  private(drop) def tls_context_handle : UInt64?
+    case @io
+    in TcpStream then nil
+    in Shared(Tls::Socket) then @io.borrow.context_handle
+    in UnixStream then nil
+    end
+  end
+
+  # The name the client asked for in its TLS handshake, in lower case and
+  # without a final dot; nil for none, and on plain connections.
+  private(drop) def tls_asked_name : String?
+    case @io
+    in TcpStream then nil
+    in Shared(Tls::Socket) then @io.borrow.hostname
+    in UnixStream then nil
+    end
+  end
+
+  # Up to `max` bytes as text, waiting for some; "" at the end.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   conn = listener.accept
+  #   if tcp.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  #     _ = tcp.write("hi")
+  #     Http::Connection.tcp(conn).read(10) # => "hi"
+  #   end
+  # end
+  # ```
+  def read(max : Int64, deadline : Duration? = nil) : String | IoError | Cancelled
+    case @io
+    in TcpStream then @io.read(max, deadline: deadline)
+    in Shared(Tls::Socket) then @io.borrow_mut.read!(max, deadline: deadline)
+    in UnixStream then @io.read(max, deadline: deadline)
+    end
+  end
+
+  # Up to `max` bytes, waiting for some; empty at the end. Every read and
+  # write here takes a `deadline:` (a `Time.monotonic` value), as the
+  # streams' do: past it, an `IoError` of kind `TimedOut`.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   conn = listener.accept
+  #   if tcp.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  #     _ = tcp.write_bytes([1_u8, 2_u8])
+  #     Http::Connection.tcp(conn).read_bytes(10) # => [1, 2]
+  #   end
+  # end
+  # ```
+  def read_bytes(max : Int64, deadline : Duration? = nil) : Array(UInt8) | IoError | Cancelled
+    case @io
+    in TcpStream then @io.read_bytes(max, deadline: deadline)
+    in Shared(Tls::Socket) then @io.borrow_mut.read_bytes!(max, deadline: deadline)
+    in UnixStream then @io.read_bytes(max, deadline: deadline)
+    end
+  end
+
+  # Writes all of `data`.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     Http::Connection.tcp(tcp).write("hi").nil? # => true
+  #   end
+  # end
+  # ```
+  def write(data : String, deadline : Duration? = nil) : Nil | IoError | Cancelled
+    case @io
+    in TcpStream then @io.write(data, deadline: deadline)
+    in Shared(Tls::Socket) then @io.borrow_mut.write!(data, deadline: deadline)
+    in UnixStream then @io.write(data, deadline: deadline)
+    end
+  end
+
+  # Writes all of `data`.
+  #
+  # ```rain
+  # require "http"
+  #
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   tcp = TcpStream.connect("127.0.0.1", listener.port)
+  #   if tcp.is_a?(TcpStream)
+  #     Http::Connection.tcp(tcp).write_bytes([104_u8, 105_u8]).nil? # => true
+  #   end
+  # end
+  # ```
+  def write_bytes(data : Array(UInt8), deadline : Duration? = nil) : Nil | IoError | Cancelled
+    case @io
+    in TcpStream then @io.write_bytes(data, deadline: deadline)
+    in Shared(Tls::Socket) then @io.borrow_mut.write_bytes!(data, deadline: deadline)
+    in UnixStream then @io.write_bytes(data, deadline: deadline)
+    end
+  end
+end

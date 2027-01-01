@@ -1,0 +1,888 @@
+# crates/driver/src/audit_panics.rs: `rain audit --panics` (SPEC §16):
+# every place a request can still panic, with the chain of calls that
+# reaches it. Roots are the request handlers (methods of vtables whose
+# slot takes an `Http::Request` or a struct holding one, written outside
+# the standard library and made before serving), then `main`; the walk
+# follows calls, fibers, procs and interface values a function makes,
+# constants' initializers and `finalize` methods; the standard library is
+# one entry at the call the program wrote. Checks `Mir::Proven` shows
+# can't fail are left out and counted.
+#
+# How the port differs: Rust's `Audit` borrows the program and the source
+# map; `PanicAudit` holds the rest (its caches) and takes them as
+# parameters. Function ids are `Int64` indexes; Rust's `BTreeSet`s of
+# codes and operations are sorted arrays without repeats
+# (`PanicAudit.insert_sorted`), and its sets of tuples are `Set`s of text
+# keys. The report is built as a `JsonValue` and the text printed from
+# what was gathered, as Rust's does from its JSON.
+require "diagnostics"
+require "syntax"
+require "mir"
+require "./drop"
+require "./iface"
+
+# One check a statement makes: the panic's code, the operation (for the
+# report), and the proof that leaves it out (0 for none).
+@[Derive(Clone)]
+struct PanicCheck
+  property code : String
+  property op : String
+  property proof : UInt8
+end
+
+# What one function's code can panic at and calls (Rust's `Facts`).
+@[Derive(Clone)]
+struct PanicFacts
+  # Checks that stay: span, code, operation.
+  property sites : Array({Diagnostics::Span, String, String}) = [] of {Diagnostics::Span, String, String}
+  # Checks left out: span, code.
+  property proven : Array({Diagnostics::Span, String}) = [] of {Diagnostics::Span, String}
+  # Calls and the like, in statement order: callee and where.
+  property edges : Array({Int64, Diagnostics::Span}) = [] of {Int64, Diagnostics::Span}
+end
+
+# What a call into one of the standard library's functions can reach:
+# the codes of its checks (sorted), and the program's functions it calls
+# back, each with the library function that calls it (Rust's `Closure`).
+@[Derive(Clone)]
+struct PanicClosure
+  property codes : Array(String) = [] of String
+  property back : Array({Int64, Int64}) = [] of {Int64, Int64}
+end
+
+# One place a root can panic (Rust's `Entry`).
+@[Derive(Clone)]
+struct PanicEntry
+  # Where: file, line, column.
+  property file : String = ""
+  property line : Int64 = 0
+  property col : Int64 = 0
+  # The codes, sorted.
+  property codes : Array(String) = [] of String
+  # The operations (direct checks), sorted.
+  property ops : Array(String) = [] of String
+  # The standard library's function the program called, or nil.
+  property std : String? = nil
+  # The calls from the root: callee, call site, the standard library's
+  # function it went through (-1 for none).
+  property chain : Array({Int64, Diagnostics::Span, Int64}) = [] of {Int64, Diagnostics::Span, Int64}
+  # The entry's place in the walk's map, for sorting: file id, offset.
+  property file_id : Int64 = 0
+  property start : Int64 = 0
+end
+
+# One root's report.
+@[Derive(Clone)]
+struct PanicRoot
+  property kind : String
+  property name : String? = nil
+  property file : String
+  property line : Int64
+  property col : Int64
+  # Other procs with the same name and places (`also`).
+  property also : Array({String, Int64, Int64}) = [] of {String, Int64, Int64}
+  property left_out : Int64 = 0
+  property panics : Array(PanicEntry) = [] of PanicEntry
+  # The places without their chains, as text, to find equal roots.
+  property places : String = ""
+end
+
+# The audit's state (Rust's `Audit` without its borrows).
+struct PanicAudit
+  # Per function: whether its code is the standard library's.
+  property std : Array(Bool) = [] of Bool
+  # The standard library's files.
+  property std_files : Set(Int64) = Set(Int64).new
+  # Handlers' functions, which only their own root walks.
+  property roots : Set(Int64) = Set(Int64).new
+  # Per function, once worked out.
+  property facts : Hash(Int64, PanicFacts) = {} of Int64 => PanicFacts
+  # Per standard library function, once worked out.
+  property closures : Hash(Int64, PanicClosure) = {} of Int64 => PanicClosure
+
+  # The audit of `p`, whose project is `project`.
+  def self.make(project : Project, p : Mir::Program) : PanicAudit
+    a = PanicAudit.new
+    std_drops = Set(String).new
+    project.drops.each { |d| std_drops << d.name if d.std }
+    p.drops.each do |d|
+      if d.core || std_drops.includes?(d.name)
+        d.files.each { |f| a.std_files << f }
+      end
+    end
+    p.funcs.each { |f| a.std << a.std_files.includes?(f.span.file) }
+    a
+  end
+
+  # Whether function `f` has code to walk.
+  def self.live(p : Mir::Program, f : Int64) : Bool
+    return false if f < 0 || f >= p.funcs.size
+    PanicAudit.live_fn(p.funcs[f])
+  end
+
+  private def self.live_fn(f : Mir::Function) : Bool = !f.check_only && !f.skipped && !f.blocks.empty?
+
+  # `v` added to the sorted list `list` unless it's there.
+  #
+  # ```rain
+  # l = ["a", "c"]
+  # PanicAudit.insert_sorted(mut l, "b")
+  # l # => ["a", "b", "c"]
+  # ```
+  def self.insert_sorted(mut list : Array(String), v : String) : Nil
+    i = 0
+    while i < list.size && list[i] < v
+      i += 1
+    end
+    return if i < list.size && list[i] == v
+    list.insert!(i, v.clone)
+    nil
+  end
+
+  # Function `id`'s facts, worked out once.
+  def facts!(p : Mir::Program, id : Int64) : PanicFacts
+    return @facts[id].clone if @facts.has_key?(id)
+    nf = PanicAudit.compute(p, p.funcs[id], !@std[id], @std_files)
+    @facts[id] = nf.clone
+    nf
+  end
+
+  # The facts of function `f` (`user`: not the standard library's).
+  def self.compute(p : Mir::Program, f : Mir::Function, user : Bool, std_files : Set(Int64)) : PanicFacts
+    proof = Mir::Proven.find(p, f)
+    out = PanicFacts.new
+    b = 0
+    while b < f.blocks.size
+      i = 0
+      while i < f.blocks[b].stmts.size
+        flags = 0_u8
+        if pr = proof
+          flags = pr[b][i]
+        end
+        # The program's code made from the standard library's text (a
+        # default argument's value, written where the method is declared)
+        # belongs to the program's next statement: the call it's for.
+        span = f.blocks[b].stmts[i].span
+        if user && std_files.includes?(span.file)
+          span = PanicAudit.own_span(f, f.blocks[b], i, std_files)
+        end
+        PanicAudit.checks(p, f, f.blocks[b].stmts[i].s).each do |c|
+          if c.proof != 0_u8 && flags & c.proof != 0_u8
+            out.proven << {span, c.code}
+          else
+            out.sites << {span, c.code, c.op}
+          end
+        end
+        PanicAudit.edges_of(p, f.blocks[b].stmts[i].s, span, flags, mut out.edges)
+        i += 1
+      end
+      b += 1
+    end
+    out
+  end
+
+  # The first span from statement `i` on (then the terminator's) outside
+  # the standard library's files, else the function's.
+  private def self.own_span(f : Mir::Function, block : Mir::Block, i : Int64, std_files : Set(Int64)) : Diagnostics::Span
+    k = i
+    while k < block.stmts.size
+      return block.stmts[k].span if !std_files.includes?(block.stmts[k].span.file)
+      k += 1
+    end
+    return block.term_span if !std_files.includes?(block.term_span.file)
+    f.span
+  end
+
+  # The checks a statement makes, in the backend's order.
+  def self.checks(p : Mir::Program, f : Mir::Function, s : Mir::Statement) : Array(PanicCheck)
+    out = [] of PanicCheck
+    case s
+    in Mir::Statement::Panic(_)
+      out << PanicCheck.new(code: "R0112", op: "panic", proof: 0_u8)
+    in Mir::Statement::Contract(_, _)
+      out << PanicCheck.new(code: "R0115", op: "contract clause", proof: Mir::Proven::HOLDS)
+    in Mir::Statement::Assert(_)
+      out << PanicCheck.new(code: "R0106", op: "assert", proof: 0_u8)
+    in Mir::Statement::AssertEq(_, _, _, _)
+      out << PanicCheck.new(code: "R0106", op: "assert_eq", proof: 0_u8)
+    in Mir::Statement::CheckIndex(a, _)
+      out << PanicCheck.new(code: "R0107", op: PanicAudit.index_op(p, f, a), proof: Mir::Proven::IN_BOUNDS)
+    in Mir::Statement::CheckKey(_)
+      out << PanicCheck.new(code: "R0108", op: "Hash#[]", proof: 0_u8)
+    in Mir::Statement::Assign(_, rv)
+      PanicAudit.rvalue_checks(p, f, rv, mut out)
+    else
+    end
+    out
+  end
+
+  private def self.rvalue_checks(p : Mir::Program, f : Mir::Function, rv : Mir::Rvalue, mut out : Array(PanicCheck)) : Nil
+    case rv
+    in Mir::Rvalue::Index(a, _, nilable, field)
+      # A `Hash`'s value in its entry: `CheckKey` has made sure it's there.
+      if !nilable && field.nil?
+        out << PanicCheck.new(code: "R0107", op: PanicAudit.index_op(p, f, a), proof: Mir::Proven::IN_BOUNDS)
+      end
+    in Mir::Rvalue::Guard(_, _)
+      out << PanicCheck.new(code: "R0109", op: "Shared#borrow", proof: 0_u8)
+      out << PanicCheck.new(code: "R0114", op: "Shared#borrow", proof: 0_u8)
+    in Mir::Rvalue::Call(callee, args)
+      PanicAudit.call_checks(callee, args.size, mut out)
+    else
+    end
+    nil
+  end
+
+  private def self.call_checks(callee : Mir::Callee, nargs : Int64, mut out : Array(PanicCheck)) : Nil
+    case callee
+    in Mir::Callee::Array(op)
+      if op == "[]="
+        out << PanicCheck.new(code: "R0107", op: "Array#[]=", proof: Mir::Proven::IN_BOUNDS)
+      elsif op == "insert!" || op == "swap!" || op == "delete_at!" || op == "resize!"
+        out << PanicCheck.new(code: "R0107", op: "Array##{op}", proof: 0_u8)
+      end
+    in Mir::Callee::Lock(op)
+      out << PanicCheck.new(code: "R0114", op: "Lock#acquire", proof: 0_u8) if op == "acquire"
+    in Mir::Callee::Intrinsic(t, name)
+      PanicAudit.intrinsic_checks(t, name, nargs).each { |c| out << c.clone }
+    else
+    end
+    nil
+  end
+
+  # `Array#[]`, `String#[]` and the like, for an index's report.
+  def self.index_op(p : Mir::Program, f : Mir::Function, a : Mir::Operand) : String
+    if pl = a.place
+      t = p.place_ty(f, pl)
+      case t
+      in Mir::Ty::Array(_) then return "Array#[]"
+      else
+      end
+      return "#{p.ty_name(t)}#[]"
+    end
+    "Array#[]"
+  end
+
+  # The checks an intrinsic `t#name` with `nargs` arguments makes.
+  def self.intrinsic_checks(t : Mir::Prim, name : String, nargs : Int64) : Array(PanicCheck)
+    op = "#{t.name}##{name}"
+    out = [] of PanicCheck
+    if r = t.int_range
+      signed = r[0].negative
+      if (name == "+" || name == "-" || name == "*") && nargs == 2
+        out << PanicCheck.new(code: "R0101", op: op, proof: Mir::Proven::FITS)
+      elsif name == "-" && nargs == 1
+        out << PanicCheck.new(code: "R0101", op: op, proof: Mir::Proven::FITS)
+      elsif name == "//" && nargs == 2 && signed
+        out << PanicCheck.new(code: "R0103", op: op, proof: Mir::Proven::NONZERO)
+        out << PanicCheck.new(code: "R0101", op: op, proof: Mir::Proven::NO_MIN_BY_NEG1)
+      elsif (name == "//" || name == "%" || name == "/") && nargs == 2
+        out << PanicCheck.new(code: "R0103", op: op, proof: Mir::Proven::NONZERO)
+      elsif name == "**" && nargs == 2 && signed
+        out << PanicCheck.new(code: "R0104", op: op, proof: 0_u8)
+        out << PanicCheck.new(code: "R0101", op: op, proof: 0_u8)
+      elsif name == "**" && nargs == 2
+        out << PanicCheck.new(code: "R0101", op: op, proof: 0_u8)
+      elsif nargs == 1 && name.starts_with?("to_")
+        # Only a conversion to a type that can't hold every value is
+        # checked.
+        if target = PanicAudit.conversion_target(name)
+          if tr = target.int_range
+            if (tr[0] <=> r[0]) > 0 || (tr[1] <=> r[1]) < 0
+              out << PanicCheck.new(code: "R0104", op: op, proof: Mir::Proven::FITS)
+            end
+          end
+        end
+      end
+      return out
+    end
+    float = t == Mir::Prim::Float64 || t == Mir::Prim::Float32
+    if float && (name == "to_i64" || name == "to_i32") && nargs == 1
+      out << PanicCheck.new(code: "R0104", op: op, proof: 0_u8)
+    elsif float && name == "<=>" && nargs == 2
+      out << PanicCheck.new(code: "R0104", op: op, proof: 0_u8)
+    elsif t == Mir::Prim::String && name == "[]" && nargs == 3
+      out << PanicCheck.new(code: "R0107", op: op, proof: 0_u8)
+    elsif t == Mir::Prim::String && name == "*" && nargs == 2
+      out << PanicCheck.new(code: "R0104", op: op, proof: 0_u8)
+    end
+    out
+  end
+
+  # The integer type a conversion makes (`to_i8` ...), or nil.
+  def self.conversion_target(conv : String) : Mir::Prim?
+    return Mir::Prim::Int8 if conv == "to_i8"
+    return Mir::Prim::Int16 if conv == "to_i16"
+    return Mir::Prim::Int32 if conv == "to_i32"
+    return Mir::Prim::Int64 if conv == "to_i64"
+    return Mir::Prim::UInt8 if conv == "to_u8"
+    return Mir::Prim::UInt16 if conv == "to_u16"
+    return Mir::Prim::UInt32 if conv == "to_u32"
+    return Mir::Prim::UInt64 if conv == "to_u64"
+    nil
+  end
+
+  # The `finalize` methods dropping a value of type `ty` runs: its
+  # structs' own and their fields', recursively.
+  def self.finalizers(p : Mir::Program, ty : Mir::Ty, mut out : Array(Int64), mut seen : Set(Int64)) : Nil
+    case ty
+    in Mir::Ty::Struct(s)
+      return if seen.includes?(s)
+      seen << s
+      if fin = p.structs[s].finalizer
+        out << fin.index
+      end
+      p.structs[s].fields.each { |fd| PanicAudit.finalizers(p, fd[1], mut out, mut seen) }
+    in Mir::Ty::Union(ms)
+      ms.each { |m| PanicAudit.finalizers(p, m, mut out, mut seen) }
+    in Mir::Ty::Array(x) then PanicAudit.finalizers(p, x.value, mut out, mut seen)
+    in Mir::Ty::Shared(x) then PanicAudit.finalizers(p, x.value, mut out, mut seen)
+    in Mir::Ty::Fiber(x) then PanicAudit.finalizers(p, x.value, mut out, mut seen)
+    in Mir::Ty::StaticArray(x, _) then PanicAudit.finalizers(p, x.value, mut out, mut seen)
+    else
+    end
+    nil
+  end
+
+  # The calls and the like a statement makes, with where.
+  def self.edges_of(p : Mir::Program, s : Mir::Statement, span : Diagnostics::Span, flags : UInt8, mut out : Array({Int64, Diagnostics::Span})) : Nil
+    case s
+    in Mir::Statement::Assign(_, rv)
+      PanicAudit.rvalue_edges(p, rv, span, flags, mut out)
+    in Mir::Statement::Detach(g, _)
+      out << {g.index, span}
+    in Mir::Statement::Drop(_, ty, _)
+      fins = [] of Int64
+      seen = Set(Int64).new
+      PanicAudit.finalizers(p, ty, mut fins, mut seen)
+      fins.each { |g| out << {g, span} }
+    else
+    end
+    nil
+  end
+
+  private def self.rvalue_edges(p : Mir::Program, rv : Mir::Rvalue, span : Diagnostics::Span, flags : UInt8, mut out : Array({Int64, Diagnostics::Span})) : Nil
+    case rv
+    in Mir::Rvalue::Call(callee, _)
+      case callee
+      in Mir::Callee::Fn(g)
+        # `x.succ` whose result fits is made in place: no call.
+        return if flags & Mir::Proven::FITS != 0_u8 && !Mir::Proven.summary(p, g).nil?
+        out << {g.index, span}
+      else
+      end
+    in Mir::Rvalue::Spawn(_, g, _, _)
+      out << {g.index, span}
+    in Mir::Rvalue::ParMap(g, _, _)
+      out << {g.index, span}
+    in Mir::Rvalue::Dyn(v, _)
+      if v >= 0 && v < p.vtables.size
+        p.vtables[v].methods.each { |m| out << {m.index, span} }
+      end
+    in Mir::Rvalue::Global(g)
+      if g >= 0 && g < p.globals.size
+        out << {p.globals[g][1].index, span}
+      end
+    else
+    end
+    nil
+  end
+
+  # What a call into the standard library's function `g` can reach.
+  def closure!(p : Mir::Program, g : Int64) : PanicClosure
+    return @closures[g].clone if @closures.has_key?(g)
+    out = PanicClosure.new
+    seen = Set(Int64).new
+    queue = [g]
+    head = 0
+    while head < queue.size
+      f = queue[head]
+      head += 1
+      next if seen.includes?(f) || !PanicAudit.live(p, f)
+      seen << f
+      facts = facts!(p, f)
+      facts.sites.each { |s| PanicAudit.insert_sorted(mut out.codes, s[1]) }
+      facts.edges.each do |e|
+        h = e[0]
+        if !@roots.includes?(h) && PanicAudit.live(p, h)
+          if @std[h]
+            queue << h
+          elsif !out.back.any? { |x| x[0] == h }
+            out.back << {h, f}
+          end
+        end
+      end
+    end
+    @closures[g] = out.clone
+    out
+  end
+
+  # The chain of calls from the root to `f`.
+  def self.chain(parent : Hash(Int64, {Int64, Diagnostics::Span, Int64}), f : Int64) : Array({Int64, Diagnostics::Span, Int64})
+    out = [] of {Int64, Diagnostics::Span, Int64}
+    at = f
+    while parent.has_key?(at)
+      y = parent[at]
+      out << {at, y[1], y[2]}
+      at = y[0]
+    end
+    out.reverse
+  end
+
+  # The places root `r` can panic, sorted by where, and the checks it
+  # reaches that are left out (keys `file:offset:code`), none of them
+  # listed.
+  def walk!(p : Mir::Program, map : Diagnostics::SourceMap, r : Int64) : {Array(PanicEntry), Set(String)}
+    parent = {} of Int64 => {Int64, Diagnostics::Span, Int64}
+    seen = Set(Int64).new
+    seen << r
+    queue = [r]
+    head = 0
+    keys = [] of String
+    entries = {} of String => PanicEntry
+    proven = Set(String).new
+    while head < queue.size
+      f = queue[head]
+      head += 1
+      next if !PanicAudit.live(p, f)
+      facts = facts!(p, f)
+      facts.proven.each { |x| proven << "#{x[0].file}:#{x[0].start}:#{x[1]}" }
+      facts.sites.each do |x|
+        key = "#{x[0].file}:#{x[0].start}:"
+        if !entries.has_key?(key)
+          keys << key
+          entries[key] = PanicEntry.new(chain: PanicAudit.chain(parent, f), file_id: x[0].file, start: x[0].start)
+        end
+        e = entries[key].clone
+        PanicAudit.insert_sorted(mut e.codes, x[1])
+        PanicAudit.insert_sorted(mut e.ops, x[2])
+        entries[key] = e
+      end
+      facts.edges.each do |x|
+        g = x[0]
+        span = x[1]
+        if !@roots.includes?(g) && PanicAudit.live(p, g)
+          if !@std[g]
+            if !seen.includes?(g)
+              seen << g
+              parent[g] = {f, span, -1_i64}
+              queue << g
+            end
+          else
+            c = closure!(p, g)
+            if !c.codes.empty?
+              name = PanicAudit.qualified(p, map, g)
+              key = "#{span.file}:#{span.start}:#{name}"
+              if !entries.has_key?(key)
+                keys << key
+                entries[key] = PanicEntry.new(std: name, chain: PanicAudit.chain(parent, f), file_id: span.file, start: span.start)
+              end
+              e = entries[key].clone
+              c.codes.each { |code| PanicAudit.insert_sorted(mut e.codes, code) }
+              entries[key] = e
+            end
+            c.back.each do |b|
+              if !seen.includes?(b[0])
+                seen << b[0]
+                parent[b[0]] = {f, span, b[1]}
+                queue << b[0]
+              end
+            end
+          end
+        end
+      end
+    end
+    # A check left out in one copy of generic code but not another stays
+    # listed, and isn't counted as left out.
+    listed = Set(String).new
+    out = [] of PanicEntry
+    keys.each do |k|
+      e = entries[k].clone
+      e.codes.each { |code| listed << "#{e.file_id}:#{e.start}:#{code}" }
+      lc = map.line_col(e.file_id, e.start)
+      e.file = map.files[e.file_id].name
+      e.line = lc.line
+      e.col = lc.col
+      out << e
+    end
+    left = Set(String).new
+    proven.each { |x| left << x if !listed.includes?(x) }
+    out.sort! do |a, b|
+      x = a.file <=> b.file
+      x = a.line <=> b.line if x == 0
+      x = a.col <=> b.col if x == 0
+      x = PanicAudit.or_empty(a.std) <=> PanicAudit.or_empty(b.std) if x == 0
+      x
+    end
+    {out, left}
+  end
+
+  # `s` as a `String?`.
+  #
+  # ```rain
+  # PanicAudit.some("a") # => "a"
+  # ```
+  def self.some(s : String) : String? = s.clone
+
+  # `s`, or "" for nil.
+  #
+  # ```rain
+  # PanicAudit.or_empty(nil) # => ""
+  # ```
+  def self.or_empty(s : String?) : String
+    if v = s
+      return v.clone
+    end
+    ""
+  end
+
+  # A function's name for the report: a proc's is where it's written.
+  def self.fn_name(p : Mir::Program, map : Diagnostics::SourceMap, f : Int64) : String
+    if !p.funcs[f].parent.nil?
+      return "proc at #{PanicAudit.loc_text(map, p.funcs[f].span)}"
+    end
+    PanicAudit.qualified(p, map, f)
+  end
+
+  # `file:line:col` of a span.
+  def self.loc_text(map : Diagnostics::SourceMap, span : Diagnostics::Span) : String
+    lc = map.line_col(span.file, span.start)
+    "#{map.files[span.file].name}:#{lc.line}:#{lc.col}"
+  end
+
+  # A function's name as a caller in another drop writes it: a drop's own
+  # function (`parse` in `json`) with the drop's name first (`Json.parse`);
+  # methods as they are.
+  def self.qualified(p : Mir::Program, map : Diagnostics::SourceMap, f : Int64) : String
+    name = p.funcs[f].name.clone
+    name.each_char do |c|
+      return name if c == '#' || c == '.' || c == ':' || c == ' ' || c == '<'
+    end
+    file = p.funcs[f].span.file
+    i = 0
+    while i < p.drops.size
+      if p.drops[i].files.includes?(file)
+        return name if i == 0 || p.drops[i].core
+        return "#{Syntax::Naming.to_camel_case(p.drops[i].name)}.#{name}"
+      end
+      i += 1
+    end
+    name
+  end
+
+  # Whether values of type `ty` are, or hold, an `Http::Request`.
+  def self.request_type?(p : Mir::Program, ty : Mir::Ty) : Bool
+    case ty
+    in Mir::Ty::Struct(s)
+      return true if p.structs[s].name == "Http::Request"
+      p.structs[s].fields.each { |fd| return true if PanicAudit.request?(p, fd[1]) }
+    else
+    end
+    false
+  end
+
+  private def self.request?(p : Mir::Program, ty : Mir::Ty) : Bool
+    case ty
+    in Mir::Ty::Struct(s) then return p.structs[s].name == "Http::Request"
+    else
+    end
+    false
+  end
+
+  # The request handlers, with a name for each (the one function of the
+  # program a proc's body calls, if it calls just one).
+  def handlers!(p : Mir::Program, map : Diagnostics::SourceMap) : Array({Int64, String?})
+    found = [] of Int64
+    p.vtables.each do |v|
+      if v.iface >= 0 && v.iface < p.dyns.size
+        k = 0
+        while k < p.dyns[v.iface].slots.size && k < v.methods.size
+          m = v.methods[k].index
+          if PanicAudit.takes_request?(p, p.dyns[v.iface].slots[k]) && !@std[m] && PanicAudit.live(p, m) && !found.includes?(m)
+            found << m
+          end
+          k += 1
+        end
+      end
+    end
+    # Handlers the program makes before serving (code `main` reaches
+    # without running a handler) are roots; one made inside a handler is
+    # part of that handler.
+    if main = p.main
+      made = Set(Int64).new
+      seen = Set(Int64).new
+      seen << main.index
+      queue = [main.index]
+      head = 0
+      while head < queue.size
+        f = queue[head]
+        head += 1
+        next if !PanicAudit.live(p, f)
+        facts!(p, f).edges.each do |e|
+          if found.includes?(e[0])
+            made << e[0]
+          elsif !seen.includes?(e[0])
+            seen << e[0]
+            queue << e[0]
+          end
+        end
+      end
+      kept = [] of Int64
+      found.each { |f| kept << f if made.includes?(f) }
+      found = kept
+    end
+    found.each { |f| @roots << f }
+    out = [] of {Int64, String?}
+    found.each { |f| out << {f, handler_name(p, map, f)} }
+    out
+  end
+
+  private def self.takes_request?(p : Mir::Program, slot : Mir::DynSlot) : Bool
+    slot.params.each { |x| return true if PanicAudit.request_type?(p, x[0]) }
+    false
+  end
+
+  # A handler's name: a proc that only passes the request on to one
+  # function (as Reflect's routes file writes them) is named after it.
+  private def handler_name(p : Mir::Program, map : Diagnostics::SourceMap, f : Int64) : String?
+    return PanicAudit.qualified(p, map, f) if p.funcs[f].parent.nil?
+    calls = [] of Int64
+    other = false
+    p.funcs[f].blocks.each do |b|
+      b.stmts.each do |st|
+        kind = PanicAudit.stmt_kind(st.s)
+        if kind >= 0
+          calls << kind
+        elsif kind == -2
+          other = true
+        end
+      end
+    end
+    if calls.size == 1 && !other && !@std[calls[0]]
+      return PanicAudit.qualified(p, map, calls[0])
+    end
+    nil
+  end
+
+  # A statement as a handler's name sees it: the function a call calls,
+  # -1 for a use or a drop, -2 for anything else.
+  private def self.stmt_kind(s : Mir::Statement) : Int64
+    case s
+    in Mir::Statement::Assign(_, rv)
+      case rv
+      in Mir::Rvalue::Call(callee, _)
+        case callee
+        in Mir::Callee::Fn(g) then return g.index
+        else
+        end
+      in Mir::Rvalue::Use(_) then return -1_i64
+      else
+      end
+    in Mir::Statement::Drop(_, _, _) then return -1_i64
+    else
+    end
+    -2_i64
+  end
+end
+
+# audit_panics.rs's report.
+module AuditPanics
+  # A code's title (`panic` for one the registry hasn't).
+  def self.code_title(code : String) : String
+    if t = Diagnostics::Codes.title(code)
+      return t
+    end
+    "panic"
+  end
+
+  # Every root's report and the checks left out in all.
+  def self.roots(project : Project, p : Mir::Program) : {Array(PanicRoot), Int64}
+    a = PanicAudit.make(project, p)
+    hs = a.handlers!(p, project.map)
+    hs.sort! do |x, y|
+      lx = project.map.line_col(p.funcs[x[0]].span.file, p.funcs[x[0]].span.start)
+      ly = project.map.line_col(p.funcs[y[0]].span.file, p.funcs[y[0]].span.start)
+      c = project.map.files[p.funcs[x[0]].span.file].name <=> project.map.files[p.funcs[y[0]].span.file].name
+      c = lx.line <=> ly.line if c == 0
+      c = lx.col <=> ly.col if c == 0
+      c
+    end
+    list = [] of {Int64, String?, String}
+    hs.each { |h| list << {h[0], h[1].clone, "handler"} }
+    if main = p.main
+      # Through a method, so the tuple's second place is a `String?`
+      # (PORTING.md gap 51).
+      list << {main.index, PanicAudit.some("main"), "main"}
+    end
+    out = [] of PanicRoot
+    all_left = Set(String).new
+    all_listed = Set(String).new
+    list.each do |r|
+      w = a.walk!(p, project.map, r[0])
+      w[1].each { |x| all_left << x }
+      w[0].each do |e|
+        e.codes.each { |c| all_listed << "#{e.file}\u0000#{e.line}\u0000#{e.col}\u0000#{c}" }
+      end
+      lc = project.map.line_col(p.funcs[r[0]].span.file, p.funcs[r[0]].span.start)
+      file = project.map.files[p.funcs[r[0]].span.file].name
+      places = AuditPanics.places(w[0])
+      # Two procs that call the same function and can panic at the same
+      # places (a production and a dev server's) are one root, listed
+      # with the first one's chains.
+      same = -1
+      if !r[1].nil?
+        k = 0
+        while k < out.size
+          if out[k].name == r[1] && out[k].places == places
+            same = k
+            break
+          end
+          k += 1
+        end
+      end
+      if same >= 0
+        out[same].also << {file, lc.line, lc.col}
+      else
+        out << PanicRoot.new(kind: r[2], name: r[1].clone, file: file, line: lc.line, col: lc.col, left_out: w[1].size, panics: w[0].clone, places: places)
+      end
+    end
+    total = 0
+    all_left.each do |x|
+      parts = x.split(":")
+      code = parts[parts.size - 1]
+      start = 0_i64
+      fid = 0_i64
+      if v = parts[parts.size - 2].to_i64
+        start = v
+      end
+      if v = parts[parts.size - 3].to_i64
+        fid = v
+      end
+      lc = project.map.line_col(fid, start)
+      total += 1 if !all_listed.includes?("#{project.map.files[fid].name}\u0000#{lc.line}\u0000#{lc.col}\u0000#{code}")
+    end
+    {out, total}
+  end
+
+  # The places of a root's report without their chains, as text.
+  private def self.places(es : Array(PanicEntry)) : String
+    out = ""
+    es.each do |e|
+      out << "#{e.file}\u0000#{e.line}\u0000#{e.col}\u0000#{e.codes.join(",")}\u0000#{e.ops.join(",")}\u0000#{e.std.nil? ? "\u0001" : PanicAudit.or_empty(e.std)}\n"
+    end
+    out
+  end
+
+  private def self.chain_json(p : Mir::Program, map : Diagnostics::SourceMap, chain : Array({Int64, Diagnostics::Span, Int64})) : JsonValue
+    out = [] of JsonValue
+    chain.each do |c|
+      lc = map.line_col(c[1].file, c[1].start)
+      through = JsonValue::Null
+      if c[2] >= 0
+        through = JsonValue::Str(PanicAudit.qualified(p, map, c[2]))
+      end
+      out << JsonValue::Obj([
+        {"function", JsonValue::Str(PanicAudit.fn_name(p, map, c[0]))},
+        {"file", JsonValue::Str(map.files[c[1].file].name)},
+        {"line", JsonValue::Int(lc.line)},
+        {"col", JsonValue::Int(lc.col)},
+        {"through", through},
+      ])
+    end
+    JsonValue::Arr(out)
+  end
+
+  # The report as JSON (`--format=json`; version 1).
+  def self.json(project : Project, p : Mir::Program) : JsonValue
+    got = AuditPanics.roots(project, p)
+    roots = [] of JsonValue
+    got[0].each do |r|
+      panics = [] of JsonValue
+      r.panics.each do |e|
+        kinds = [] of String
+        e.codes.each { |c| kinds << AuditPanics.code_title(c) }
+        panics << JsonValue::Obj([
+          {"file", JsonValue::Str(e.file)},
+          {"line", JsonValue::Int(e.line)},
+          {"col", JsonValue::Int(e.col)},
+          {"codes", JsonValue.strs(e.codes)},
+          {"kinds", JsonValue.strs(kinds)},
+          {"ops", JsonValue.strs(e.ops)},
+          {"std", JsonValue.opt(e.std)},
+          {"chain", AuditPanics.chain_json(p, project.map, e.chain)},
+        ])
+      end
+      also = [] of JsonValue
+      r.also.each { |x| also << JsonValue::Obj([{"file", JsonValue::Str(x[0])}, {"line", JsonValue::Int(x[1])}, {"col", JsonValue::Int(x[2])}]) }
+      roots << JsonValue::Obj([
+        {"kind", JsonValue::Str(r.kind)},
+        {"name", JsonValue.opt(r.name)},
+        {"file", JsonValue::Str(r.file)},
+        {"line", JsonValue::Int(r.line)},
+        {"col", JsonValue::Int(r.col)},
+        {"also", JsonValue::Arr(also)},
+        {"count", JsonValue::Int(r.panics.size)},
+        {"left_out", JsonValue::Int(r.left_out)},
+        {"panics", JsonValue::Arr(panics)},
+      ])
+    end
+    JsonValue::Obj([{"version", JsonValue::Int(1)}, {"roots", JsonValue::Arr(roots)}, {"left_out", JsonValue::Int(got[1])}])
+  end
+
+  # `s` for a count other than one.
+  private def self.s(n : Int64) : String = n == 1 ? "" : "s"
+
+  # The report as text.
+  def self.text(project : Project, p : Mir::Program) : String
+    got = AuditPanics.roots(project, p)
+    out = ""
+    got[0].each do |r|
+      n = r.panics.size
+      head = "main"
+      if r.kind != "main"
+        procs = ["#{r.file}:#{r.line}:#{r.col}"]
+        r.also.each { |x| procs << "#{x[0]}:#{x[1]}:#{x[2]}" }
+        listed = "proc#{AuditPanics.s(procs.size)} at #{procs.join(", ")}"
+        if name = r.name
+          head = "handler `#{name}` (#{listed})"
+        else
+          head = "handler #{listed}"
+        end
+      end
+      behind = 0
+      r.panics.each { |e| behind += 1 if !e.std.nil? }
+      if n == 0
+        out << "#{head}: nothing can panic\n"
+      else
+        out << "#{head}: #{n} place#{AuditPanics.s(n)} can panic (#{n - behind} in the program's code, #{behind} in standard library calls)\n"
+      end
+      r.panics.each { |e| AuditPanics.entry_text(p, project.map, e, mut out) }
+    end
+    left = got[1]
+    they = left == 1 ? "it" : "they"
+    out << "#{left} check#{AuditPanics.s(left)} left out: the compiler proves #{they} can't fail\n"
+    out
+  end
+
+  private def self.entry_text(p : Mir::Program, map : Diagnostics::SourceMap, e : PanicEntry, mut out : String) : Nil
+    kinds = [] of String
+    e.codes.each { |c| kinds << "#{AuditPanics.code_title(c)} (#{c})" }
+    ops = [] of String
+    e.ops.each { |o| ops << "`#{o}`" }
+    if f = e.std
+      out << "  #{e.file}:#{e.line}:#{e.col}: `#{f}` (standard library) can panic inside: #{kinds.join(", ")}\n"
+    else
+      out << "  #{e.file}:#{e.line}:#{e.col}: #{kinds.join(", ")} in #{ops.join(", ")}\n"
+    end
+    hops = [] of String
+    e.chain.each do |c|
+      through = ""
+      if c[2] >= 0
+        through = " through `#{PanicAudit.qualified(p, map, c[2])}`"
+      end
+      hops << "`#{PanicAudit.fn_name(p, map, c[0])}` (#{PanicAudit.loc_text(map, c[1])}#{through})"
+    end
+    out << "    via #{hops.join(" > ")}\n" if !hops.empty?
+    nil
+  end
+end

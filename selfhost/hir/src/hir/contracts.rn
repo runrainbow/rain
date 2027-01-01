@@ -1,0 +1,547 @@
+# crates/hir/src/body/contracts.rs and collect.rs's part of it: contract
+# clauses (SPEC §3, "Contracts"): `expects`, `ensures` and `invariant`,
+# checked in the scope of the function they guard, with what each method
+# inherits from the method it overrides or implements.
+#
+# A clause only tests: what it may change is logged as a `case` guard's is
+# (E0517), and what it narrows doesn't reach the body, since a `dev` clause
+# is left out of release builds. Capabilities are refused later, once calls
+# are lowered (E0912, the driver's capability pass).
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+require "./body"
+
+# A clause and the function that declares it.
+@[Derive(Clone)]
+private struct OwnedClause
+  getter from : FuncId
+  getter clause : Syntax::Expr
+end
+
+struct Checker
+  # The name of a type's hidden invariant method: no call can name it.
+  def self.invariant_name : String = "(invariant)"
+
+  # An `invariant` in a module, enum or interface body (E0520).
+  def self.misplaced_invariant(kind : String, span : Diagnostics::Span) : Diagnostics::Diagnostic
+    d = Checker.dg("E0520", "an `invariant` can't go in #{kind}", span)
+    d.help = "put it in a struct or class body: a module has no values, and an interface's values are other types', which state their own (SPEC §3, \"Contracts\")"
+    d
+  end
+
+  # Method `f` inherits `parent`'s contract.
+  def contract_parent!(f : FuncId, parent : FuncId) : Nil
+    @prog.contract_parents.update!(f, [] of FuncId) { |v| v.includes?(parent) ? v.clone : v + [parent] }
+  end
+
+  # A hidden method for each struct and class whose values have an
+  # `invariant` (its own or a parent class's), checking every clause on
+  # entry: `new` and the type's public methods that may change a value call
+  # it (SPEC §3, "Contracts"). A subclass's inherits its parent's clauses.
+  def generate_invariants! : Nil
+    made = SortedMap(TypeId, FuncId).new
+    i = 0
+    n = @prog.types.size
+    while i < n
+      t = TypeId.new(i)
+      i += 1
+      next if @prog.types[t.index].kind != TypeKind::Struct
+      has = @invariant_clauses.has_key?(t)
+      up = @prog.types[t.index].parent
+      steps = 0
+      while p = up
+        break if has || steps >= 256
+        has = @invariant_clauses.has_key?(p)
+        up = @prog.types[p.index].parent
+        steps += 1
+      end
+      next if !has
+      if scope = @type_scopes[t]?
+        clauses = [] of Syntax::Expr
+        if cs = @invariant_clauses[t]?
+          clauses = cs.clone
+        end
+        span = clauses.empty? ? @prog.types[t.index].span : clauses[0].span
+        name = Checker.invariant_name
+        # Generated: no `end` keyword to point at, so `one_line`.
+        d = Syntax::Def.new(annotations: [] of Syntax::Annotation, is_private: true, private_drop: false, is_abstract: false, is_override: false, class_method: false, name: Syntax::Name.new(text: name, span: span), parens: false, params: [] of Syntax::Param, block_param: nil, ret: nil, forall_params: [] of Syntax::TypeParam, body: [] of Syntax::Expr, one_line: true, contracts: clauses.clone)
+        nil_ty = @prog.prim(Prim::Nil)
+        id = new_func!(FuncDef.new(name: Checker.invariant_name, owner: Owner::Instance(t), ret: nil_ty, body: FuncBody::Missing, is_private: true, private_drop: false, drop: @prog.types[t.index].drop, file: @prog.types[t.index].span.file, span: span), known_ret: true)
+        @prog.types[t.index].methods.update!(Checker.invariant_name, [] of FuncId) { |v| v + [id] }
+        @prog.contracts[id] = clauses if !clauses.empty?
+        @fn_source[id.index] = @pending_fns.size
+        @pending_fns << PendingFn.new(id: id, scope: scope, span: span, name: span, derived: true)
+        @derived_defs[id] = d.clone
+        @pending_defs << d
+        made[t] = id
+      end
+    end
+    # Each inherits its nearest ancestor's.
+    i = 0
+    while i < made.keys.size
+      t = made.keys[i]
+      id = made.values[i]
+      i += 1
+      up = @prog.types[t.index].parent
+      while p = up
+        if pid = made[p]?
+          @prog.contract_parents[id] = [pid]
+          break
+        end
+        up = @prog.types[p.index].parent
+      end
+      @prog.invariants[t] = id
+    end
+  end
+
+  # Whether a method name says it may change its value and keep it (SPEC
+  # §1.11): a `!` method, a setter, `<<` or `[]=` (an `into_` method uses
+  # its value up).
+  private def self.changes_value(name : String) : Bool
+    return true if name.ends_with?("!") || name == "<<" || name == "[]="
+    return false if name == "==" || name == "!=" || name == "<=" || name == ">=" || name == "==="
+    name.ends_with?("=")
+  end
+
+  # The clauses of one kind among `clauses` (`expects` also takes
+  # `invariant`: a type's hidden invariant method checks them on entry).
+  private def self.of_kind(clauses : Array(Syntax::Expr), ensures : Bool, from : FuncId) : Array(OwnedClause)
+    out = [] of OwnedClause
+    clauses.each do |e|
+      case e.kind
+      in Syntax::ExprKind::Contract(c)
+        out << OwnedClause.new(from: from, clause: e.clone) if (c.value.kind == Syntax::ClauseKind::Ensures) == ensures
+      else
+      end
+    end
+    out
+  end
+
+  # The clauses function `f` declares, of one kind.
+  private def declared_clauses(f : FuncId, ensures : Bool) : Array(OwnedClause)
+    if cs = @prog.contracts[f]?
+      return Checker.of_kind(cs, ensures, f)
+    end
+    [] of OwnedClause
+  end
+
+  # How a function is named in panic reports: `Account#withdraw!`,
+  # `Account.open`, `withdraw`.
+  def contract_name(f : FuncId) : String
+    name = @prog.funcs[f.index].name
+    case @prog.funcs[f.index].owner
+    in Free then name.clone
+    in Instance(t) then "#{@prog.types[t.index].name}##{name}"
+    in Class(t) then "#{@prog.types[t.index].name}.#{name}"
+    end
+  end
+
+  private def contract_parents_of(f : FuncId) : Array(FuncId)
+    if ps = @prog.contract_parents[f]?
+      return ps
+    end
+    [] of FuncId
+  end
+
+  # The groups of `expects` clauses a call of `f` must meet one of (see
+  # `Contracts#expects`), each clause with the function that declares it.
+  # One empty group: every call is accepted.
+  private def expects_groups(f : FuncId, depth : Int64) : Array(Array(OwnedClause))
+    own = declared_clauses(f, ensures: false)
+    parents = contract_parents_of(f)
+    return [own] if parents.empty? || depth > 64
+    groups = [] of Array(OwnedClause)
+    parents.each { |p| groups.concat!(expects_groups(p, depth + 1)) }
+    return [[] of OwnedClause] if groups.any? { |g| g.empty? }
+    groups << own if !own.empty?
+    groups
+  end
+
+  # The `ensures` clauses (or, for an invariant method, the `invariant`
+  # clauses) `f` inherits, each with the function that declares it, in
+  # order, each once.
+  private def inherited_clauses(f : FuncId, ensures : Bool) : Array(OwnedClause)
+    out = [] of OwnedClause
+    seen = [] of FuncId
+    todo = contract_parents_of(f)
+    while p = todo.pop!
+      next if seen.includes?(p) || seen.size > 256
+      seen << p
+      out.concat!(declared_clauses(p, ensures))
+      todo.concat!(contract_parents_of(p))
+    end
+    out
+  end
+
+  # Checks the contract of function `id`, whose own clauses are `own`, once
+  # its parameters are declared and before its body. `ret` is its return
+  # type if written (for `result`).
+  def check_contract!(id : FuncId, own : Array(Syntax::Expr), ret : Ty?, yields : Bool) : Contracts?
+    f = @prog.funcs[id.index].clone
+    checks : FuncId? = nil
+    case f.owner
+    in Instance(t) then checks = @prog.invariants[t]?
+    else
+    end
+    is_invariant_fn = checks == id
+    # A public method that may change its value checks the type's invariant
+    # when it returns (private helpers may break it while they work).
+    if is_invariant_fn || f.is_private || f.private_drop || f.name == "finalize" || !Checker.changes_value(f.name)
+      checks = nil
+    end
+    parents = contract_parents_of(id)
+    return nil if own.empty? && parents.empty? && checks.nil?
+    if yields
+      if !own.empty?
+        err_help!("E0520", "a method that takes a block can't have contract clauses yet", own[0].span, "it runs inlined at each call; check its arguments with `assert` in the body for now (SPEC §3, \"Contracts\")")
+      end
+      return nil
+    end
+    who = contract_name(id)
+    dev_drop = @prog.contracts_dev_only.includes?(f.drop)
+    out = Contracts.new(invariant: checks)
+    # `expects` (or a type's invariant, in its hidden method).
+    own_expects = Checker.of_kind(own, ensures: false, from: id)
+    groups = [] of Array(OwnedClause)
+    if is_invariant_fn
+      groups = [inherited_clauses(id, ensures: false) + own_expects]
+    elsif parents.empty?
+      groups = [own_expects]
+    else
+      parents.each { |p| groups.concat!(expects_groups(p, 0)) }
+      if groups.any? { |g| g.empty? }
+        if !own_expects.empty?
+          pn = contract_name(parents[0])
+          err_help!("E0519", "`#{who}` adds `expects`, but callers of `#{pn}` may pass anything", own_expects[0].clause.span, "an override accepts every call its parent does (SPEC §3, \"Contracts\"): put the clause on `#{pn}`, or remove it")
+        end
+        groups = [] of Array(OwnedClause)
+      elsif !own_expects.empty?
+        groups << own_expects
+      end
+    end
+    groups.each do |g|
+      checked = [] of Clause
+      g.each do |c|
+        if x = clause_from!(id, c, who, dev_drop)
+          checked << x
+        end
+      end
+      out.expects << checked if !checked.empty?
+    end
+    # `ensures`, with `result` and `old(...)`.
+    ensures = inherited_clauses(id, ensures: true) + Checker.of_kind(own, ensures: true, from: id)
+    if !ensures.empty?
+      names = @cx.names.size
+      result : LocalId? = nil
+      if t = ret
+        result = declare_local!("result", t, f.span) if t != @prog.prim(Prim::Nil) && t != Ty::Error
+      end
+      @cx.clause.result = result
+      ensures.each do |c|
+        if x = clause_from!(id, c, who, dev_drop)
+          out.ensures << x
+        end
+      end
+      @cx.clause.result = nil
+      drop_names!(names)
+      out.result = result
+      out.olds = replace(mut @cx.clause.olds, [] of {LocalId, Expr})
+    end
+    return nil if out.expects.empty? && out.ensures.empty? && out.invariant.nil?
+    out
+  end
+
+  # Ends the scope of the names declared after the first `n`.
+  private def drop_names!(n : Int64) : Nil
+    while @cx.names.size > n
+      _ = @cx.names.pop!
+    end
+  end
+
+  # Checks a clause in function `id`'s scope: a parent's parameter names
+  # stand for this function's parameters in the same places.
+  private def clause_from!(id : FuncId, c : OwnedClause, who : String, dev_drop : Bool) : Clause?
+    names = @cx.names.size
+    inherited : String? = nil
+    if c.from != id
+      mine = @prog.funcs[id.index].params.size
+      i = 0
+      while i < mine && i < @prog.funcs[c.from.index].params.size
+        @cx.names << {@prog.funcs[c.from.index].params[i].name, LocalId.new(i)}
+        i += 1
+      end
+      # `result` stays this function's.
+      if r = @cx.clause.result
+        @cx.names << {"result", r}
+      end
+      inherited = contract_name(c.from)
+    end
+    out = clause!(c.clause, who, inherited, dev_drop)
+    drop_names!(names)
+    out
+  end
+
+  # One clause, checked: a `Bool` condition that changes nothing.
+  private def clause!(e : Syntax::Expr, who : String, inherited : String?, dev_drop : Bool) : Clause?
+    found : Syntax::Clause? = nil
+    case e.kind
+    in Syntax::ExprKind::Contract(x) then found = x.value.clone
+    else
+    end
+    return nil if found.nil?
+    c = found
+    narrow = @cx.narrow.clone
+    outer = @cx.guard_changes.clone
+    @cx.guard_changes = [] of {NarrowKey, Diagnostics::Span}
+    saved = @cx.clause.kind
+    @cx.clause.kind = c.kind
+    checked = cond!(c.cond)
+    @cx.clause.kind = saved
+    log = [] of {NarrowKey, Diagnostics::Span}
+    if l = @cx.guard_changes
+      log = l.clone
+    end
+    # What a clause proves doesn't reach the body: release builds may leave
+    # the clause out.
+    @cx.narrow = narrow
+    if !log.empty?
+      at = log[0][1]
+      d = Checker.dg("E0517", "this `#{c.kind.text}` clause may change a value", c.cond.span)
+      d.secondary!(at, "this may change it") if at != c.cond.span
+      d.help = "a contract only tests: read the values, without `!` methods, setters, `mut` arguments or assignments (SPEC §3, \"Contracts\")"
+      err!(d)
+    end
+    if o = outer
+      merged = o.clone
+      log.each { |x| merged << x.clone }
+      @cx.guard_changes = merged
+    else
+      @cx.guard_changes = nil
+    end
+    text = "`#{c.text.split.join(" ")}`"
+    if m = c.message
+      case m.kind
+      in Syntax::ExprKind::StrExpr(lit)
+        said = ""
+        lit.parts.each do |p|
+          case p
+          in Syntax::StrPart::Text(t) then said << t
+          in Syntax::StrPart::Interp then nil
+          end
+        end
+        text << " (#{said})"
+      else
+      end
+    end
+    if p = inherited
+      text << ", from `#{p}`"
+    end
+    report = case c.kind
+             in Expects then "`#{who}` expects #{text}: the call below broke it"
+             in Ensures then "`#{who}` ensures #{text}: `#{who}` broke it"
+             in Invariant then "`#{who.split("#")[0]}`'s invariant #{text} doesn't hold: the call below broke it"
+             end
+    Clause.new(kind: c.kind, dev: c.dev || dev_drop, cond: checked, report: report, span: e.span)
+  end
+
+  private def self.reads_result(e : Syntax::Expr) : Bool
+    case e.kind
+    in Syntax::ExprKind::Ident(n) then return true if n == "result"
+    in Syntax::ExprKind::Call(recv, name, args, _, _, _)
+      return true if recv.nil? && name.text == "result" && args.empty?
+    else
+    end
+    hit = false
+    e.each_child { |c| hit = true if Checker.reads_result(c) }
+    hit
+  end
+
+  # Whether a value of type `t` is copied where it's used.
+  private def copies(t : Ty) : Bool
+    case t
+    in Named(id) then @prog.types[id.index].is_copy
+    in Union
+      @prog.union_members(t).all? do |m|
+        case m
+        in Named(id) then @prog.types[id.index].is_copy
+        else
+          false
+        end
+      end
+    in Error, Never then true
+    else
+      false
+    end
+  end
+
+  # `old(value)` in a clause: the value as it was on entry, kept in a local
+  # of its own (SPEC §3, "Contracts").
+  def old_value!(args : Array(Syntax::Arg), span : Diagnostics::Span) : Expr
+    problem : String? = nil
+    if @cx.clause.kind != Syntax::ClauseKind::Ensures
+      problem = "`old` reads a value as it was when the method was called, so it's only in `ensures` clauses"
+    elsif @cx.clause.in_old
+      problem = "`old` can't be inside another `old`"
+    end
+    found : Syntax::Expr? = nil
+    if args.size == 1
+      case args[0]
+      in Syntax::Arg::Pos(e) then found = e.clone
+      else
+      end
+    end
+    if found.nil?
+      err_at!("E0518", "`old` takes one value: `old(items.size)`", span)
+      return Bodies.error(span)
+    end
+    value = found
+    if p = problem
+      err_at!("E0518", p, span)
+      return Bodies.error(span)
+    end
+    if !@cx.clause.result.nil? && Checker.reads_result(value)
+      err_at!("E0518", "`old` can't read `result`: there's no result yet when the method is called", value.span)
+      return Bodies.error(span)
+    end
+    # `result` doesn't exist yet on entry.
+    hidden = -1
+    if r = @cx.clause.result
+      i = @cx.names.size - 1
+      while i >= 0 && hidden < 0
+        hidden = i if @cx.names[i][0] == "result" && @cx.names[i][1] == r
+        i -= 1
+      end
+      @cx.names[hidden] = {"%result", r} if hidden >= 0
+    end
+    @cx.clause.in_old = true
+    v = expr!(value, Want::Value)
+    @cx.clause.in_old = false
+    if r = @cx.clause.result
+      @cx.names[hidden] = {"result", r} if hidden >= 0
+    end
+    explicit_clone = false
+    case value.kind
+    in Syntax::ExprKind::Call(recv, name, cargs, _, _, _)
+      explicit_clone = !recv.nil? && name.text == "clone" && cargs.empty?
+    else
+    end
+    if !explicit_clone && !copies(v.ty)
+      tn = @prog.ty_name(v.ty)
+      err_help!("E0518", "`old` keeps a copy, and #{tn} isn't a copy type", value.span, "keep only what the clause compares (`old(items.size)`), or copy it explicitly with `.clone` (SPEC §3, \"Contracts\")")
+    end
+    ty = v.ty
+    local = declare_local!("%old#{@cx.clause.olds.size}", ty, span)
+    @cx.clause.olds << {local, v}
+    read_local!(local, span)
+  end
+
+  # Each method that takes the place of an interface's default runs for the
+  # interface's own calls too (SPEC §5): so it must have the default's
+  # signature, as an abstract method's implementation must (E0507).
+  def check_replaced_defaults! : Nil
+    t = 0
+    while t < @prog.types.size
+      tid = TypeId.new(t)
+      if @prog.types[t].kind != TypeKind::Module
+        @prog.types[t].includes.each do |iface|
+          if h = @prog.head(iface)
+            if @prog.types[h[0].index].kind == TypeKind::Module
+              replaced_defaults(tid, h[0]).each { |p| check_replaced_default!(tid, iface, h[1], p[0], p[1]) }
+            end
+          end
+        end
+      end
+      t += 1
+    end
+  end
+
+  # Each method of type `t` that takes the place of a default of interface
+  # `m`, with that default.
+  private def replaced_defaults(t : TypeId, m : TypeId) : Array({FuncId, FuncId})
+    out = [] of {FuncId, FuncId}
+    @prog.types[t.index].methods.each do |name, own|
+      if ds = @prog.types[m.index].methods[name]?
+        ds.each do |d|
+          case @prog.funcs[d.index].body
+          in Abstract then nil
+          else
+            arity = @prog.funcs[d.index].params.size
+            found = false
+            own.each do |f|
+              if !found && @prog.funcs[f.index].params.size == arity && takes_block(f) == takes_block(d)
+                out << {f, d}
+                found = true
+              end
+            end
+          end
+        end
+      end
+    end
+    out
+  end
+
+  private def takes_block(f : FuncId) : Bool = !@prog.funcs[f.index].block.nil? || @infer_block.includes?(f)
+
+  private def check_replaced_default!(t : TypeId, iface : Ty, margs : Array(Ty), own : FuncId, default : FuncId) : Nil
+    contract_parent!(own, default)
+    fd = @prog.funcs[own.index].clone
+    dd = @prog.funcs[default.index].clone
+    owner : TypeId? = nil
+    case dd.owner
+    in Instance(x) then owner = x
+    else
+    end
+    return if owner.nil?
+    m = owner
+    me = self_type!(t)
+    map = param_map(@prog.types[m.index].params, margs)
+    if s = @prog.types[m.index].self_param
+      map[s] = me
+    end
+    # Each `forall` parameter is the one in the same place.
+    generics = fd.type_params.size == dd.type_params.size
+    dd.type_params.each_with_index { |d, i| map[d] = Ty::Param(fd.type_params[i]) if i < fd.type_params.size }
+    want = [] of {Ty, Syntax::Mode}
+    dd.params.each { |p| want << {@prog.subst!(p.ty, map), p.mode} }
+    want_ret = @prog.subst!(dd.ret, map)
+    got = fd.params.map { |p| {p.ty, p.mode} }
+    # Reported where it's written.
+    return if want.any? { |p| p[0] == Ty::Error } || got.any? { |p| p[0] == Ty::Error }
+    # The own method may ask its callers for no more than the default does.
+    bounds = generics
+    if generics
+      i = 0
+      while i < dd.type_params.size
+        have = [] of Ty
+        @prog.params[dd.type_params[i].index].constraints.each { |c| have << @prog.subst!(c, map) }
+        bounds = false if !@prog.params[fd.type_params[i].index].constraints.all? { |c| have.includes?(c) }
+        i += 1
+      end
+    end
+    block = true
+    if a = fd.block
+      if b = dd.block
+        ps = [] of Ty
+        b.params.each { |p| ps << @prog.subst!(p, map) }
+        block = a.params == ps && a.muts == b.muts && a.ret == @prog.subst!(b.ret, map)
+      end
+    end
+    return if bounds && block && Collect.same_sig(got, want) && fd.ret == want_ret && @prog.takes_self(own) == @prog.takes_self(default)
+    w = show_sig(fd.name, want, want_ret)
+    h = show_sig(fd.name, got, fd.ret)
+    tn = @prog.types[t.index].name
+    inn = @prog.ty_name(iface)
+    what = "`#{fd.name}` in #{tn} doesn't match the one it replaces in #{inn}: it's `#{h}`, but #{inn} has `#{w}`"
+    what = "`#{fd.name}` in #{tn} doesn't match the one it replaces in #{inn}: they pass a parameter, `self`, a block or a `forall` type differently" if w == h
+    d = Checker.dg("E0507", what, fd.span)
+    d.secondary!(dd.span, "#{inn}'s `#{fd.name}` is here")
+    d.note!("a call through #{inn} runs #{tn}'s own `#{fd.name}`")
+    d.help = "give it the same signature, or rename it if it isn't meant to replace the interface's"
+    err!(d)
+  end
+end

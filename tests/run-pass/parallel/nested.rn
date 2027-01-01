@@ -1,0 +1,101 @@
+# Scopes inside parallel fibers: plain ones stay on the fiber's thread,
+# parallel ones spread again; errors and cancellation still reach the
+# right scope.
+struct Bad
+  include Error
+  def message : String = "bad"
+end
+
+def inner_plain(n : Int64) : Int64
+  scope do |s|
+    a = s.spawn { n * 2 }
+    b = s.spawn { n * 3 }
+    a.wait + b.wait
+  end
+end
+
+def inner_parallel(n : Int64) : Int64
+  scope(parallel: true) do |s|
+    a = s.spawn { inner_plain(n) }
+    b = s.spawn { inner_plain(n + 1) }
+    a.wait + b.wait
+  end
+end
+
+r = scope(parallel: true) do |s|
+  hs = [] of Fiber(Int64)
+  i = 0
+  while i < 6
+    hs.push!(s.spawn(i) { |n| inner_parallel(n) })
+    i += 1
+  end
+  acc = 0
+  while hs.size > 0
+    acc += hs.delete_at!(0).wait
+  end
+  acc
+end
+puts r
+
+# An inner scope's error is the inner scope's value; the outer one goes on.
+def inner_fails : Int64 | Bad
+  scope(parallel: true) do |s|
+    s.spawn do
+      _ = sleep(1.milliseconds)
+      Bad.new
+    end
+    s.spawn do
+      case sleep(5.seconds)
+      in Cancelled then 0
+      else
+        1
+      end
+    end
+    7
+  end
+end
+
+outer = scope(parallel: true) do |s|
+  a = s.spawn do
+    v = inner_fails
+    case v
+    in Bad then "inner: #{v.message}"
+    in Int64 then "inner: #{v}"
+    end
+  end
+  a.wait
+end
+puts outer
+
+# Cancelling the outer scope reaches fibers of inner scopes on other
+# threads.
+def deep(hits : Shared(Atomic(Int64))) : Int64
+  scope(parallel: true) do |s|
+    i = 0
+    while i < 4
+      s.spawn do
+        case sleep(5.seconds)
+        in Cancelled
+          hits.borrow.add(1)
+          0
+        else
+          1
+        end
+      end
+      i += 1
+    end
+    0
+  end
+end
+
+hits = Shared.new(Atomic.new(0))
+t = scope(parallel: true, timeout: 30.milliseconds) do |s|
+  s.spawn { deep(hits) }
+  s.spawn { deep(hits) }
+  0
+end
+case t
+in TimeoutError then puts "outer timed out"
+in Int64 then puts "outer #{t}"
+end
+puts "inner fibers cancelled: #{hits.borrow.get}"

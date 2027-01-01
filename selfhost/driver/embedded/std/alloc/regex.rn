@@ -1,0 +1,2365 @@
+require "./array"
+require "./hash"
+require "./string"
+require "./to_s"
+require "./error"
+require "./shared"
+
+# What `String#split`, `sub`, `gsub`, `index`, `includes?` and
+# `starts_with?` search for: a `String` or a `Regex` (SPEC §14). Each kind
+# does the search its own way, so a string pattern stays a plain substring
+# search.
+#
+# ```rain
+# "a1b22c".split(/\d+/) # => ["a", "b", "c"]
+# "a,b".split(",") # => ["a", "b"]
+# ```
+module Pattern
+  # The pieces of `text` between matches (what `text.split(self)` returns).
+  #
+  # ```rain
+  # /,\s*/.split_text("a, b,c") # => ["a", "b", "c"]
+  # ```
+  abstract def split_text(text : String) : Array(String)
+
+  # At most `limit` pieces of `text`; the last holds the rest.
+  #
+  # ```rain
+  # ",".split_text("a,b,c", 2) # => ["a", "b,c"]
+  # ```
+  abstract def split_text(text : String, limit : Int64) : Array(String)
+
+  # The character index of the first match at or after `from`.
+  #
+  # ```rain
+  # /\d/.index_in("ab3", 0) # => 2
+  # ```
+  abstract def index_in(text : String, from : Int64) : Int64?
+
+  # The character index of the last match, or nil.
+  #
+  # ```rain
+  # /\d/.rindex_in("a1b2c") # => 3
+  # ```
+  abstract def rindex_in(text : String) : Int64?
+
+  # Whether it matches somewhere in `text`.
+  #
+  # ```rain
+  # "b".found_in?("abc") # => true
+  # ```
+  abstract def found_in?(text : String) : Bool
+
+  # Whether `text` starts with a match.
+  #
+  # ```rain
+  # /\d+/.starts?("12ab") # => true
+  # ```
+  abstract def starts?(text : String) : Bool
+
+  # `text` with the first match replaced (`\1` in `replacement` is a
+  # regex's first group).
+  #
+  # ```rain
+  # /(\w+)@/.sub_in("me@x", "\\1 at ") # => "me at x"
+  # ```
+  abstract def sub_in(text : String, replacement : String) : String
+
+  # `text` with every match replaced.
+  #
+  # ```rain
+  # /o/.gsub_in("foo", "0") # => "f00"
+  # ```
+  abstract def gsub_in(text : String, replacement : String) : String
+
+  # The first match in `chars` at or after index `from`, or only at `from`
+  # when `anchored`: where the match starts and ends, then each group's
+  # start and end (-1 for a group that took no part), as character
+  # indexes. For code that scans text a piece at a time
+  # (`StringScanner`), which keeps the characters to search them again.
+  #
+  # ```rain
+  # /(\d)+/.match_chars("ab12".chars, 0, anchored: false) # => [2, 4, 3, 4]
+  # "b".match_chars("abc".chars, 0, anchored: true) # => nil
+  # ```
+  abstract def match_chars(chars : Array(Char), from : Int64, anchored : Bool) : Array(Int64)?
+
+  # Each named group's number (a string pattern has none).
+  #
+  # ```rain
+  # /(?<y>\d+)-(?<m>\d+)/.group_numbers # => {"y" => 1, "m" => 2}
+  # ```
+  abstract def group_numbers : Hash(String, Int64)
+end
+
+# Why a pattern isn't a regular expression: what's wrong, and the
+# character index in the pattern where it was found.
+#
+# ```rain
+# Regex.parse("a(b").is_a?(RegexError) # => true
+# ```
+struct RegexError
+  include Error
+
+  # What's wrong.
+  #
+  # ```rain
+  # e = Regex.parse("[a")
+  # e.is_a?(RegexError) ? e.message.clone : "" # => "missing ] at 2"
+  # ```
+  getter message : String
+
+  # Where in the pattern.
+  #
+  # ```rain
+  # e = Regex.parse("a)")
+  # e.is_a?(RegexError) ? e.at : -1 # => 1
+  # ```
+  getter at : Int64
+end
+
+# One compiled step of a regex (see `Regex`).
+@[Derive(Clone)]
+private struct RegexInst
+  getter op : Int64
+  getter x : Int64 = 0
+  getter y : Int64 = 0
+  getter ch : Char = '\0'
+end
+
+# A bracket class: items of three numbers, a kind and a code point range.
+# `ascii` holds, once the regex is made, whether each ASCII character is
+# in it (with the regex's options), so matching an ASCII character is one
+# lookup.
+@[Derive(Clone)]
+private struct RegexClass
+  getter items : Array(Int64)
+  getter negated : Bool
+  getter ascii : Array(Bool) = [] of Bool
+end
+
+# The states made so far while searching one text (see
+# `Regex#filter_for`). A state is known by where its row starts in `next`:
+# 129 places, for each ASCII character and for all the others.
+private struct RegexFilter
+  # In `next`: not worked out yet; a match may end with this character;
+  # too many states to go on.
+  UNKNOWN = -1_i32
+  ENDS = -2_i32
+  FULL = -3_i32
+
+  property next : Array(Int32) = [] of Int32
+  property sets : Array(Array(Int64)) = [] of Array(Int64)
+
+  # The state for these instructions, made if it's new. Past 500 states
+  # the filter gives up: it drops them all.
+  def add!(own atoms : Array(Int64)) : Int32
+    i = 1
+    while i < @sets.size
+      return (i * 129).to_i32 if @sets[i] == atoms
+      i += 1
+    end
+    if @sets.size >= 500
+      @sets.clear!
+      @next.clear!
+      return FULL
+    end
+    @sets << atoms
+    @next.resize!(@sets.size * 129, UNKNOWN)
+    ((@sets.size - 1) * 129).to_i32
+  end
+end
+
+# The instructions' opcodes.
+private module RegexOp
+  CHAR = 0
+  ANY = 1
+  CLASS = 2
+  SPLIT = 3
+  JMP = 4
+  SAVE = 5
+  MATCH = 6
+  BOL = 7
+  EOL = 8
+  WORDB = 9
+  NWORDB = 10
+  START = 11
+  END = 12
+  BACKREF = 13
+  LOOK = 14
+  LOOKEND = 15
+  CHECK = 16
+  ANYNL = 17
+  ENDNL = 18
+end
+
+# Kinds of bracket class item.
+private module RegexCls
+  RANGE = 0
+  DIGIT = 1
+  NONDIGIT = 2
+  WORD = 3
+  NONWORD = 4
+  SPACE = 5
+  NONSPACE = 6
+end
+
+# For each start of `wanted`, by its last index: how long the longest shorter
+# start is that it also ends with. That's how much still matches when the
+# next character doesn't.
+private def search_restarts(wanted : Array(Char)) : Array(Int64)
+  back = [0]
+  k = 0
+  i = 1
+  while i < wanted.size
+    while k > 0 && wanted[i] != wanted[k]
+      k = back[k - 1]
+    end
+    k += 1 if wanted[i] == wanted[k]
+    back << k
+    i += 1
+  end
+  back
+end
+
+private def regex_digit?(c : Char) : Bool = c >= '0' && c <= '9'
+
+private def regex_word?(c : Char) : Bool
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || regex_digit?(c) || c == '_'
+end
+
+private def regex_space?(c : Char) : Bool
+  c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+end
+
+# Turns a pattern into instructions (see `Regex`).
+private struct RegexParser
+  # Bounds on a pattern (security review 2026-10-30): a repetition count
+  # (PCRE's), the instructions one repetition may expand to, and how deeply
+  # groups nest; past them `Regex.parse` returns a `RegexError`.
+  MAX_REPEAT = 65535
+  MAX_CODE = 1000000
+  MAX_DEPTH = 1000
+
+  getter chars : Array(Char)
+  getter extended : Bool
+  getter pos : Int64 = 0
+  getter groups : Int64 = 1
+  getter marks : Int64 = 0
+  getter names : Hash(String, Int64) = {} of String => Int64
+  getter classes : Array(RegexClass) = [] of RegexClass
+  getter error : String? = nil
+  getter error_at : Int64 = 0
+  # How deeply groups nest here (bounded, security review 2026-10-30).
+  @depth : Int64 = 0
+
+  def fail!(message : String)
+    if @error.nil?
+      @error = message + " at " + @pos.to_s
+      @error_at = @pos
+    end
+  end
+
+  def peek : Char = @pos < @chars.size ? @chars[@pos] : '\0'
+
+  def at_end? : Bool = @pos >= @chars.size
+
+  def skip_extended!
+    return unless @extended
+    while !at_end?
+      c = peek
+      if regex_space?(c)
+        @pos += 1
+      elsif c == '#'
+        while !at_end? && peek != '\n'
+          @pos += 1
+        end
+      else
+        return
+      end
+    end
+  end
+
+  # alternation := sequence ('|' sequence)*
+  def alternation! : Array(RegexInst)
+    left = sequence!
+    while !at_end? && peek == '|' && @error.nil?
+      @pos += 1
+      right = sequence!
+      left = RegexParser.alt(left, right)
+    end
+    left
+  end
+
+  def sequence! : Array(RegexInst)
+    out = [] of RegexInst
+    skip_extended!
+    while !at_end? && peek != '|' && peek != ')' && @error.nil?
+      piece = repeat!
+      out.concat!(piece)
+      skip_extended!
+    end
+    out
+  end
+
+  # repeat := atom quantifier?
+  def repeat! : Array(RegexInst)
+    a = atom!
+    skip_extended!
+    return a if at_end?
+    c = peek
+    min = -1
+    max = -1
+    if c == '*'
+      min = 0
+    elsif c == '+'
+      min = 1
+    elsif c == '?'
+      min = 0
+      max = 1
+    elsif c == '{' && brace_quantifier?
+      @pos += 1
+      min = number!
+      max = min
+      if peek == ','
+        @pos += 1
+        max = peek == '}' ? -1 : number!
+      end
+      if peek != '}'
+        fail!("bad {n,m} repetition")
+        return a
+      end
+      if max >= 0 && max < min
+        fail!("{n,m} repetition with m < n")
+        return a
+      end
+    else
+      return a
+    end
+    @pos += 1
+    greedy = true
+    if peek == '?'
+      greedy = false
+      @pos += 1
+    elsif peek == '+'
+      @pos += 1
+    end
+    repeated!(a, min, max, greedy)
+  end
+
+  def brace_quantifier? : Bool
+    i = @pos + 1
+    seen = false
+    while i < @chars.size && regex_digit?(@chars[i])
+      i += 1
+      seen = true
+    end
+    return false unless seen
+    if i < @chars.size && @chars[i] == ','
+      i += 1
+      while i < @chars.size && regex_digit?(@chars[i])
+        i += 1
+      end
+    end
+    i < @chars.size && @chars[i] == '}'
+  end
+
+  # A repetition count, at most MAX_REPEAT (PCRE's limit): a bigger one is
+  # an error rather than an overflow or a program too big to hold
+  # (security review 2026-10-30).
+  def number! : Int64
+    n = 0_i64
+    while !at_end? && regex_digit?(peek)
+      n = n * 10 + (peek.ord - 48).to_i64 if n <= RegexParser::MAX_REPEAT
+      @pos += 1
+    end
+    fail!("repetition count over #{RegexParser::MAX_REPEAT}") if n > RegexParser::MAX_REPEAT
+    n
+  end
+
+  # `a` repeated `min` to `max` times (`max` -1: no limit).
+  def repeated!(a : Array(RegexInst), min : Int64, max : Int64, greedy : Bool) : Array(RegexInst)
+    out = [] of RegexInst
+    copies = max < 0 ? min + 1 : max
+    if a.size * copies > RegexParser::MAX_CODE
+      fail!("pattern too large")
+      return out
+    end
+    i = 0
+    while i < min
+      out.concat!(a.clone)
+      i += 1
+    end
+    if max < 0
+      # A loop whose body may match nothing checks that a turn moved, so
+      # `(a*)*` can't spin. One whose body always moves needs no check,
+      # which lets matching remember failures (`Regex#memo?`).
+      mark = -1
+      if RegexParser.nullable?(a)
+        mark = @marks
+        @marks += 1
+      end
+      out.concat!(RegexParser.star(a, greedy, mark))
+    else
+      i = min
+      while i < max
+        out.concat!(RegexParser.quest(a.clone, greedy))
+        i += 1
+      end
+    end
+    out
+  end
+
+  def atom! : Array(RegexInst)
+    c = peek
+    @pos += 1
+    case c
+    when '('
+      group!
+    when '['
+      bracket!
+    when '.'
+      [RegexInst.new(op: RegexOp::ANY)]
+    when '^'
+      [RegexInst.new(op: RegexOp::BOL)]
+    when '$'
+      [RegexInst.new(op: RegexOp::EOL)]
+    when '\\'
+      escape!
+    when ')'
+      @pos -= 1
+      fail!("unmatched )")
+      [] of RegexInst
+    when '*', '+', '?'
+      @pos -= 1
+      fail!("nothing to repeat")
+      [] of RegexInst
+    else
+      [RegexInst.new(op: RegexOp::CHAR, ch: c)]
+    end
+  end
+
+  def group! : Array(RegexInst)
+    @depth += 1
+    if @depth > RegexParser::MAX_DEPTH
+      fail!("groups nested more than #{RegexParser::MAX_DEPTH} deep")
+      return [] of RegexInst
+    end
+    out = group_body!
+    @depth -= 1
+    out
+  end
+
+  def group_body! : Array(RegexInst)
+    if peek == '?'
+      @pos += 1
+      kind = peek
+      @pos += 1
+      if kind == ':'
+        body = alternation!
+        close_group!
+        return body
+      elsif kind == '=' || kind == '!'
+        body = alternation!
+        close_group!
+        out = [RegexInst.new(op: RegexOp::LOOK, x: body.size + 2, y: kind == '!' ? 1 : 0)]
+        out.concat!(body)
+        out << RegexInst.new(op: RegexOp::LOOKEND)
+        return out
+      elsif kind == '<' || kind == 'P' || kind == '\''
+        @pos += 1 if kind == 'P' && peek == '<'
+        name = ""
+        while !at_end? && peek != '>' && peek != '\''
+          name = name + peek.to_s
+          @pos += 1
+        end
+        @pos += 1
+        n = @groups
+        @groups += 1
+        @names[name] = n
+        return captured!(n)
+      else
+        fail!("unknown group (?#{kind}")
+        return [] of RegexInst
+      end
+    end
+    n = @groups
+    @groups += 1
+    captured!(n)
+  end
+
+  def captured!(n : Int64) : Array(RegexInst)
+    body = alternation!
+    close_group!
+    out = [RegexInst.new(op: RegexOp::SAVE, x: n * 2)]
+    out.concat!(body)
+    out << RegexInst.new(op: RegexOp::SAVE, x: n * 2 + 1)
+    out
+  end
+
+  def close_group!
+    if peek == ')'
+      @pos += 1
+    else
+      fail!("missing )")
+    end
+  end
+
+  def escape! : Array(RegexInst)
+    if at_end?
+      fail!("pattern ends with \\")
+      return [] of RegexInst
+    end
+    c = peek
+    @pos += 1
+    case c
+    when 'd' then [class_of!(RegexCls::DIGIT)]
+    when 'D' then [class_of!(RegexCls::NONDIGIT)]
+    when 'w' then [class_of!(RegexCls::WORD)]
+    when 'W' then [class_of!(RegexCls::NONWORD)]
+    when 's' then [class_of!(RegexCls::SPACE)]
+    when 'S' then [class_of!(RegexCls::NONSPACE)]
+    when 'b' then [RegexInst.new(op: RegexOp::WORDB)]
+    when 'B' then [RegexInst.new(op: RegexOp::NWORDB)]
+    when 'A' then [RegexInst.new(op: RegexOp::START)]
+    when 'z' then [RegexInst.new(op: RegexOp::END)]
+    when 'Z' then [RegexInst.new(op: RegexOp::ENDNL)]
+    else
+      if c >= '1' && c <= '9'
+        @pos -= 1
+        [RegexInst.new(op: RegexOp::BACKREF, x: number!)]
+      else
+        [RegexInst.new(op: RegexOp::CHAR, ch: escaped_char(c))]
+      end
+    end
+  end
+
+  def escaped_char(c : Char) : Char
+    case c
+    when 'n' then '\n'
+    when 't' then '\t'
+    when 'r' then '\r'
+    when 'f' then '\f'
+    when 'v' then '\v'
+    when 'e' then '\e'
+    when '0' then '\0'
+    else
+      c
+    end
+  end
+
+  def class_of!(kind : Int64) : RegexInst
+    @classes << RegexClass.new(items: [kind, 0_i64, 0_i64], negated: false)
+    RegexInst.new(op: RegexOp::CLASS, x: @classes.size - 1)
+  end
+
+  def bracket! : Array(RegexInst)
+    negated = false
+    if peek == '^'
+      negated = true
+      @pos += 1
+    end
+    items = [] of Int64
+    first = true
+    while !at_end? && (peek != ']' || first)
+      first = false
+      c = peek
+      @pos += 1
+      lo = 0
+      if c == '\\' && !at_end?
+        e = peek
+        @pos += 1
+        kind = case e
+               when 'd' then RegexCls::DIGIT
+               when 'D' then RegexCls::NONDIGIT
+               when 'w' then RegexCls::WORD
+               when 'W' then RegexCls::NONWORD
+               when 's' then RegexCls::SPACE
+               when 'S' then RegexCls::NONSPACE
+               else
+                 -1
+               end
+        if kind >= 0
+          items << kind
+          items << 0
+          items << 0
+          next
+        end
+        lo = escaped_char(e).ord.to_i64
+      elsif c == '[' && peek == ':'
+        name = ""
+        @pos += 1
+        while !at_end? && peek != ':'
+          name = name + peek.to_s
+          @pos += 1
+        end
+        @pos += 2
+        posix!(mut items, name)
+        next
+      else
+        lo = c.ord.to_i64
+      end
+      hi = lo
+      if peek == '-' && @pos + 1 < @chars.size && @chars[@pos + 1] != ']'
+        @pos += 1
+        d = peek
+        @pos += 1
+        if d == '\\' && !at_end?
+          d = escaped_char(peek)
+          @pos += 1
+        end
+        hi = d.ord.to_i64
+        if hi < lo
+          fail!("range out of order in [ ]")
+        end
+      end
+      items << RegexCls::RANGE
+      items << lo
+      items << hi
+    end
+    if at_end?
+      fail!("missing ]")
+      return [] of RegexInst
+    end
+    @pos += 1
+    @classes << RegexClass.new(items: items, negated: negated)
+    [RegexInst.new(op: RegexOp::CLASS, x: @classes.size - 1)]
+  end
+
+  def posix!(mut items : Array(Int64), name : String)
+    case name
+    when "digit"
+      items.concat!([RegexCls::DIGIT, 0_i64, 0_i64])
+    when "alpha"
+      items.concat!([RegexCls::RANGE, 97_i64, 122_i64, RegexCls::RANGE, 65_i64, 90_i64])
+    when "alnum"
+      items.concat!([RegexCls::RANGE, 97_i64, 122_i64, RegexCls::RANGE, 65_i64, 90_i64, RegexCls::DIGIT, 0_i64, 0_i64])
+    when "space"
+      items.concat!([RegexCls::SPACE, 0_i64, 0_i64])
+    when "upper"
+      items.concat!([RegexCls::RANGE, 65_i64, 90_i64])
+    when "lower"
+      items.concat!([RegexCls::RANGE, 97_i64, 122_i64])
+    when "word"
+      items.concat!([RegexCls::WORD, 0_i64, 0_i64])
+    else
+      fail!("unknown class [:#{name}:]")
+    end
+  end
+
+  # Whether `a` can match without moving: some path through it reaches its
+  # end past no instruction that takes a character.
+  def self.nullable?(a : Array(RegexInst)) : Bool
+    seen = [] of Bool
+    seen.resize!(a.size + 1, false)
+    todo = [0_i64]
+    while !todo.empty?
+      pc = todo[todo.size - 1]
+      todo.resize!(todo.size - 1, 0_i64)
+      next if pc < 0 || pc > a.size || seen[pc]
+      seen[pc] = true
+      return true if pc == a.size
+      op = a[pc].op
+      if op == RegexOp::CHAR || op == RegexOp::ANY || op == RegexOp::ANYNL || op == RegexOp::CLASS
+        next
+      elsif op == RegexOp::SPLIT
+        todo << pc + a[pc].x
+        todo << pc + a[pc].y
+      elsif op == RegexOp::JMP
+        todo << pc + a[pc].x
+      elsif op == RegexOp::LOOK
+        # Its body runs on its own; the match goes on past it.
+        todo << pc + a[pc].x
+      elsif op == RegexOp::MATCH || op == RegexOp::LOOKEND
+        next
+      else
+        # SAVE, CHECK, anchors, word boundaries and backreferences (which
+        # may match nothing) take no character.
+        todo << pc + 1
+      end
+    end
+    false
+  end
+
+  # `a|b`: try `a`, then `b`.
+  def self.alt(own a : Array(RegexInst), own b : Array(RegexInst)) : Array(RegexInst)
+    out = [RegexInst.new(op: RegexOp::SPLIT, x: 1, y: a.size + 2)]
+    out.concat!(a)
+    out << RegexInst.new(op: RegexOp::JMP, x: b.size + 1)
+    out.concat!(b)
+    out
+  end
+
+  # `a?`.
+  def self.quest(own a : Array(RegexInst), greedy : Bool) : Array(RegexInst)
+    n = a.size
+    out = [greedy ? RegexInst.new(op: RegexOp::SPLIT, x: 1, y: n + 1) : RegexInst.new(op: RegexOp::SPLIT, x: n + 1, y: 1)]
+    out.concat!(a)
+    out
+  end
+
+  # `a*`; with `mark` >= 0, a turn that moved nowhere ends the loop.
+  def self.star(a : Array(RegexInst), greedy : Bool, mark : Int64) : Array(RegexInst)
+    body = [] of RegexInst
+    body << RegexInst.new(op: RegexOp::SAVE, x: -1 - mark) if mark >= 0
+    body.concat!(a.clone)
+    body << RegexInst.new(op: RegexOp::CHECK, x: -1 - mark) if mark >= 0
+    n = body.size
+    out = [greedy ? RegexInst.new(op: RegexOp::SPLIT, x: 1, y: n + 2) : RegexInst.new(op: RegexOp::SPLIT, x: n + 2, y: 1)]
+    out.concat!(body)
+    out << RegexInst.new(op: RegexOp::JMP, x: -(n + 1))
+    out
+  end
+end
+
+# A regular expression (SPEC §14), written `/ab+c/i` or `%r{ab+c}`, or
+# made from a string with `Regex.new`. The syntax is PCRE's
+# common part: literals and escapes, `.`, classes (`[a-z]`, `[^0-9]`,
+# `\d \w \s` and their capitals, `[[:alpha:]]`), anchors (`^ $ \A \z \Z \b
+# \B`), groups (`( )`, `(?: )`, `(?<name> )`), lookahead (`(?= )`, `(?! )`),
+# backreferences (`\1`), alternation and greedy, lazy (`*?`) and possessive
+# quantifiers (`* + ? {n} {n,} {n,m}`; possessive ones match like greedy
+# ones). Options: `i` (ignore case), `m` (`.` matches newlines) and `x`
+# (spaces and `#` comments in the pattern are ignored). `^` and `$` match at
+# the start and end of the text (`$` also before a final newline). `\w`,
+# `\d` and `\s` are ASCII. Matching backtracks, written in Rain.
+#
+# ```rain
+# r = /(\d+)-(\d+)/
+# m = r.match("ages 10-20")
+# m.nil? ? "" : m[2] # => "20"
+# "a  b c".split(/\s+/) # => ["a", "b", "c"]
+# ```
+struct Regex
+  include Pattern
+
+  private new
+
+  # The pattern as written.
+  #
+  # ```rain
+  # /a+/.source # => "a+"
+  # ```
+  getter source : String
+
+  # Whether letters match either case (`/x/i`).
+  #
+  # ```rain
+  # /a/i.ignore_case # => true
+  # ```
+  getter ignore_case : Bool
+
+  # Whether `.` also matches a newline (`/x/m`).
+  #
+  # ```rain
+  # /a/m.multiline # => true
+  # ```
+  getter multiline : Bool
+
+  # Whether spaces and `#` comments in the pattern are ignored (`/x/x`).
+  #
+  # ```rain
+  # /a b/x.extended # => true
+  # ```
+  getter extended : Bool
+
+  @code : Array(RegexInst)
+  @classes : Array(RegexClass)
+  @groups : Int64
+  @marks : Int64
+  @names : Hash(String, Int64)
+  # Instructions that take a character, for the backtracking matcher's
+  # shortcuts (`search`): `firsts`, those one of which takes a match's
+  # first character (empty when that isn't known); `musts`, those every
+  # match passes through.
+  @firsts : Array(Int64)
+  # Whether each ASCII character is one the `firsts` take; empty when they are.
+  @first_ascii : Array(Bool)
+  @musts : Array(Int64)
+
+  # The regex for `source`; panics if it isn't
+  # one (`parse` returns the error instead).
+  #
+  # ```rain
+  # Regex.compile("b+").match("abbc").nil? # => false
+  # ```
+  def self.compile(source : String, ignore_case : Bool = false, multiline : Bool = false, extended : Bool = false) : Regex
+    r = Regex.parse(source, ignore_case: ignore_case, multiline: multiline, extended: extended)
+    panic("invalid regex /#{source}/: #{r.message}") if r.is_a?(RegexError)
+    r
+  end
+
+  # The regex for `source`, or what's wrong with it.
+  #
+  # ```rain
+  # Regex.parse("(").is_a?(RegexError) # => true
+  # ```
+  def self.parse(source : String, ignore_case : Bool = false, multiline : Bool = false, extended : Bool = false) : Regex | RegexError
+    p = RegexParser.new(chars: source.chars, extended: extended)
+    code = p.alternation!
+    if p.error.nil? && !p.at_end?
+      p.fail!("unmatched )")
+    end
+    if e = p.error
+      return RegexError.new(message: e.clone, at: p.error_at)
+    end
+    code << RegexInst.new(op: RegexOp::MATCH)
+    if multiline
+      code = code.map do |i|
+        i.op == RegexOp::ANY ? RegexInst.new(op: RegexOp::ANYNL) : i.clone
+      end
+    end
+    classes = p.classes.map do |k|
+      ascii = [] of Bool
+      c = 0
+      while c < 128
+        ascii << Regex.class_takes?(k, c.chr, ignore_case)
+        c += 1
+      end
+      RegexClass.new(items: k.items.clone, negated: k.negated, ascii: ascii)
+    end
+    firsts = Regex.first_atoms(code)
+    musts = Regex.must_atoms(code)
+    made = Regex.new(
+      source: source.clone,
+      ignore_case: ignore_case,
+      multiline: multiline,
+      extended: extended,
+      code: code,
+      classes: classes,
+      groups: p.groups,
+      marks: p.marks,
+      names: p.names.clone,
+      firsts: firsts,
+      musts: musts,
+      first_ascii: [] of Bool,
+    )
+    unless made.@firsts.empty?
+      c = 0_i32
+      while c < 128
+        made.@first_ascii << made.@firsts.any? { |pc| made.takes?(made.@code[pc], c.chr) }
+        c += 1
+      end
+    end
+    made
+  end
+
+  # `text` with every character that means something in a pattern
+  # escaped, so `Regex.compile(Regex.escape(text))` matches `text`
+  # literally.
+  #
+  # ```rain
+  # Regex.escape("1+1=2?") # => "1\\+1=2\\?"
+  # ```
+  def self.escape(text : String) : String
+    out = ""
+    text.each_char do |c|
+      out << "\\" if ".^$*+?()[]{}|\\/-".includes?(c.to_s)
+      out << c.to_s
+    end
+    out
+  end
+
+  # How many groups it has, not counting the whole match.
+  #
+  # ```rain
+  # /(a)(?:b)(c)/.capture_count # => 2
+  # ```
+  def capture_count : Int64 = @groups - 1
+
+  # The names of its named groups, in order.
+  #
+  # ```rain
+  # /(?<y>\d+)-(?<m>\d+)/.names # => ["y", "m"]
+  # ```
+  def names : Array(String)
+    out = [] of String
+    i = 1
+    while i < @groups
+      @names.each { |k, v| out << k.clone if v == i }
+      i += 1
+    end
+    out
+  end
+
+  # The first match in `text` at or after character `from`, or `nil`.
+  #
+  # ```rain
+  # m = /o+/.match("foo boo", 4)
+  # m.nil? ? -1 : m.begin # => 5
+  # ```
+  def match(text : String, from : Int64 = 0) : RegexMatch?
+    bytes = text_bytes(text)
+    chars = text_chars(text, bytes)
+    size = Regex.length(bytes, chars)
+    start = from < 0 ? size + from : from
+    filter = filter_for(size - start)
+    steps = 0_i64
+    found = search(bytes, chars, start, false, mut steps, mut filter)
+    return nil if found.nil?
+    offsets = Regex.byte_offsets(chars)
+    RegexMatch.new(text: Shared.new(text.clone), slots: found.clone, bytes: Regex.bytes_of(found, offsets), names: @names.clone)
+  end
+
+  # Whether it matches somewhere in `text`.
+  #
+  # ```rain
+  # /\d/.matches?("a1") # => true
+  # ```
+  def matches?(text : String) : Bool = !index_in(text, 0).nil?
+
+  # The first match in `chars` at or after `from` (only at `from` when
+  # `anchored`): the start and end of the match and of each group.
+  #
+  # ```rain
+  # /b+/.match_chars("abbc".chars, 0, anchored: false) # => [1, 3]
+  # /b+/.match_chars("abbc".chars, 0, anchored: true) # => nil
+  # ```
+  def match_chars(chars : Array(Char), from : Int64, anchored : Bool) : Array(Int64)?
+    steps = 0_i64
+    none = RegexFilter.new
+    search([] of UInt8, chars, from, anchored, mut steps, mut none)
+  end
+
+  # The first match in `chars` at or after `from` (only at `from` when
+  # `anchored`): the start and end of the match and of each group. A
+  # pattern with a backreference, or one whose failed choices can be
+  # remembered (`memo?`), runs on the backtracking matcher; the rest
+  # (lookaheads, loops that may match nothing) on the Pike VM, which takes
+  # time in proportion to the pattern's size times the text's whatever the
+  # pattern (2026-11-02, security review finding 12).
+  #
+  # `steps` counts the backtracking matcher's work for a pattern with a
+  # backreference, shared by every search of one call (`scan`, `split`,
+  # `gsub`): past `Regex.step_limit` it panics (R0112).
+  private def search(bytes : Array(UInt8), chars : Array(Char), from : Int64, anchored : Bool, mut steps : Int64, mut filter : RegexFilter) : Array(Int64)?
+    n = Regex.length(bytes, chars)
+    return nil if from < 0 || from > n
+    memo = memo?
+    if !memo && pike?
+      return pike_search(chars, from, anchored)
+    end
+    start = from
+    # Failed choices are remembered across starts.
+    seen = [] of UInt64
+    if memo
+      # Each start counts on its own: these patterns take time in
+      # proportion to the pattern times the text (`memo?`).
+      slots = Regex.blank_slots(@groups * 2 + @marks)
+      fixed = anchored || anchored?
+      if !fixed && !filter.sets.empty?
+        state = 0_i64
+        pos = from
+        while pos < n
+          c = bytes.empty? ? chars[pos].ord.to_i64 : bytes[pos].to_i64
+          c = 128 if c > 128
+          to = filter.next[state + c]
+          to = filter_step(mut filter, state, c) if to == RegexFilter::UNKNOWN
+          pos += 1
+          if to >= 0
+            state = to.to_i64
+            start = pos if state == 0
+            next
+          end
+          break if to == RegexFilter::FULL
+          # A match may end here: if one does, it starts at or after `start`.
+          while start < pos
+            if may_start?(bytes, chars, start) && try_at(bytes, chars, start, mut slots, mut seen)
+              return slots[0, @groups * 2]
+            end
+            start += 1
+          end
+          state = 0
+        end
+        return nil if pos >= n && !filter.sets.empty?
+      end
+      while start <= n
+        if may_start?(bytes, chars, start) && try_at(bytes, chars, start, mut slots, mut seen)
+          return slots[0, @groups * 2]
+        end
+        return nil if fixed
+        start += 1
+      end
+      return nil
+    end
+    # Patterns with a backreference (H-55, 2026-11-04): one step budget
+    # for the whole search, across start positions, so a match that fails
+    # at every start can't take 50 million steps at each. Two shortcuts
+    # skip starts that can't match: a character no first instruction
+    # takes, and a start past the last character some instruction every
+    # match passes through can take (then no later start matches either).
+    next_must = [] of Int64
+    next_must.resize!(@musts.size, -1_i64)
+    fixed = anchored || anchored?
+    while start <= n
+      i = 0
+      while i < @musts.size
+        if next_must[i] < start
+          at = start
+          inst = @code[@musts[i]]
+          while at < n && !takes?(inst, Regex.char_at(bytes, chars, at))
+            at += 1
+          end
+          return nil if at >= n
+          next_must[i] = at
+        end
+        i += 1
+      end
+      first = @firsts.empty?
+      if !first && start < n
+        j = 0
+        while !first && j < @firsts.size
+          first = takes?(@code[@firsts[j]], Regex.char_at(bytes, chars, start))
+          j += 1
+        end
+      end
+      if first
+        slots = Regex.blank_slots(@groups * 2 + @marks)
+        e = run(bytes, chars, 0, start, mut slots, memo, mut seen, mut steps)
+        if e >= 0
+          slots[0] = start
+          slots[1] = e
+          return slots[0, @groups * 2]
+        end
+      end
+      return nil if fixed
+      start += 1
+    end
+    nil
+  end
+
+  # Whether the whole match at `start` succeeds, its slots left in `slots`.
+  private def try_at(bytes : Array(UInt8), chars : Array(Char), start : Int64, mut slots : Array(Int64), mut seen : Array(UInt64)) : Bool
+    i = 0
+    while i < slots.size
+      slots[i] = -1
+      i += 1
+    end
+    steps = 0_i64
+    e = run(bytes, chars, 0, start, mut slots, true, mut seen, mut steps)
+    return false if e < 0
+    slots[0] = start
+    slots[1] = e
+    true
+  end
+
+  # Whether a match can start at `start`, by its first character.
+  private def may_start?(bytes : Array(UInt8), chars : Array(Char), start : Int64) : Bool
+    return true if @firsts.empty?
+    return false if start >= Regex.length(bytes, chars)
+    c = Regex.char_at(bytes, chars, start)
+    o = c.ord.to_i64
+    return @first_ascii[o] if o < 128
+    @firsts.any? { |pc| takes?(@code[pc], c) }
+  end
+
+  # ----- the text, and the filter (2026-12-25) -----
+  #
+  # The matchers read the text as `bytes` when it's all ASCII, where a
+  # character's index is its byte's, else as `chars`; the other is empty.
+
+  private def text_bytes(text : String) : Array(UInt8)
+    (memo? || !pike?) && text.ascii_only? ? text.bytes : [] of UInt8
+  end
+
+  private def text_chars(text : String, bytes : Array(UInt8)) : Array(Char) = bytes.empty? ? text.chars : [] of Char
+
+  private def self.length(bytes : Array(UInt8), chars : Array(Char)) : Int64 = bytes.empty? ? chars.size : bytes.size
+
+  private def self.char_at(bytes : Array(UInt8), chars : Array(Char), index : Int64) : Char
+    bytes.empty? ? chars[index] : bytes[index].to_i32.chr
+  end
+
+  # The filter for searching a text of `size` characters. It has no states
+  # (the search goes without) for a short text, which wouldn't repay making
+  # them, or a pattern it can't help: one that may match nothing, or that
+  # only the other matchers run.
+  #
+  # A filter reads the text once, a table lookup per character, and says
+  # where a match may end and the first place that match can start. Each
+  # state is the set of instructions some start is waiting at. It takes
+  # every `^`, `$` and `\b` as true, so it stops at every real match and at
+  # some that aren't: the backtracking matcher then decides, at each start.
+  private def filter_for(size : Int64) : RegexFilter
+    filter = RegexFilter.new
+    return filter if size < 2000 || @code.size > 2000 || anchored? || !memo?
+    atoms = [] of Int64
+    seen = [] of Bool
+    seen.resize!(@code.size, false)
+    filter.add!(atoms) unless filter_reach(0, mut atoms, mut seen)
+    filter
+  end
+
+  # Adds the instructions that take a character and can be reached from `pc`
+  # without taking one; whether the end of the pattern can be, too.
+  private def filter_reach(pc : Int64, mut atoms : Array(Int64), mut seen : Array(Bool)) : Bool
+    ends = false
+    todo = [pc]
+    while at = todo.pop!
+      next if seen[at]
+      seen[at] = true
+      inst = @code[at]
+      if Regex.atom?(inst.op)
+        atoms << at
+      elsif inst.op == RegexOp::MATCH
+        ends = true
+      elsif inst.op == RegexOp::SPLIT
+        todo << at + inst.x
+        todo << at + inst.y
+      elsif inst.op == RegexOp::JMP
+        todo << at + inst.x
+      else
+        todo << at + 1
+      end
+    end
+    ends
+  end
+
+  # Where the filter goes from the state at `state` with character `c` (128
+  # for any past ASCII), worked out once and kept in its table. State 0 is
+  # the one where every start before has failed; another state with the same
+  # instructions is a different one.
+  private def filter_step(mut filter : RegexFilter, state : Int64, c : Int64) : Int32
+    atoms = [] of Int64
+    seen = [] of Bool
+    seen.resize!(@code.size, false)
+    ends = false
+    filter.sets[state // 129].each do |pc|
+      ends = true if filter_takes?(@code[pc], c) && filter_reach(pc + 1, mut atoms, mut seen)
+    end
+    to = 0_i32
+    if ends
+      to = RegexFilter::ENDS
+    elsif !atoms.empty?
+      filter_reach(0, mut atoms, mut seen)
+      atoms.sort!
+      to = filter.add!(atoms)
+    end
+    return to if to == RegexFilter::FULL
+    filter.next[state + c] = to
+    to
+  end
+
+  # Whether a class may take characters past ASCII (it may say yes when
+  # none is).
+  private def self.past_ascii?(cls : RegexClass) : Bool
+    return true if cls.negated
+    i = 0
+    while i < cls.items.size
+      return true if cls.items[i] != RegexCls::RANGE || cls.items[i + 2] >= 128
+      i += 3
+    end
+    false
+  end
+
+  # Whether an instruction may take character `c`, or (128) some character
+  # past ASCII.
+  private def filter_takes?(inst : RegexInst, c : Int64) : Bool
+    return takes?(inst, c.to_i32.chr) if c < 128
+    if inst.op == RegexOp::CHAR
+      @ignore_case || inst.ch.ord >= 128
+    elsif inst.op == RegexOp::CLASS
+      @ignore_case || Regex.past_ascii?(@classes[inst.x])
+    else
+      true
+    end
+  end
+
+  # How many steps the backtracking matcher may take on a text of `n`
+  # characters before it panics (R0112): 50 million, and 100 more per
+  # character, so work in proportion to the text never reaches it
+  # (H-55, 2026-11-04: counted per
+  # call, not per start position).
+  private def self.step_limit(n : Int64) : Int64 = 50_000_000_i64 + 100_i64 * n
+
+  # Whether instruction `inst`, one that takes a character (a literal,
+  # `.` or a class), takes `c`.
+  private def takes?(inst : RegexInst, c : Char) : Bool
+    op = inst.op
+    if op == RegexOp::CHAR
+      same?(c, inst.ch)
+    elsif op == RegexOp::CLASS
+      in_class?(inst.x, c)
+    elsif op == RegexOp::ANY
+      c != '\n'
+    else
+      true
+    end
+  end
+
+  # Whether an instruction takes a character: a literal, `.` or a class.
+  private def self.atom?(op : Int64) : Bool
+    op == RegexOp::CHAR || op == RegexOp::CLASS || op == RegexOp::ANY || op == RegexOp::ANYNL
+  end
+
+  # The instructions that can take a match's first character: those
+  # reached from the start without taking one. Empty when a match may be
+  # empty, may start with a backreference, or there are over 16 (no
+  # shortcut then). Lookaheads take nothing, so the search goes past them.
+  private def self.first_atoms(code : Array(RegexInst)) : Array(Int64)
+    out = [] of Int64
+    return out if code.size > 100000
+    seen = [] of Bool
+    seen.resize!(code.size, false)
+    todo = [0_i64]
+    while !todo.empty?
+      pc = todo[todo.size - 1]
+      todo.resize!(todo.size - 1, 0_i64)
+      next if pc < 0 || pc >= code.size || seen[pc]
+      seen[pc] = true
+      op = code[pc].op
+      if Regex.atom?(op)
+        out << pc
+        return [] of Int64 if out.size > 16
+      elsif op == RegexOp::MATCH || op == RegexOp::LOOKEND || op == RegexOp::BACKREF
+        return [] of Int64
+      elsif op == RegexOp::SPLIT
+        todo << pc + code[pc].y
+        todo << pc + code[pc].x
+      elsif op == RegexOp::JMP || op == RegexOp::LOOK
+        todo << pc + code[pc].x
+      else
+        todo << pc + 1
+      end
+    end
+    out.sort
+  end
+
+  # Literals and classes every match takes a character with: the end
+  # can't be reached from the start without passing them (lookahead
+  # bodies don't count). At most four, from patterns of at most 2,000
+  # instructions (the check is quadratic).
+  private def self.must_atoms(code : Array(RegexInst)) : Array(Int64)
+    out = [] of Int64
+    return out if code.size > 2000
+    pc = 0
+    while pc < code.size && out.size < 4
+      op = code[pc].op
+      if (op == RegexOp::CHAR || op == RegexOp::CLASS) && !Regex.reaches_end?(code, pc)
+        out << pc.to_i64
+      end
+      pc += 1
+    end
+    out
+  end
+
+  # Whether the end of `code` (its MATCH) can be reached from the start
+  # without passing instruction `avoid`.
+  private def self.reaches_end?(code : Array(RegexInst), avoid : Int64) : Bool
+    seen = [] of Bool
+    seen.resize!(code.size, false)
+    todo = [0_i64]
+    while !todo.empty?
+      pc = todo[todo.size - 1]
+      todo.resize!(todo.size - 1, 0_i64)
+      next if pc < 0 || pc >= code.size || pc == avoid || seen[pc]
+      seen[pc] = true
+      op = code[pc].op
+      if op == RegexOp::MATCH
+        return true
+      elsif op == RegexOp::LOOKEND
+        next
+      elsif op == RegexOp::SPLIT
+        todo << pc + code[pc].x
+        todo << pc + code[pc].y
+      elsif op == RegexOp::JMP || op == RegexOp::LOOK
+        todo << pc + code[pc].x
+      else
+        todo << pc + 1
+      end
+    end
+    false
+  end
+
+  # Where each character of `chars` starts in the UTF-8 text they came
+  # from, and the text's size at the end: byte offsets for slicing the
+  # text by character positions without scanning it each time. Empty when
+  # `chars` is (an ASCII text's bytes were read instead): an offset is then
+  # the position itself.
+  private def self.byte_offsets(chars : Array(Char)) : Array(Int64)
+    out = [] of Int64
+    return out if chars.empty?
+    at = 0_i64
+    chars.each do |c|
+      out << at
+      at += c.bytesize
+    end
+    out << at
+    out
+  end
+
+  private def self.offset(offsets : Array(Int64), at : Int64) : Int64 = offsets.empty? ? at : offsets[at]
+
+  # The byte offsets of match slots (character positions; -1 stays -1).
+  private def self.bytes_of(slots : Array(Int64), offsets : Array(Int64)) : Array(Int64)
+    slots.map { |x| x < 0 ? -1_i64 : Regex.offset(offsets, x) }
+  end
+
+  # Each named group's number.
+  #
+  # ```rain
+  # /(a)(?<b>b)/.group_numbers # => {"b" => 2}
+  # ```
+  def group_numbers : Hash(String, Int64) = @names.clone
+
+  # Every match in `text`, left to right; an empty match moves on by one
+  # character.
+  #
+  # ```rain
+  # /\d+/.scan("a1b22").map { |m| m[0] } # => ["1", "22"]
+  # ```
+  def scan(text : String) : Array(RegexMatch)
+    out = [] of RegexMatch
+    # The text is converted and copied once, and the matches share the
+    # copy, so a scan takes time in proportion to the text and the number
+    # of matches rather than their product (security review finding 28).
+    bytes = text_bytes(text)
+    chars = text_chars(text, bytes)
+    offsets = Regex.byte_offsets(chars)
+    shared = Shared.new(text.clone)
+    from = 0_i64
+    size = Regex.length(bytes, chars)
+    filter = filter_for(size)
+    steps = 0_i64
+    while from <= size
+      found = search(bytes, chars, from, false, mut steps, mut filter)
+      break if found.nil?
+      from = found[1] == found[0] ? found[1] + 1 : found[1]
+      out << RegexMatch.new(text: shared.share, slots: found.clone, bytes: Regex.bytes_of(found, offsets), names: @names.clone)
+    end
+    out
+  end
+
+  # `n` slots holding -1.
+  private def self.blank_slots(n : Int64) : Array(Int64)
+    out = [] of Int64
+    out.resize!(n, -1)
+    out
+  end
+
+  # Whether a failed try from an instruction at a position fails whenever
+  # it's tried again, so it needn't be: true unless the pattern has a
+  # backreference, a lookahead or a loop that may match nothing, whose
+  # outcome depends on what was matched before. Remembering failures makes
+  # a match take time in proportion to the pattern's size times the text's
+  # instead of exponential time for patterns like `(a+)+$` or `(a|a)*b`
+  # (security review 2026-10-30).
+  private def memo? : Bool
+    !@code.any? { |i| i.op == RegexOp::BACKREF || i.op == RegexOp::LOOK || i.op == RegexOp::CHECK }
+  end
+
+  # Whether the pattern can only match at the start (it begins with `^`
+  # or `\A`).
+  private def anchored? : Bool
+    op = @code[0].op
+    op == RegexOp::BOL || op == RegexOp::START
+  end
+
+  private def same?(a : Char, b : Char) : Bool
+    a == b || (@ignore_case && a.downcase == b.downcase)
+  end
+
+  private def in_class?(cls : Int64, c : Char) : Bool
+    o = c.ord.to_i64
+    if o < 128 && !@classes[cls].ascii.empty?
+      return @classes[cls].ascii[o]
+    end
+    Regex.class_takes?(@classes[cls], c, @ignore_case)
+  end
+
+  # Whether class `k` takes `c`, with `ignore_case`.
+  private def self.class_takes?(k : RegexClass, c : Char, ignore_case : Bool) : Bool
+    found = Regex.class_has?(k, c)
+    if !found && ignore_case
+      found = Regex.class_has?(k, c.downcase) || Regex.class_has?(k, c.upcase)
+    end
+    found != k.negated
+  end
+
+  private def self.class_has?(k : RegexClass, c : Char) : Bool
+    o = c.ord.to_i64
+    i = 0
+    n = k.items.size
+    while i < n
+      kind = k.items[i]
+      hit = case kind
+            when RegexCls::RANGE then o >= k.items[i + 1] && o <= k.items[i + 2]
+            when RegexCls::DIGIT then regex_digit?(c)
+            when RegexCls::NONDIGIT then !regex_digit?(c)
+            when RegexCls::WORD then regex_word?(c)
+            when RegexCls::NONWORD then !regex_word?(c)
+            when RegexCls::SPACE then regex_space?(c)
+            else
+              !regex_space?(c)
+            end
+      return true if hit
+      i += 3
+    end
+    false
+  end
+
+  # Runs the code from `pc` with the text at `pos`: where the match ends,
+  # or -1. `slots` holds group starts and ends, then loop marks (as
+  # negative slot numbers in the code). With `memo` (see `memo?`), once a
+  # match has taken a while, `seen` remembers each choice tried (a bit per
+  # instruction and position, kept across start positions), and a choice
+  # tried before fails at once.
+  private def run(bytes : Array(UInt8), chars : Array(Char), start_pc : Int64, start_pos : Int64, mut slots : Array(Int64), memo : Bool, mut seen : Array(UInt64), mut steps : Int64) : Int64
+    stack = [] of Int64
+    pc = start_pc
+    pos = start_pos
+    n = Regex.length(bytes, chars)
+    width = n + 1
+    limit = Regex.step_limit(n)
+    # At most 2^31 bits (256 MiB); a larger text goes on without it.
+    use_memo = memo && @code.size <= 2147483648 // width
+    while true
+      steps += 1
+      if use_memo && seen.empty? && steps > 10000
+        seen.resize!((@code.size * width + 63) // 64, 0_u64)
+      end
+      panic("regex /#{@source}/ took too many steps on this text") if steps > limit
+      inst = @code[pc]
+      op = inst.op
+      ok = true
+      if op == RegexOp::CHAR
+        if pos < n && same?(Regex.char_at(bytes, chars, pos), inst.ch)
+          pos += 1
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::ANY
+        if pos < n && Regex.char_at(bytes, chars, pos) != '\n'
+          pos += 1
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::ANYNL
+        if pos < n
+          pos += 1
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::CLASS
+        if pos < n && in_class?(inst.x, Regex.char_at(bytes, chars, pos))
+          pos += 1
+          pc += 1
+        else
+          ok = false
+        end
+      elsif !memo && op == RegexOp::SPLIT && inst.x == 1 && inst.y == 3 && pc + 2 < @code.size && @code[pc + 2].op == RegexOp::JMP && @code[pc + 2].x == -2 && Regex.atom?(@code[pc + 1].op)
+        # A greedy loop over one literal or class (`\w+`'s loop): take as
+        # many as it can at once, and keep one entry for giving them back
+        # one by one, last first, as the loop's own choices would.
+        one = @code[pc + 1]
+        p = pos
+        while p < n && takes?(one, Regex.char_at(bytes, chars, p))
+          p += 1
+        end
+        steps += p - pos
+        if p > pos
+          stack << -(pc + 4)
+          stack << pos
+          stack << p - 1
+        end
+        pos = p
+        pc += 3
+      elsif op == RegexOp::SPLIT
+        tried = false
+        unless seen.empty?
+          at = pc * width + pos
+          bit = 1_u64 << (at % 64).to_u64
+          tried = (seen[at // 64] & bit) != 0_u64
+          seen[at // 64] = seen[at // 64] | bit
+        end
+        if tried
+          ok = false
+        else
+          stack << 0
+          stack << pc + inst.y
+          stack << pos
+          pc += inst.x
+        end
+      elsif op == RegexOp::JMP
+        pc += inst.x
+      elsif op == RegexOp::SAVE
+        slot = inst.x < 0 ? @groups * 2 - 1 - inst.x : inst.x
+        stack << 1
+        stack << slot
+        stack << slots[slot]
+        slots[slot] = pos
+        pc += 1
+      elsif op == RegexOp::CHECK
+        slot = @groups * 2 - 1 - inst.x
+        if slots[slot] == pos
+          ok = false
+        else
+          pc += 1
+        end
+      elsif op == RegexOp::MATCH || op == RegexOp::LOOKEND
+        return pos
+      elsif op == RegexOp::BOL
+        if pos == 0
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::EOL || op == RegexOp::ENDNL
+        if pos == n || (pos == n - 1 && Regex.char_at(bytes, chars, pos) == '\n')
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::START
+        if pos == 0
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::END
+        if pos == n
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::WORDB || op == RegexOp::NWORDB
+        before = pos > 0 && regex_word?(Regex.char_at(bytes, chars, pos - 1))
+        after = pos < n && regex_word?(Regex.char_at(bytes, chars, pos))
+        if (before != after) == (op == RegexOp::WORDB)
+          pc += 1
+        else
+          ok = false
+        end
+      elsif op == RegexOp::BACKREF
+        g = inst.x
+        if g >= @groups
+          ok = false
+        else
+          s = slots[g * 2]
+          e = slots[g * 2 + 1]
+          if s < 0 || e < 0
+            ok = false
+          else
+            len = e - s
+            if pos + len > n
+              ok = false
+            else
+              k = 0
+              while k < len && same?(Regex.char_at(bytes, chars, pos + k), Regex.char_at(bytes, chars, s + k))
+                k += 1
+              end
+              steps += k
+              if k == len
+                pos += len
+                pc += 1
+              else
+                ok = false
+              end
+            end
+          end
+        end
+      else
+        # RegexOp::LOOK: the body runs on its own from here; its captures are
+        # dropped.
+        copy = slots.clone
+        none = [] of UInt64
+        found = run(bytes, chars, pc + 1, pos, mut copy, false, mut none, mut steps) >= 0
+        if found != (inst.y == 1)
+          pc += inst.x
+        else
+          ok = false
+        end
+      end
+      next if ok
+      # Back to the last choice, undoing saves on the way.
+      while true
+        return -1 if stack.empty?
+        top = stack.size
+        kind = stack[top - 3]
+        a = stack[top - 2]
+        v = stack[top - 1]
+        if kind < 0
+          # A greedy loop's characters given back: the next try is at `v`.
+          if v > a
+            stack[top - 1] = v - 1
+          else
+            stack.resize!(top - 3, 0)
+          end
+          pc = -kind - 1
+          pos = v
+          break
+        end
+        stack.resize!(top - 3, 0)
+        if kind == 1
+          slots[a] = v
+        else
+          pc = a
+          pos = v
+          break
+        end
+      end
+    end
+    -1
+  end
+
+  # ----- the Pike VM (2026-11-02, security review finding 12) -----
+  #
+  # Runs the same code as `run` on every thread of the match at once, a
+  # character at a time, in priority order, so it finds the same match a
+  # backtracker would (leftmost, then the first alternative), in time
+  # proportional to the pattern's size times the text's. Two threads at
+  # the same instruction and position have the same future, except for
+  # loops that may match nothing (CHECK), whose marks say whether an
+  # iteration has consumed anything: so threads are told apart by their
+  # instruction and which marks are at the current position, and only the
+  # first (highest priority) of each kind is kept. A lookahead runs the VM
+  # on its body from the current position.
+
+  # Whether the Pike VM can run the pattern: no backreference (whose
+  # outcome depends on what a group matched, which threads don't keep
+  # apart), and few enough marks for its table of threads seen.
+  private def pike? : Bool
+    return false if @code.any? { |i| i.op == RegexOp::BACKREF }
+    @marks <= 12 && @code.size * (1_i64 << @marks) <= 4_000_000
+  end
+
+  # The first match at or after `from` (only at `from` when `anchored`).
+  private def pike_search(chars : Array(Char), from : Int64, anchored : Bool) : Array(Int64)?
+    seen = [] of Int64
+    seen.resize!(@code.size * (1_i64 << @marks), 0_i64)
+    gen = [0_i64]
+    blank = Regex.blank_slots(@groups * 2 + @marks)
+    found = pike_run(chars, 0, from, anchored || anchored?, blank, mut seen, mut gen, any: false)
+    return nil if found.nil?
+    found[0, @groups * 2]
+  end
+
+  # Runs the code from `start_pc`, starting a thread at `from` and, unless
+  # `fixed`, at each later position until something matches: the match's
+  # slots (from `init`, with the start and end in slots 0 and 1), or nil.
+  # With `any`, the first match found is enough (a lookahead's body).
+  # `seen` holds, per instruction and set of marks at the position, the
+  # generation (from `gen`) of the list of threads that last reached it.
+  private def pike_run(chars : Array(Char), start_pc : Int64, from : Int64, fixed : Bool, init : Array(Int64), mut seen : Array(Int64), mut gen : Array(Int64), any : Bool) : Array(Int64)?
+    stride = @groups * 2 + @marks
+    n = chars.size
+    cpcs = [] of Int64
+    ccaps = [] of Int64
+    npcs = [] of Int64
+    ncaps = [] of Int64
+    work = init.clone
+    jobs = [] of Int64
+    matched : Array(Int64)? = nil
+    pos = from
+    gen[0] += 1
+    cgen = gen[0]
+    while true
+      if matched.nil? && (pos == from || !fixed)
+        # A new thread, after every other (a later start is a worse match).
+        k = 0
+        while k < stride
+          work[k] = init[k]
+          k += 1
+        end
+        work[0] = pos
+        pike_add(chars, start_pc, pos, mut work, mut cpcs, mut ccaps, mut jobs, mut seen, mut gen, cgen)
+      end
+      break if cpcs.empty? && (!matched.nil? || fixed || pos >= n)
+      gen[0] += 1
+      ngen = gen[0]
+      npcs.clear!
+      ncaps.clear!
+      i = 0
+      count = cpcs.size
+      while i < count
+        pc = cpcs[i]
+        op = @code[pc].op
+        if op == RegexOp::MATCH || op == RegexOp::LOOKEND
+          # Threads after this one are worse matches: they stop here.
+          m = ccaps[i * stride, stride]
+          m[1] = pos
+          return m if any
+          matched = m
+          break
+        end
+        if pos < n && pike_takes?(pc, chars[pos])
+          k = 0
+          while k < stride
+            work[k] = ccaps[i * stride + k]
+            k += 1
+          end
+          pike_add(chars, pc + 1, pos + 1, mut work, mut npcs, mut ncaps, mut jobs, mut seen, mut gen, ngen)
+        end
+        i += 1
+      end
+      break if pos >= n
+      t = cpcs
+      cpcs = npcs
+      npcs = t
+      tc = ccaps
+      ccaps = ncaps
+      ncaps = tc
+      cgen = ngen
+      pos += 1
+    end
+    matched
+  end
+
+  # Whether the instruction at `pc` (one that consumes a character) takes `c`.
+  private def pike_takes?(pc : Int64, c : Char) : Bool
+    op = @code[pc].op
+    if op == RegexOp::CHAR
+      same?(c, @code[pc].ch)
+    elsif op == RegexOp::ANY
+      c != '\n'
+    elsif op == RegexOp::ANYNL
+      true
+    elsif op == RegexOp::CLASS
+      in_class?(@code[pc].x, c)
+    else
+      false
+    end
+  end
+
+  # Adds the threads that start at `pc` with slots `work` at `pos` to the
+  # list (`pcs`, and `caps` with each thread's slots), following jumps,
+  # choices (the first one first), saves and zero-width checks, so the list
+  # holds only instructions that consume a character or end the match.
+  # `jobs` is the work list: (0, pc, _) to visit an instruction, (1, slot,
+  # value) to undo a save once everything after it has been added. `work`
+  # is as it was when this returns.
+  private def pike_add(chars : Array(Char), pc0 : Int64, pos : Int64, mut work : Array(Int64), mut pcs : Array(Int64), mut caps : Array(Int64), mut jobs : Array(Int64), mut seen : Array(Int64), mut gen : Array(Int64), g : Int64)
+    n = chars.size
+    stride = @groups * 2 + @marks
+    base = jobs.size
+    jobs << 0
+    jobs << pc0
+    jobs << 0
+    while jobs.size > base
+      top = jobs.size
+      kind = jobs[top - 3]
+      a = jobs[top - 2]
+      b = jobs[top - 1]
+      jobs.resize!(top - 3, 0)
+      if kind == 1
+        work[a] = b
+        next
+      end
+      pc = a
+      mask = 0_i64
+      k = 0
+      while k < @marks
+        mask = mask | (1_i64 << k) if work[@groups * 2 + k] == pos
+        k += 1
+      end
+      key = pc * (1_i64 << @marks) + mask
+      next if seen[key] == g
+      seen[key] = g
+      op = @code[pc].op
+      if op == RegexOp::JMP
+        jobs << 0
+        jobs << pc + @code[pc].x
+        jobs << 0
+      elsif op == RegexOp::SPLIT
+        jobs << 0
+        jobs << pc + @code[pc].y
+        jobs << 0
+        jobs << 0
+        jobs << pc + @code[pc].x
+        jobs << 0
+      elsif op == RegexOp::SAVE
+        x = @code[pc].x
+        slot = x < 0 ? @groups * 2 - 1 - x : x
+        jobs << 1
+        jobs << slot
+        jobs << work[slot]
+        work[slot] = pos
+        jobs << 0
+        jobs << pc + 1
+        jobs << 0
+      else
+        go = false
+        if op == RegexOp::CHECK
+          go = work[@groups * 2 - 1 - @code[pc].x] != pos
+        elsif op == RegexOp::BOL || op == RegexOp::START
+          go = pos == 0
+        elsif op == RegexOp::EOL || op == RegexOp::ENDNL
+          go = pos == n || (pos == n - 1 && chars[pos] == '\n')
+        elsif op == RegexOp::END
+          go = pos == n
+        elsif op == RegexOp::WORDB || op == RegexOp::NWORDB
+          before = pos > 0 && regex_word?(chars[pos - 1])
+          after = pos < n && regex_word?(chars[pos])
+          go = (before != after) == (op == RegexOp::WORDB)
+        elsif op == RegexOp::LOOK
+          # The body, from here only (`fixed`), until any match.
+          fixed = true
+          found = !pike_run(chars, pc + 1, pos, fixed, work, mut seen, mut gen, any: true).nil?
+          if found != (@code[pc].y == 1)
+            jobs << 0
+            jobs << pc + @code[pc].x
+            jobs << 0
+          end
+        else
+          # A character to consume, or the end: a thread.
+          pcs << pc
+          k = 0
+          while k < stride
+            caps << work[k]
+            k += 1
+          end
+        end
+        if go
+          jobs << 0
+          jobs << pc + 1
+          jobs << 0
+        end
+      end
+    end
+  end
+
+  # `text` split around matches; groups in the regex add their text
+  # too.
+  #
+  # ```rain
+  # /\s*,\s*/.split_text("a , b,c") # => ["a", "b", "c"]
+  # ```
+  def split_text(text : String) : Array(String) = split_text(text, -1)
+
+  # At most `limit` pieces (no limit when negative); the last holds the
+  # rest. Empty pieces at the end are dropped.
+  #
+  # ```rain
+  # /-/.split_text("a-b-c", 2) # => ["a", "b-c"]
+  # ```
+  def split_text(text : String, limit : Int64) : Array(String)
+    out = [] of String
+    bytes = text_bytes(text)
+    chars = text_chars(text, bytes)
+    offsets = Regex.byte_offsets(chars)
+    size = Regex.length(bytes, chars)
+    filter = filter_for(size)
+    at = 0_i64
+    from = 0_i64
+    steps = 0_i64
+    while from <= size && (limit < 0 || out.size < limit - 1)
+      m = search(bytes, chars, from, false, mut steps, mut filter)
+      break if m.nil?
+      if m[1] == m[0]
+        break if m[0] >= size
+        if m[0] == at
+          from = m[0] + 1
+          next
+        end
+      end
+      out << text.byte_slice(Regex.offset(offsets, at), Regex.offset(offsets, m[0]) - Regex.offset(offsets, at))
+      g = 1
+      while g * 2 < m.size
+        s = m[g * 2]
+        e = m[g * 2 + 1]
+        out << text.byte_slice(Regex.offset(offsets, s), Regex.offset(offsets, e) - Regex.offset(offsets, s)) if s >= 0 && e >= 0
+        g += 1
+      end
+      at = m[1]
+      from = m[1] == m[0] ? m[1] + 1 : m[1]
+    end
+    out << text.byte_slice(Regex.offset(offsets, at))
+    if limit < 0
+      while !out.empty? && out[out.size - 1].empty?
+        out.pop!
+      end
+    end
+    out
+  end
+
+  # The character index of the first match at or after `from`.
+  #
+  # ```rain
+  # /b+/.index_in("abba", 0) # => 1
+  # ```
+  def index_in(text : String, from : Int64) : Int64?
+    bytes = text_bytes(text)
+    chars = text_chars(text, bytes)
+    steps = 0_i64
+    size = Regex.length(bytes, chars)
+    start = from < 0 ? size + from : from
+    filter = filter_for(size - start)
+    m = search(bytes, chars, start, false, mut steps, mut filter)
+    m.nil? ? nil : m[0]
+  end
+
+  # The character index where the last match starts (a match may start
+  # inside an earlier one), or nil.
+  #
+  # ```rain
+  # /b+/.rindex_in("abba") # => 2
+  # /z/.rindex_in("abba").nil? # => true
+  # ```
+  def rindex_in(text : String) : Int64?
+    last : Int64? = nil
+    at = index_in(text, 0)
+    while i = at
+      last = i
+      at = i + 1 <= text.size ? index_in(text, i + 1) : nil
+    end
+    last
+  end
+
+  # Whether it matches somewhere in `text`.
+  #
+  # ```rain
+  # /b+/.found_in?("abba") # => true
+  # ```
+  def found_in?(text : String) : Bool = matches?(text)
+
+  # Whether `text` starts with a match.
+  #
+  # ```rain
+  # /ab/.starts?("abc") # => true
+  # ```
+  def starts?(text : String) : Bool
+    steps = 0_i64
+    bytes = text_bytes(text)
+    chars = text_chars(text, bytes)
+    none = RegexFilter.new
+    !search(bytes, chars, 0, true, mut steps, mut none).nil?
+  end
+
+  # `text` with the first match replaced; `\0` to `\9` in `replacement`
+  # stand for the match and its groups.
+  #
+  # ```rain
+  # /(\d+)/.sub_in("a12b34", "<\\1>") # => "a<12>b34"
+  # ```
+  def sub_in(text : String, replacement : String) : String
+    m = match(text)
+    return text.clone if m.nil?
+    m.pre_match + m.expand(replacement) + m.post_match
+  end
+
+  # `text` with every match replaced, as `sub_in` replaces one.
+  #
+  # ```rain
+  # /(\w)(\d)/.gsub_in("a1 b2", "\\2\\1") # => "1a 2b"
+  # ```
+  def gsub_in(text : String, replacement : String) : String
+    out = ""
+    at = 0_i64
+    scan(text).each do |m|
+      out << text.byte_slice(at, m.byte_begin - at)
+      out << m.expand(replacement)
+      at = m.byte_end
+    end
+    out << text.byte_slice(at)
+    out
+  end
+
+  # The regex as written: `/source/` and its options.
+  #
+  # ```rain
+  # /a+/i.to_s # => "/a+/i"
+  # ```
+  def to_s : String
+    out = "/" + @source + "/"
+    out << "i" if @ignore_case
+    out << "m" if @multiline
+    out << "x" if @extended
+    out
+  end
+
+  # The same as `to_s`.
+  #
+  # ```rain
+  # /x/.inspect # => "/x/"
+  # ```
+  def inspect : String = to_s
+
+  # Whether both have the same pattern and options.
+  #
+  # ```rain
+  # /a/ == /a/ # => true
+  # ```
+  def ==(other : Regex) : Bool
+    @source == other.source && @ignore_case == other.ignore_case && @multiline == other.multiline && @extended == other.extended
+  end
+
+  # A copy.
+  #
+  # ```rain
+  # /a/.clone.source # => "a"
+  # ```
+  def clone : Regex
+    Regex.new(
+      source: @source.clone,
+      ignore_case: @ignore_case,
+      multiline: @multiline,
+      extended: @extended,
+      code: @code.clone,
+      classes: @classes.clone,
+      groups: @groups,
+      marks: @marks,
+      names: @names.clone,
+      firsts: @firsts.clone,
+      first_ascii: @first_ascii.clone,
+      musts: @musts.clone,
+    )
+  end
+end
+
+# A successful match of a `Regex`: the whole match and each group, by
+# number (`m[1]`) or name (`m.named("year")`). Positions are character
+# indices in the text.
+#
+# ```rain
+# m = /(?<y>\d{4})-(\d\d)/.match("on 2011-08")
+# m.nil? ? "" : m[2] # => "08"
+# ```
+struct RegexMatch
+  # The text that was searched, shared by the matches of one `scan`
+  # (2026-11-02, security review finding 28: each held a copy).
+  @text : Shared(String)
+  @slots : Array(Int64)
+  # Where each slot's character position is in the text's bytes.
+  @bytes : Array(Int64)
+  @names : Hash(String, Int64)
+
+  # The text that was searched (a copy).
+  #
+  # ```rain
+  # m = /b/.match("abc")
+  # m.nil? ? "" : m.text # => "abc"
+  # ```
+  def text : String = @text.borrow.clone
+
+  # How many values it holds: the match and each group.
+  #
+  # ```rain
+  # m = /(a)(b)?/.match("a")
+  # m.nil? ? 0 : m.size # => 3
+  # ```
+  def size : Int64 = @slots.size // 2
+
+  # Group `n` (0 is the whole match); panics if the group didn't take
+  # part in the match or doesn't exist.
+  #
+  # ```rain
+  # m = /(\w+)@(\w+)/.match("me@host")
+  # m.nil? ? "" : m[1] # => "me"
+  # ```
+  def [](n : Int64) : String
+    s = self[n]?
+    panic("regex group #{n} didn't match") if s.nil?
+    s
+  end
+
+  # Group `n`, or `nil` if it didn't take part in the match.
+  #
+  # ```rain
+  # m = /(a)|(b)/.match("b")
+  # m.nil? ? true : m[1]?.nil? # => true
+  # ```
+  def []?(n : Int64) : String?
+    return nil if n < 0 || n >= size
+    s = @slots[n * 2]
+    e = @slots[n * 2 + 1]
+    return nil if s < 0 || e < 0
+    b = @bytes[n * 2]
+    @text.borrow.byte_slice(b, @bytes[n * 2 + 1] - b)
+  end
+
+  # The named group's text, or `nil` if it didn't take part in the match.
+  # Panics if there's no group of that name.
+  #
+  # ```rain
+  # if m = /(?<k>\w+)=(?<v>\w+)/.match("a=1")
+  #   m.named("v") # => "1"
+  # end
+  # ```
+  def named(name : String) : String?
+    n = @names[name]?
+    panic("the regex has no group named #{name}") if n.nil?
+    self[n]?
+  end
+
+  # Where group `n` starts (character index); -1 if it didn't match.
+  #
+  # ```rain
+  # m = /c/.match("abc")
+  # m.nil? ? -1 : m.begin # => 2
+  # ```
+  def begin(n : Int64 = 0) : Int64 = @slots[n * 2]
+
+  # Where group `n` ends (the character index after it); -1 if it didn't
+  # match.
+  #
+  # ```rain
+  # m = /bc/.match("abcd")
+  # m.nil? ? -1 : m.end # => 3
+  # ```
+  def end(n : Int64 = 0) : Int64 = @slots[n * 2 + 1]
+
+  # The text before the match.
+  #
+  # ```rain
+  # m = /c/.match("abcd")
+  # m.nil? ? "" : m.pre_match # => "ab"
+  # ```
+  def pre_match : String = @text.borrow.byte_slice(0, @bytes[0])
+
+  # Where the whole match starts and ends in the text's bytes.
+  private(drop) def byte_begin : Int64 = @bytes[0]
+
+  private(drop) def byte_end : Int64 = @bytes[1]
+
+  # The text after the match.
+  #
+  # ```rain
+  # m = /c/.match("abcd")
+  # m.nil? ? "" : m.post_match # => "d"
+  # ```
+  def post_match : String = @text.borrow.byte_slice(@bytes[1])
+
+  # Each group's text (`nil` for one that didn't match), without the
+  # whole match.
+  #
+  # ```rain
+  # m = /(a)(x)?/.match("a")
+  # c = m.nil? ? [] of String? : m.captures
+  # c.size # => 2
+  # c[1].nil? # => true
+  # ```
+  def captures : Array(String?)
+    out = [] of String?
+    i = 1
+    while i < size
+      out << self[i]?
+      i += 1
+    end
+    out
+  end
+
+  # The whole match and each group.
+  #
+  # ```rain
+  # m = /(b)/.match("abc")
+  # a = m.nil? ? [] of String? : m.to_a
+  # a.size # => 2
+  # ```
+  def to_a : Array(String?)
+    out = [] of String?
+    i = 0
+    while i < size
+      out << self[i]?
+      i += 1
+    end
+    out
+  end
+
+  # `replacement` with `\0` to `\9` replaced by the match and its groups
+  # (`\\` is a backslash).
+  #
+  # ```rain
+  # m = /(\w+) (\w+)/.match("hello world")
+  # m.nil? ? "" : m.expand("\\2 \\1") # => "world hello"
+  # ```
+  def expand(replacement : String) : String
+    out = ""
+    chars = replacement.chars
+    i = 0
+    while i < chars.size
+      c = chars[i]
+      if c == '\\' && i + 1 < chars.size
+        d = chars[i + 1]
+        if d >= '0' && d <= '9'
+          if g = self[(d.ord - 48).to_i64]?
+            out << g
+          end
+          i += 2
+          next
+        elsif d == '\\'
+          out << "\\"
+          i += 2
+          next
+        end
+      end
+      out << c.to_s
+      i += 1
+    end
+    out
+  end
+
+  # A copy.
+  #
+  # ```rain
+  # m = /a/.match("a")
+  # m.nil? ? "" : m.clone[0] # => "a"
+  # ```
+  def clone : RegexMatch = RegexMatch.new(text: @text.share, slots: @slots.clone, bytes: @bytes.clone, names: @names.clone)
+
+  # The match for people: its text and its groups.
+  #
+  # ```rain
+  # m = /(a)/.match("a")
+  # m.nil? ? "" : m.inspect # => "#<RegexMatch \"a\" 1:\"a\">"
+  # ```
+  def inspect : String
+    out = "#<RegexMatch " + self[0].inspect
+    i = 1
+    while i < size
+      out << " " + i.to_s + ":" + (self[i]?.nil? ? "nil" : self[i].inspect)
+      i += 1
+    end
+    out + ">"
+  end
+end
+
+# A string is a pattern too: it matches itself.
+struct String
+  include Pattern
+
+  # The pieces between each occurrence (what `text.split(self)` does).
+  #
+  # ```rain
+  # "-".split_text("a-b") # => ["a", "b"]
+  # ```
+  def split_text(text : String) : Array(String) = text.split_str(self)
+
+  # At most `limit` pieces.
+  #
+  # ```rain
+  # "-".split_text("a-b-c", 2) # => ["a", "b-c"]
+  # ```
+  def split_text(text : String, limit : Int64) : Array(String) = text.split_str(self, limit)
+
+  # The character index of the first occurrence at or after `from`.
+  #
+  # ```rain
+  # "b".index_in("abcb", 2) # => 3
+  # ```
+  def index_in(text : String, from : Int64) : Int64? = text.index_str(self, from)
+
+  # The character index of the last occurrence, or nil.
+  #
+  # ```rain
+  # ",".rindex_in("a,b,c") # => 3
+  # ```
+  def rindex_in(text : String) : Int64?
+    b = text.byte_rindex(self)
+    return nil if b.nil?
+    text.byte_slice(0, b).size
+  end
+
+  # Whether it appears in `text`.
+  #
+  # ```rain
+  # "b".found_in?("abc") # => true
+  # ```
+  def found_in?(text : String) : Bool = text.includes_str?(self)
+
+  # Whether `text` starts with it.
+  #
+  # ```rain
+  # "ab".starts?("abc") # => true
+  # ```
+  def starts?(text : String) : Bool = text.starts_with_str?(self)
+
+  # `text` with its first occurrence replaced.
+  #
+  # ```rain
+  # "-".sub_in("a-b-c", "+") # => "a+b-c"
+  # ```
+  def sub_in(text : String, replacement : String) : String = text.sub_str(self, replacement)
+
+  # `text` with every occurrence replaced.
+  #
+  # ```rain
+  # "-".gsub_in("a-b-c", "+") # => "a+b+c"
+  # ```
+  def gsub_in(text : String, replacement : String) : String = text.gsub_str(self, replacement)
+
+  # Where it next appears in `chars` at or after `from` (only at `from`
+  # when `anchored`): its start and end.
+  #
+  # ```rain
+  # "lo".match_chars("hello".chars, 0, anchored: false) # => [3, 5]
+  # ```
+  def match_chars(chars : Array(Char), from : Int64, anchored : Bool) : Array(Int64)?
+    mine = self.chars
+    size = mine.size
+    return nil if from < 0 || from + size > chars.size
+    if anchored || size < 2
+      stop = anchored || size == 0 ? from : chars.size - 1
+      start = from
+      while start <= stop
+        i = 0
+        while i < size && chars[start + i] == mine[i]
+          i += 1
+        end
+        return [start, start + size] if i == size
+        start += 1
+      end
+      return nil
+    end
+    # Knuth, Morris and Pratt's search, which never goes back in `chars`: the
+    # string searched for may come from outside too.
+    back = search_restarts(mine)
+    matched = 0
+    at = from
+    while at < chars.size
+      while matched > 0 && chars[at] != mine[matched]
+        matched = back[matched - 1]
+      end
+      matched += 1 if chars[at] == mine[matched]
+      at += 1
+      return [at - size, at] if matched == size
+    end
+    nil
+  end
+
+  # A string has no named groups.
+  #
+  # ```rain
+  # "a".group_numbers.size # => 0
+  # ```
+  def group_numbers : Hash(String, Int64) = {} of String => Int64
+
+  # The first match of `regex` at or after character `from`, or `nil`.
+  #
+  # ```rain
+  # m = "x=42".match(/\d+/)
+  # m.nil? ? "" : m[0] # => "42"
+  # ```
+  def match(regex : Regex, from : Int64 = 0) : RegexMatch? = regex.match(self, from)
+
+  # Whether `regex` matches somewhere in it.
+  #
+  # ```rain
+  # "abc".matches?(/b/) # => true
+  # ```
+  def matches?(regex : Regex) : Bool = regex.matches?(self)
+
+  # Where `regex` first matches (character index), or `nil`. It
+  # doesn't set a global match, as `=~` does in Ruby.
+  #
+  # ```rain
+  # ("ab1" =~ /\d/) # => 2
+  # ```
+  def =~(regex : Regex) : Int64? = regex.index_in(self, 0)
+
+  # Whether `regex` doesn't match anywhere in it.
+  #
+  # ```rain
+  # "abc" !~ /\d/ # => true
+  # ```
+  def !~(regex : Regex) : Bool = !regex.matches?(self)
+
+  # Every match of `regex`, left to right.
+  #
+  # ```rain
+  # "a1b2".scan(/\d/).size # => 2
+  # ```
+  def scan(regex : Regex) : Array(RegexMatch) = regex.scan(self)
+end

@@ -1,0 +1,81 @@
+# `Http::Client` refuses a request it can't write safely, before
+# connecting: a method that isn't a token, a request target with a
+# control character, a space or a byte outside ASCII, a header name that
+# isn't a token, and a header value (the host's included) with CR, LF, NUL
+# or another control character (a tab is fine). The stand-in server sees
+# only the one good request, sent last.
+# timeout: 120
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} [#{r.body}]"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def serve(listener : TcpListener) : Nil | IoError | Cancelled
+  conn = try listener.accept
+  text = ""
+  while !text.includes?("\r\n\r\n")
+    chunk = try conn.read(1)
+    break if chunk.empty?
+    text << chunk
+  end
+  text.split("\r\n").each { |line| puts "  server: #{line}" if !line.empty? && !line.starts_with?("user-agent") && !line.starts_with?("host") }
+  try conn.write("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+  nil
+end
+
+def run(port : Int64) : Stop
+  c = Http::Client.new("127.0.0.1", port)
+  none = {} of String => String
+  puts "method with a space: #{show(c.exec!("GET /x", "/", none, ""))}"
+  puts "empty method: #{show(c.exec!("", "/", none, ""))}"
+  puts "path with CR LF: #{show(c.get!("/a\r\nx-injected: 1"))}"
+  puts "path with LF: #{show(c.get!("/a\nb"))}"
+  puts "path with a space: #{show(c.get!("/a b"))}"
+  puts "path with NUL: #{show(c.get!("/a\u0000"))}"
+  puts "path with DEL: #{show(c.get!("/a\u007f"))}"
+  puts "path outside ASCII: #{show(c.get!("/é"))}"
+  puts "header name with a space: #{show(c.get!("/", {"x y" => "1"}))}"
+  puts "header name with a colon: #{show(c.get!("/", {"x:y" => "1"}))}"
+  puts "empty header name: #{show(c.get!("/", {"" => "1"}))}"
+  puts "header value with CR LF: #{show(c.get!("/", {"x-a" => "1\r\nx-injected: 1"}))}"
+  puts "header value with LF: #{show(c.get!("/", {"x-a" => "1\nb"}))}"
+  puts "header value with NUL: #{show(c.get!("/", {"x-a" => "1\u0000"}))}"
+  puts "header value with ESC: #{show(c.get!("/", {"x-a" => "1\e[2J"}))}"
+  bad_host = Http::Client.new("127.0.0.1\r\nx-injected: 1", port)
+  refused = bad_host.get!("/")
+  puts "host with CR LF: #{refused.is_a?(Http::ClientError) ? "refused" : show(refused)}"
+  puts "a tab in a value, and a query: #{show(c.get!("/ok?q=%20a", {"x-ok" => "a\tb"}))}"
+  Stop.new
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+if listener.is_a?(TcpListener)
+  port = listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { serve(listener) }
+    s.spawn(port) { |p| run(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  in Cancelled then puts "cancelled"
+  end
+end

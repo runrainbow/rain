@@ -1,0 +1,576 @@
+# crates/hir/src/sizes.rs: types that can't be laid out: a struct or enum
+# that holds itself inline (E0422), and a generic type whose fields use
+# it with ever bigger arguments (E0423). Both made later stages recurse
+# without end: layout overflowed the compiler's stack, and
+# monomorphizing never finished. Also value types over 2 GiB (E0516): no
+# stack holds one, and nested `StaticArray`s could pass what a 64-bit
+# size counts.
+#
+# Rust's `BTreeMap<Node, ...>` of edges is `SortedMap(SizeNode, ...)`;
+# its sets of spans and of types, only looked into, are arrays. Sizes
+# are `UInt64`s that saturate, as Rust's do. `SizeMemo` keys types by
+# their `tid`.
+
+require "diagnostics"
+require "./sorted_map"
+require "./program"
+require "./collect"
+
+# One field on a path from a type to the types it holds inline.
+@[Derive(Clone)]
+struct SizeStep
+  # The field, as `Owner.name : Type`.
+  getter field : String
+  # Where it's declared.
+  getter span : Diagnostics::Span
+  # The struct-like type the field holds inline.
+  getter part : Ty
+end
+
+# A generic parameter as a node of the instantiation graph: a type and
+# the index of one of its parameters (Rust's `Node`).
+@[Derive(Eq, Compare, Clone)]
+struct SizeNode
+  include Comparable(SizeNode)
+
+  # The type.
+  getter type_id : TypeId
+  # The parameter's index.
+  getter param : Int64
+end
+
+# An edge of the instantiation graph: where a parameter is passed, and
+# whether the argument only contains it (grows).
+@[Derive(Clone)]
+struct SizeEdge
+  # The parameter it's passed to.
+  getter to : SizeNode
+  # The argument only contains it.
+  getter grows : Bool
+  # The field that passes it.
+  getter span : Diagnostics::Span
+  # The instance used.
+  getter used : Ty
+end
+
+# A size and alignment in bytes, or nil (Rust's `Option<(u64, u64)>`).
+@[Derive(Clone)]
+struct SizeAlign
+  # Size.
+  getter size : UInt64
+  # Alignment.
+  getter align : UInt64
+end
+
+# Sizes worked out so far: nil while a type is being sized (it holds
+# itself, E0422) or when it can't be (a parameter, an error).
+@[Derive(Clone)]
+struct SizeMemo
+  # Sizes by `Ty#tid`; a key with no size is one being sized or unsized.
+  property known : Hash(String, SizeAlign?) = {} of String => SizeAlign?
+end
+
+struct Checker
+  # Reports E0423, then E0422, for every type declared in the program.
+  def check_type_sizes!
+    endless = check_endless_types!
+    check_infinite_types!(endless)
+    check_struct_sizes!(endless)
+    check_value_sizes!
+  end
+
+  # E0423: a field of generic type `G` that uses a generic type with an
+  # argument built from one of `G`'s parameters (`W(Array(X))` in `W(X)`)
+  # on a cycle back to that parameter. Each such instance needs a bigger
+  # one. Returns the types on those cycles.
+  private def check_endless_types! : Array(TypeId)
+    # Edges from a parameter to the parameters its uses pass it to,
+    # marked when the argument only contains it (grows).
+    edges = SortedMap(SizeNode, Array(SizeEdge)).new
+    i = 0
+    while i < @prog.types.size
+      t = TypeId.new(i)
+      if @prog.types[i].params.empty? || @prog.types[i].kind != TypeKind::Struct
+        i += 1
+        next
+      end
+      params = @prog.types[i].params.clone
+      fields = [] of {Ty, Diagnostics::Span}
+      @prog.types[i].fields.each { |f| fields << {f.ty, f.span} }
+      fields.each do |fs|
+        uses = [] of {TypeId, Array(Ty)}
+        apps_in(fs[0], mut uses)
+        uses.each do |u|
+          h = u[0]
+          args = u[1]
+          next if @prog.types[h.index].params.empty?
+          j = 0
+          while j < args.size
+            k = 0
+            while k < params.size
+              if @prog.mentions(args[j], Ty::Param(params[k]))
+                grows = args[j] != Ty::Param(params[k])
+                used = @prog.app!(h, args.clone)
+                e = SizeEdge.new(to: SizeNode.new(type_id: h, param: j), grows: grows, span: fs[1], used: used)
+                edges.update!(SizeNode.new(type_id: t, param: k), [] of SizeEdge) { |v| v + [e] }
+              end
+              k += 1
+            end
+            j += 1
+          end
+        end
+      end
+      i += 1
+    end
+    endless = [] of TypeId
+    reported = [] of Diagnostics::Span
+    n = 0
+    while n < edges.keys.size
+      from = edges.keys[n]
+      outs = edges.values[n]
+      outs.each do |e|
+        next if !e.grows || reported.includes?(e.span) || !Checker.reaches(edges, e.to, from)
+        reported << e.span
+        owner = from.type_id
+        own = generic_self!(owner)
+        endless << owner if !endless.includes?(owner)
+        endless << e.to.type_id if !endless.includes?(e.to.type_id)
+        d = Checker.dg("E0423", "`#{@prog.ty_name(own)}` needs `#{@prog.ty_name(e.used)}`, which needs a bigger one, without end", e.span)
+        d.label = "an instance with a bigger type argument"
+        d.note!("generic types are compiled once per set of arguments, and these never repeat")
+        d.help = "use `#{@prog.types[e.to.type_id.index].name}` with the parameters it was given, or with fixed types"
+        err!(d)
+      end
+      n += 1
+    end
+    endless
+  end
+
+  # Every generic instance `ty` mentions, nested ones too.
+  private def apps_in(ty : Ty, mut out : Array({TypeId, Array(Ty)})) : Nil
+    case ty
+    in App(a)
+      h = @prog.apps[a.index][0]
+      args = @prog.apps[a.index][1].clone
+      args.each { |x| apps_in(x, mut out) }
+      out << {h, args}
+    in Union(u)
+      @prog.unions[u.index].each { |m| apps_in(m, mut out) }
+    in Proc(p)
+      @prog.procs[p.index].params.each { |x| apps_in(x, mut out) }
+      apps_in(@prog.procs[p.index].ret, mut out)
+    else
+      nil
+    end
+  end
+
+  # A type as its own code names it: `W(X)` for a generic `W`.
+  private def generic_self!(t : TypeId) : Ty
+    params = @prog.types[t.index].params
+    return Ty::Named(t) if params.empty?
+    @prog.app!(t, params.map { |p| Ty::Param(p) })
+  end
+
+  # E0422: a struct or enum that holds itself inline, directly or through
+  # other structs, enums, unions, tuples and generic structs. Each cycle
+  # is reported once, at the first type on it that the search starts
+  # from.
+  private def check_infinite_types!(endless : Array(TypeId)) : Nil
+    reported = [] of Array(Ty)
+    i = 0
+    while i < @prog.types.size
+      t = TypeId.new(i)
+      start_here = (@prog.types[i].kind == TypeKind::Struct && !@prog.types[i].is_class && @prog.types[i].variant_of.nil?) || @prog.types[i].kind == TypeKind::Enum
+      if !start_here || endless.includes?(t)
+        i += 1
+        next
+      end
+      start = generic_self!(t)
+      path = [] of SizeStep
+      seen = [] of Ty
+      if !inline_cycle!(start, start, endless, mut path, mut seen)
+        i += 1
+        next
+      end
+      parts = [] of Ty
+      path.each { |s| parts << s.part if !parts.includes?(s.part) }
+      parts.sort!
+      if reported.includes?(parts)
+        i += 1
+        next
+      end
+      reported << parts
+      report_infinite!(start, path)
+      i += 1
+    end
+  end
+
+  # Whether `cur`'s inline parts reach `start`; `path` then holds the
+  # fields from `start` to it.
+  private def inline_cycle!(cur : Ty, start : Ty, endless : Array(TypeId), mut path : Array(SizeStep), mut seen : Array(Ty)) : Bool
+    return false if path.size > 256
+    inline_fields!(cur, endless).each do |fl|
+      parts = [] of Ty
+      inline_parts(fl[2], mut parts)
+      parts.each do |part|
+        path << SizeStep.new(field: fl[0], span: fl[1], part: part)
+        return true if part == start
+        if !seen.includes?(part)
+          seen << part
+          return true if inline_cycle!(part, start, endless, mut path, mut seen)
+        end
+        path.pop!
+      end
+    end
+    false
+  end
+
+  # The fields a struct-like type is laid out from, with their types as
+  # this instance has them: a struct's own, an enum's variants'.
+  private def inline_fields!(ty : Ty, endless : Array(TypeId)) : Array({String, Diagnostics::Span, Ty})
+    out = [] of {String, Diagnostics::Span, Ty}
+    h = @prog.head(ty)
+    return out if h.nil?
+    t = h[0]
+    return out if endless.includes?(t)
+    holders = [t]
+    holders = @prog.types[t.index].variants.clone if @prog.types[t.index].kind == TypeKind::Enum
+    map = param_map(@prog.types[t.index].params, h[1])
+    owner = @prog.ty_name(ty)
+    holders.each do |hd|
+      name = hd == t ? owner : @prog.types[hd.index].name
+      fields = [] of {String, Diagnostics::Span, Ty}
+      @prog.types[hd.index].fields.each { |f| fields << {f.name, f.span, f.ty} }
+      fields.each do |f|
+        fty = @prog.subst!(f[2], map)
+        label = "#{name}.#{f[0]} : #{@prog.ty_name(fty)}"
+        out << {label, f[1], fty}
+      end
+    end
+    out
+  end
+
+  # The struct-like types a value of `ty` is stored as inline: a struct
+  # (not a class) or enum, or a generic struct's instance, also as a
+  # union's member. Classes, interface values, procs, `Array`, `Shared`
+  # and the other primitives keep what they hold elsewhere.
+  private def inline_parts(ty : Ty, mut out : Array(Ty)) : Nil
+    case ty
+    in Named, App
+      if h = @prog.head(ty)
+        t = h[0]
+        if (@prog.types[t.index].kind == TypeKind::Struct && !@prog.types[t.index].is_class) || @prog.types[t.index].kind == TypeKind::Enum
+          out << ty
+        end
+      end
+    in Union(u)
+      @prog.unions[u.index].each { |m| inline_parts(m, mut out) }
+    else
+      nil
+    end
+  end
+
+  private def report_infinite!(start : Ty, path : Array(SizeStep)) : Nil
+    name = @prog.ty_name(start)
+    h = @prog.head(start)
+    is_enum = false
+    if hh = h
+      is_enum = @prog.types[hh[0].index].kind == TypeKind::Enum
+    end
+    through = [] of String
+    i = 0
+    while i + 1 < path.size
+      through << "`#{@prog.ty_name(path[i].part)}`"
+      i += 1
+    end
+    msg = "`#{name}` holds itself, so its size would be infinite"
+    if !through.empty?
+      msg = "`#{name}` holds itself through #{through.join(" and ")}, so its size would be infinite"
+    end
+    cycle = path.map { |s| "`#{s.field}` holds `#{@prog.ty_name(s.part)}`" }
+    help = "put it on the heap: hold a `Box(#{name})` (one value) or an `Array(#{name})` (any number), or make `#{name}` a class (its objects live on the heap, so it may hold `#{name}?`)"
+    if is_enum
+      help = "put it on the heap: hold a `Box(#{name})` (one value) or an `Array(#{name})` (any number); an enum's data is stored inline"
+    end
+    d = Checker.dg("E0422", msg, path[0].span)
+    d.label = "stored inline in `#{name}`"
+    d.note!("the cycle: #{cycle.join(", then ")}")
+    i = 1
+    while i < path.size
+      d.secondary!(path[i].span, "`#{path[i].field}` holds it here")
+      i += 1
+    end
+    d.help = help
+    err!(d)
+  end
+
+  # E0516 for each struct or enum variant (not generic, not a class)
+  # whose fields add up to over `Checker.max_value_size` when none of
+  # them is over it alone (that one is reported where its type is
+  # written).
+  private def check_struct_sizes!(endless : Array(TypeId)) : Nil
+    memo = SizeMemo.new
+    i = 0
+    while i < @prog.types.size
+      t = TypeId.new(i)
+      skip = @prog.types[i].kind != TypeKind::Struct || @prog.types[i].is_class || !@prog.types[i].params.empty? || endless.includes?(t)
+      if !skip
+        if vo = @prog.types[i].variant_of
+          skip = !@prog.types[vo[0].index].params.empty?
+        end
+      end
+      if skip
+        i += 1
+        next
+      end
+      name = @prog.types[i].name.clone
+      span = @prog.types[i].span
+      fields = @prog.types[i].fields.map { |f| f.ty }
+      size = too_big!(Ty::Named(t), mut memo)
+      if s = size
+        alone = false
+        fields.each { |f| alone = true if !alone && !too_big!(f, mut memo).nil? }
+        if !alone
+          d = Checker.dg("E0516", "`#{name}` would be #{Checker.show_bytes(s)}, over the 2 GiB a value may be", span)
+          d.label = "its fields add up to more than 2 GiB"
+          d.note!("a value lives on the stack or inside another value, and no stack holds more than 2 GiB")
+          d.help = "keep the big parts on the heap: an `Array` of their elements, a `Box(...)` of one, or make `#{name}` a class"
+          err!(d)
+        end
+      end
+      i += 1
+    end
+  end
+
+  # E0516 for each type written so far (`pending_sizes`) that is over
+  # `Checker.max_value_size` when none of its type arguments or members
+  # is (those are reported where they're written).
+  def check_value_sizes!
+    pending = replace(mut @pending_sizes, [] of {Ty, Diagnostics::Span})
+    return if pending.empty?
+    memo = SizeMemo.new
+    reported = [] of Diagnostics::Span
+    pending.each do |ps|
+      ty = ps[0]
+      span = ps[1]
+      next if reported.includes?(span)
+      size = too_big!(ty, mut memo)
+      next if size.nil?
+      args = [] of Ty
+      if h = @prog.head(ty)
+        args = h[1].clone
+      end
+      next if args.any? { |a| !too_big!(a, mut memo).nil? }
+      reported << span
+      name = @prog.ty_name(ty)
+      shown = name
+      if name.size > 100
+        shown = "#{name.chars.first(80).join}..."
+      end
+      help = "keep the big parts on the heap: an `Array` of their elements, or a `Box(...)` of one"
+      if !@prog.static_array_parts(ty).nil?
+        help = "keep the elements on the heap: an `Array` of them, or an `Array` of smaller `StaticArray`s"
+      end
+      d = Checker.dg("E0516", "`#{shown}` would be #{Checker.show_bytes(size)}, over the 2 GiB a value may be", span)
+      d.label = "a value type over 2 GiB"
+      d.note!("a value lives on the stack or inside another value (an `Array`'s elements too), and no stack holds more than 2 GiB")
+      d.help = help
+      err!(d)
+    end
+  end
+
+  # The largest a value type may be, in bytes (E0516): 2 GiB. A value
+  # lives on the stack or inline in another value, and no stack holds
+  # more.
+  def self.max_value_size : UInt64 = 2147483648_u64
+
+  # The size of `ty` when it's a value type over `Checker.max_value_size`.
+  private def too_big!(ty : Ty, mut memo : SizeMemo) : UInt64?
+    if sa = size_align!(ty, mut memo, 0)
+      return sa.size if sa.size > Checker.max_value_size
+    end
+    nil
+  end
+
+  # Size and alignment of a value of `ty` as the backend lays it out on a
+  # 64-bit target (`rain_mir::layout::size_align`), saturating at
+  # `UInt64`'s maximum. Nil for a type with parameters or errors in it,
+  # or one that holds itself.
+  private def size_align!(ty : Ty, mut memo : SizeMemo, depth : Int64) : SizeAlign?
+    return nil if depth > 256
+    key = ty.tid
+    if memo.known.has_key?(key)
+      if known = memo.known[key]?
+        return known
+      end
+      return nil
+    end
+    memo.known[key] = nil
+    found = size_align_uncached!(ty, mut memo, depth)
+    memo.known[key] = found
+    found
+  end
+
+  private def size_align_uncached!(ty : Ty, mut memo : SizeMemo, depth : Int64) : SizeAlign?
+    ptr = SizeAlign.new(size: 8_u64, align: 8_u64)
+    fat = SizeAlign.new(size: 16_u64, align: 8_u64)
+    case ty
+    in Named, App
+      h = @prog.head(ty)
+      return nil if h.nil?
+      t = h[0]
+      args = h[1]
+      case @prog.types[t.index].kind
+      in Primitive(p)
+        case p
+        in Int32, Char, UInt32, Float32 then return SizeAlign.new(size: 4_u64, align: 4_u64)
+        in Int64, Float64, UInt64 then return SizeAlign.new(size: 8_u64, align: 8_u64)
+        in Int8, UInt8, Bool then return SizeAlign.new(size: 1_u64, align: 1_u64)
+        in Int16, UInt16 then return SizeAlign.new(size: 2_u64, align: 2_u64)
+        in Nil, Void, Scheduler, Net, Os then return SizeAlign.new(size: 0_u64, align: 1_u64)
+        in String, Array then return SizeAlign.new(size: 24_u64, align: 8_u64)
+        in Shared, Weak, Arena, Fiber, Scope, Lock, Pointer then return ptr
+        in Atomic
+          return nil if args.empty?
+          return SizeAlign.new(size: 1_u64, align: 1_u64) if @prog.prim_of(args[0]) == Prim::Bool
+          return size_align!(args[0], mut memo, depth + 1)
+        in StaticArray
+          return nil if args.size < 2
+          n = 0_i64
+          case args[1]
+          in Int(v) then n = v
+          else
+            return nil
+          end
+          sa = size_align!(args[0], mut memo, depth + 1)
+          return nil if sa.nil?
+          return SizeAlign.new(size: Checker.sat_mul(sa.size, n.to_u64), align: sa.align)
+        end
+      in Struct
+        return fat if @prog.types[t.index].is_abstract
+        return ptr if @prog.types[t.index].is_class
+        fields = instance_fields!(ty)
+        return nil if fields.nil?
+        return fields_size_align!(fields, mut memo, depth)
+      in Module then return fat
+      in Enum
+        variants = @prog.types[t.index].variants.clone
+        map = param_map(@prog.types[t.index].params, args)
+        words = 0_u64
+        variants.each do |v|
+          fs0 = @prog.types[v.index].fields.map { |f| f.ty }
+          fs = [] of Ty
+          fs0.each { |f| fs << @prog.subst!(f, map) }
+          sa = fields_size_align!(fs, mut memo, depth)
+          return nil if sa.nil?
+          w = Checker.div_ceil8(sa.size)
+          words = w if w > words
+        end
+        return SizeAlign.new(size: Checker.sat_add(Checker.sat_mul(words, 8_u64), 8_u64), align: 8_u64)
+      in Lib, Unsupported then return nil
+      end
+    in Union
+      words = 0_u64
+      @prog.union_members(ty).each do |m|
+        sa = size_align!(m, mut memo, depth + 1)
+        return nil if sa.nil?
+        w = Checker.div_ceil8(sa.size)
+        words = w if w > words
+      end
+      return SizeAlign.new(size: Checker.sat_add(Checker.sat_mul(words, 8_u64), 8_u64), align: 8_u64)
+    in Proc then return fat
+    in Param, Error, Never, Int then return nil
+    end
+  end
+
+  # A struct's (or its instance's) fields, as this instance has them.
+  private def instance_fields!(ty : Ty) : Array(Ty)?
+    h = @prog.head(ty)
+    return nil if h.nil?
+    t = h[0]
+    map = param_map(@prog.types[t.index].params, h[1])
+    fields = @prog.types[t.index].fields.map { |f| f.ty }
+    out = [] of Ty
+    fields.each { |f| out << @prog.subst!(f, map) }
+    out
+  end
+
+  # Fields laid out in order, each at a multiple of its alignment, as
+  # `rain_mir::layout::body_size_align` does (without the "alive" byte of
+  # a value with `finalize`).
+  private def fields_size_align!(fields : Array(Ty), mut memo : SizeMemo, depth : Int64) : SizeAlign?
+    size = 0_u64
+    align = 1_u64
+    fields.each do |f|
+      sa = size_align!(f, mut memo, depth + 1)
+      return nil if sa.nil?
+      size = Checker.sat_add(Checker.round_up(size, sa.align), sa.size)
+      align = sa.align if sa.align > align
+    end
+    SizeAlign.new(size: Checker.round_up(size, align), align: align)
+  end
+
+  # `x` rounded up to a multiple of `a`, saturating.
+  def self.round_up(x : UInt64, a : UInt64) : UInt64
+    m = a < 1_u64 ? 1_u64 : a
+    r = x % m
+    return x if r == 0_u64
+    add = m - r
+    return 18446744073709551615_u64 if x > 18446744073709551615_u64 - add
+    x + add
+  end
+
+  # `a * b`, saturating.
+  def self.sat_mul(a : UInt64, b : UInt64) : UInt64
+    return 0_u64 if a == 0_u64 || b == 0_u64
+    return 18446744073709551615_u64 if a > 18446744073709551615_u64 // b
+    # `&*`: the debug Rust compiler panics on `UInt64 * UInt64` (PORTING.md, bugs).
+    a &* b
+  end
+
+  # `a + b`, saturating.
+  def self.sat_add(a : UInt64, b : UInt64) : UInt64
+    return 18446744073709551615_u64 if a > 18446744073709551615_u64 - b
+    a + b
+  end
+
+  # `n.div_ceil(8)`.
+  def self.div_ceil8(n : UInt64) : UInt64 = n // 8_u64 + (n % 8_u64 == 0_u64 ? 0_u64 : 1_u64)
+
+  # A size in bytes for messages: `4,294,967,296 bytes`, or "more bytes
+  # than 64 bits count" when the size saturated.
+  #
+  # ```rain
+  # Checker.show_bytes(4294967296_u64) # => "4,294,967,296 bytes"
+  # ```
+  def self.show_bytes(n : UInt64) : String
+    return "more bytes than a 64-bit size can count" if n == 18446744073709551615_u64
+    digits = n.to_s
+    out = ""
+    i = 0
+    while i < digits.bytesize
+      out << "," if i > 0 && (digits.bytesize - i) % 3 == 0
+      out << digits.byte_slice(i, 1)
+      i += 1
+    end
+    "#{out} bytes"
+  end
+
+  # Whether `to` is reachable from `from` along `edges` (or is `from`).
+  private def self.reaches(edges : SortedMap(SizeNode, Array(SizeEdge)), from : SizeNode, to : SizeNode) : Bool
+    seen = [] of SizeNode
+    work = [from]
+    while !work.empty?
+      n = work.pop!
+      if nn = n
+        return true if nn == to
+        next if seen.includes?(nn)
+        seen << nn
+        if i = edges.index_of(nn)
+          edges.values[i].each { |e| work << e.to }
+        end
+      end
+    end
+    false
+  end
+end

@@ -1,0 +1,101 @@
+# A handler's responses gzipped with Http.gzip: only for clients that
+# accept it, only for compressible types and sizes, and they decompress
+# to what the handler made.
+require "http"
+require "compress"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+PAGE = "<p>Rain falls mainly on the plain.</p>\n" * 100
+
+# The reply's head (minus `connection` and `date`) and its body's bytes.
+def ask(conn : TcpStream, request : String) : {String, Array(UInt8)} | IoError | Cancelled
+  try conn.write(request)
+  got = [] of UInt8
+  head_end = -1_i64
+  while head_end < 0
+    chunk = try conn.read_bytes(4096)
+    return IoError.other("closed") if chunk.empty?
+    chunk.each { |b| got << b }
+    i = 0_i64
+    while i + 3 < got.size
+      if got[i] == 13 && got[i + 1] == 10 && got[i + 2] == 13 && got[i + 3] == 10
+        head_end = i
+        break
+      end
+      i += 1
+    end
+  end
+  head = String.from_bytes(got[0, head_end])
+  length = 0_i64
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = got[head_end + 4, got.size - head_end - 4]
+  while body.size < length
+    chunk = try conn.read_bytes(4096)
+    chunk.each { |b| body << b }
+  end
+  lines = head.split("\r\n").select { |l| !l.starts_with?("connection") && !l.starts_with?("content-length") }
+  {lines.join(" / "), body}
+end
+
+def show(own r : {String, Array(UInt8)}) : String
+  head, body = r
+  text = if head.includes?("content-encoding: gzip")
+           d = Compress::Gzip.decompress_string(body)
+           d.is_a?(IoError) ? "bad gzip: #{d.message}" : "gzip #{body.size < d.bytesize} #{d == PAGE}"
+         else
+           "plain #{body.size} bytes"
+         end
+  "#{head} | #{text}"
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  puts show(try ask(conn, "GET /page HTTP/1.1\r\nHost: x\r\naccept-encoding: gzip, deflate\r\n\r\n"))
+  puts show(try ask(conn, "GET /page HTTP/1.1\r\nHost: x\r\n\r\n"))
+  puts show(try ask(conn, "GET /page HTTP/1.1\r\nHost: x\r\naccept-encoding: br, gzip;q=0\r\n\r\n"))
+  puts show(try ask(conn, "GET /small HTTP/1.1\r\nHost: x\r\naccept-encoding: gzip\r\n\r\n"))
+  puts show(try ask(conn, "GET /image HTTP/1.1\r\nHost: x\r\naccept-encoding: gzip\r\n\r\n"))
+  puts show(try ask(conn, "GET /page HTTP/1.1\r\nHost: x\r\naccept-encoding: *\r\n\r\n"))
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  resp = if req.path == "/small"
+           Http::Response.text("tiny")
+         elsif req.path == "/image"
+           Http::Response.binary(PAGE.bytes, "image/png")
+         else
+           r = Http::Response.text(PAGE)
+           r.headers["content-type"] = "text/html"
+           r
+         end
+  Http.gzip(req, resp)
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

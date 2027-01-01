@@ -1,0 +1,102 @@
+require "./errors"
+require "./gzip/header"
+require "./intake"
+require "./unpacker"
+require "./wrapping"
+
+# The first size of a window, and the largest: it doubles while a stream
+# goes on, so a short one doesn't pay for a large one.
+private FIRST_WINDOW = 4_096
+private LARGEST_WINDOW = 65_536
+
+# What a reader's handles share. Decompressed bytes go into a window, and
+# are copied out of it as they're asked for. The window before it is kept,
+# so that at least the last 64 KB, or all there was, can be given back.
+private struct Feed
+  @io : Io
+  @unpacker : Unpacker
+  @limit : Int64
+  # How many bytes the windows were given in all.
+  @total : Int64 = 0
+  @window : Array(UInt8) = [] of UInt8
+  # Up to where the window has bytes, and the next to hand out. That's
+  # negative, counted from the end of `before`, for bytes given back.
+  @filled : Int64 = 0
+  @next : Int64 = 0
+  @before : Array(UInt8) = [] of UInt8
+  # What went wrong, which every read says from then on.
+  @failure : IoError? = nil
+
+  # A feed of what `io` holds in `wrapping`. A gzip file's first header is
+  # read at once.
+  def self.open(own io : Io, wrapping : Wrapping, max_size : Int64?) : Feed | IoError
+    limit = max_size || Int64::MAX
+    feed = Feed.new(io: io, unpacker: Unpacker.of(wrapping, Intake.new), limit: Math.max(limit, 0))
+    try feed.start! if wrapping == Wrapping::Gzip
+    feed
+  end
+
+  private(drop) def start! : IoError? = @unpacker.begin_member!(@io)
+
+  def header : Gzip::Header? = @unpacker.header.clone
+
+  def read!(max : Int64) : Array(UInt8) | IoError
+    return [] of UInt8 if max <= 0
+    if @next < 0
+      # `before` is always full of bytes that were handed out.
+      again = @before[@before.size + @next, max]
+      @next += again.size
+      return again
+    end
+    refill! if @next == @filled
+    if @next == @filled
+      failure = copy_of(@failure)
+      return failure.nil? ? [] of UInt8 : failure
+    end
+    bytes = @window[@next, Math.min(max, @filled - @next)]
+    @next += bytes.size
+    bytes
+  end
+
+  # Decompresses the next bytes. If there are none, that's the end or
+  # there's a `failure`.
+  private def refill! : Nil
+    return if !@failure.nil? || @unpacker.done?
+    make_room! if @filled == @window.size
+    made = @unpacker.pull!(@io, Int64::MAX, mut @window, @filled, @window.size - @filled)
+    if made.is_a?(Int64) && @unpacker.done?
+      # What follows the stream isn't this reader's.
+      @failure = @unpacker.intake.give_back!(@io)
+    end
+    case made
+    in IoError then @failure = made
+    in Int64
+      left = @limit - @total
+      if made > left
+        @failure = over_max_size(@limit)
+        made = left
+      end
+      @filled += made
+      @total += made
+    end
+  end
+
+  private def make_room! : Nil
+    if @window.size < LARGEST_WINDOW
+      @window.resize!(Math.max(@window.size * 2, FIRST_WINDOW), 0_u8)
+      return
+    end
+    full = replace(mut @window, [] of UInt8)
+    @window = replace(mut @before, full)
+    @window.resize!(LARGEST_WINDOW, 0_u8)
+    @filled = 0
+    @next = 0
+  end
+
+  def unread!(count : Int64) : IoError?
+    return nil if count <= 0
+    return IoError.other("Can't unread more than was read") if count > @next + @before.size
+    @next -= count
+    nil
+  end
+end

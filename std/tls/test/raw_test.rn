@@ -1,0 +1,233 @@
+# Clients that OpenSSL itself drives into odd corners: another name in the
+# second first message, key updates without end, renegotiation.
+require "tls"
+require "./support"
+
+@[Link("ssl", ldflags: "-L/opt/homebrew/opt/openssl@3/lib -L/usr/local/opt/openssl@3/lib")]
+lib LibOdd
+  fun key_update = SSL_key_update(ssl : UInt64, kind : LibC::Int) : LibC::Int
+  fun do_handshake = SSL_do_handshake(ssl : UInt64) : LibC::Int
+  fun set0_wbio = SSL_set0_wbio(ssl : UInt64, bio : UInt64)
+  fun bio_read = BIO_read(bio : UInt64, data : Pointer(UInt8), size : LibC::Int) : LibC::Int
+  fun renegotiate = SSL_renegotiate(ssl : UInt64) : LibC::Int
+end
+
+SET_GROUPS = 92_i32
+SET_SERVER_NAME = 55_i32
+
+# A bare `SSL` over a connection.
+struct Raw
+  private new
+
+  getter tcp : TcpStream
+  @ctx : UInt64
+  getter ssl : UInt64
+
+  def self.open(listener : TcpListener) : Raw
+    tcp = connected(listener)
+    ctx = 0_u64
+    ssl = 0_u64
+    unsafe do
+      ctx = Tls::LibSsl.ctx_new(Tls::LibSsl.tls_client_method)
+      ssl = Tls::LibSsl.ssl_new(ctx)
+      Tls::LibSsl.set_fd(ssl, tcp.fd.to_i32)
+    end
+    Raw.new(tcp: tcp, ctx: ctx, ssl: ssl)
+  end
+
+  def set(command : Int32, text : String)
+    unsafe do
+      assert_eq(Tls::LibSsl.ctrl_string(@ssl, command, 0_i64, text), 1_i64)
+    end
+  end
+
+  # Leaves out the server's name.
+  def ask_for_nothing
+    unsafe do
+      assert_eq(Tls::LibSsl.ctrl(@ssl, SET_SERVER_NAME, 0_i64, 0_u64), 1_i64)
+    end
+  end
+
+  # One step of the handshake; true once it's done.
+  def step : Bool
+    done = false
+    unsafe do
+      done = Tls::LibSsl.connect(@ssl) == 1
+    end
+    done
+  end
+
+  # Steps, waiting in between, until it's done or fails.
+  def connect : Bool
+    200.times do
+      return true if step
+      _ = sleep(2.milliseconds)
+    end
+    false
+  end
+
+  def write(text : String) : Int32
+    bytes = text.bytes
+    n = 0_i32
+    unsafe do
+      n = Tls::LibSsl.write(@ssl, bytes.to_unsafe, bytes.size.to_i32)
+    end
+    n
+  end
+
+  # A word, and then that many key updates that want no answer, as they
+  # go over the connection. Nothing can be written after.
+  def key_updates(count : Int64) : Array(UInt8)
+    out = [] of UInt8
+    unsafe do
+      bio = Tls::LibCrypto.bio_new(Tls::LibCrypto.bio_s_mem)
+      LibOdd.set0_wbio(@ssl, bio)
+      _ = write("ready")
+      count.times do
+        LibOdd.key_update(@ssl, 0_i32)
+        LibOdd.do_handshake(@ssl)
+      end
+      size = Tls::LibCrypto.bio_ctrl_pending(bio).to_i64
+      out.resize!(size, 0_u8)
+      assert_eq(LibOdd.bio_read(bio, out.to_unsafe, size.to_i32).to_i64, size)
+    end
+    assert out.size > count * 20
+    out
+  end
+
+  def finalize
+    unsafe do
+      Tls::LibSsl.ssl_free(@ssl)
+      Tls::LibSsl.ctx_free(@ctx)
+      Tls::LibCrypto.err_clear_error
+    end
+  end
+end
+
+# What a server with a context for a.test makes of a client that is told
+# to start over and then asks for `second` instead of `first`.
+def after_changing(first : String?, second : String?) : String
+  main = serving("localhost")
+  a = serving("a.test")
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? a.share : nil })
+  listener = listening
+  r = scope(timeout: 10.seconds) do |s|
+    served = s.spawn { answer_one(listener, main) }
+    raw = Raw.open(listener)
+    # The server has no finite-field groups' keys to answer the first with.
+    raw.set(SET_GROUPS, "ffdhe3072:P-256")
+    raw.set(SET_SERVER_NAME, first) if first
+    assert !raw.step
+    if second
+      raw.set(SET_SERVER_NAME, second)
+    else
+      raw.ask_for_nothing
+    end
+    connected = raw.connect
+    _ = raw.write("hi\n") if connected
+    served.wait
+  end
+  text_of(r)
+end
+
+test "a client can't ask for another name when it starts over" do
+  changed = "TLS handshake failed: the client changed the name it asks for"
+  assert_eq(after_changing("localhost", "a.test"), changed)
+  assert_eq(after_changing("a.test", "localhost"), changed)
+  assert_eq(after_changing(nil, "a.test"), changed)
+  assert_eq(after_changing("a.test", nil), changed)
+  # The same one, written in another way, is no change.
+  assert after_changing("a.test", "A.Test").starts_with?("name=a.test ")
+end
+
+test "key updates without end don't hold a read past its deadline" do
+  main = serving("localhost")
+  listener = listening
+  # On two threads (in release builds), so that there's always more to read.
+  r = scope(parallel: true, timeout: 30.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      tls = tcp.is_a?(TcpStream) ? Tls::Socket.server(tcp, main, deadline: soon) : Cancelled.new
+      if tls.is_a?(Tls::Socket)
+        # The first word says that the flood is ready.
+        _ = tls.read!(100)
+        started = Time.monotonic
+        got = tls.read!(100, deadline: started + 50.milliseconds)
+        late = Time.monotonic - started > 250.milliseconds ? " late" : ""
+        got.is_a?(IoError) ? "#{got.kind}#{late}" : "text"
+      else
+        say(tls)
+      end
+    end
+    raw = Raw.open(listener)
+    assert raw.connect
+    flood = raw.key_updates(200_000)
+    tcp = raw.tcp
+    _ = tcp.write_bytes(flood, deadline: Time.monotonic + 3.seconds)
+    served.wait
+  end
+  assert_eq(text_of(r), "TimedOut")
+end
+
+test "key updates that ask for an answer leave the data as it was" do
+  main = serving("localhost")
+  listener = listening
+  r = scope(timeout: 20.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      tls = tcp.is_a?(TcpStream) ? Tls::Socket.server(tcp, main, deadline: soon) : Cancelled.new
+      text = ""
+      if tls.is_a?(Tls::Socket)
+        while text.size < 1000
+          got = tls.read!(100, deadline: soon)
+          break unless got.is_a?(String) && !got.empty?
+          text << got
+          break if tls.write!("ok", deadline: soon).is_a?(IoError)
+        end
+      end
+      text
+    end
+    raw = Raw.open(listener)
+    assert raw.connect
+    100.times do
+      unsafe do
+        LibOdd.key_update(raw.ssl, 1_i32)
+        LibOdd.do_handshake(raw.ssl)
+      end
+      assert_eq(raw.write("0123456789"), 10_i32)
+      _ = sleep(1.nanoseconds)
+    end
+    served.wait
+  end
+  assert_eq(text_of(r), "0123456789" * 100)
+end
+
+test "a client can't renegotiate" do
+  main = serving("localhost")
+  listener = listening
+  r = scope(timeout: 20.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      tls = tcp.is_a?(TcpStream) ? Tls::Socket.server(tcp, main, deadline: soon) : Cancelled.new
+      if tls.is_a?(Tls::Socket)
+        got = tls.read!(100, deadline: Time.monotonic + 300.milliseconds)
+        got.is_a?(IoError) ? got.message : "text"
+      else
+        say(tls)
+      end
+    end
+    raw = Raw.open(listener)
+    unsafe do
+      # The newest version it speaks: TLS 1.2 (SSL_CTRL_SET_MAX_PROTO_VERSION).
+      Tls::LibSsl.ctrl(raw.ssl, 124_i32, 0x0303_i64, 0_u64)
+    end
+    assert raw.connect
+    unsafe do
+      LibOdd.renegotiate(raw.ssl)
+      LibOdd.do_handshake(raw.ssl)
+    end
+    served.wait
+  end
+  # It's told no, and the server goes on waiting for data.
+  assert_eq(text_of(r), "Timed out")
+end

@@ -1,0 +1,641 @@
+# crates/syntax/src/dump.rs: a compact s-expression form of the tree,
+# without spans or layout details (parentheses on calls, `do` vs `{}`), so
+# two trees that mean the same thing dump the same. Used by parser tests
+# and by `rain fmt` to check that formatting never changes a program.
+#
+# Rust's `ty` is `Dump.type`; `write_expr` keeps its name. Rust's `{:?}` on
+# strings and chars is `RustDebug.str` / `RustDebug.char`.
+
+require "./ast"
+require "./debug"
+require "./print"
+
+# Dumps syntax trees.
+#
+# ```rain
+# e = Expr.new(kind: ExprKind::IntLit("1"), span: Diagnostics::Span.at(0, 0))
+# Dump.expr(e) # => "1"
+# ```
+module Dump
+  # Dumps a file, one top-level item per line.
+  #
+  # ```rain
+  # Dump.file(Parser.parse(0, "a = 1\nputs a\n").file) # => "(= a 1)\n(call puts a)"
+  # ```
+  def self.file(f : AstFile) : String = f.items.map { |e| Dump.expr(e) }.join("\n")
+
+  # Dumps one expression.
+  #
+  # ```rain
+  # Dump.expr(Parser.parse(0, "f(x) { |y| y * 2 }").file.items[0]) # => "(call f x (block [y] (* y 2)))"
+  # ```
+  def self.expr(e : Expr) : String
+    out = ""
+    Dump.write_expr(mut out, e)
+    out
+  end
+
+  private(drop) def self.list(mut out : String, head : String, items : Array(Expr)) : Nil
+    out << "("
+    out << head
+    items.each do |i|
+      out << " "
+      Dump.write_expr(mut out, i)
+    end
+    out << ")"
+  end
+
+  private(drop) def self.str_lit(mut out : String, lit : StrLit) : Nil
+    if lit.parts.size == 1
+      case lit.parts[0]
+      in Text(t)
+        out << RustDebug.str(t)
+        return
+      else
+        nil
+      end
+    end
+    out << "(str"
+    lit.parts.each do |p|
+      out << " "
+      case p
+      in Text(t) then out << RustDebug.str(t)
+      in Interp(e)
+        out << "\#{"
+        Dump.write_expr(mut out, e.value)
+        out << "}"
+      end
+    end
+    out << ")"
+  end
+
+  # Dumps a type.
+  #
+  # ```rain
+  # t = Type.new(kind: TypeKind::SelfType, span: Diagnostics::Span.at(0, 0))
+  # Dump.type(t) # => "self"
+  # ```
+  def self.type(t : Type) : String
+    case t.kind
+    in Named(path, args)
+      return path.text if args.empty?
+      "(#{path.text} #{args.map { |a| Dump.type(a) }.join(" ")})"
+    in Union(m) then "(| #{m.map { |a| Dump.type(a) }.join(" ")})"
+    in Nilable(inner) then "#{Dump.type(inner.value)}?"
+    in PointerType(inner) then "#{Dump.type(inner.value)}*"
+    in TupleType(m) then "{#{m.map { |a| Dump.type(a) }.join(" ")}}"
+    in ProcType(params, muts, ret)
+      r = "_"
+      if rr = ret
+        r = Dump.type(rr.value)
+      end
+      "(-> (#{Print.proc_params(params.map { |a| Dump.type(a) }, muts).join(" ")}) #{r})"
+    in SelfType then "self"
+    in IntArg(text) then text.clone
+    end
+  end
+
+  private(drop) def self.arg(mut out : String, a : Arg) : Nil
+    case a
+    in Pos(e) then Dump.write_expr(mut out, e)
+    in Named(n, e)
+      out << n.text
+      out << ": "
+      Dump.write_expr(mut out, e)
+    in Splat(e)
+      out << "(* "
+      Dump.write_expr(mut out, e)
+      out << ")"
+    in Mut(e)
+      out << "(mut "
+      Dump.write_expr(mut out, e)
+      out << ")"
+    in TypeArg(t)
+      out << "(type "
+      out << Dump.type(t)
+      out << ")"
+    in ShortBlock(e)
+      out << "(&. "
+      Dump.write_expr(mut out, e)
+      out << ")"
+    in BlockPass(e)
+      out << "(& "
+      Dump.write_expr(mut out, e)
+      out << ")"
+    end
+  end
+
+  private(drop) def self.args(mut out : String, a : Array(Arg)) : Nil
+    a.each do |x|
+      out << " "
+      Dump.arg(mut out, x)
+    end
+  end
+
+  private(drop) def self.param(p : Param) : String
+    s = ""
+    case p.mode
+    in Mut then s << "mut "
+    in Own then s << "own "
+    in Borrow then nil
+    end
+    s << "*" if p.splat
+    s << p.name.text
+    if t = p.type
+      s << " : "
+      s << Dump.type(t)
+    end
+    if d = p.default
+      s << " = "
+      s << Dump.expr(d)
+    end
+    "[#{s}]"
+  end
+
+  private(drop) def self.body(mut out : String, head : String, b : Array(Expr)) : Nil
+    Dump.list(mut out, head, b)
+  end
+
+  private(drop) def self.annotations(mut out : String, a : Array(Annotation)) : Nil
+    a.each do |an|
+      out << "@["
+      out << an.path.text
+      if args = an.args
+        out << "("
+        s = ""
+        Dump.args(mut s, args)
+        out << s.lstrip
+        out << ")"
+      end
+      out << "] "
+    end
+  end
+
+  private(drop) def self.type_param(tp : TypeParam) : String
+    return tp.name.text.clone if tp.constraints.empty?
+    "[#{tp.name.text} : #{tp.constraints.map { |c| Dump.type(c) }.join(" & ")}]"
+  end
+
+  private(drop) def self.pattern(p : AstPattern) : String
+    case p.kind
+    in Wildcard then "_"
+    in Bind(n) then n.text.clone
+    in Literal(e) then Dump.expr(e.value)
+    in PathPat(path) then path.text
+    in Destructure(path, fields)
+      parts = fields.map do |f|
+        if l = f.label
+          "#{l.text}: #{Dump.pattern(f.pattern)}"
+        else
+          Dump.pattern(f.pattern)
+        end
+      end
+      "(#{path.text} #{parts.join(" ")})"
+    in TuplePat(ps) then "{#{ps.map { |x| Dump.pattern(x) }.join(" ")}}"
+    end
+  end
+
+  private(drop) def self.opt(mut out : String, head : String, e : Box(Expr)?) : Nil
+    if x = e
+      out << "("
+      out << head
+      out << " "
+      Dump.write_expr(mut out, x.value)
+      out << ")"
+    else
+      out << "("
+      out << head
+      out << ")"
+    end
+  end
+
+  # `(head x)` for a value that's always there (Rust wraps it in `Some`).
+  private(drop) def self.one(mut out : String, head : String, e : Expr) : Nil
+    out << "("
+    out << head
+    out << " "
+    Dump.write_expr(mut out, e)
+    out << ")"
+  end
+
+  # `(head a b ...)` for values the Rust code puts in a slice.
+  private(drop) def self.list2(mut out : String, head : String, a : Expr, b : Expr) : Nil
+    out << "("
+    out << head
+    out << " "
+    Dump.write_expr(mut out, a)
+    out << " "
+    Dump.write_expr(mut out, b)
+    out << ")"
+  end
+
+  private(drop) def self.write_expr(mut out : String, e : Expr) : Nil
+    case e.kind
+    in NilLit then out << "nil"
+    in BoolLit(b) then out << (b ? "true" : "false")
+    in IntLit(s) then out << s
+    in FloatLit(s) then out << s
+    in CharLit(c) then out << RustDebug.char(c)
+    in StrExpr(lit) then Dump.str_lit(mut out, lit)
+    in Heredoc(lit, _)
+      out << "(heredoc "
+      Dump.str_lit(mut out, lit)
+      out << ")"
+    in Symbol(s)
+      out << ":"
+      out << s
+    in RegexLit(source, flags)
+      out << "(regex "
+      out << RustDebug.str(source)
+      out << flags
+      out << ")"
+    in ArrayLit(elems, of_type)
+      Dump.list(mut out, "array", elems)
+      if t = of_type
+        out << " of #{Dump.type(t)}"
+      end
+    in HashLit(entries, of_type)
+      out << "(hash"
+      entries.each do |en|
+        out << " ("
+        Dump.write_expr(mut out, en.key)
+        out << " => "
+        Dump.write_expr(mut out, en.value)
+        out << ")"
+      end
+      out << ")"
+      if o = of_type
+        out << " of #{Dump.type(o.key)} => #{Dump.type(o.value)}"
+      end
+    in TupleLit(elems) then Dump.list(mut out, "tuple", elems)
+    in RangeExpr(from, to, exclusive)
+      out << (exclusive ? "(..." : "(..")
+      out << " "
+      if f = from
+        Dump.write_expr(mut out, f.value)
+      else
+        out << "_"
+      end
+      out << " "
+      if t = to
+        Dump.write_expr(mut out, t.value)
+      else
+        out << "_"
+      end
+      out << ")"
+    in Ident(n) then out << n
+    in FieldRead(n)
+      out << "@"
+      out << n
+    in OtherField(recv, name)
+      out << "(.@ "
+      Dump.write_expr(mut out, recv.value)
+      out << " "
+      out << name.text
+      out << ")"
+    in PathExpr(p) then out << p.text
+    in SelfValue then out << "self"
+    in ImplicitObj then out << "_obj"
+    in Call(recv, name, a, _, block, _)
+      if r = recv
+        out << "(. "
+        Dump.write_expr(mut out, r.value)
+        out << " "
+      else
+        out << "(call "
+      end
+      out << name.text
+      Dump.args(mut out, a)
+      if bb = block
+        out << " (block ["
+        out << bb.value.params.map { |p| p.mutable ? "mut #{p.name.text}" : p.name.text }.join(" ")
+        out << "]"
+        bb.value.body.each do |s|
+          out << " "
+          Dump.write_expr(mut out, s)
+        end
+        out << ")"
+      end
+      out << ")"
+    in Index(recv, a, nilable)
+      out << (nilable ? "([]? " : "([] ")
+      Dump.write_expr(mut out, recv.value)
+      Dump.args(mut out, a)
+      out << ")"
+    in Binary(op, lhs, rhs)
+      out << "("
+      out << op.text
+      out << " "
+      Dump.write_expr(mut out, lhs.value)
+      out << " "
+      Dump.write_expr(mut out, rhs.value)
+      out << ")"
+    in Unary(op, inner)
+      out << "("
+      out << op.text
+      out << "u "
+      Dump.write_expr(mut out, inner.value)
+      out << ")"
+    in Ternary(cond, then_expr, els)
+      out << "(? "
+      Dump.write_expr(mut out, cond.value)
+      out << " "
+      Dump.write_expr(mut out, then_expr.value)
+      out << " "
+      Dump.write_expr(mut out, els.value)
+      out << ")"
+    in Assign(target, value) then Dump.list2(mut out, "=", target.value, value.value)
+    in OpAssign(target, op, value) then Dump.list2(mut out, "#{op}=", target.value, value.value)
+    in LocalDecl(name, t, value)
+      out << "(let #{name.text} : #{Dump.type(t)} "
+      Dump.write_expr(mut out, value.value)
+      out << ")"
+    in MultiAssign(targets, values)
+      out << "(multi= "
+      Dump.list(mut out, "", targets)
+      out << " "
+      Dump.list(mut out, "", values)
+      out << ")"
+    in IfExpr(cond, then_body, elsifs, els, suffix)
+      out << (suffix ? "(if-suffix " : "(if ")
+      Dump.write_expr(mut out, cond.value)
+      out << " "
+      Dump.body(mut out, "then", then_body)
+      elsifs.each do |ei|
+        out << " (elsif "
+        Dump.write_expr(mut out, ei.cond)
+        out << " "
+        Dump.body(mut out, "then", ei.body)
+        out << ")"
+      end
+      if b = els
+        out << " "
+        Dump.body(mut out, "else", b)
+      end
+      out << ")"
+    in UnlessExpr(cond, then_body, els, suffix)
+      out << (suffix ? "(unless-suffix " : "(unless ")
+      Dump.write_expr(mut out, cond.value)
+      out << " "
+      Dump.body(mut out, "then", then_body)
+      if b = els
+        out << " "
+        Dump.body(mut out, "else", b)
+      end
+      out << ")"
+    in WhileExpr(cond, b, is_until)
+      out << (is_until ? "(until " : "(while ")
+      Dump.write_expr(mut out, cond.value)
+      out << " "
+      Dump.body(mut out, "do", b)
+      out << ")"
+    in CaseWhen(subject, whens, els)
+      out << "(case "
+      if s = subject
+        Dump.write_expr(mut out, s.value)
+      else
+        out << "_"
+      end
+      whens.each do |w|
+        out << " (when "
+        Dump.list(mut out, "", w.values)
+        out << " "
+        Dump.body(mut out, "then", w.body)
+        out << ")"
+      end
+      if b = els
+        out << " "
+        Dump.body(mut out, "else", b)
+      end
+      out << ")"
+    in CaseIn(subject, arms, els)
+      out << "(case-in "
+      Dump.write_expr(mut out, subject.value)
+      arms.each do |a|
+        out << " (in ["
+        out << a.patterns.map { |p| Dump.pattern(p) }.join(", ")
+        out << "] "
+        if g = a.guard
+          out << "(if "
+          Dump.write_expr(mut out, g.value)
+          out << ") "
+        end
+        Dump.body(mut out, "then", a.body)
+        out << ")"
+      end
+      if b = els
+        out << " "
+        Dump.body(mut out, "else", b)
+      end
+      out << ")"
+    in ReturnExpr(v) then Dump.opt(mut out, "return", v)
+    in NextExpr(v) then Dump.opt(mut out, "next", v)
+    in BreakExpr(v) then Dump.opt(mut out, "break", v)
+    in YieldExpr(a, _)
+      out << "(yield"
+      Dump.args(mut out, a)
+      out << ")"
+    in SuperCall(a)
+      out << "(super"
+      Dump.args(mut out, a)
+      out << ")"
+    in TryExpr(inner) then Dump.one(mut out, "try", inner.value)
+    in UnsafeExpr(b) then Dump.body(mut out, "unsafe", b)
+    in ProcLit(params, ret, b, _)
+      out << "(proc ("
+      out << params.map { |p| Dump.param(p) }.join(" ")
+      out << ")"
+      if r = ret
+        out << " : #{Dump.type(r)}"
+      end
+      b.each do |s|
+        out << " "
+        Dump.write_expr(mut out, s)
+      end
+      out << ")"
+    in Paren(inner) then Dump.one(mut out, "paren", inner.value)
+    in Magic(m) then out << m
+    in Require(path, _) then out << "(require #{RustDebug.str(path)})"
+    in DefItem(dd) then Dump.write_def(mut out, dd.value)
+    in TypeItem(tt) then Dump.write_type_decl(mut out, tt.value)
+    in EnumItem(ee) then Dump.write_enum(mut out, ee.value)
+    in MemberItem(mm) then Dump.write_member(mut out, mm.value)
+    in FieldDecl(ff) then Dump.write_field(mut out, ff.value)
+    in Include(t) then out << "(include #{Dump.type(t)})"
+    in Contract(c)
+      out << "("
+      out << "dev " if c.value.dev
+      out << c.value.kind.text
+      out << " "
+      Dump.write_expr(mut out, c.value.cond)
+      if m = c.value.message
+        out << " "
+        Dump.write_expr(mut out, m)
+      end
+      out << ")"
+    in Delegate(methods, to)
+      out << "(delegate "
+      out << methods.map { |m| m.text }.join(" ")
+      out << " to: "
+      Dump.write_expr(mut out, to.value)
+      out << ")"
+    in PrivateNew(drop) then out << (drop ? "(private-drop new)" : "(private new)")
+    in PrivateConst(inner)
+      out << "(private "
+      Dump.write_expr(mut out, inner.value)
+      out << ")"
+    in Test(kind, name, _, _, b) then Dump.body(mut out, "#{kind.keyword} #{RustDebug.str(name)}", b)
+    in Alias(name, t, is_private) then out << "(#{is_private ? "private " : ""}alias #{name.text} = #{Dump.type(t)})"
+    in Lib(a, name, funs, items)
+      out << "("
+      Dump.annotations(mut out, a)
+      out << "lib "
+      out << name.text
+      funs.each do |f|
+        out << " (fun "
+        Dump.annotations(mut out, f.annotations)
+        out << f.name.text
+        if c = f.c_name
+          out << " = "
+          out << c.text
+        end
+        out << " ("
+        ps = f.params.map do |fp|
+          if n = fp.name
+            "#{n.text} : #{Dump.type(fp.type)}"
+          else
+            Dump.type(fp.type)
+          end
+        end
+        out << ps.join(", ")
+        out << ", ..." if f.variadic
+        out << ")"
+        if r = f.ret
+          out << " : #{Dump.type(r)}"
+        end
+        out << ")"
+      end
+      items.each do |i|
+        out << " "
+        Dump.write_expr(mut out, i)
+      end
+      out << ")"
+    in ErrorNode then out << "<error>"
+    end
+  end
+
+  private(drop) def self.write_def(mut out : String, d : Def) : Nil
+    out << "("
+    Dump.annotations(mut out, d.annotations)
+    if d.private_drop
+      out << "private-drop "
+    elsif d.is_private
+      out << "private "
+    end
+    out << "abstract " if d.is_abstract
+    out << "override " if d.is_override
+    out << "def "
+    out << "self." if d.class_method
+    out << d.name.text
+    out << " ("
+    ps = d.params.map { |p| Dump.param(p) }
+    if b = d.block_param
+      n = ""
+      if bn = b.name
+        n = bn.text
+      end
+      t = ""
+      if bt = b.type
+        t = " : #{Dump.type(bt)}"
+      end
+      ps << "[&#{n}#{t}]"
+    end
+    out << ps.join(" ")
+    out << ")"
+    if r = d.ret
+      out << " : #{Dump.type(r)}"
+    end
+    if !d.forall_params.empty?
+      out << " forall #{d.forall_params.map { |tp| Dump.type_param(tp) }.join(", ")}"
+    end
+    d.contracts.each do |s|
+      out << " "
+      Dump.write_expr(mut out, s)
+    end
+    d.body.each do |s|
+      out << " "
+      Dump.write_expr(mut out, s)
+    end
+    out << ")"
+  end
+
+  private(drop) def self.write_type_decl(mut out : String, t : TypeDecl) : Nil
+    out << "("
+    Dump.annotations(mut out, t.annotations)
+    out << "private " if t.is_private
+    out << "abstract " if t.is_abstract
+    out << t.keyword.text
+    out << " "
+    out << t.name.text
+    if !t.params.empty?
+      out << "(#{t.params.map { |tp| Dump.type_param(tp) }.join(", ")})"
+    end
+    if p = t.parent
+      out << " < #{Dump.type(p)}"
+    end
+    t.body.each do |s|
+      out << " "
+      Dump.write_expr(mut out, s)
+    end
+    out << ")"
+  end
+
+  private(drop) def self.write_enum(mut out : String, en : EnumDecl) : Nil
+    out << "("
+    Dump.annotations(mut out, en.annotations)
+    out << "private " if en.is_private
+    out << "enum "
+    out << en.name.text
+    if b = en.base
+      out << " : #{Dump.type(b)}"
+    end
+    en.body.each do |s|
+      out << " "
+      Dump.write_expr(mut out, s)
+    end
+    out << ")"
+  end
+
+  private(drop) def self.write_member(mut out : String, m : EnumMember) : Nil
+    out << "(member "
+    out << m.name.text
+    if f = m.fields
+      out << " (#{f.map { |p| Dump.param(p) }.join(" ")})"
+    end
+    if v = m.value
+      out << " = "
+      Dump.write_expr(mut out, v)
+    end
+    out << ")"
+  end
+
+  private(drop) def self.write_field(mut out : String, f : Field) : Nil
+    out << "("
+    Dump.annotations(mut out, f.annotations)
+    out << "private-drop " if f.private_drop
+    if k = f.accessor
+      out << k.text
+      out << " "
+    else
+      out << "field "
+    end
+    out << f.name.text
+    out << " : "
+    out << Dump.type(f.type)
+    if d = f.default
+      out << " = "
+      Dump.write_expr(mut out, d)
+    end
+    out << ")"
+  end
+end

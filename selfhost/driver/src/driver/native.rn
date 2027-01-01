@@ -1,0 +1,1419 @@
+# crates/driver/src/native.rs: native builds: codegen units to cached
+# object files, the runtime, and the system linker.
+#
+# Objects live in the cache folder (`$RAIN_CACHE_DIR`, else
+# `$XDG_CACHE_HOME/rain`, else `~/.cache/rain`) under the SHA-256 of what
+# produced them: a unit's LLVM IR plus the target and options. A unit
+# whose IR is unchanged is not compiled again.
+#
+# How the port differs:
+#
+# - **Its cache entries are its own.** `key` hashes the port's version
+#   (`Cache::VERSION`, `0.1.33-port`) and its own `build_id` (`rain-port
+#   PORT_BUILD llvm X.Y.Z`) where Rust hashes `0.1.33` and a hash of the
+#   backend's sources, so no object, runtime object, link or build
+#   record is shared with the Rust compiler. The build id doesn't name the
+#   port's binary: two port binaries built from the same source (the
+#   fixpoint's P2 and P3) name their objects alike, which Apple's linker
+#   hashes into the binary's UUID. `PORT_BUILD` is bumped by hand when
+#   the port's code generation changes what an IR text compiles to.
+# - **No pre-keys.** unit_keys.rs isn't ported: every unit's IR is made,
+#   then looked up in the object cache by its key, so a build never needs
+#   a pre-key's record (`units/` stays empty). Same objects and binaries,
+#   only slower on a warm cache.
+# - **Threads.** `parallel_objects` is `par_map` over one chunk per job
+#   (`RAIN_JOBS`, else one per core): each chunk makes its own IR
+#   generator (`Codegen::Gen`, which owns a copy of the source map) and
+#   handles its units, heaviest first, dealt round-robin. The runtime is
+#   compiled before the units, not beside them.
+# - `announce_std`'s line is printed for `rain dev` only (Rain can't ask
+#   whether stderr is a terminal, which the other commands check); `RAIN_TIMINGS`' per-step unit times aren't summed (Rust's
+#   atomics), only the phases' times; `cc()` takes LLVM's prefix from
+#   `LLVM_SYS_221_PREFIX` when it runs, else the Homebrew and Ubuntu
+#   places selfhost/llvm links from (Rust reads it when it's compiled).
+# - Where Rust tells macOS from Linux with `cfg!`, the port asks LLVM's
+#   default triple (`Native.macos?`, gap 42).
+# - `patch_object` and `link_patch` (`rain dev`) are stage 6.
+
+require "digest"
+require "json"
+require "diagnostics"
+require "hir"
+require "mir"
+require "codegen"
+require "llvm"
+require "./cache"
+require "./unit_keys"
+require "./interface"
+require "./core"
+
+# What happened to one codegen unit in a build.
+@[Derive(Clone)]
+struct UnitReport
+  # The unit (its source file).
+  property name : String
+  # Its drop.
+  property drop : String
+  # Compiled to an object in this build.
+  property compiled : Bool = false
+  # Taken from its drop's library without generating its IR.
+  property from_library : Bool = false
+end
+
+# What a build did.
+#
+# ```rain
+# Report.new.units.size # => 0
+# ```
+@[Derive(Clone)]
+struct Report
+  # Every unit, in link order.
+  property units : Array(UnitReport) = [] of UnitReport
+  # The SHA-256 of the binary this build left at the output path, taken
+  # before it was renamed there (or, when the link was skipped, of the
+  # file the last link left).
+  property output_hash : String? = nil
+end
+
+# What a build makes (Rust's `Kind`).
+@[Derive(Eq, Clone)]
+enum BuildKind
+  Program
+  Library
+  Wasm
+end
+
+# Why a build attempt stopped (Rust's `Fail`, and its `String` errors):
+# `vanished` when a cache entry it looked up was removed before it was
+# used (building again makes it anew).
+#
+# ```rain
+# BuildFail.error("no").message # => "no"
+# ```
+@[Derive(Clone)]
+struct BuildFail
+  include Error
+
+  # A cache entry went (Rust's `Fail::Vanished`).
+  getter vanished : Bool = false
+  # The message (Rust's `Fail::Error`).
+  getter text : String = ""
+
+  # The message.
+  def message : String = @text.clone
+
+  # An error with this message.
+  def self.error(message : String) : BuildFail = BuildFail.new(text: message.clone)
+
+  # `Fail::Vanished`.
+  def self.gone : BuildFail = BuildFail.new(vanished: true)
+end
+
+# A unit's object: its path and whether this build compiled it.
+@[Derive(Clone)]
+struct UnitObject
+  property path : String
+  property compiled : Bool = false
+end
+
+# What one chunk of a build's units made: per unit (by job index), its
+# object or the error.
+@[Derive(Clone)]
+struct ChunkResult
+  property jobs : Array(Int64) = [] of Int64
+  # For the runtime's chunk: the runtime's object, or why not.
+  property runtime : String? = nil
+  property runtime_error : BuildFail? = nil
+  property objects : Array(UnitObject) = [] of UnitObject
+  property errors : Array(String?) = [] of String?
+end
+
+# What one chunk's IR generation made (release programs' own units).
+@[Derive(Clone)]
+struct ChunkIr
+  property jobs : Array(Int64) = [] of Int64
+  property irs : Array(String) = [] of String
+end
+
+# native.rs's functions.
+module Native
+  # The WASI target's triple (`rain build --target wasm32-wasi`).
+  WASM_TRIPLE = "wasm32-wasip1"
+  # The port's code generation, for `build_id`: bump it when what an IR
+  # text compiles to changes.
+  PORT_BUILD = "1"
+  # The runtime's source (runtime/rain_rt.c, copied into the drop).
+  RUNTIME_C = embed_text("../../embedded/runtime/rain_rt.c")
+
+  # The cache folder (made private when it's created), recording the
+  # compiler build and starting an automatic trim when one is due
+  # (`Cache.dir`).
+  def self.cache_dir : String = Cache.dir
+
+  # A new folder in `base` that only this user can enter, named
+  # `PREFIX-` and random hex so no one can make it first: made with mode
+  # 0700 and never reused.
+  def self.fresh_private_dir(base : String, prefix : String) : String | IoError
+    16.times do
+      dir = Cache.join(base, "#{prefix}-#{Random.secure_hex(8)}")
+      r = Os.mkdir(dir, 0o700)
+      return dir if r == 0
+      if File.info(dir, follow_symlinks: false).is_a?(IoError)
+        return IoError.from_errno(-r, "Unable to create directory", dir)
+      end
+    end
+    IoError.other("can't make a new folder in #{base}")
+  end
+
+  # The SHA-256 of a file's bytes, if it can be read.
+  def self.file_hash(path : String) : String?
+    bytes = File.read_bytes(path)
+    return nil if bytes.is_a?(IoError)
+    Digest::Sha256.hexdigest_bytes(bytes)
+  end
+
+  # The port's backend build: `rain-port PORT_BUILD llvm X.Y.Z` (Rust's
+  # `build_id` is a hash of the backend's sources and LLVM's version).
+  def self.build_id : String = "rain-port #{Native::PORT_BUILD} llvm #{Llvm::Compiler.version}"
+
+  # The cache key for some content compiled with these settings: the
+  # first 32 hex digits of a SHA-256.
+  def self.key(kind : String, content : String, opts : Codegen::Options) : String
+    h = Digest::Sha256.new
+    h.update!(kind)
+    h.update_bytes!([0_u8])
+    h.update!(Cache::VERSION)
+    h.update_bytes!([0_u8])
+    h.update_bytes!(Native.le32(Codegen::Codegen::ABI_VERSION))
+    h.update!(Native.build_id)
+    h.update_bytes!([0_u8])
+    if t = opts.triple
+      h.update!(t)
+    end
+    h.update_bytes!([0_u8])
+    h.update!(Native.cc)
+    h.update_bytes!([opts.sanitize_address ? 1_u8 : 0_u8])
+    h.update!("panic=abort ") if opts.panic_abort
+    if opts.dev
+      h.update!("dev ")
+      h.update!(Codegen::Emit::DEV_PASSES)
+      h.update!(" inspect") if opts.inspect
+    else
+      h.update!(Codegen::Emit::RELEASE_PASSES)
+    end
+    h.update!(content)
+    h.hexfinal.byte_slice(0, 32)
+  end
+
+  # `n` as four little-endian bytes.
+  private def self.le32(n : Int64) : Array(UInt8)
+    out = [] of UInt8
+    v = n
+    4.times do
+      out << (v & 255).to_u8
+      v = v >> 8
+    end
+    out
+  end
+
+  # `n` as `count` little-endian bytes (`n` is non-negative).
+  private def self.le(n : Int64, count : Int64) : Array(UInt8)
+    out = [] of UInt8
+    v = n
+    count.times do
+      out << (v & 255).to_u8
+      v = v >> 8
+    end
+    out
+  end
+
+  # The folder in `run/` or `test/` (`kind`) for the program `what` (its
+  # path) built with `opts`: one per program and flavor, but not per
+  # compiler, so a rebuild by any compiler replaces the binary there.
+  #
+  # ```rain
+  # Native.slot("run", "/a/b.rn", Codegen::Options.new).bytesize # => 32
+  # ```
+  def self.slot(kind : String, what : String, opts : Codegen::Options) : String
+    wasm = false
+    if t = opts.triple
+      wasm = t == Native::WASM_TRIPLE
+    end
+    flavor = "#{opts.dev ? "dev" : "release"} inspect=#{opts.inspect} relative=#{opts.relative_sites} asan=#{opts.sanitize_address} wasm=#{wasm}#{opts.panic_abort ? " panic=abort" : ""}"
+    h = Digest::Sha256.new
+    [kind.clone, what.clone, flavor].each do |part|
+      h.update!(part)
+      h.update_bytes!([0_u8])
+    end
+    h.hexfinal.byte_slice(0, 32)
+  end
+
+  # Writes a file atomically (a temporary file, then a rename), so an
+  # interrupted build never leaves a truncated object in the cache.
+  def self.write_atomic(path : String, bytes : Array(UInt8)) : Nil | BuildFail
+    r = Cache.write_atomic(path, bytes)
+    if r.is_a?(IoError)
+      return BuildFail.error("can't write #{path}: #{Native.io_reason(r)}")
+    end
+    nil
+  end
+
+  # drop.rs's `io_reason`: an I/O error as messages say it.
+  def self.io_reason(e : IoError) : String
+    return "no such file" if e.kind == IoError::Kind::NotFound
+    return "permission denied" if e.kind == IoError::Kind::PermissionDenied
+    return "not valid UTF-8" if e.kind == IoError::Kind::InvalidData
+    e.message.clone
+  end
+
+  # Whether this machine runs macOS (Rust's `cfg!(target_os = "macos")`):
+  # LLVM's default triple names Apple's.
+  def self.macos? : Bool = Llvm::Compiler.default_triple.includes?("apple")
+
+  # The C compiler used for the runtime and for linking: `$CC`, else the
+  # clang of LLVM 22 (its sanitizer runtimes match the instrumentation
+  # LLVM adds), else `cc`.
+  def self.cc : String
+    if c = ENV["CC"]?
+      return c
+    end
+    prefixes = [] of String
+    if p = ENV["LLVM_SYS_221_PREFIX"]?
+      prefixes << p
+    end
+    prefixes << "/opt/homebrew/opt/llvm@22"
+    prefixes << "/usr/lib/llvm-22"
+    prefixes.each do |p|
+      clang = Cache.join(Cache.join(p, "bin"), "clang")
+      return clang if File.exists?(clang)
+    end
+    "cc"
+  end
+
+  # The C compiler that links: `cc`, except on macOS without `$CC` or a
+  # sanitizer, where it's the system's `/usr/bin/cc` (quicker to start).
+  # AddressSanitizer needs LLVM's clang, and WASM its `wasm-ld`.
+  def self.linker(kind : BuildKind, opts : Codegen::Options) : String
+    system = "/usr/bin/cc"
+    if Native.macos? && kind != BuildKind::Wasm && !opts.sanitize_address && ENV["CC"]?.nil? && File.exists?(system)
+      return system
+    end
+    Native.cc
+  end
+
+  # On Linux, `-fuse-ld=lld` when `$CC` isn't set and an `ld.lld` is
+  # beside the C compiler or on `PATH`; nil on macOS and with `$CC`.
+  def self.lld_flag : String?
+    return nil if Native.macos? || !ENV["CC"]?.nil?
+    c = Native.cc
+    if c.includes?("/")
+      return "-fuse-ld=lld" if File.file?(Cache.join(Cache.parent(c), "ld.lld"))
+    end
+    if path = ENV["PATH"]?
+      path.split(":").each do |d|
+        return "-fuse-ld=lld" if File.file?(Cache.join(d, "ld.lld"))
+      end
+    end
+    nil
+  end
+
+  # Runs a link: with lld first where `lld_flag` finds it, and if that
+  # fails, once more with the C compiler's own linker.
+  def self.run_link(program : String, args : Array(String), chdir : String, what : String) : Nil | BuildFail
+    if flag = Native.lld_flag
+      fast = args.clone
+      fast << flag
+      return nil if Native.run_tool(program, fast, chdir, what).is_a?(Nil)
+    end
+    Native.run_tool(program, args, chdir, what)
+  end
+
+  # The target triple the C compiler builds for, so objects from LLVM and
+  # from the C compiler agree. Asking takes 20-50 ms, so the answer is
+  # kept in the cache, keyed by the compiler's path, size and modification
+  # time.
+  def self.cc_triple : String?
+    c = Native.cc
+    file = Native.triple_cache_file(c)
+    if f = file
+      t = File.read(f)
+      if t.is_a?(String) && !t.strip.empty?
+        Cache.used(f)
+        return t.strip
+      end
+    end
+    out = Process.run(c, ["-###", "-x", "c", "-c", "-", "-o", "-"])
+    return nil if out.is_a?(IoError)
+    text = out.error
+    at = text.byte_index("\"-triple\" \"")
+    return nil if at.nil?
+    start = at + 11
+    stop = text.byte_index("\"", start)
+    return nil if stop.nil?
+    triple = text.byte_slice(start, stop - start)
+    if f = file
+      _ = Native.write_atomic(f, triple.bytes)
+    end
+    triple
+  end
+
+  # Where `cc_triple`'s answer for compiler `c` is kept: nil when the
+  # compiler can't be found on disk to key it by.
+  def self.triple_cache_file(c : String) : String?
+    path = ""
+    if c.includes?("/")
+      path = c.clone
+    else
+      if p = ENV["PATH"]?
+        p.split(":").each do |d|
+          q = Cache.join(d, c)
+          if path.empty? && File.file?(q)
+            path = q
+          end
+        end
+      end
+      return nil if path.empty?
+    end
+    real = File.realpath(path)
+    return nil if real.is_a?(IoError)
+    info = File.info(real)
+    return nil if info.is_a?(IoError)
+    mtime = info.modification_seconds * 1000000000 + info.modification_nanoseconds
+    h = Digest::Sha256.new
+    h.update!(path)
+    h.update_bytes!([0_u8])
+    h.update_bytes!(Native.le(info.size, 8))
+    h.update_bytes!(Native.le(mtime, 16))
+    Cache.join(Cache.join(Native.cache_dir, "triples"), h.hexfinal.byte_slice(0, 32))
+  end
+
+  # The runtime's object file, compiled once per set of options. A test
+  # binary's (`tests`) is compiled apart, with `RAIN_TEST_WORLD`: only it
+  # holds the world a test sees (a fixed clock, seeded random bytes, an
+  # empty environment, files in memory; runtime/rain_rt.c), so no program
+  # `rain build`, `rain run` or `rain dev` makes has any of it.
+  def self.runtime_object(opts : Codegen::Options, kind : BuildKind, tests : Bool) : String | BuildFail
+    name = case kind
+           in Program then tests ? "runtime-test" : "runtime"
+           in Library then "runtime-lib"
+           in Wasm then "runtime-wasm"
+           end
+    # The object records its source's name, so the name is in the key:
+    # objects compiled from `rt-KEY.c` (before 2026-11-21) aren't reused.
+    k = Native.key("#{name} rain_rt.c", Native::RUNTIME_C, opts)
+    dir = Cache.join(Native.cache_dir, "objects")
+    path = Cache.join(dir, "rt-#{k}.o")
+    return path if Cache.hit(path)
+    made = Dir.mkdir_p(dir)
+    if made.is_a?(IoError)
+      return BuildFail.error("can't create #{dir}: #{Native.io_reason(made)}")
+    end
+    # The source is `rain_rt.c` in a folder named by the key, not a file
+    # named by it: the object records the file's name (Linux binaries keep
+    # it in the symbol table), and the key includes the compiler's
+    # identity, which would make two compilers' binaries differ.
+    src_dir = Cache.join(dir, "rt-#{k}")
+    made_src = Dir.mkdir_p(src_dir)
+    if made_src.is_a?(IoError)
+      return BuildFail.error("can't create #{src_dir}: #{Native.io_reason(made_src)}")
+    end
+    src = Cache.join(src_dir, "rain_rt.c")
+    try Native.write_atomic(src, Native::RUNTIME_C.bytes)
+    tmp = Cache.join(dir, ".rt-#{k}.#{Process.pid}.o")
+    args = ["-std=c11", "-O2", "-c", "-ffunction-sections", "-fdata-sections"]
+    case kind
+    in Program
+      args << "-fPIC"
+      args << "-DRAIN_TEST_WORLD=1" if tests
+    in Library
+      args << "-fPIC"
+      args << "-DRAIN_LIBRARY"
+    in Wasm
+      args << "--target=#{Native::WASM_TRIPLE}"
+      args << "--sysroot=#{try Native.wasi_sysroot}"
+    end
+    if opts.sanitize_address
+      args << "-fsanitize=address"
+      args << "-fno-omit-frame-pointer"
+    end
+    if kind != BuildKind::Wasm
+      if opts.panic_abort
+        args << "-DRAIN_PANIC_ABORT"
+        args << "-fno-asynchronous-unwind-tables"
+        args << "-fno-unwind-tables"
+      else
+        args << "-funwind-tables"
+      end
+    end
+    args << "-DRAIN_CHECK_LOCKS=1" if opts.dev || opts.sanitize_address
+    args << "-ffile-prefix-map=#{src_dir}=."
+    args << src
+    args << "-o"
+    args << tmp
+    try Native.run_tool(Native.cc, args, "", "compiling the runtime")
+    moved = File.rename(tmp, path)
+    if moved.is_a?(IoError)
+      return BuildFail.error("can't write #{path}: #{Native.io_reason(moved)}")
+    end
+    path
+  end
+
+  # The units and objects a library's metadata lists, if the metadata and
+  # every object are there.
+  def self.read_library(path : String) : Array({String, String})?
+    text = File.read(path)
+    return nil if text.is_a?(IoError)
+    v = Json.parse(text)
+    return nil if v.is_a?(Json::ParseError)
+    units = [] of {String, String}
+    list = Native.json_list(v, "units")
+    return nil if list.nil?
+    list.each do |u|
+      name = Native.json_text(u, "name")
+      object = Native.json_text(u, "object")
+      return nil if name.nil? || object.nil?
+      units << Native.pair(name, object)
+    end
+    objects = Cache.join(Native.cache_dir, "objects")
+    Cache.used(path)
+    units.each do |u|
+      return nil if !Cache.hit(Cache.join(objects, u[1]))
+    end
+    units
+  end
+
+  # A pair of strings.
+  private def self.pair(a : String, b : String) : {String, String} = {a.clone, b.clone}
+
+  # The string at `key` of a JSON object, or nil.
+  def self.json_text(v : Json::Any, key : String) : String?
+    if x = v[key]?
+      return x.as_s_or_nil
+    end
+    nil
+  end
+
+  # The array at `key` of a JSON object, or nil.
+  def self.json_list(v : Json::Any, key : String) : Array(Json::Any)?
+    if x = v[key]?
+      return x.as_a_or_nil
+    end
+    nil
+  end
+
+  # Runs `program` with `args` (in `chdir` unless ""); an error with what
+  # it printed when it fails.
+  def self.run_tool(program : String, args : Array(String), chdir : String, what : String) : Nil | BuildFail
+    out = Process.run(program, args, chdir: chdir)
+    if out.is_a?(IoError)
+      return BuildFail.error("#{what}: can't run `#{program}`: #{out.message}")
+    end
+    if !out.success?
+      text = "#{out.output}#{out.error}"
+      help = ""
+      if h = Native.tool_help(text, Native.macos?)
+        help = "\nhelp: #{h}"
+      end
+      return BuildFail.error("#{what} failed:\n#{text.rstrip}#{help}")
+    end
+    nil
+  end
+
+  # What to install when the C compiler or a library it was asked for isn't
+  # on this computer, from what the tool printed (`mac`: on macOS).
+  def self.tool_help(text : String, mac : Bool) : String?
+    if text.includes?("No developer tools were found") || text.includes?("invalid active developer path")
+      return "Rain links programs with Apple's command-line tools: install them with `xcode-select --install`"
+    end
+    libs = [
+      {"ssl", "OpenSSL 3", "openssl@3", "libssl-dev"},
+      {"crypto", "OpenSSL 3", "openssl@3", "libssl-dev"},
+      {"zstd", "zstd", "zstd", "libzstd-dev"},
+      {"sqlite3", "SQLite", "sqlite", "libsqlite3-dev"},
+      {"z", "zlib", "zlib", "zlib1g-dev"},
+    ]
+    libs.each do |library|
+      # Each linker's words: Apple's, GNU's, LLVM's.
+      missing = text.includes?("library '#{library[0]}' not found") || text.includes?("cannot find -l#{library[0]}:") ||
+        text.includes?("cannot find -l#{library[0]}\n") || text.includes?("unable to find library -l#{library[0]}\n")
+      next if !missing
+      if mac
+        return "this program needs #{library[1]}: install it with `brew install #{library[2]}` (https://brew.sh)"
+      end
+      return "this program needs #{library[1]}: on Debian and Ubuntu, install it with `sudo apt install #{library[3]}`"
+    end
+    nil
+  end
+
+  # The key of a drop's library: the compiler, its name, its files (path
+  # and text) and its dependencies' keys, compiled with these settings.
+  def self.drop_key(mir : Mir::Program, map : Diagnostics::SourceMap, d : Int64, opts : Codegen::Options, mut memo : Hash(Int64, String)) : String
+    if memo.has_key?(d)
+      return memo[d].clone
+    end
+    content = "#{Cache.compiler_id}\u0000#{mir.drops[d].name}\u0000"
+    mine = Native.reach(mir, d)
+    cycle = [d]
+    mine.each do |e|
+      cycle << e if e != d && Native.reach(mir, e).includes?(d)
+    end
+    outside = [] of Int64
+    cycle.each do |m|
+      if m != d
+        content << "cycle #{mir.drops[m].name}\u0000"
+      end
+      mir.drops[m].files.each do |f|
+        file = map.file(f)
+        content << "#{file.name}\u0000#{file.text.bytesize}\u0000"
+        content << file.text
+        content << "\u0000"
+      end
+      mir.drops[m].deps.each do |e|
+        outside << e if !cycle.includes?(e) && !outside.includes?(e)
+      end
+    end
+    outside.sort!
+    outside.each do |dep|
+      content << Native.drop_key(mir, map, dep, opts, mut memo)
+      content << "\u0000"
+    end
+    key = Native.key("drop", content, opts)
+    memo[d] = key
+    key
+  end
+
+  # The drops `from` reaches through its dependencies, sorted.
+  private def self.reach(mir : Mir::Program, from : Int64) : Array(Int64)
+    seen = [] of Int64
+    stack = [from]
+    while x = stack.pop!
+      mir.drops[x].deps.each do |e|
+        if !seen.includes?(e)
+          seen << e
+          stack << e
+        end
+      end
+    end
+    seen.sort!
+    seen
+  end
+
+  # How many units compile at once: `RAIN_JOBS`, else one per core.
+  def self.jobs_count : Int64
+    if v = ENV["RAIN_JOBS"]?
+      n = v.to_i64
+      if nn = n
+        return nn if nn > 0
+      end
+    end
+    c = System.cpu_count
+    c > 0 ? c : 1
+  end
+
+  # Compiles one unit's IR to an object (or finds it in the object
+  # cache): its path and whether it was compiled.
+  def self.unit_object(ir : String, unit : Codegen::Unit, opts : Codegen::Options) : UnitObject | BuildFail
+    if dir = ENV["RAIN_DUMP_IR"]?
+      name = ""
+      unit.name.each_char { |c| name << (c.ascii_alphanumeric? ? c.to_s : "_") }
+      _ = Dir.mkdir_p(dir)
+      _ = File.write(Cache.join(dir, "#{name}.ll"), ir)
+    end
+    k = Native.key("unit", ir, opts)
+    path = Cache.join(Cache.join(Native.cache_dir, "objects"), "#{k}.o")
+    if Cache.hit(path)
+      return UnitObject.new(path: path)
+    end
+    started = Os.clock_mono
+    r = Codegen::Emit.compile_timed(ir, unit.name, opts)
+    if r.is_a?(Llvm::CompileError)
+      return BuildFail.error(r.message)
+    end
+    try Native.write_atomic(path, r[0])
+    if v = ENV["RAIN_TIMINGS"]?
+      if v == "units"
+        ms = (Os.clock_mono - started) // 100000
+        STDERR.puts("timing: unit #{ms // 10}.#{ms % 10}ms (IR #{ir.bytesize // 1024} KB) #{unit.name}")
+      end
+    end
+    UnitObject.new(path: path, compiled: true)
+  end
+
+  # A patch's object for a running dev build (`rain dev`): the unit's IR,
+  # compiled (never cached: a patch's code is new).
+  def self.patch_object(mir : Mir::Program, map : Diagnostics::SourceMap, unit : Codegen::Unit, opts : Codegen::Options) : Array(UInt8) | BuildFail
+    keep = false
+    if v = ENV["RAIN_KEEP_CHECKS"]?
+      keep = v == "1"
+    end
+    gen = Codegen::Gen.make(Native.copy_map(map), keep_checks: keep)
+    # How the patch registers its constructor depends on the host (Rust's
+    # `cfg!(target_os = "macos")` in `patch_constructor`): `.init_array`
+    # on Linux, where glibc never runs `.ctors`.
+    gen.host_macos = Native.macos?
+    ir = gen.unit_ir!(mir, unit)
+    if dir = ENV["RAIN_DUMP_IR"]?
+      n = 0_i64
+      if pt = unit.patch
+        n = pt.number
+      end
+      _ = Dir.mkdir_p(dir)
+      _ = File.write(Cache.join(dir, "patch-#{n}.ll"), ir)
+    end
+    t = Os.clock_mono
+    r = Codegen::Emit.compile_timed(ir, unit.name, opts)
+    Native.timing("patch object", t)
+    if r.is_a?(Llvm::CompileError)
+      return BuildFail.error(r.message)
+    end
+    r[0].clone
+  end
+
+  # Links a patch's object into `output`, a shared object the running
+  # program `exe` loads: on macOS a bundle resolved against the executable
+  # (`-bundle_loader`), on Linux a shared object.
+  def self.link_patch(obj : Array(UInt8), exe : String, output : String, opts : Codegen::Options) : Nil | BuildFail
+    o = output.clone
+    if dot = output.byte_rindex(".")
+      o = output.byte_slice(0, dot)
+    end
+    o = "#{o}.o"
+    try Native.write_atomic(o, obj)
+    args = [] of String
+    if Native.macos?
+      args = ["-bundle", "-bundle_loader", exe.clone, "-undefined", "dynamic_lookup"]
+    else
+      args << "-shared"
+    end
+    args << o
+    args << "-o"
+    args << output.clone
+    try Native.run_link(Native.linker(BuildKind::Program, opts), args, ".", "linking a patch")
+    _ = File.delete(o)
+    nil
+  end
+
+  # `build`, for `rain dev`: says when the standard library compiles first
+  # (`announce`, the command's name; Rust's `announce_std`).
+  def self.build_announcing(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options, announce : String) : Report | BuildFail
+    Native.build_inner(hir, mir, map, output, opts, [] of Int64, BuildKind::Program, nil, announce)
+  end
+
+  # Compiles a checked program to a native executable at `output`.
+  #
+  # Every drop other than the one being built (dependencies and the core
+  # library) is compiled once into a library: its units' objects plus a
+  # metadata file (`libs/ID/NAME-KEY.json` in the cache) listing them and
+  # the drop's public signatures. A later build whose drop has the same
+  # key links those objects without generating the drop's IR again.
+  def self.build(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options) : Report | BuildFail
+    Native.build_inner(hir, mir, map, output, opts, [] of Int64, BuildKind::Program, nil, "")
+  end
+
+  # Like `build`, but the binary also holds the tests of `test_drops` and
+  # runs them as a test server (`rain test --release`). With `pin`, the
+  # binary is also hard-linked at `pin`, a name of this process's own.
+  def self.build_with_tests(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options, test_drops : Array(Int64), pin : String?) : Report | BuildFail
+    Native.build_inner(hir, mir, map, output, opts, test_drops, BuildKind::Program, pin, "")
+  end
+
+  # Like `build`, but a shared library (`rain build --lib`): no `main`,
+  # and the `@[Export]` functions are its C interface (SPEC §12).
+  def self.build_library(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options) : Report | BuildFail
+    Native.build_inner(hir, mir, map, output, opts, [] of Int64, BuildKind::Library, nil, "")
+  end
+
+  # Writes the list of a library's public symbols where the linker runs
+  # (the objects folder), named by its contents, and returns that name:
+  # the symbols, one per line with Mach-O's `_` (macOS), or a version
+  # script (`global: ...; local: *;`).
+  def self.export_list(dir : String, names : Array(String)) : String | BuildFail
+    text = ""
+    if Native.macos?
+      names.each { |n| text << "_#{n}\n" }
+    else
+      globals = ""
+      names.each { |n| globals << "  #{n};\n" }
+      text = "{\n global:\n#{globals} local: *;\n};\n"
+    end
+    file = "exports-#{Digest::Sha256.hexdigest(text).byte_slice(0, 32)}.txt"
+    try Native.write_atomic(Cache.join(dir, file), text.bytes)
+    file
+  end
+
+  # Like `build`, but a WebAssembly module for WASI (`opts.triple` is
+  # `WASM_TRIPLE`): one thread, no fibers or sockets (SPEC §13).
+  def self.build_wasm(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options) : Report | BuildFail
+    Native.build_inner(hir, mir, map, output, opts, [] of Int64, BuildKind::Wasm, nil, "")
+  end
+
+  # The WASI sysroot: `$RAIN_WASI_SYSROOT`, else Homebrew's `wasi-libc`.
+  def self.wasi_sysroot : String | BuildFail
+    p = "/opt/homebrew/opt/wasi-libc/share/wasi-sysroot"
+    if v = ENV["RAIN_WASI_SYSROOT"]?
+      p = v
+    end
+    return p if File.directory?(p)
+    BuildFail.error("no WASI sysroot at #{p}: install wasi-libc (`brew install wasi-libc`) or set RAIN_WASI_SYSROOT")
+  end
+
+  # compiler-rt's builtins for WASI: `$RAIN_WASI_BUILTINS`, else
+  # Homebrew's `wasi-runtimes`, if there.
+  def self.wasi_builtins : String?
+    p = "/opt/homebrew/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a"
+    if v = ENV["RAIN_WASI_BUILTINS"]?
+      p = v
+    end
+    File.file?(p) ? p : nil
+  end
+
+  # Builds, again (at most three times) when a cache entry a build looked
+  # up was removed before it was used.
+  def self.build_inner(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options, test_drops : Array(Int64), kind : BuildKind, pin : String?, announce : String) : Report | BuildFail
+    3.times do
+      r = Native.build_once(hir, mir, map, output, opts, test_drops, kind, pin, announce)
+      if r.is_a?(BuildFail)
+        return r if !r.vanished
+        Native.timing_note("cache entries were removed during the build; building again")
+      else
+        return r
+      end
+    end
+    BuildFail.error("building #{output}: cache entries kept disappearing while it was built (is something deleting #{Native.cache_dir}?)")
+  end
+
+  # With `RAIN_TIMINGS`, a note on stderr.
+  def self.timing_note(note : String) : Nil
+    STDERR.puts("timing: #{note}") if !ENV["RAIN_TIMINGS"]?.nil?
+    nil
+  end
+
+  # With `RAIN_TIMINGS`, how long a phase took since `start` (an
+  # `Os.clock_mono` reading); the reading now.
+  def self.timing(name : String, start : Int64) : Int64
+    now = Os.clock_mono
+    if !ENV["RAIN_TIMINGS"]?.nil?
+      tenths = (now - start) // 100000
+      STDERR.puts("timing: #{name} #{tenths // 10}.#{tenths % 10}ms")
+    end
+    now
+  end
+
+  # One build attempt (Rust's `build_once`).
+  def self.build_once(hir : Hir::Program, mir : Mir::Program, map : Diagnostics::SourceMap, output : String, opts : Codegen::Options, test_drops : Array(Int64), kind : BuildKind, pin : String?, announce : String) : Report | BuildFail
+    start = Os.clock_mono
+    fine = [] of Int64
+    if opts.dev && opts.relative_sites
+      fine << 0
+      test_drops.each { |d| fine << d }
+    end
+    units = Codegen::Codegen.test_units(mir, map, test_drops, fine)
+    i = 0
+    while i < units.size
+      units[i].dev = opts.dev
+      units[i].inspect = opts.dev && opts.inspect
+      units[i].relative_sites = opts.dev && opts.relative_sites && (units[i].drop == 0 || test_drops.includes?(units[i].drop))
+      units[i].panic_abort = opts.panic_abort || kind == BuildKind::Wasm
+      units[i].ptr_size = 4_u64 if kind == BuildKind::Wasm
+      i += 1
+    end
+    objects_dir = Cache.join(Native.cache_dir, "objects")
+    libs_dir = Cache.join(Cache.join(Native.cache_dir, "libs"), Cache.identity)
+    memo = {} of Int64 => String
+    from_library = [] of Array({String, String})?
+    meta_paths = [] of String?
+    jobs = [] of Int64
+    d = 0
+    while d < mir.drops.size
+      meta_path : String? = nil
+      if d != 0 && !test_drops.includes?(d)
+        dk = Native.drop_key(mir, map, d, opts, mut memo)
+        meta_path = Cache.join(libs_dir, "#{mir.drops[d].name}-#{dk}.json")
+      end
+      found : Array({String, String})? = nil
+      if mp = meta_path
+        found = Native.read_library(mp)
+      end
+      if f = found
+        from_library << f.clone
+        meta_paths << nil
+      else
+        from_library << nil
+        meta_paths << meta_path
+        u = 0
+        while u < units.size
+          jobs << u if units[u].drop == d
+          u += 1
+        end
+      end
+      d += 1
+    end
+    start = Native.timing("units and library keys", start)
+    # Heaviest first.
+    weights = jobs.map { |j| Codegen::Codegen.unit_weight(mir, units[j]) }
+    order = [] of Int64
+    jobs.size.times { |k| order << k }
+    order = Native.by_weight(order, weights)
+    keep = false
+    if v = ENV["RAIN_KEEP_CHECKS"]?
+      keep = v == "1"
+    end
+    # Each unit's pre-key, and what the cache remembers for it: a unit
+    # whose object it knows needs no IR (unit_keys.rn).
+    keyer = UnitKeyer.make(mir, map, keep)
+    pres = [] of String
+    records = [] of UnitRecord?
+    jobs.each do |j|
+      pk = keyer.key!(mir, map, units[j], opts)
+      records << UnitKeys.read(pk)
+      pres << pk
+    end
+    start = Native.timing("unit pre-keys", start)
+    # `rain dev`'s line when the core library or a standard drop has no
+    # object in the cache (Rust's `announce_cold_std`).
+    if !announce.empty?
+      cold = false
+      k = 0
+      while k < jobs.size
+        ud = units[jobs[k]].drop
+        if records[k].nil? && ud != 0 && !test_drops.includes?(ud) && (mir.drops[ud].name == "core" || CoreLib.is_std_drop(mir.drops[ud].name))
+          cold = true
+        end
+        k += 1
+      end
+      STDERR.puts("#{announce}: compiling the standard library first (it's cached after this)") if cold
+    end
+    # The program's own drop: its functions that only their unit calls get
+    # internal linkage (release programs only), which needs every own
+    # unit's IR first.
+    own = [] of Int64
+    k = 0
+    while k < jobs.size
+      own << k if units[jobs[k]].drop == 0 || test_drops.includes?(units[jobs[k]].drop)
+      k += 1
+    end
+    internalizing = kind != BuildKind::Library && !opts.dev
+    own_ir = [] of String?
+    internal = [] of Array(String)
+    mentioned = [] of Array(String)?
+    jobs.each do |_|
+      own_ir << nil
+      internal << [] of String
+      mentioned << nil
+    end
+    if internalizing && !own.empty?
+      unknown = [] of Int64
+      own.each { |j| unknown << j if records[j].nil? }
+      if !unknown.empty?
+        own_order = Native.by_weight(unknown, weights)
+        irs_made = Native.parallel_ir(mir, map, units, jobs, own_order, keep)
+        irs_made.each do |c|
+          c.jobs.each_with_index { |j, n| own_ir[j] = c.irs[n] }
+        end
+      end
+      mentions = [] of Set(String)
+      own_units = [] of Codegen::Unit
+      own.each do |j|
+        ms = Set(String).new
+        if rec = records[j]
+          rec.mentions.each { |m| ms << m }
+        elsif ir = own_ir[j]
+          ms = Codegen::Codegen.mentions(ir)
+        end
+        mentions << ms
+        own_units << units[jobs[j]].clone
+      end
+      sets = Codegen::Codegen.internal_sets(mir, own_units, mentions)
+      own.each_with_index do |j, n|
+        internal[j] = sets[n].clone
+        listed = [] of String
+        mentions[n].each { |m| listed << m }
+        listed.sort!
+        mentioned[j] = listed
+      end
+    end
+    # Each job's object, if its pre-key's record knows it.
+    known = [] of String?
+    k2 = 0
+    while k2 < jobs.size
+      known_path : String? = nil
+      if rec = records[k2]
+        if ok = rec.object(UnitKeys.internal_hash(internal[k2]))
+          path = Cache.join(objects_dir, "#{ok}.o")
+          known_path = path if Cache.hit(path)
+        end
+      end
+      known << known_path
+      k2 += 1
+    end
+    # Each job's object, and the runtime's, on one fiber per thread.
+    chunks = Native.parallel_objects(mir, map, units, jobs, order, own_ir, internal, known, opts, kind, tests: !test_drops.empty?, keep: keep)
+    runtime_path = ""
+    runtime_error : BuildFail? = nil
+    results = [] of UnitObject?
+    errors = [] of String?
+    jobs.each do |_|
+      results << nil
+      errors << nil
+    end
+    chunks.each do |c|
+      if rp = c.runtime
+        runtime_path = rp
+      end
+      if re = c.runtime_error
+        runtime_error = re.clone
+      end
+      n = 0
+      while n < c.jobs.size
+        results[c.jobs[n]] = c.objects[n].clone
+        errors[c.jobs[n]] = c.errors[n].clone
+        n += 1
+      end
+    end
+    # Remember what was learned for each pre-key.
+    j2 = 0
+    while j2 < jobs.size
+      if known[j2].nil? && errors[j2].nil?
+        if res = results[j2]
+          stem = Cache.file_name(res.path)
+          if stem.ends_with?(".o")
+            stem = stem.byte_slice(0, stem.bytesize - 2)
+          end
+          nrec = UnitRecord.new
+          if old_rec = records[j2]
+            nrec = old_rec.clone
+          end
+          if m = mentioned[j2]
+            nrec.mentions = m.clone
+          end
+          nrec.set!(UnitKeys.internal_hash(internal[j2]), stem)
+          UnitKeys.write(pres[j2], nrec)
+        end
+      end
+      j2 += 1
+    end
+    start = Native.timing("IR and objects", start)
+    objects = [] of String
+    report = Report.new
+    next_job = 0
+    d = 0
+    while d < mir.drops.size
+      name = mir.drops[d].name
+      if meta = from_library[d]
+        meta.each do |entry|
+          report.units << UnitReport.new(name: entry[0], drop: name, from_library: true)
+          objects << Cache.join(objects_dir, entry[1])
+        end
+      else
+        listed = [] of {String, String}
+        u = 0
+        while u < units.size
+          if units[u].drop == d
+            if err = errors[next_job]
+              return BuildFail.error(err)
+            end
+            obj = Native.object_at(results, next_job)
+            next_job += 1
+            report.units << UnitReport.new(name: units[u].name, drop: name, compiled: obj.compiled)
+            listed << {units[u].name, Cache.file_name(obj.path)}
+            objects << obj.path
+          end
+          u += 1
+        end
+        if p = meta_paths[d]
+          try Native.write_atomic(p, Native.library_meta(hir, d, name, listed).bytes)
+        end
+      end
+      d += 1
+    end
+    if re = runtime_error
+      return re.clone
+    end
+    objects << runtime_path
+    parent = Cache.parent(output)
+    if !parent.empty?
+      made = Dir.mkdir_p(parent)
+      if made.is_a?(IoError)
+        return BuildFail.error("can't create #{parent}: #{Native.io_reason(made)}")
+      end
+    end
+    # Link inside a private temporary folder, under the final file name
+    # (the code signature on macOS records it), then rename.
+    out_name = Cache.file_name(output)
+    out_dir = parent.empty? ? "." : parent
+    staging = Native.absolute(Cache.join(out_dir, ".rain-link-#{Process.pid}"))
+    _ = Os.remove_tree(staging)
+    r = Os.mkdir(staging, 0o700)
+    if r != 0
+      e = IoError.from_errno(-r, "Unable to create directory", staging)
+      return BuildFail.gone if e.kind == IoError::Kind::NotFound
+      return BuildFail.error("can't create #{staging}: #{Native.io_reason(e)}")
+    end
+    tmp = Cache.join(staging, out_name)
+    # Link from inside the objects folder with relative names: Apple's
+    # linker hashes input paths into the binary's UUID.
+    program = Native.linker(kind, opts)
+    args = ["-o", tmp]
+    objects.each { |o| args << Cache.file_name(o) }
+    args << "-fsanitize=address" if opts.sanitize_address
+    case kind
+    in Library
+      args << "-shared"
+      args << "-Wl,-install_name,@rpath/#{out_name}" if Native.macos?
+      names = hir.exports.map { |e| e.name }
+      names << "#{mir.drops[0].name}_free_string"
+      list = try Native.export_list(objects_dir, names)
+      if Native.macos?
+        args << "-Wl,-exported_symbols_list,#{list}"
+        args << "-Wl,-dead_strip"
+      else
+        args << "-Wl,--version-script=#{list}"
+        args << "-Wl,--gc-sections"
+      end
+    in Wasm
+      args << "--target=#{Native::WASM_TRIPLE}"
+      args << "--sysroot=#{try Native.wasi_sysroot}"
+      args << "-Wl,-z,stack-size=16777216"
+      if b = Native.wasi_builtins
+        args << b
+      end
+      if !hir.exports.empty?
+        hir.exports.each { |e| args << "-Wl,--export=#{e.name}" }
+        args << "-Wl,--export=#{mir.drops[0].name}_free_string"
+        args << "-Wl,--export=malloc"
+        args << "-Wl,--export=free"
+      end
+    in Program
+      if opts.dev
+        args << "-rdynamic" if !Native.macos?
+      elsif Native.macos?
+        args << "-Wl,-dead_strip"
+        args << "-Wl,-dead_strip_dylibs"
+      else
+        args << "-Wl,--gc-sections"
+        args << "-Wl,--as-needed"
+      end
+    end
+    if kind != BuildKind::Wasm
+      mir.link_flags.each { |fl| fl.split.each { |w| args << w } }
+      mir.links.each { |l| args << "-l#{l}" }
+    end
+    args << "-lm"
+    args << "-lpthread" if kind != BuildKind::Wasm
+    # The same link as the one that wrote `output`, which is as it left
+    # it: nothing to do.
+    record = LinkRecord.make(program, args, tmp, output)
+    before = Native.file_id(output)
+    if r2 = record
+      if r2.unchanged(output)
+        _ = Os.remove_tree(staging)
+        if pn = pin
+          _ = File.delete(pn)
+          pinned = File.link(output, pn)
+          if pinned.is_a?(IoError) || !Native.same_file(before, Native.file_id(pn))
+            _ = File.delete(pn)
+            return BuildFail.gone
+          end
+        end
+        Native.timing_note("link skipped: its inputs and output are as the last link left them")
+        h = Native.file_hash(output)
+        report.output_hash = r2.unchanged(output) ? h : nil
+        return report
+      end
+    end
+    start = Os.clock_mono
+    linked = kind == BuildKind::Wasm ? Native.run_tool(program, args, objects_dir, "linking") : Native.run_link(program, args, objects_dir, "linking")
+    if linked.is_a?(BuildFail) && objects.any? { |o| !File.exists?(o) }
+      _ = Os.remove_tree(staging)
+      return BuildFail.gone
+    end
+    stamp : String? = nil
+    if linked.is_a?(Nil)
+      report.output_hash = Native.file_hash(tmp)
+      stamp = LinkRecord.stamp(tmp)
+      if pn = pin
+        _ = File.delete(pn)
+        hard = File.link(tmp, pn)
+        if hard.is_a?(IoError)
+          _ = Os.remove_tree(staging)
+          return BuildFail.gone if hard.kind == IoError::Kind::NotFound
+          return BuildFail.error("can't write #{pn}: #{hard.message}")
+        end
+      end
+    end
+    fail : BuildFail? = nil
+    if linked.is_a?(BuildFail)
+      fail = linked
+    else
+      moved = File.rename(tmp, output)
+      if moved.is_a?(IoError)
+        if moved.kind == IoError::Kind::NotFound
+          fail = BuildFail.gone
+        else
+          fail = BuildFail.error("can't write #{output}: #{Native.io_reason(moved)}")
+        end
+      end
+    end
+    Native.timing("link", start)
+    _ = Os.remove_tree(staging)
+    if failed = fail
+      return failed.clone
+    end
+    if r3 = record
+      if s = stamp
+        r3.save(s)
+      end
+    end
+    report
+  end
+
+  # A copy of a source map (each chunk's IR generator owns one).
+  def self.copy_map(map : Diagnostics::SourceMap) : Diagnostics::SourceMap
+    out = Diagnostics::SourceMap.new
+    i = 0
+    while i < map.size
+      f = map.file(i)
+      out.add!(f.name, f.text)
+      i += 1
+    end
+    out
+  end
+
+  # The object job `i` made (every job has one once there's no error).
+  private def self.object_at(results : Array(UnitObject?), i : Int64) : UnitObject
+    if o = results[i]
+      return o.clone
+    end
+    UnitObject.new(path: "")
+  end
+
+  # `positions` sorted by `weights[position]`, heaviest first, keeping the
+  # order of equal ones (Rust's stable `sort_by_key` on `Reverse`).
+  private def self.by_weight(positions : Array(Int64), weights : Array(Int64)) : Array(Int64)
+    out = positions.clone
+    # Insertion sort is stable; the lists are a few hundred long.
+    i = 1
+    while i < out.size
+      j = i
+      while j > 0 && weights[out[j - 1]] < weights[out[j]]
+        t = out[j - 1]
+        out[j - 1] = out[j]
+        out[j] = t
+        j -= 1
+      end
+      i += 1
+    end
+    out
+  end
+
+  # `order` dealt round-robin into one list per job (at most one per
+  # unit).
+  private def self.deal(order : Array(Int64)) : Array(Array(Int64))
+    n = Native.jobs_count
+    n = order.size if order.size < n
+    n = 1 if n < 1
+    chunks = [] of Array(Int64)
+    n.times { chunks << [] of Int64 }
+    k = 0
+    order.each do |j|
+      chunks[k % n] << j
+      k += 1
+    end
+    chunks
+  end
+
+  # The IR of the jobs in `order`, made on one fiber per chunk.
+  private def self.parallel_ir(mir : Mir::Program, map : Diagnostics::SourceMap, units : Array(Codegen::Unit), jobs : Array(Int64), order : Array(Int64), keep : Bool) : Array(ChunkIr)
+    chunks = Native.deal(order)
+    chunks.par_map do |chunk|
+      gen = Codegen::Gen.make(Native.copy_map(map), keep_checks: keep)
+      out = ChunkIr.new
+      chunk.each do |j|
+        out.jobs << j
+        out.irs << gen.unit_ir!(mir, units[jobs[j]])
+      end
+      out
+    end
+  end
+
+  # Each job's object, made on one fiber per chunk: its IR (from
+  # `own_ir`, or made now), given internal linkage for `internal[job]`,
+  # then compiled or found in the cache; and the runtime's object, on a
+  # fiber of its own.
+  private def self.parallel_objects(mir : Mir::Program, map : Diagnostics::SourceMap, units : Array(Codegen::Unit), jobs : Array(Int64), order : Array(Int64), own_ir : Array(String?), internal : Array(Array(String)), known : Array(String?), opts : Codegen::Options, kind : BuildKind, tests : Bool, keep : Bool) : Array(ChunkResult)
+    # LLVM's targets are registered here, once, before the threads start:
+    # registering them on two threads at once corrupts LLVM's target list,
+    # and a compile then never returns (emit.rs registers them under a
+    # `OnceLock`).
+    Llvm::Compiler.initialize
+    # The runtime first, as a chunk of its own (`[-1]`).
+    chunks = [[-1_i64]]
+    Native.deal(order).each { |c| chunks << c.clone }
+    chunks.par_map do |chunk|
+      if chunk.size == 1 && chunk[0] < 0
+        Native.runtime_chunk(opts, kind, tests)
+      else
+        Native.objects_chunk(mir, map, units, jobs, chunk, own_ir, internal, known, opts, keep)
+      end
+    end
+  end
+
+  # The runtime's chunk.
+  private def self.runtime_chunk(opts : Codegen::Options, kind : BuildKind, tests : Bool) : ChunkResult
+    out = ChunkResult.new
+    r = Native.runtime_object(opts, kind, tests)
+    if r.is_a?(BuildFail)
+      out.runtime_error = r
+    else
+      out.runtime = r
+    end
+    out
+  end
+
+  # One chunk of units: each one's IR and object.
+  private def self.objects_chunk(mir : Mir::Program, map : Diagnostics::SourceMap, units : Array(Codegen::Unit), jobs : Array(Int64), chunk : Array(Int64), own_ir : Array(String?), internal : Array(Array(String)), known : Array(String?), opts : Codegen::Options, keep : Bool) : ChunkResult
+    gen = Codegen::Gen.make(Native.copy_map(map), keep_checks: keep)
+    out = ChunkResult.new
+    verify = UnitKeys.verify
+    chunk.each do |j|
+      if path = known[j]
+        err : String? = nil
+        if verify
+          vir = ""
+          if made = own_ir[j]
+            vir = made
+          else
+            vir = gen.unit_ir!(mir, units[jobs[j]])
+          end
+          Codegen::Codegen.apply_internal(mut vir, internal[j])
+          want = Cache.file_name(path)
+          got = "#{Native.key("unit", vir, opts)}.o"
+          err = "unit `#{units[jobs[j]].name}`: its pre-key's object isn't what its IR compiles to (a pre-key input is missing: unit_keys.rn)" if got != want
+        end
+        out.jobs << j
+        out.objects << UnitObject.new(path: path)
+        out.errors << err
+        next
+      end
+      ir = ""
+      if made = own_ir[j]
+        ir = made
+      else
+        ir = gen.unit_ir!(mir, units[jobs[j]])
+      end
+      Codegen::Codegen.apply_internal(mut ir, internal[j])
+      out.jobs << j
+      r = Native.unit_object(ir, units[jobs[j]], opts)
+      if r.is_a?(BuildFail)
+        out.objects << UnitObject.new(path: "")
+        out.errors << r.message
+      else
+        out.objects << r
+        out.errors << nil
+      end
+    end
+    out
+  end
+
+  # A library's metadata file: its units' objects and the drop's public
+  # interface, as `serde_json::to_string_pretty` prints Rust's.
+  private def self.library_meta(hir : Hir::Program, d : Int64, name : String, listed : Array({String, String})) : String
+    units = [] of Json::Any
+    listed.each do |entry|
+      o = {} of String => Json::Any
+      o["name"] = Json::Any::String(entry[0])
+      o["object"] = Json::Any::String(entry[1])
+      units << Json::Any::Object(o)
+    end
+    o = {} of String => Json::Any
+    o["drop"] = Json::Any::String(name.clone)
+    o["public"] = PublicApi.public_api(hir, d)
+    o["units"] = Json::Any::Array(units)
+    o["version"] = Json::Any::Int(1)
+    PublicApi.pretty(Json::Any::Object(o), 0)
+  end
+
+  # `path` made absolute against the current folder (Rust's
+  # `std::path::absolute`, lexically).
+  def self.absolute(path : String) : String
+    return path.clone if path.starts_with?("/")
+    cwd = Dir.current
+    base = cwd.is_a?(String) ? cwd : "."
+    p = path.clone
+    while p.starts_with?("./")
+      p = p.byte_slice(2, p.bytesize - 2)
+    end
+    return base if p == "." || p.empty?
+    Cache.join(base, p)
+  end
+
+  # A file's device, inode, size and modification time, or nil.
+  def self.file_id(path : String) : Array(Int64)?
+    v = Os.file_info(path, follow: true)
+    return nil if Os.error != 0 || v.size < 7
+    [v[5], v[6], v[1], v[2], v[3]]
+  end
+
+  # Whether two looks at a path found the same file (device, inode, size
+  # and modification time).
+  def self.same_file(a : Array(Int64)?, b : Array(Int64)?) : Bool
+    if x = a
+      if y = b
+        return x == y
+      end
+    end
+    false
+  end
+end
+
+# What the last link of an output was: a hash of its command (the linker,
+# its arguments and the output's name; the objects are named by their
+# contents' key) and the output's size and modification time when it was
+# written. Kept in the cache under a hash of the output's path.
+@[Derive(Clone)]
+struct LinkRecord
+  property file : String
+  property inputs : String
+
+  # The record for linking `output` with `program` and `args`, which
+  # write `tmp`.
+  def self.make(program : String, args : Array(String), tmp : String, output : String) : LinkRecord?
+    abs = Native.absolute(output)
+    h = Digest::Sha256.new
+    h.update!(program)
+    args.each do |a|
+      h.update_bytes!([0_u8])
+      if a == tmp
+        h.update!(Cache.file_name(output))
+      else
+        h.update!(a)
+      end
+    end
+    p = Digest::Sha256.hexdigest(abs).byte_slice(0, 32)
+    LinkRecord.new(file: Cache.join(Cache.join(Native.cache_dir, "links"), p), inputs: h.hexfinal)
+  end
+
+  # The output's size and modification time, as the record keeps them.
+  def self.stamp(output : String) : String?
+    info = File.info(output)
+    return nil if info.is_a?(IoError)
+    "#{info.size} #{info.modification_seconds * 1000000000 + info.modification_nanoseconds}"
+  end
+
+  # Whether the last link of the output was this one, and the output is
+  # still what it wrote.
+  def unchanged(output : String) : Bool
+    s = LinkRecord.stamp(output)
+    return false if s.nil?
+    t = File.read(@file)
+    same = t.is_a?(String) && t == "#{@inputs}\n#{s}\n"
+    Cache.used(@file) if same
+    same
+  end
+
+  # Records the link, with the stamp of the file it wrote.
+  def save(stamp : String) : Nil
+    _ = Native.write_atomic(@file, "#{@inputs}\n#{stamp}\n".bytes)
+    nil
+  end
+end

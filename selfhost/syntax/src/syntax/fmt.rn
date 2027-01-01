@@ -1,0 +1,1463 @@
+# `rain fmt`: the one formatter, with no options (crates/syntax/src/fmt.rs).
+#
+# Style: two-space indentation, canonical spacing, at most one blank line in
+# a row and none at the start or end of a body. Line breaks are kept where
+# the source has them (between list elements, before `.` in a method chain,
+# after a binary operator); nothing is re-wrapped. Literals are printed
+# exactly as written. Calls with a receiver always get parentheses
+# (SPEC §15); receiverless one-argument statements keep their form.
+#
+# The output is parsed again and must produce the same tree (see `Dump`),
+# so formatting can never change what a program means.
+#
+# Differences from the Rust: the printer's methods end in `!` (they change
+# it), and `def` is `def_decl!`. Rust's `Item` (borrows of list elements)
+# is gone: `list!` takes the elements as three arrays, only one of them
+# non-empty. `branches!` takes an `if`'s parts rather than a list of
+# borrowed tuples.
+
+require "diagnostics"
+require "./ast"
+require "./parser"
+require "./dump"
+
+# Why a file couldn't be formatted.
+#
+# ```rain
+# FmtError::Comment(3).message # => "can't format the comment on line 3: move it onto its own line or to the end of a line"
+# ```
+@[Derive(Clone)]
+enum FmtError
+  include Error
+
+  # The file has syntax errors.
+  Syntax(diagnostics : Array(Diagnostics::Diagnostic))
+  # A comment sits somewhere the formatter can't place it yet (`line` is
+  # 1-based).
+  Comment(line : Int64)
+  # The formatted output would mean something different: a formatter bug.
+  Changed
+
+  # What went wrong, as the Rust `Display` writes it.
+  def message : String
+    case self
+    in Syntax(d) then "#{d.size} syntax error(s)"
+    in Comment(line) then "can't format the comment on line #{line}: move it onto its own line or to the end of a line"
+    in Changed then "formatting would change the program (a rain fmt bug); the file was left alone"
+    end
+  end
+
+  # The same as `message`.
+  def to_s : String = message
+end
+
+# The formatter.
+#
+# ```rain
+# Fmt.format_file("", AstFile.new(items: [] of Expr, comments: [] of Comment)) # => ""
+# ```
+module Fmt
+  # Formats source text. Files whose tree is complete are formatted even if
+  # they have other errors: `puts a, b` becomes `puts(a, b)`.
+  def self.format_source(file : Int64, src : String) : String | FmtError
+    parsed = Parser.parse(file, src)
+    return FmtError::Syntax(parsed.errors.clone) if !parsed.complete
+    out = try Fmt.format_file(src, parsed.file)
+    again = Parser.parse(file, out)
+    if !again.complete || Dump.file(again.file) != Dump.file(parsed.file)
+      return FmtError::Changed
+    end
+    return FmtError::Changed if again.file.comments.size != parsed.file.comments.size
+    out
+  end
+
+  # Formats a parsed file whose source is `src` (fmt.rs's private
+  # `format_file`, public here for tests).
+  def self.format_file(src : String, f : AstFile) : String | FmtError
+    line_starts = [0_i64]
+    i = 0_i64
+    n = src.bytesize
+    while i < n
+      line_starts << i + 1 if src.byte_at(i) == 0x0A_u8
+      i += 1
+    end
+    p = Printer.new(src: src.clone, line_starts: line_starts, comments: f.comments.clone)
+    p.stmts!(f.items, n)
+    if e = p.error
+      return e.clone
+    end
+    if p.next_comment != f.comments.size
+      c = f.comments[p.next_comment].span.start
+      return FmtError::Comment(p.line(c) + 1)
+    end
+    out = p.out.rstrip("\n")
+    out << "\n" if !out.empty?
+    out
+  end
+
+  # Where a statement starts, counting the annotations above a declaration
+  # (its span starts after them), so a comment after an annotation stays on
+  # its line.
+  def self.with_annotations(e : Expr) : Int64
+    case e.kind
+    in DefItem(d) then Fmt.first_annotation(d.value.annotations, e.span.start)
+    in TypeItem(t) then Fmt.first_annotation(t.value.annotations, e.span.start)
+    in EnumItem(en) then Fmt.first_annotation(en.value.annotations, e.span.start)
+    in FieldDecl(f) then Fmt.first_annotation(f.value.annotations, e.span.start)
+    in Lib(annotations, _, _, _) then Fmt.first_annotation(annotations, e.span.start)
+    else
+      e.span.start
+    end
+  end
+
+  private def self.first_annotation(anns : Array(Annotation), start : Int64) : Int64
+    return start if anns.empty?
+    a = anns[0].span.start
+    a < start ? a : start
+  end
+
+  # The text and state of one formatting.
+  struct Printer
+    # The source.
+    getter src : String
+    # Where each line starts.
+    getter line_starts : Array(Int64)
+    # What's printed so far.
+    getter out : String = ""
+    # The indentation level.
+    getter indent : Int64 = 0
+    # The file's comments.
+    getter comments : Array(Comment)
+    # The next comment to print.
+    getter next_comment : Int64 = 0
+    # Source offset up to which everything has been printed.
+    getter cursor : Int64 = 0
+    # Heredoc bodies to print after the current line.
+    getter pending_heredocs : Array(Diagnostics::Span) = [] of Diagnostics::Span
+    # End offset of the last heredoc body printed.
+    getter heredoc_end : Int64 = 0
+    # The first error met.
+    getter error : FmtError? = nil
+    # Extra columns added to every indentation: an `if` or `case` used as a
+    # value (`x = case y`) aligns its arms under the keyword.
+    getter extra : Int64 = 0
+
+    # ----- source positions -----
+
+    # 0-based line of an offset.
+    def line(offset : Int64) : Int64
+      # partition_point(|s| s <= offset) - 1
+      lo = 0_i64
+      hi = @line_starts.size
+      while lo < hi
+        mid = (lo + hi) // 2
+        if @line_starts[mid] <= offset
+          lo = mid + 1
+        else
+          hi = mid
+        end
+      end
+      lo - 1
+    end
+
+    private def text(span : Diagnostics::Span) : String = @src.byte_slice(span.start, span.finish - span.start)
+
+    private def line_text(line : Int64) : String
+      start = @line_starts[line]
+      finish = line + 1 < @line_starts.size ? @line_starts[line + 1] : @src.bytesize
+      @src.byte_slice(start, finish - start).rstrip("\n\r")
+    end
+
+    # Whether any line strictly between `a` and `b` is blank.
+    private def blank_between?(a : Int64, b : Int64) : Bool
+      l = a + 1
+      while l < b
+        return true if line_text(l).strip.empty?
+        l += 1
+      end
+      false
+    end
+
+    # Offset of the start of the closest line before `before` whose code
+    # starts with keyword `kw`.
+    private def keyword_line_before(before : Int64, kw : String) : Int64
+      l = line(before)
+      while true
+        full = line_text(l)
+        t = full.lstrip
+        if t.starts_with?(kw)
+          rest = t.byte_slice(kw.bytesize)
+          if rest.empty? || rest.starts_with?(" ") || rest.starts_with?("#") || rest.starts_with?("\t")
+            return @line_starts[l] + (full.bytesize - t.bytesize)
+          end
+        end
+        return before if l == 0
+        l -= 1
+      end
+      before
+    end
+
+    # ----- output -----
+
+    # Whether a statement prints on one line (a `do ... end` block inside
+    # it doesn't), so a `{ ... }` around it can stay on one line too. It
+    # prints the statement and takes it back; the trial goes to a fresh
+    # buffer that starts with the current line, so columns are the same.
+    private def prints_on_one_line!(s : Expr) : Bool
+      saved_out = replace(mut @out, "")
+      line_start = 0_i64
+      if last_nl = saved_out.byte_rindex("\n")
+        line_start = last_nl + 1
+      end
+      @out << saved_out.byte_slice(line_start)
+      len = @out.bytesize
+      cursor = @cursor
+      next_c = @next_comment
+      heredocs = @pending_heredocs.map { |x| x }
+      heredoc_end = @heredoc_end
+      error = @error.take!
+      indent = @indent
+      extra = @extra
+      stmt!(s)
+      one = !@out.byte_slice(len).includes?("\n") && @pending_heredocs.size == heredocs.size
+      @out = saved_out
+      @cursor = cursor
+      @next_comment = next_c
+      @pending_heredocs = heredocs
+      @heredoc_end = heredoc_end
+      @error = error
+      @indent = indent
+      @extra = extra
+      one
+    end
+
+    private def w!(s : String) : Nil
+      @out << s
+    end
+
+    private def nl! : Nil
+      @out << "\n"
+      bodies = replace(mut @pending_heredocs, [] of Diagnostics::Span)
+      bodies.each do |body|
+        @out << text(body)
+        @out << "\n"
+        @heredoc_end = body.finish if body.finish > @heredoc_end
+      end
+    end
+
+    private def write_indent!(level : Int64) : Nil
+      @out << " " * (level * 2 + @extra)
+    end
+
+    # Current output column.
+    private def column : Int64
+      if i = @out.byte_rindex("\n")
+        @out.bytesize - (i + 1)
+      else
+        @out.bytesize
+      end
+    end
+
+    private def fail!(own e : FmtError) : Nil
+      @error = e if @error.nil?
+    end
+
+    private def bump_cursor!(to : Int64) : Nil
+      @cursor = to if to > @cursor
+    end
+
+    # ----- comments -----
+
+    # Prints comments that start before `pos` on their own lines at the
+    # current indentation. `prev_line` tracks the last printed source line
+    # for blank-line handling.
+    private def leading_comments!(pos : Int64, mut prev_line : Int64?) : Nil
+      while @next_comment < @comments.size
+        cspan = @comments[@next_comment].span
+        break if cspan.start >= pos
+        if cspan.start < @cursor
+          fail!(FmtError::Comment(line(cspan.start) + 1))
+          @next_comment += 1
+          next
+        end
+        cl = line(cspan.start)
+        if pl = prev_line
+          nl! if cl > pl + 1 && blank_between?(pl, cl)
+        end
+        write_indent!(@indent)
+        w!(text(cspan))
+        nl!
+        prev_line = cl
+        @cursor = cspan.finish
+        @next_comment += 1
+      end
+    end
+
+    # Prints a comment that starts after `after` on the same source line.
+    private def trailing_comment!(after : Int64) : Nil
+      l = line(after)
+      if @next_comment < @comments.size
+        cspan = @comments[@next_comment].span
+        if cspan.start >= after && line(cspan.start) == l
+          w!(" ")
+          w!(text(cspan))
+          @cursor = cspan.finish
+          @next_comment += 1
+        end
+      end
+    end
+
+    # Prints a comment on the same line as a block header (`def f # note`).
+    private def header_comment!(header_start : Int64, body_start : Int64) : Nil
+      l = line(header_start)
+      if @next_comment < @comments.size
+        cspan = @comments[@next_comment].span
+        if cspan.start < body_start && line(cspan.start) == l
+          w!(" ")
+          w!(text(cspan))
+          bump_cursor!(cspan.finish)
+          @next_comment += 1
+        end
+      end
+    end
+
+    # ----- statements and bodies -----
+
+    # Prints statements at the current indentation; `close` is where the
+    # body ends (its closing keyword), so comments before it stay inside.
+    def stmts!(items : Array(Expr), close : Int64) : Nil
+      prev_line : Int64? = nil
+      items.each do |item|
+        start = Fmt.with_annotations(item)
+        leading_comments!(start, mut prev_line)
+        start_line = line(start)
+        if pl = prev_line
+          nl! if start_line > pl + 1 && blank_between?(pl, start_line)
+        end
+        write_indent!(@indent)
+        @heredoc_end = 0
+        stmt!(item)
+        bump_cursor!(item.span.finish)
+        trailing_comment!(item.span.finish)
+        nl!
+        finish = item.span.finish > @heredoc_end ? item.span.finish : @heredoc_end
+        prev_line = line(finish)
+        bump_cursor!(finish)
+      end
+      leading_comments!(close, mut prev_line)
+    end
+
+    # A body indented one level, closed at `close`.
+    private def body!(items : Array(Expr), close : Int64) : Nil
+      @indent += 1
+      stmts!(items, close)
+      @indent -= 1
+    end
+
+    private def end_kw! : Nil
+      write_indent!(@indent)
+      w!("end")
+    end
+
+    private def stmt!(e : Expr) : Nil
+      case e.kind
+      in IfExpr(cond, then_body, _, _, suffix) if suffix
+        stmt!(then_body[0])
+        w!(" if ")
+        expr!(cond.value)
+      in UnlessExpr(cond, then_body, _, suffix) if suffix
+        stmt!(then_body[0])
+        w!(" unless ")
+        expr!(cond.value)
+      in Call(recv, name, args, _, block, style) if recv.nil? && block.nil? && style == CallStyle::Command && args.size == 1
+        w!(name.text)
+        w!(" ")
+        arg!(args[0])
+      else
+        expr!(e)
+      end
+    end
+
+    # ----- expressions -----
+
+    private def expr!(e : Expr) : Nil
+      aligns = false
+      case e.kind
+      in IfExpr(_, _, _, _, suffix) then aligns = !suffix
+      in UnlessExpr(_, _, _, suffix) then aligns = !suffix
+      in CaseWhen, CaseIn, WhileExpr then aligns = true
+      else
+        nil
+      end
+      col = column
+      base = @indent * 2 + @extra
+      if aligns && col > base
+        saved = @extra
+        @extra = col - @indent * 2
+        expr_inner!(e)
+        @extra = saved
+        return
+      end
+      expr_inner!(e)
+    end
+
+    private def expr_inner!(e : Expr) : Nil
+      case e.kind
+      in NilLit then w!("nil")
+      in BoolLit(b) then w!(b ? "true" : "false")
+      in IntLit, FloatLit, CharLit, StrExpr, Symbol, RegexLit, Magic
+        w!(text(e.span))
+        bump_cursor!(e.span.finish)
+      in Heredoc(_, body)
+        w!(text(e.span))
+        @pending_heredocs << body
+      in ArrayLit(elems, of_type)
+        list!("[", "]", elems, [] of Arg, [] of HashItem, e.span.start, e.span.finish)
+        if t = of_type
+          w!(" of ")
+          ty!(t)
+        end
+      in HashLit(entries, of_type)
+        if entries.empty?
+          w!("{}")
+        else
+          list!("{", "}", [] of Expr, [] of Arg, entries, e.span.start, e.span.finish)
+        end
+        if o = of_type
+          w!(" of ")
+          ty!(o.key)
+          w!(" => ")
+          ty!(o.value)
+        end
+      in TupleLit(elems) then list!("{", "}", elems, [] of Arg, [] of HashItem, e.span.start, e.span.finish)
+      in RangeExpr(from, to, exclusive)
+        if f = from
+          expr!(f.value)
+        end
+        w!(exclusive ? "..." : "..")
+        if t = to
+          expr!(t.value)
+        end
+      in Ident(n) then w!(n)
+      in FieldRead(n)
+        w!("@")
+        w!(n)
+      in OtherField(recv, name)
+        case recv.value.kind
+        in ImplicitObj
+          # `&.@field`: the `.` is part of `&.`.
+          nil
+        else
+          expr!(recv.value)
+          chain_dot!(recv.value, name.span.start)
+        end
+        w!("@")
+        w!(name.text)
+      in PathExpr(p) then w!(p.text)
+      in SelfValue then w!("self")
+      in ImplicitObj then nil
+      in Call(recv, name, args, parens, block, style) then call!(e, recv, name, args, parens, block, style)
+      in Index(recv, args, nilable)
+        expr!(recv.value)
+        list!("[", "]", [] of Expr, args, [] of HashItem, recv.value.span.finish, e.span.finish)
+        w!("?") if nilable
+      in Binary(op, lhs, rhs)
+        expr!(lhs.value)
+        w!(" ")
+        w!(op.text)
+        break_or_space!(lhs.value.span.finish, rhs.value.span.start)
+        expr!(rhs.value)
+      in Unary(op, x)
+        w!(op.text)
+        expr!(x.value)
+      in Ternary(cond, then_expr, els)
+        expr!(cond.value)
+        w!(" ? ")
+        expr!(then_expr.value)
+        w!(" : ")
+        expr!(els.value)
+      in Assign(target, value)
+        expr!(target.value)
+        w!(" =")
+        break_or_space!(target.value.span.finish, value.value.span.start)
+        value!(value.value)
+      in OpAssign(target, op, value)
+        expr!(target.value)
+        w!(" ")
+        w!(op)
+        w!("=")
+        break_or_space!(target.value.span.finish, value.value.span.start)
+        value!(value.value)
+      in LocalDecl(name, t, value)
+        w!(name.text)
+        w!(" : ")
+        ty!(t)
+        w!(" =")
+        break_or_space!(t.span.finish, value.value.span.start)
+        expr!(value.value)
+      in MultiAssign(targets, values)
+        targets.each_with_index do |t, i|
+          w!(", ") if i > 0
+          expr!(t)
+        end
+        w!(" = ")
+        values.each_with_index do |v, i|
+          w!(", ") if i > 0
+          expr!(v)
+        end
+      in IfExpr(cond, then_body, elsifs, els, suffix)
+        if suffix
+          stmt!(e)
+        else
+          w!("if ")
+          expr!(cond.value)
+          branches!(e, "if", cond.value, then_body, elsifs, els)
+        end
+      in UnlessExpr(cond, then_body, els, suffix)
+        if suffix
+          stmt!(e)
+        else
+          w!("unless ")
+          expr!(cond.value)
+          branches!(e, "unless", cond.value, then_body, [] of Elsif, els)
+        end
+      in WhileExpr(cond, body, is_until)
+        w!(is_until ? "until " : "while ")
+        expr!(cond.value)
+        header_comment!(e.span.start, body.empty? ? e.span.finish : body[0].span.start)
+        nl!
+        body!(body, e.span.finish - 3)
+        end_kw!
+      in CaseWhen(subject, whens, els)
+        w!("case")
+        if s = subject
+          w!(" ")
+          expr!(s.value)
+        end
+        nl!
+        whens.each_with_index do |wh, i|
+          next_arm : Int64? = nil
+          next_arm = whens[i + 1].span.start if i + 1 < whens.size
+          close = arm_close(next_arm, els, e.span.finish)
+          prev : Int64? = nil
+          leading_comments!(wh.span.start, mut prev)
+          write_indent!(@indent)
+          w!("when ")
+          wh.values.each_with_index do |v, j|
+            w!(", ") if j > 0
+            w!(".") if implicit_call?(v)
+            expr!(v)
+          end
+          arm!(wh.body, wh.then_form, wh.span.start, close)
+        end
+        else_part!(els, e.span.finish)
+        end_kw!
+      in CaseIn(subject, arms, els)
+        w!("case ")
+        expr!(subject.value)
+        nl!
+        arms.each_with_index do |a, i|
+          next_arm : Int64? = nil
+          next_arm = arms[i + 1].span.start if i + 1 < arms.size
+          close = arm_close(next_arm, els, e.span.finish)
+          prev : Int64? = nil
+          leading_comments!(a.span.start, mut prev)
+          write_indent!(@indent)
+          w!("in ")
+          a.patterns.each_with_index do |p, j|
+            w!(", ") if j > 0
+            pattern!(p)
+          end
+          if g = a.guard
+            w!(" if ")
+            expr!(g.value)
+          end
+          arm!(a.body, a.then_form, a.span.start, close)
+        end
+        else_part!(els, e.span.finish)
+        end_kw!
+      in ReturnExpr(v) then keyword_value!("return", v)
+      in NextExpr(v) then keyword_value!("next", v)
+      in BreakExpr(v) then keyword_value!("break", v)
+      in YieldExpr(args, parens)
+        w!("yield")
+        if parens
+          list!("(", ")", [] of Expr, args, [] of HashItem, e.span.start, e.span.finish)
+        elsif !args.empty?
+          w!(" ")
+          arg!(args[0])
+        end
+      in SuperCall(args)
+        w!("super")
+        list!("(", ")", [] of Expr, args, [] of HashItem, e.span.start, e.span.finish)
+      in TryExpr(inner)
+        w!("try ")
+        expr!(inner.value)
+      in UnsafeExpr(body)
+        w!("unsafe do")
+        header_comment!(e.span.start, body.empty? ? e.span.finish : body[0].span.start)
+        nl!
+        body!(body, e.span.finish - 3)
+        end_kw!
+      in ProcLit(params, ret, body, brace) then proc_lit!(e, params, ret, body, brace)
+      in Paren(inner)
+        w!("(")
+        expr!(inner.value)
+        w!(")")
+      in Require(_, path_span)
+        w!("require ")
+        w!(text(path_span))
+      in DefItem(d) then def_decl!(d.value, e)
+      in TypeItem(t) then type_decl!(t.value, e)
+      in EnumItem(en)
+        annotations!(en.value.annotations)
+        w!("private ") if en.value.is_private
+        w!("enum ")
+        w!(en.value.name.text)
+        if b = en.value.base
+          w!(" : ")
+          ty!(b)
+        end
+        header_comment!(en.value.name.span.start, en.value.body.empty? ? e.span.finish : en.value.body[0].span.start)
+        nl!
+        body!(en.value.body, e.span.finish - 3)
+        end_kw!
+      in MemberItem(m)
+        w!(m.value.name.text)
+        if fields = m.value.fields
+          w!("(")
+          fields.each_with_index do |p, i|
+            w!(", ") if i > 0
+            param!(p)
+          end
+          w!(")")
+        end
+        if v = m.value.value
+          w!(" = ")
+          expr!(v)
+        end
+      in FieldDecl(f)
+        annotations!(f.value.annotations)
+        w!("private(drop) ") if f.value.private_drop
+        if k = f.value.accessor
+          w!(k.text)
+          w!(" ")
+        else
+          w!("@")
+        end
+        w!(f.value.name.text)
+        w!(" : ")
+        ty!(f.value.type)
+        if d = f.value.default
+          w!(" = ")
+          expr!(d)
+        end
+      in Include(t)
+        w!("include ")
+        ty!(t)
+      in Contract(c)
+        w!("dev ") if c.value.dev
+        w!(c.value.kind.text)
+        w!(" ")
+        expr!(c.value.cond)
+        if m = c.value.message
+          w!(", ")
+          expr!(m)
+        end
+      in Delegate(methods, to)
+        w!("delegate ")
+        methods.each do |m|
+          w!(m.text)
+          w!(", ")
+        end
+        w!("to: ")
+        expr!(to.value)
+      in PrivateNew(drop) then w!(drop ? "private(drop) new" : "private new")
+      in PrivateConst(inner)
+        w!("private ")
+        expr!(inner.value)
+      in Test(kind, _, name_span, params, body)
+        w!(kind.keyword)
+        w!(" ")
+        w!(text(name_span))
+        w!(" do")
+        if !params.empty?
+          w!(" |")
+          params.each_with_index do |p, i|
+            w!(", ") if i > 0
+            w!(p.name.text)
+            if t = p.type
+              w!(" : ")
+              ty!(t)
+            end
+          end
+          w!("|")
+        end
+        header_comment!(name_span.start, body.empty? ? e.span.finish : body[0].span.start)
+        nl!
+        body!(body, e.span.finish - 3)
+        end_kw!
+      in Alias(name, t, is_private)
+        w!("private ") if is_private
+        w!("alias ")
+        w!(name.text)
+        w!(" = ")
+        ty!(t)
+      in Lib(annotations, name, funs, items) then lib!(e, annotations, name, funs, items)
+      in ErrorNode then fail!(FmtError::Changed)
+      end
+    end
+
+    private def call!(e : Expr, recv : Box(Expr)?, name : Name, args : Array(Arg), parens : Bool, block : Box(Block)?, style : CallStyle) : Nil
+      list_end = e.span.finish
+      if b = block
+        list_end = b.value.span.start
+      end
+      if r = recv
+        if !implicit?(r.value)
+          expr!(r.value)
+          is_path_ctor = r.value.kind.path? && name.text.bytesize > 0 && name.text.byte_at(0) >= 0x41_u8 && name.text.byte_at(0) <= 0x5A_u8
+          if is_path_ctor
+            w!("::")
+          else
+            chain_dot!(r.value, name.span.start)
+          end
+        end
+      end
+      w!(name.text)
+      needs_parens = parens || !args.empty?
+      if style == CallStyle::Command && recv.nil? && block.nil? && args.size == 1
+        w!(" ")
+        arg!(args[0])
+      elsif needs_parens
+        list_end = e.span.finish if list_end == 0
+        list!("(", ")", [] of Expr, args, [] of HashItem, name.span.finish, list_end)
+      end
+      if b = block
+        block!(b.value)
+      end
+    end
+
+    private def proc_lit!(e : Expr, params : Array(Param), ret : Type?, body : Array(Expr), brace : Bool) : Nil
+      w!("->")
+      if !params.empty?
+        w!("(")
+        params.each_with_index do |p, i|
+          w!(", ") if i > 0
+          param!(p)
+        end
+        w!(")")
+      end
+      if r = ret
+        w!(" : ")
+        ty!(r)
+      end
+      if brace
+        one_line = line(e.span.start) == line(e.span.finish) && body.size <= 1 && (body.empty? || prints_on_one_line!(body[0]))
+        if params.empty? && ret.nil?
+          w!("{")
+        else
+          w!(" {")
+        end
+        if one_line
+          if !body.empty?
+            w!(" ")
+            stmt!(body[0])
+            w!(" ")
+          end
+          w!("}")
+        else
+          nl!
+          body!(body, e.span.finish - 1)
+          write_indent!(@indent)
+          w!("}")
+        end
+      else
+        w!(" do")
+        nl!
+        body!(body, e.span.finish - 3)
+        end_kw!
+      end
+    end
+
+    private def type_decl!(t : TypeDecl, e : Expr) : Nil
+      annotations!(t.annotations)
+      w!("private ") if t.is_private
+      w!("abstract ") if t.is_abstract
+      w!(t.keyword.text)
+      w!(" ")
+      w!(t.name.text)
+      type_params!(t.params)
+      if p = t.parent
+        w!(" < ")
+        ty!(p)
+      end
+      header_comment!(t.name.span.start, t.body.empty? ? e.span.finish : t.body[0].span.start)
+      nl!
+      body!(t.body, e.span.finish - 3)
+      end_kw!
+    end
+
+    private def lib!(e : Expr, annotations : Array(Annotation), name : Name, funs : Array(Fun), items : Array(Expr)) : Nil
+      annotations!(annotations)
+      w!("lib ")
+      w!(name.text)
+      nl!
+      @indent += 1
+      prev : Int64? = nil
+      # Functions, structs and aliases, in source order.
+      order = [] of {Int64, Bool, Int64}
+      funs.each_with_index do |f, i|
+        start = f.annotations.empty? ? f.name.span.start : f.annotations[0].span.start
+        order << {start, true, i}
+      end
+      items.each_with_index { |it, i| order << {it.span.start, false, i} }
+      order.sort! do |a, b|
+        if a[0] != b[0]
+          a[0] < b[0] ? -1 : 1
+        elsif a[1] != b[1]
+          a[1] ? 1 : -1
+        elsif a[2] != b[2]
+          a[2] < b[2] ? -1 : 1
+        else
+          0
+        end
+      end
+      order.each do |entry|
+        start = entry[0]
+        i = entry[2]
+        leading_comments!(start, mut prev)
+        # Keep one blank line where the source has some.
+        l = line(start)
+        if pl = prev
+          nl! if l > pl + 1 && blank_between?(pl, l)
+        end
+        write_indent!(@indent)
+        if entry[1]
+          prev = lib_fun!(funs[i])
+        else
+          prev = lib_item!(items[i])
+        end
+      end
+      leading_comments!(e.span.finish - 3, mut prev)
+      @indent -= 1
+      end_kw!
+    end
+
+    # A struct or other item of a `lib` block; returns the source line it
+    # ends on.
+    private def lib_item!(it : Expr) : Int64
+      case it.kind
+      in TypeItem(d)
+        w!("struct ")
+        w!(d.value.name.text)
+        nl!
+        @indent += 1
+        fprev : Int64? = nil
+        d.value.body.each do |f|
+          case f.kind
+          in FieldDecl(fd)
+            leading_comments!(f.span.start, mut fprev)
+            write_indent!(@indent)
+            w!(fd.value.name.text)
+            w!(" : ")
+            ty!(fd.value.type)
+            bump_cursor!(f.span.finish)
+            trailing_comment!(f.span.finish)
+            nl!
+            fprev = line(f.span.finish)
+          else
+            nil
+          end
+        end
+        leading_comments!(it.span.finish - 3, mut fprev)
+        @indent -= 1
+        end_kw!
+        nl!
+      else
+        stmt!(it)
+        trailing_comment!(it.span.finish)
+        nl!
+      end
+      bump_cursor!(it.span.finish)
+      line(it.span.finish)
+    end
+
+    # A C function of a `lib` block; returns the source line it ends on.
+    private def lib_fun!(f : Fun) : Int64
+      annotations!(f.annotations)
+      w!("fun ")
+      w!(f.name.text)
+      if c = f.c_name
+        w!(" = ")
+        w!(c.text)
+      end
+      if !f.params.empty? || f.variadic
+        w!("(")
+        f.params.each_with_index do |fp, j|
+          w!(", ") if j > 0
+          if n = fp.name
+            w!(n.text)
+            w!(" : ")
+          end
+          ty!(fp.type)
+        end
+        if f.variadic
+          w!(", ") if !f.params.empty?
+          w!("...")
+        end
+        w!(")")
+      end
+      if r = f.ret
+        w!(" : ")
+        ty!(r)
+      end
+      finish = f.name.span.finish
+      if r = f.ret
+        finish = r.span.finish
+      end
+      bump_cursor!(finish)
+      trailing_comment!(finish)
+      nl!
+      line(finish)
+    end
+
+    # The value of an assignment: a command-free expression.
+    private def value!(e : Expr) : Nil
+      expr!(e)
+    end
+
+    # After a binary operator or `=`: a space, or a line break when the
+    # source breaks there.
+    private def break_or_space!(lhs_end : Int64, rhs_start : Int64) : Nil
+      if line(rhs_start) > line(lhs_end)
+        trailing_comment!(lhs_end)
+        nl!
+        write_indent!(@indent + 1)
+      else
+        w!(" ")
+      end
+    end
+
+    # `.` in a method chain, on a new line if the source breaks there.
+    private def chain_dot!(recv : Expr, name_start : Int64) : Nil
+      if line(name_start) > line(recv.span.finish)
+        trailing_comment!(recv.span.finish)
+        nl!
+        write_indent!(@indent + 1)
+      end
+      w!(".")
+    end
+
+    private def keyword_value!(kw : String, v : Box(Expr)?) : Nil
+      w!(kw)
+      if x = v
+        w!(" ")
+        expr!(x.value)
+      end
+    end
+
+    # The bodies of `if`/`elsif`/`else` (or `unless`/`else`): part 0 is
+    # `kw` with `cond` and `then_body`, then each `elsif`, then `els`.
+    private def branches!(e : Expr, kw : String, cond : Expr, then_body : Array(Expr), elsifs : Array(Elsif), els : Array(Expr)?) : Nil
+      e_end = e.span.finish
+      branch!(e_end, cond.span.start, then_body, branch_close(e_end, elsifs, els, 1))
+      elsifs.each_with_index do |ei, i|
+        write_indent!(@indent)
+        w!("elsif")
+        w!(" ")
+        expr!(ei.cond)
+        branch!(e_end, ei.cond.span.start, ei.body, branch_close(e_end, elsifs, els, i + 2))
+      end
+      if b = els
+        write_indent!(@indent)
+        w!("else")
+        header = keyword_line_before(b.empty? ? e_end - 3 : b[0].span.start, "else")
+        branch!(e_end, header, b, e_end - 3)
+      end
+      end_kw!
+    end
+
+    # One part of `branches!`: its header comment and body.
+    private def branch!(e_end : Int64, header : Int64, body : Array(Expr), close : Int64) : Nil
+      header_comment!(header, body.empty? ? e_end : body[0].span.start)
+      nl!
+      body!(body, close)
+    end
+
+    # Where the body before part `next_part` of `branches!` ends.
+    private def branch_close(e_end : Int64, elsifs : Array(Elsif), els : Array(Expr)?, next_part : Int64) : Int64
+      if next_part <= elsifs.size
+        return keyword_line_before(elsifs[next_part - 1].cond.span.start, "elsif")
+      end
+      if next_part == elsifs.size + 1
+        if b = els
+          return keyword_line_before(b.empty? ? e_end - 3 : b[0].span.start, "else")
+        end
+      end
+      e_end - 3
+    end
+
+    # Where a `when`/`in` arm's body ends.
+    private def arm_close(next_arm : Int64?, els : Array(Expr)?, case_end : Int64) : Int64
+      if n = next_arm
+        return n
+      end
+      if b = els
+        return keyword_line_before(b.empty? ? case_end - 3 : b[0].span.start, "else")
+      end
+      case_end - 3
+    end
+
+    private def arm!(body : Array(Expr), then_form : Bool, start : Int64, close : Int64) : Nil
+      if then_form
+        w!(" then ")
+        stmt!(body[0])
+        bump_cursor!(body[0].span.finish)
+        trailing_comment!(body[0].span.finish)
+        nl!
+      else
+        header_comment!(start, body.empty? ? close : body[0].span.start)
+        nl!
+        body!(body, close)
+      end
+    end
+
+    private def else_part!(els : Array(Expr)?, case_end : Int64) : Nil
+      prev : Int64? = nil
+      if b = els
+        kw = keyword_line_before(b.empty? ? case_end - 3 : b[0].span.start, "else")
+        leading_comments!(kw, mut prev)
+        write_indent!(@indent)
+        w!("else")
+        header_comment!(kw, b.empty? ? case_end : b[0].span.start)
+        nl!
+        body!(b, case_end - 3)
+      else
+        leading_comments!(case_end - 3, mut prev)
+      end
+    end
+
+    private def block!(b : Block) : Nil
+      one_line = b.brace && line(b.span.start) == line(b.span.finish) && b.body.size <= 1 && (b.body.empty? || prints_on_one_line!(b.body[0]))
+      w!(b.brace ? " {" : " do")
+      if !b.params.empty?
+        w!(" |")
+        b.params.each_with_index do |p, i|
+          w!(", ") if i > 0
+          w!("mut ") if p.mutable
+          w!(p.name.text)
+        end
+        w!("|")
+      end
+      if one_line
+        if !b.body.empty?
+          w!(" ")
+          stmt!(b.body[0])
+        end
+        w!(" }")
+        bump_cursor!(b.span.finish)
+        return
+      end
+      header_comment!(b.span.start, b.body.empty? ? b.span.finish : b.body[0].span.start)
+      nl!
+      close = b.brace ? b.span.finish - 1 : b.span.finish - 3
+      body!(b.body, close)
+      write_indent!(@indent)
+      w!(b.brace ? "}" : "end")
+      bump_cursor!(b.span.finish)
+    end
+
+    # ----- lists -----
+
+    # A bracketed list of `exprs`, `args` or `pairs` (one of them non-empty,
+    # or none). Elements go one per line (with a trailing comma) when any
+    # element starts on a different line than `open_at`.
+    private def list!(open : String, close : String, exprs : Array(Expr), args : Array(Arg), pairs : Array(HashItem), open_at : Int64, finish : Int64) : Nil
+      count = exprs.size + args.size + pairs.size
+      multiline = false
+      i = 0_i64
+      while i < count
+        multiline = true if line(item_span(exprs, args, pairs, i).start) != line(open_at)
+        i += 1
+      end
+      w!(open)
+      if !multiline
+        i = 0_i64
+        while i < count
+          w!(", ") if i > 0
+          item!(exprs, args, pairs, i)
+          i += 1
+        end
+        w!(close)
+        return
+      end
+      nl!
+      @indent += 1
+      prev : Int64? = nil
+      i = 0_i64
+      while i < count
+        span = item_span(exprs, args, pairs, i)
+        leading_comments!(span.start, mut prev)
+        l = line(span.start)
+        if pl = prev
+          nl! if l > pl + 1 && blank_between?(pl, l)
+        end
+        write_indent!(@indent)
+        item!(exprs, args, pairs, i)
+        w!(",")
+        bump_cursor!(span.finish)
+        trailing_comment!(span.finish)
+        nl!
+        prev = line(span.finish)
+        i += 1
+      end
+      close_at = finish - close.bytesize
+      close_at = 0 if close_at < 0
+      leading_comments!(close_at, mut prev)
+      @indent -= 1
+      write_indent!(@indent)
+      w!(close)
+    end
+
+    private def item!(exprs : Array(Expr), args : Array(Arg), pairs : Array(HashItem), i : Int64) : Nil
+      if !exprs.empty?
+        expr!(exprs[i])
+      elsif !args.empty?
+        arg!(args[i])
+      else
+        expr!(pairs[i].key)
+        w!(" => ")
+        expr!(pairs[i].value)
+      end
+    end
+
+    private def arg!(a : Arg) : Nil
+      case a
+      in Pos(e) then expr!(e)
+      in Named(n, e)
+        w!(n.text)
+        w!(": ")
+        expr!(e)
+      in Splat(e)
+        w!("*")
+        expr!(e)
+      in Mut(e)
+        w!("mut ")
+        expr!(e)
+      in TypeArg(t) then ty!(t)
+      in ShortBlock(e)
+        w!("&.")
+        expr!(e)
+      in BlockPass(e)
+        w!("&")
+        expr!(e)
+      end
+    end
+
+    # ----- declarations -----
+
+    private def annotations!(anns : Array(Annotation)) : Nil
+      anns.each do |a|
+        w!("@[")
+        w!(a.path.text)
+        if args = a.args
+          w!("(")
+          args.each_with_index do |x, i|
+            w!(", ") if i > 0
+            arg!(x)
+          end
+          w!(")")
+        end
+        w!("]")
+        bump_cursor!(a.span.finish)
+        trailing_comment!(a.span.finish)
+        nl!
+        write_indent!(@indent)
+      end
+    end
+
+    private def def_decl!(d : Def, e : Expr) : Nil
+      annotations!(d.annotations)
+      if d.private_drop
+        w!("private(drop) ")
+      elsif d.is_private
+        w!("private ")
+      end
+      w!("abstract ") if d.is_abstract
+      w!("override ") if d.is_override
+      w!("def ")
+      w!("self.") if d.class_method
+      w!(d.name.text)
+      if !d.params.empty? || !d.block_param.nil?
+        name_line = line(d.name.span.start)
+        multiline = d.params.any? { |p| line(p.span.start) != name_line }
+        if bp = d.block_param
+          multiline = true if line(bp.span.start) != name_line
+        end
+        w!("(")
+        if multiline
+          nl!
+          @indent += 1
+        end
+        n = 0
+        d.params.each do |p|
+          if multiline
+            write_indent!(@indent)
+          elsif n > 0
+            w!(", ")
+          end
+          param!(p)
+          n += 1
+          if multiline
+            w!(",")
+            nl!
+          end
+        end
+        if b = d.block_param
+          if multiline
+            write_indent!(@indent)
+          elsif n > 0
+            w!(", ")
+          end
+          w!("&")
+          if name = b.name
+            w!(name.text)
+          end
+          if t = b.type
+            w!(" : ")
+            ty!(t)
+          end
+          if multiline
+            w!(",")
+            nl!
+          end
+        end
+        if multiline
+          @indent -= 1
+          write_indent!(@indent)
+        end
+        w!(")")
+      end
+      if r = d.ret
+        w!(" : ")
+        ty!(r)
+      end
+      if !d.forall_params.empty?
+        w!(" forall ")
+        d.forall_params.each_with_index do |tp, i|
+          w!(", ") if i > 0
+          type_param!(tp)
+        end
+      end
+      if d.is_abstract
+        # Its clauses, indented on the lines after the signature.
+        @indent += 1
+        d.contracts.each do |c|
+          nl!
+          write_indent!(@indent)
+          expr!(c)
+          @cursor = c.span.finish if c.span.finish > @cursor
+          trailing_comment!(c.span.finish)
+        end
+        @indent -= 1
+        return
+      end
+      if d.one_line
+        w!(" =")
+        header_end = d.name.span.finish
+        if r = d.ret
+          header_end = r.span.finish
+        end
+        break_or_space!(header_end, d.body[0].span.start)
+        expr!(d.body[0])
+        return
+      end
+      items = d.contracts + d.body
+      header_comment!(d.name.span.start, items.empty? ? e.span.finish : items[0].span.start)
+      nl!
+      body!(items, e.span.finish - 3)
+      end_kw!
+    end
+
+    private def param!(p : Param) : Nil
+      case p.mode
+      in Mut then w!("mut ")
+      in Own then w!("own ")
+      in Borrow then nil
+      end
+      w!("*") if p.splat
+      w!(p.name.text)
+      if t = p.type
+        w!(" : ")
+        ty!(t)
+      end
+      if d = p.default
+        w!(" = ")
+        expr!(d)
+      end
+    end
+
+    private def type_params!(params : Array(TypeParam)) : Nil
+      return if params.empty?
+      w!("(")
+      params.each_with_index do |tp, i|
+        w!(", ") if i > 0
+        type_param!(tp)
+      end
+      w!(")")
+    end
+
+    private def type_param!(tp : TypeParam) : Nil
+      w!(tp.name.text)
+      tp.constraints.each_with_index do |c, i|
+        w!(i == 0 ? " : " : " & ")
+        ty!(c)
+      end
+    end
+
+    private def pattern!(p : AstPattern) : Nil
+      case p.kind
+      in Wildcard then w!("_")
+      in Bind(n) then w!(n.text)
+      in Literal(_) then w!(text(p.span))
+      in PathPat(path) then w!(path.text)
+      in Destructure(path, fields)
+        w!(path.text)
+        w!("(")
+        fields.each_with_index do |f, i|
+          w!(", ") if i > 0
+          if l = f.label
+            w!(l.text)
+            w!(": ")
+          end
+          pattern!(f.pattern)
+        end
+        w!(")")
+      in TuplePat(ps)
+        w!("{")
+        ps.each_with_index do |f, i|
+          w!(", ") if i > 0
+          pattern!(f)
+        end
+        w!("}")
+      end
+    end
+
+    # ----- types -----
+
+    private def ty!(t : Type) : Nil
+      case t.kind
+      in Named(path, args)
+        w!(path.text)
+        if !args.empty?
+          w!("(")
+          args.each_with_index do |a, i|
+            w!(", ") if i > 0
+            ty!(a)
+          end
+          w!(")")
+        end
+      in Union(members)
+        members.each_with_index do |m, i|
+          w!(" | ") if i > 0
+          # `(A -> B) | Nil`: without the parentheses the proc would
+          # return the rest of the union.
+          ty_grouped!(m, proc_type?(m))
+        end
+      in Nilable(inner)
+        # `(A -> B)?` and `(A | B)?` keep their parentheses.
+        ty_grouped!(inner.value, proc_type?(inner.value) || union_type?(inner.value))
+        w!("?")
+      in PointerType(inner)
+        ty_grouped!(inner.value, proc_type?(inner.value) || union_type?(inner.value))
+        w!("*")
+      in TupleType(members)
+        w!("{")
+        members.each_with_index do |m, i|
+          w!(", ") if i > 0
+          ty!(m)
+        end
+        w!("}")
+      in ProcType(params, muts, ret)
+        single = params.size == 1 && !union_type?(params[0]) && !proc_type?(params[0])
+        if single
+          w!("mut ") if muts[0]
+          ty!(params[0])
+        else
+          w!("(")
+          params.each_with_index do |p, i|
+            w!(", ") if i > 0
+            w!("mut ") if muts[i]
+            ty!(p)
+          end
+          w!(")")
+        end
+        w!(" ->")
+        if r = ret
+          w!(" ")
+          ty!(r.value)
+        end
+      in SelfType then w!("self")
+      in IntArg(text) then w!(text)
+      end
+    end
+
+    # A type, in parentheses when `grouped`.
+    private def ty_grouped!(t : Type, grouped : Bool) : Nil
+      w!("(") if grouped
+      ty!(t)
+      w!(")") if grouped
+    end
+
+    # Whether `e` is `&.`'s implicit receiver.
+    private def implicit?(e : Expr) : Bool
+      case e.kind
+      in ImplicitObj then true
+      else
+        false
+      end
+    end
+
+    # Whether `v` is a call on the implicit receiver (`when .empty?`).
+    private def implicit_call?(v : Expr) : Bool
+      case v.kind
+      in Call(recv, _, _, _, _, _)
+        if r = recv
+          return implicit?(r.value)
+        end
+        false
+      else
+        false
+      end
+    end
+
+    private def proc_type?(t : Type) : Bool
+      case t.kind
+      in ProcType then true
+      else
+        false
+      end
+    end
+
+    private def union_type?(t : Type) : Bool
+      case t.kind
+      in Union then true
+      else
+        false
+      end
+    end
+
+    # The span of element `i` of a `list!` (Rust's `Item::span`).
+    private def item_span(exprs : Array(Expr), args : Array(Arg), pairs : Array(HashItem), i : Int64) : Diagnostics::Span
+      if !exprs.empty?
+        exprs[i].span
+      elsif !args.empty?
+        args[i].span
+      else
+        k = pairs[i].key.span
+        Diagnostics::Span.new(file: k.file, start: k.start, finish: pairs[i].value.span.finish)
+      end
+    end
+  end
+end

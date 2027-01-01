@@ -1,0 +1,1036 @@
+# crates/codegen_llvm/src/ir.rs, part 7 of 7 (see ir.rn's header): Rust
+# lines 5696-6710, `FnGen`'s `intrinsic`, `store`, `ext64`,
+# `store_narrow`, `store_or_nil`, `floor_div_rem`, `int_op`, `float_op`,
+# `string_op`, `safe_point` and `terminator`, and the free functions
+# `jumps_back` and `icmp_pred`.
+#
+# Rust's `match (name, &b)` over an operation's name and whether it has
+# a second operand is an `if`/`elsif` chain in the same order, each test
+# naming both (`has_b`), so a name with the wrong number of operands
+# falls through as Rust's does. `int_op`'s `fail_int` closure is
+# `fail_int!`.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./ir"
+
+struct Gen
+  # A primitive type's operation (`Callee::Intrinsic`).
+  def intrinsic!(p : Mir::Program, f : Mir::Function, place : Mir::Place, t : Mir::Prim, name : String, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    if t == Mir::Prim::Float64 || t == Mir::Prim::Float32
+      float_op!(p, f, place, t, name, args, span)
+    elsif !t.int_bits.nil?
+      int_op!(p, f, place, t, name, args, span)
+    elsif t == Mir::Prim::Bool
+      a = value!(p, f, args[0])[1]
+      b = value!(p, f, args[1])[1]
+      pred = name == "==" ? "eq" : "ne"
+      r = fresh!
+      line!("#{r} = icmp #{pred} i1 #{a}, #{b}")
+      store!(p, f, place, "i1", r)
+    elsif t == Mir::Prim::Char
+      a = value!(p, f, args[0])[1]
+      if name == "ord"
+        store!(p, f, place, "i32", a)
+      elsif name == "upcase" || name == "downcase"
+        up = name == "upcase" ? 1 : 0
+        r = fresh!
+        line!("#{r} = call i32 @rain_char_case(i32 #{a}, i32 #{up})")
+        store!(p, f, place, "i32", r)
+      elsif name == "lowercase?" || name == "uppercase?" || name == "letter?" || name == "number?"
+        which = 3
+        if name == "lowercase?"
+          which = 0
+        elsif name == "uppercase?"
+          which = 1
+        elsif name == "letter?"
+          which = 2
+        end
+        r = fresh!
+        bv = fresh!
+        line!("#{r} = call i32 @rain_char_prop(i32 #{a}, i32 #{which})")
+        line!("#{bv} = icmp ne i32 #{r}, 0")
+        store!(p, f, place, "i1", bv)
+      elsif name == "to_s"
+        d = addr!(p, f, place)
+        line!("call void @rain_char_to_s(ptr #{d}, i32 #{a})")
+      else
+        b = value!(p, f, args[1])[1]
+        pred = Ir.icmp_pred(name, signed: true)
+        r = fresh!
+        line!("#{r} = icmp #{pred} i32 #{a}, #{b}")
+        store!(p, f, place, "i1", r)
+      end
+    elsif t == Mir::Prim::String
+      string_op!(p, f, place, name, args, span)
+    end
+  end
+
+  # Stores `v` (of LLVM type `lty`) at `place`, with its alias tag.
+  def store!(p : Mir::Program, f : Mir::Function, place : Mir::Place, lty : String, v : String) : Nil
+    a = addr!(p, f, place)
+    tag = Ir.place_tag(place, place_ty(p, f, place))
+    line!("store #{lty} #{v}, ptr #{a}#{tag}")
+  end
+
+  # An integer of `bits` bits widened to `i64` (sign- or zero-extended).
+  def ext64!(bits : Int64, signed : Bool, v : String) : String
+    return v.clone if bits == 64
+    r = fresh!
+    op = signed ? "sext" : "zext"
+    line!("#{r} = #{op} i#{bits} #{v} to i64")
+    r
+  end
+
+  # An `i64` result of a runtime helper, narrowed to `bits` bits.
+  def store_narrow!(p : Mir::Program, f : Mir::Function, place : Mir::Place, bits : Int64, v : String) : Nil
+    if bits == 64
+      store!(p, f, place, "i64", v)
+    else
+      r = fresh!
+      line!("#{r} = trunc i64 #{v} to i#{bits}")
+      store!(p, f, place, "i#{bits}", r)
+    end
+  end
+
+  # Stores integer `v` of type `t` into the `T?` at `place`, or nil there
+  # when `nil_if` (an `i1`) is true.
+  def store_or_nil!(p : Mir::Program, f : Mir::Function, place : Mir::Place, t : Mir::Prim, v : String, nil_if : String) : Nil
+    dty = place_ty(p, f, place)
+    ji = 0_i64
+    jn = 0_i64
+    case dty
+    in Mir::Ty::Union(ms)
+      if at = ms.index { |y| y == Mir::Ty::Prim(t) }
+        ji = at
+      end
+      if at = ms.index { |y| y == Mir::Ty::Prim(Mir::Prim::Nil) }
+        jn = at
+      end
+    else
+    end
+    dlty = ty(p, dty)
+    d = addr!(p, f, place)
+    tag = fresh!
+    tp = fresh!
+    pp = fresh!
+    line!("#{tag} = select i1 #{nil_if}, i32 #{jn}, i32 #{ji}")
+    line!("#{tp} = getelementptr inbounds #{dlty}, ptr #{d}, i32 0, i32 0")
+    line!("store i32 #{tag}, ptr #{tp}")
+    line!("#{pp} = getelementptr inbounds #{dlty}, ptr #{d}, i32 0, i32 1")
+    it = ty(p, Mir::Ty::Prim(t))
+    line!("store #{it} #{v}, ptr #{pp}")
+  end
+
+  # `a // b` (`div`) or `a % b`, rounding down as Rain does, for a `b`
+  # that isn't 0 (and, for a signed `//`, not -1 with `a` the smallest
+  # value): no checks. The same instructions as `//` and `%` after their
+  # checks.
+  def floor_div_rem!(it : String, signed : Bool, div : Bool, a : String, b : String) : String
+    r = fresh!
+    if !signed
+      op = div ? "udiv" : "urem"
+      line!("#{r} = #{op} #{it} #{a}, #{b}")
+      return r
+    end
+    # `srem` of the smallest value by -1 is undefined in LLVM: -1 divides
+    # by 1 instead, and `//` negates.
+    neg1 = fresh!
+    safe_b = fresh!
+    rem = fresh!
+    rem_nz = fresh!
+    line!("#{neg1} = icmp eq #{it} #{b}, -1")
+    line!("#{safe_b} = select i1 #{neg1}, #{it} 1, #{it} #{b}")
+    line!("#{rem} = srem #{it} #{a}, #{safe_b}")
+    line!("#{rem_nz} = icmp ne #{it} #{rem}, 0")
+    xn = fresh!
+    bn = fresh!
+    diff = fresh!
+    adj = fresh!
+    line!("#{bn} = icmp slt #{it} #{b}, 0")
+    if div
+      q0 = fresh!
+      negq = fresh!
+      q = fresh!
+      q1 = fresh!
+      line!("#{q0} = sdiv #{it} #{a}, #{safe_b}")
+      line!("#{negq} = sub #{it} 0, #{a}")
+      line!("#{q} = select i1 #{neg1}, #{it} #{negq}, #{it} #{q0}")
+      line!("#{xn} = icmp slt #{it} #{a}, 0")
+      line!("#{diff} = xor i1 #{xn}, #{bn}")
+      line!("#{adj} = and i1 #{rem_nz}, #{diff}")
+      line!("#{q1} = sub #{it} #{q}, 1")
+      line!("#{r} = select i1 #{adj}, #{it} #{q1}, #{it} #{q}")
+    else
+      r1 = fresh!
+      line!("#{xn} = icmp slt #{it} #{rem}, 0")
+      line!("#{diff} = xor i1 #{xn}, #{bn}")
+      line!("#{adj} = and i1 #{rem_nz}, #{diff}")
+      line!("#{r1} = add #{it} #{rem}, #{b}")
+      line!("#{r} = select i1 #{adj}, #{it} #{r1}, #{it} #{rem}")
+    end
+    r
+  end
+
+  # `int_op`'s `fail_int`: the call that reports an integer operation's
+  # panic (`kind` 0 overflow, 1 division by zero, 2 negative exponent).
+  private def fail_int!(p : Mir::Program, kind : Int64, op : String, a : String, b : String, bits : Int64, signed : Bool, code : Int64, na : String, nb : String) : String
+    opc = cstr!(p, op)
+    a64 = ext64!(bits, signed, a)
+    b64 = ext64!(bits, signed, b)
+    "@rain_fail_int(i32 #{kind}, i32 #{code}, ptr #{opc}, i64 #{a64}, i64 #{b64}, ptr #{na}, ptr #{nb})"
+  end
+
+  # Whether `b` is an integer literal in `0...bits` (Rust's
+  # `b.parse::<i64>()` and the range test).
+  def self.small_shift(b : String, bits : Int64) : Bool
+    return false if b.empty? || b.bytesize > 18
+    n = 0_i64
+    i = 0
+    neg = false
+    if b.byte_at(0) == 45_u8 || b.byte_at(0) == 43_u8
+      neg = b.byte_at(0) == 45_u8
+      i = 1
+      return false if b.bytesize == 1
+    end
+    while i < b.bytesize
+      c = b.byte_at(i)
+      return false if c < 48_u8 || c > 57_u8
+      n = n * 10 + (c - 48_u8).to_i64
+      i += 1
+    end
+    n = -n if neg
+    n >= 0 && n < bits
+  end
+
+  # An integer type's operation.
+  def int_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, t : Mir::Prim, name : String, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    bits = 64_i64
+    signed = true
+    if ib = t.int_bits
+      bits = ib[0]
+      signed = ib[1]
+    end
+    # The runtime's code for the type: its width, plus 256 if unsigned.
+    code = bits + (signed ? 0 : 256)
+    it = "i#{bits}"
+    min = Hir::I128.from_i64(0)
+    max = Hir::I128.from_i64(0)
+    if rg = t.int_range
+      min = rg[0]
+      max = rg[1]
+    end
+    a = value!(p, f, args[0])[1]
+    has_b = args.size > 1
+    b = ""
+    if has_b
+      b = value!(p, f, args[1])[1]
+    end
+    na = operand_name!(p, f, args[0])
+    nb = "null"
+    if has_b
+      nb = operand_name!(p, f, args[1])
+    end
+    su = signed ? "s" : "u"
+    r = fresh!
+    arith = name == "+" || name == "-" || name == "*"
+    if arith && has_b && proven(Mir::Proven::FITS)
+      # The MIR shows it fits (proven.rn): no check.
+      op = "mul"
+      if name == "+"
+        op = "add"
+      elsif name == "-"
+        op = "sub"
+      end
+      flag = signed ? "nsw" : "nuw"
+      line!("#{r} = #{op} #{flag} #{it} #{a}, #{b}")
+      store!(p, f, place, it, r)
+    elsif arith && has_b
+      set_site!(p, f, span)
+      op = "mul"
+      if name == "+"
+        op = "add"
+      elsif name == "-"
+        op = "sub"
+      end
+      pair = fresh!
+      line!("#{pair} = call { #{it}, i1 } @llvm.#{su}#{op}.with.overflow.#{it}(#{it} #{a}, #{it} #{b})")
+      ovf = fresh!
+      line!("#{ovf} = extractvalue { #{it}, i1 } #{pair}, 1")
+      line!("#{r} = extractvalue { #{it}, i1 } #{pair}, 0")
+      ok = fail_branch!(ovf)
+      # For `+` and `-` the report's left operand is recomputed from the
+      # wrapped result (exact: `(a + b) - b == a`), so `a` needn't stay
+      # live past the operation and a loop's `total += x` updates the
+      # total in place.
+      left = a
+      if op == "add" || op == "sub"
+        back = op == "add" ? "sub" : "add"
+        la = fresh!
+        line!("#{la} = #{back} #{it} #{r}, #{b}")
+        left = la
+      end
+      call = fail_int!(p, 0, name, left, b, bits, signed, code, na, nb)
+      fail_end!(ok, call)
+      store!(p, f, place, it, r)
+    elsif has_b && (name == "checked_add" || name == "checked_sub" || name == "checked_mul" || name == "saturating_add" || name == "saturating_sub" || name == "saturating_mul")
+      # Arithmetic that can't panic (SPEC §4): nil when it doesn't fit, or
+      # clamped to the type's range.
+      op = name.byte_slice(name.bytesize - 3, 3)
+      pair = fresh!
+      line!("#{pair} = call { #{it}, i1 } @llvm.#{su}#{op}.with.overflow.#{it}(#{it} #{a}, #{it} #{b})")
+      ovf = fresh!
+      line!("#{ovf} = extractvalue { #{it}, i1 } #{pair}, 1")
+      line!("#{r} = extractvalue { #{it}, i1 } #{pair}, 0")
+      if name.starts_with?("checked_")
+        store_or_nil!(p, f, place, t, r, ovf)
+      else
+        # Where it overflowed: unsigned, past the top unless it
+        # subtracted; signed, past the end of the true result's sign
+        # (`a`'s for + and -, the operands' for *).
+        limit = "-1"
+        if signed
+          neg = fresh!
+          if op == "mul"
+            x = fresh!
+            line!("#{x} = xor #{it} #{a}, #{b}")
+            line!("#{neg} = icmp slt #{it} #{x}, 0")
+          else
+            line!("#{neg} = icmp slt #{it} #{a}, 0")
+          end
+          l = fresh!
+          line!("#{l} = select i1 #{neg}, #{it} #{min}, #{it} #{max}")
+          limit = l
+        elsif op == "sub"
+          limit = "0"
+        end
+        s = fresh!
+        line!("#{s} = select i1 #{ovf}, #{it} #{limit}, #{it} #{r}")
+        store!(p, f, place, it, s)
+      end
+    elsif has_b && (name == "checked_div" || name == "checked_rem")
+      zero = fresh!
+      line!("#{zero} = icmp eq #{it} #{b}, 0")
+      bad = zero
+      if signed && name == "checked_div"
+        is_min = fresh!
+        neg1 = fresh!
+        both = fresh!
+        bad2 = fresh!
+        line!("#{is_min} = icmp eq #{it} #{a}, #{min}")
+        line!("#{neg1} = icmp eq #{it} #{b}, -1")
+        line!("#{both} = and i1 #{is_min}, #{neg1}")
+        line!("#{bad2} = or i1 #{zero}, #{both}")
+        bad = bad2
+      end
+      # A divisor that can't fail in place of a bad one, whose result is
+      # then thrown away for nil.
+      sb = fresh!
+      line!("#{sb} = select i1 #{bad}, #{it} 1, #{it} #{b}")
+      q = floor_div_rem!(it, signed, div: name == "checked_div", a: a, b: sb)
+      store_or_nil!(p, f, place, t, q, bad)
+    elsif has_b && (name == "&+" || name == "&-" || name == "&*" || name == "wrapping_add" || name == "wrapping_sub" || name == "wrapping_mul")
+      op = "mul"
+      if name == "&+" || name == "wrapping_add"
+        op = "add"
+      elsif name == "&-" || name == "wrapping_sub"
+        op = "sub"
+      end
+      line!("#{r} = #{op} #{it} #{a}, #{b}")
+      store!(p, f, place, it, r)
+    elsif has_b && (name == "//" || name == "%") && !signed
+      set_site!(p, f, span)
+      if !proven(Mir::Proven::NONZERO)
+        zero = fresh!
+        line!("#{zero} = icmp eq #{it} #{b}, 0")
+        call = fail_int!(p, 1, name, a, b, bits, signed, code, na, nb)
+        fail_if!(zero, call)
+      end
+      op = name == "//" ? "udiv" : "urem"
+      line!("#{r} = #{op} #{it} #{a}, #{b}")
+      store!(p, f, place, it, r)
+    elsif has_b && (name == "//" || name == "%")
+      set_site!(p, f, span)
+      if !proven(Mir::Proven::NONZERO)
+        zero = fresh!
+        line!("#{zero} = icmp eq #{it} #{b}, 0")
+        call = fail_int!(p, 1, name, a, b, bits, signed, code, na, nb)
+        fail_if!(zero, call)
+      end
+      # b == -1 can't overflow `%` and only overflows `//` for MIN.
+      neg1 = fresh!
+      line!("#{neg1} = icmp eq #{it} #{b}, -1")
+      safe_b = fresh!
+      line!("#{safe_b} = select i1 #{neg1}, #{it} 1, #{it} #{b}")
+      rem = fresh!
+      line!("#{rem} = srem #{it} #{a}, #{safe_b}")
+      rem_nz = fresh!
+      line!("#{rem_nz} = icmp ne #{it} #{rem}, 0")
+      if name == "//"
+        if !proven(Mir::Proven::NO_MIN_BY_NEG1)
+          is_min = fresh!
+          line!("#{is_min} = icmp eq #{it} #{a}, #{min}")
+          ovf = fresh!
+          line!("#{ovf} = and i1 #{is_min}, #{neg1}")
+          call = fail_int!(p, 0, "//", a, b, bits, signed, code, na, nb)
+          fail_if!(ovf, call)
+        end
+        q0 = fresh!
+        line!("#{q0} = sdiv #{it} #{a}, #{safe_b}")
+        negq = fresh!
+        line!("#{negq} = sub #{it} 0, #{a}")
+        # With b == -1 the quotient is -a (a isn't MIN here).
+        q = fresh!
+        line!("#{q} = select i1 #{neg1}, #{it} #{negq}, #{it} #{q0}")
+        an = fresh!
+        bn = fresh!
+        diff = fresh!
+        adj = fresh!
+        line!("#{an} = icmp slt #{it} #{a}, 0")
+        line!("#{bn} = icmp slt #{it} #{b}, 0")
+        line!("#{diff} = xor i1 #{an}, #{bn}")
+        line!("#{adj} = and i1 #{rem_nz}, #{diff}")
+        q1 = fresh!
+        line!("#{q1} = sub #{it} #{q}, 1")
+        line!("#{r} = select i1 #{adj}, #{it} #{q1}, #{it} #{q}")
+      else
+        rn = fresh!
+        bn = fresh!
+        diff = fresh!
+        adj = fresh!
+        line!("#{rn} = icmp slt #{it} #{rem}, 0")
+        line!("#{bn} = icmp slt #{it} #{b}, 0")
+        line!("#{diff} = xor i1 #{rn}, #{bn}")
+        line!("#{adj} = and i1 #{rem_nz}, #{diff}")
+        r1 = fresh!
+        line!("#{r1} = add #{it} #{rem}, #{b}")
+        line!("#{r} = select i1 #{adj}, #{it} #{r1}, #{it} #{rem}")
+      end
+      store!(p, f, place, it, r)
+    elsif has_b && name == "/"
+      set_site!(p, f, span)
+      if !proven(Mir::Proven::NONZERO)
+        zero = fresh!
+        line!("#{zero} = icmp eq #{it} #{b}, 0")
+        call = fail_int!(p, 1, "/", a, b, bits, signed, code, na, nb)
+        fail_if!(zero, call)
+      end
+      fa = fresh!
+      fb = fresh!
+      line!("#{fa} = #{su}itofp #{it} #{a} to double")
+      line!("#{fb} = #{su}itofp #{it} #{b} to double")
+      line!("#{r} = fdiv double #{fa}, #{fb}")
+      store!(p, f, place, "double", r)
+    elsif has_b && name == "**"
+      set_site!(p, f, span)
+      if signed
+        neg = fresh!
+        line!("#{neg} = icmp slt #{it} #{b}, 0")
+        call = fail_int!(p, 2, "**", a, b, bits, signed, code, na, nb)
+        fail_if!(neg, call)
+      end
+      ok = temp_slot!("i32")
+      a64 = ext64!(bits, signed, a)
+      b64 = ext64!(bits, signed, b)
+      pw = fresh!
+      line!("#{pw} = call i64 @rain_int_pow(i64 #{a64}, i64 #{b64}, i32 #{code}, ptr #{ok})")
+      okv = fresh!
+      bad = fresh!
+      line!("#{okv} = load i32, ptr #{ok}")
+      line!("#{bad} = icmp eq i32 #{okv}, 0")
+      call = fail_int!(p, 0, "**", a, b, bits, signed, code, na, nb)
+      fail_if!(bad, call)
+      store_narrow!(p, f, place, bits, pw)
+    elsif has_b && (name == "&" || name == "|" || name == "^")
+      op = "xor"
+      if name == "&"
+        op = "and"
+      elsif name == "|"
+        op = "or"
+      end
+      line!("#{r} = #{op} #{it} #{a}, #{b}")
+      store!(p, f, place, it, r)
+    elsif has_b && (name == "<<" || name == ">>") && Gen.small_shift(b, bits)
+      # A constant amount within the width is one instruction (what the
+      # runtime computes for it: `<<` wraps, `>>` keeps the sign of a
+      # signed value).
+      op = "lshr"
+      if name == "<<"
+        op = "shl"
+      elsif signed
+        op = "ashr"
+      end
+      line!("#{r} = #{op} #{it} #{a}, #{b}")
+      store!(p, f, place, it, r)
+    elsif has_b && (name == "<<" || name == ">>")
+      # Any other amount: one instruction too when it's within the width,
+      # checked first. The rest (an amount past the width, a negative one,
+      # which shifts the other way) is the runtime's.
+      op = "lshr"
+      if name == "<<"
+        op = "shl"
+      elsif signed
+        op = "ashr"
+      end
+      fits = fresh!
+      amount = fresh!
+      x = fresh!
+      line!("#{fits} = icmp ult #{it} #{b}, #{bits}")
+      line!("#{amount} = and #{it} #{b}, #{bits - 1}")
+      line!("#{x} = #{op} #{it} #{a}, #{amount}")
+      if !signed
+        # No negative amounts: past the width nothing is left.
+        line!("#{r} = select i1 #{fits}, #{it} #{x}, #{it} 0")
+        store!(p, f, place, it, r)
+        return
+      end
+      store!(p, f, place, it, x)
+      far = label!("shift.far")
+      done = label!("shift.done")
+      line!("br i1 #{fits}, label %#{done}, label %#{far}")
+      start_block!(far)
+      a64 = ext64!(bits, signed, a)
+      b64 = ext64!(bits, signed, b)
+      shl = name == "<<" ? 1 : 0
+      s = fresh!
+      line!("#{s} = call i64 @rain_int_shift(i64 #{a64}, i64 #{b64}, i32 #{code}, i32 #{shl})")
+      store_narrow!(p, f, place, bits, s)
+      line!("br label %#{done}")
+      start_block!(done)
+    elsif has_b && (name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=")
+      pred = Ir.icmp_pred(name, signed)
+      line!("#{r} = icmp #{pred} #{it} #{a}, #{b}")
+      store!(p, f, place, "i1", r)
+    elsif has_b && name == "<=>"
+      gt = fresh!
+      lt = fresh!
+      g32 = fresh!
+      l32 = fresh!
+      line!("#{gt} = icmp #{su}gt #{it} #{a}, #{b}")
+      line!("#{lt} = icmp #{su}lt #{it} #{a}, #{b}")
+      line!("#{g32} = zext i1 #{gt} to i32")
+      line!("#{l32} = zext i1 #{lt} to i32")
+      line!("#{r} = sub i32 #{g32}, #{l32}")
+      store!(p, f, place, "i32", r)
+    elsif !has_b && name == "-" && proven(Mir::Proven::FITS)
+      line!("#{r} = sub #{it} 0, #{a}")
+      store!(p, f, place, it, r)
+    elsif !has_b && name == "-"
+      set_site!(p, f, span)
+      # Only MIN overflows for a signed type; only 0 fits for an unsigned
+      # one.
+      bad = fresh!
+      if signed
+        line!("#{bad} = icmp eq #{it} #{a}, #{min}")
+      else
+        line!("#{bad} = icmp ne #{it} #{a}, 0")
+      end
+      a64 = ext64!(bits, signed, a)
+      fail_if!(bad, "@rain_fail_neg(i32 #{code}, i64 #{a64}, ptr #{na})")
+      line!("#{r} = sub #{it} 0, #{a}")
+      store!(p, f, place, it, r)
+    elsif !has_b && name == "~"
+      line!("#{r} = xor #{it} #{a}, -1")
+      store!(p, f, place, it, r)
+    elsif !has_b && name == "bits"
+      store!(p, f, place, "i64", a)
+    elsif !has_b && (name == "to_f64" || name == "to_f32")
+      ft = name == "to_f64" ? "double" : "float"
+      line!("#{r} = #{su}itofp #{it} #{a} to #{ft}")
+      store!(p, f, place, ft, r)
+    elsif !has_b && name == "to_s"
+      a64 = ext64!(bits, signed, a)
+      d = addr!(p, f, place)
+      line!("call void @rain_int_to_s(ptr #{d}, i64 #{a64}, i32 #{code})")
+    elsif !has_b && name.starts_with?("to_")
+      int_convert!(p, f, place, t, name, a, r, na, span)
+    end
+  end
+
+  # `int_op`'s conversions to another integer type (`to_i8` ... `to_u64`),
+  # checked in 128 bits, where both ranges fit.
+  private def int_convert!(p : Mir::Program, f : Mir::Function, place : Mir::Place, t : Mir::Prim, conv : String, a : String, r : String, na : String, span : Diagnostics::Span) : Nil
+    target = Mir::Prim::UInt64
+    if conv == "to_i8"
+      target = Mir::Prim::Int8
+    elsif conv == "to_i16"
+      target = Mir::Prim::Int16
+    elsif conv == "to_i32"
+      target = Mir::Prim::Int32
+    elsif conv == "to_i64"
+      target = Mir::Prim::Int64
+    elsif conv == "to_u8"
+      target = Mir::Prim::UInt8
+    elsif conv == "to_u16"
+      target = Mir::Prim::UInt16
+    elsif conv == "to_u32"
+      target = Mir::Prim::UInt32
+    end
+    bits = 64_i64
+    signed = true
+    if ib = t.int_bits
+      bits = ib[0]
+      signed = ib[1]
+    end
+    code = bits + (signed ? 0 : 256)
+    it = "i#{bits}"
+    tbits = 64_i64
+    if tb = target.int_bits
+      tbits = tb[0]
+    end
+    tlo = Hir::I128.from_i64(0)
+    thi = Hir::I128.from_i64(0)
+    if tr = target.int_range
+      tlo = tr[0]
+      thi = tr[1]
+    end
+    slo = Hir::I128.from_i64(0)
+    shi = Hir::I128.from_i64(0)
+    if sr = t.int_range
+      slo = sr[0]
+      shi = sr[1]
+    end
+    if (tlo > slo || thi < shi) && !proven(Mir::Proven::FITS)
+      set_site!(p, f, span)
+      w = fresh!
+      lo = fresh!
+      hi = fresh!
+      bad = fresh!
+      ext = signed ? "sext" : "zext"
+      line!("#{w} = #{ext} #{it} #{a} to i128")
+      line!("#{lo} = icmp slt i128 #{w}, #{tlo}")
+      line!("#{hi} = icmp sgt i128 #{w}, #{thi}")
+      line!("#{bad} = or i1 #{lo}, #{hi}")
+      a64 = ext64!(bits, signed, a)
+      tname = cstr!(p, target.name)
+      fail_if!(bad, "@rain_fail_convert(i64 #{a64}, i32 #{code}, ptr #{tname}, ptr #{na})")
+    end
+    v = a.clone
+    if tbits < bits
+      line!("#{r} = trunc #{it} #{a} to i#{tbits}")
+      v = r.clone
+    elsif tbits > bits
+      ext = signed ? "sext" : "zext"
+      line!("#{r} = #{ext} #{it} #{a} to i#{tbits}")
+      v = r.clone
+    end
+    store!(p, f, place, "i#{tbits}", v)
+  end
+
+  # A float type's operation.
+  def float_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, t : Mir::Prim, name : String, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    f32 = t == Mir::Prim::Float32
+    ft = f32 ? "float" : "double"
+    sfx = f32 ? "f32" : "f64"
+    a = value!(p, f, args[0])[1]
+    has_b = args.size > 1
+    b = ""
+    if has_b
+      b = value!(p, f, args[1])[1]
+    end
+    r = fresh!
+    if has_b && (name == "+" || name == "-" || name == "*" || name == "/")
+      op = "fdiv"
+      if name == "+"
+        op = "fadd"
+      elsif name == "-"
+        op = "fsub"
+      elsif name == "*"
+        op = "fmul"
+      end
+      line!("#{r} = #{op} #{ft} #{a}, #{b}")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "//"
+      # The exact quotient rounded down, so that it fits `%`. The
+      # division can round up to a whole number (1.0 / 0.1 to 10,
+      # though ten of the Float64 0.1 are more than 1.0); then what's
+      # left, `a - n * b`, has the wrong sign, and `n` is one too
+      # many. `fma` gets that sign right; for `n` 0 it's `a`'s, also
+      # when `b` is infinite.
+      q = fresh!
+      n = fresh!
+      nn = fresh!
+      fused = fresh!
+      zero = fresh!
+      left = fresh!
+      neg = fresh!
+      bneg = fresh!
+      apart = fresh!
+      some = fresh!
+      over = fresh!
+      less = fresh!
+      line!("#{q} = fdiv #{ft} #{a}, #{b}")
+      line!("#{n} = call #{ft} @llvm.floor.#{sfx}(#{ft} #{q})")
+      line!("#{nn} = fneg #{ft} #{n}")
+      line!("#{fused} = call #{ft} @llvm.fma.#{sfx}(#{ft} #{nn}, #{ft} #{b}, #{ft} #{a})")
+      line!("#{zero} = fcmp oeq #{ft} #{n}, 0.0")
+      line!("#{left} = select i1 #{zero}, #{ft} #{a}, #{ft} #{fused}")
+      line!("#{neg} = fcmp olt #{ft} #{left}, 0.0")
+      line!("#{bneg} = fcmp olt #{ft} #{b}, 0.0")
+      line!("#{apart} = xor i1 #{neg}, #{bneg}")
+      line!("#{some} = fcmp one #{ft} #{left}, 0.0")
+      line!("#{over} = and i1 #{apart}, #{some}")
+      line!("#{less} = fsub #{ft} #{n}, 1.0")
+      line!("#{r} = select i1 #{over}, #{ft} #{less}, #{ft} #{n}")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "%"
+      # `frem` is C's `fmod`: exact, whatever the quotient's size, with
+      # `a`'s sign. `b` is added when the signs differ, and a remainder of
+      # zero is 0.0.
+      m0 = fresh!
+      neg = fresh!
+      bneg = fresh!
+      apart = fresh!
+      some = fresh!
+      add = fresh!
+      sum = fresh!
+      down = fresh!
+      none = fresh!
+      line!("#{m0} = frem #{ft} #{a}, #{b}")
+      line!("#{neg} = fcmp olt #{ft} #{m0}, 0.0")
+      line!("#{bneg} = fcmp olt #{ft} #{b}, 0.0")
+      line!("#{apart} = xor i1 #{neg}, #{bneg}")
+      line!("#{some} = fcmp one #{ft} #{m0}, 0.0")
+      line!("#{add} = and i1 #{apart}, #{some}")
+      line!("#{sum} = fadd #{ft} #{m0}, #{b}")
+      line!("#{down} = select i1 #{add}, #{ft} #{sum}, #{ft} #{m0}")
+      line!("#{none} = fcmp oeq #{ft} #{m0}, 0.0")
+      line!("#{r} = select i1 #{none}, #{ft} 0.0, #{ft} #{down}")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "**"
+      line!("#{r} = call #{ft} @llvm.pow.#{sfx}(#{ft} #{a}, #{ft} #{b})")
+      store!(p, f, place, ft, r)
+    elsif has_b && (name == "==" || name == "!=" || name == "<" || name == "<=" || name == ">" || name == ">=")
+      pred = "oge"
+      if name == "=="
+        pred = "oeq"
+      elsif name == "!="
+        pred = "une"
+      elsif name == "<"
+        pred = "olt"
+      elsif name == "<="
+        pred = "ole"
+      elsif name == ">"
+        pred = "ogt"
+      end
+      line!("#{r} = fcmp #{pred} #{ft} #{a}, #{b}")
+      store!(p, f, place, "i1", r)
+    elsif has_b && name == "<=>"
+      set_site!(p, f, span)
+      uno = fresh!
+      line!("#{uno} = fcmp uno #{ft} #{a}, #{b}")
+      fail = f32 ? "@rain_fail_float32_cmp(float #{a}, float #{b})" : "@rain_fail_float_cmp(double #{a}, double #{b})"
+      fail_if!(uno, fail)
+      gt = fresh!
+      lt = fresh!
+      g32 = fresh!
+      l32 = fresh!
+      line!("#{gt} = fcmp ogt #{ft} #{a}, #{b}")
+      line!("#{lt} = fcmp olt #{ft} #{a}, #{b}")
+      line!("#{g32} = zext i1 #{gt} to i32")
+      line!("#{l32} = zext i1 #{lt} to i32")
+      line!("#{r} = sub i32 #{g32}, #{l32}")
+      store!(p, f, place, "i32", r)
+    elsif !has_b && name == "-"
+      line!("#{r} = fneg #{ft} #{a}")
+      store!(p, f, place, ft, r)
+    elsif !has_b && name == "to_f64"
+      line!("#{r} = fpext float #{a} to double")
+      store!(p, f, place, "double", r)
+    elsif !has_b && name == "to_f32"
+      line!("#{r} = fptrunc double #{a} to float")
+      store!(p, f, place, "float", r)
+    elsif !has_b && name == "to_bits"
+      it = f32 ? "i32" : "i64"
+      line!("#{r} = bitcast #{ft} #{a} to #{it}")
+      store!(p, f, place, it, r)
+    elsif !has_b && name == "from_bits"
+      it = f32 ? "i32" : "i64"
+      line!("#{r} = bitcast #{it} #{a} to #{ft}")
+      store!(p, f, place, ft, r)
+    elsif !has_b && (name == "to_i64" || name == "to_i32")
+      set_site!(p, f, span)
+      d = a
+      if f32
+        d = fresh!
+        line!("#{d} = fpext float #{a} to double")
+      end
+      to64 = name == "to_i64"
+      bits = to64 ? 64 : 32
+      it = to64 ? "i64" : "i32"
+      fname = to64 ? "rain_float_to_i64" : "rain_float_to_i32"
+      ok = temp_slot!("i32")
+      line!("#{r} = call #{it} @#{fname}(double #{d}, ptr #{ok})")
+      okv = fresh!
+      bad = fresh!
+      line!("#{okv} = load i32, ptr #{ok}")
+      line!("#{bad} = icmp eq i32 #{okv}, 0")
+      na = operand_name!(p, f, args[0])
+      fail_if!(bad, "@rain_fail_float_to_int(double #{d}, i32 #{bits}, ptr #{na})")
+      store!(p, f, place, it, r)
+    elsif !has_b && name == "to_s"
+      d = addr!(p, f, place)
+      if f32
+        line!("call void @rain_float32_to_s(ptr #{d}, float #{a})")
+      else
+        line!("call void @rain_float_to_s(ptr #{d}, double #{a})")
+      end
+    elsif !has_b && Gen.llvm_unary(name)
+      line!("#{r} = call #{ft} @llvm.#{name}.#{sfx}(#{ft} #{a})")
+      store!(p, f, place, ft, r)
+    elsif !has_b && name == "round_even"
+      line!("#{r} = call #{ft} @llvm.roundeven.#{sfx}(#{ft} #{a})")
+      store!(p, f, place, ft, r)
+    elsif !has_b && name == "abs"
+      line!("#{r} = call #{ft} @llvm.fabs.#{sfx}(#{ft} #{a})")
+      store!(p, f, place, ft, r)
+    elsif has_b && (name == "atan2" || name == "copysign")
+      line!("#{r} = call #{ft} @llvm.#{name}.#{sfx}(#{ft} #{a}, #{ft} #{b})")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "fma"
+      c = value!(p, f, args[2])[1]
+      line!("#{r} = call #{ft} @llvm.fma.#{sfx}(#{ft} #{a}, #{ft} #{b}, #{ft} #{c})")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "ldexp_raw"
+      line!("#{r} = call #{ft} @llvm.ldexp.#{sfx}.i32(#{ft} #{a}, i32 #{b})")
+      store!(p, f, place, ft, r)
+    elsif !has_b && Gen.libm_unary(name)
+      # No LLVM intrinsic: the C math library (`LIBM`).
+      fname = Ir.libm_name(name, t)
+      declare_c!("c #{fname}", "declare #{ft} @\"#{fname}\"(#{ft})")
+      line!("#{r} = call #{ft} @\"#{fname}\"(#{ft} #{a})")
+      store!(p, f, place, ft, r)
+    elsif has_b && name == "hypot"
+      fname = Ir.libm_name(name, t)
+      declare_c!("c #{fname}", "declare #{ft} @\"#{fname}\"(#{ft}, #{ft})")
+      line!("#{r} = call #{ft} @\"#{fname}\"(#{ft} #{a}, #{ft} #{b})")
+      store!(p, f, place, ft, r)
+    elsif has_b && (name == "bessel_jn" || name == "bessel_yn")
+      # C's `jn(int n, double x)`: the order first.
+      fname = Ir.libm_name(name, t)
+      declare_c!("c #{fname}", "declare #{ft} @\"#{fname}\"(i32, #{ft})")
+      line!("#{r} = call #{ft} @\"#{fname}\"(i32 #{b}, #{ft} #{a})")
+      store!(p, f, place, ft, r)
+    elsif !has_b && name == "lgamma"
+      # The reentrant form: plain `lgamma` writes the global `signgam`,
+      # which threads would share.
+      fname = Ir.libm_name(name, t)
+      declare_c!("c #{fname}", "declare #{ft} @\"#{fname}\"(#{ft}, ptr)")
+      sign = temp_slot!("i32")
+      line!("#{r} = call #{ft} @\"#{fname}\"(#{ft} #{a}, ptr #{sign})")
+      store!(p, f, place, ft, r)
+    end
+  end
+
+  # Rust's `m.decls.entry(key).or_insert_with(...)`.
+  private def declare_c!(own key : String, own line : String) : Nil
+    @decls[key] = line if !@decls.has_key?(key)
+  end
+
+  # The float operations that are an LLVM intrinsic of the same name.
+  def self.llvm_unary(name : String) : Bool
+    ["floor", "ceil", "round", "sqrt", "trunc", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log", "log2", "log10"].includes?(name)
+  end
+
+  # The float operations of one operand the C math library computes.
+  def self.libm_unary(name : String) : Bool
+    ["asinh", "acosh", "atanh", "expm1", "log1p", "cbrt", "erf", "erfc", "gamma", "bessel_j0", "bessel_j1", "bessel_y0", "bessel_y1"].includes?(name)
+  end
+
+  # A `String` operation.
+  def string_op!(p : Mir::Program, f : Mir::Function, place : Mir::Place, name : String, args : Array(Mir::Operand), span : Diagnostics::Span) : Nil
+    if name == "hash_key"
+      hr = fresh!
+      line!("#{hr} = load i64, ptr @rain_hash_key")
+      store!(p, f, place, "i64", hr)
+      return
+    end
+    s = pointer!(p, f, args[0])
+    r = fresh!
+    if name == "size"
+      line!("#{r} = call i64 @rain_str_size(ptr #{s})")
+      store!(p, f, place, "i64", r)
+    elsif name == "bytes" || name == "from_bytes"
+      d = addr!(p, f, place)
+      fname = name == "bytes" ? "rain_str_bytes" : "rain_str_from_bytes"
+      line!("call void @#{fname}(ptr #{d}, ptr #{s})")
+    elsif name == "bytesize"
+      lp = fresh!
+      line!("#{lp} = getelementptr inbounds #{Ir::STR}, ptr #{s}, i32 0, i32 1")
+      line!("#{r} = load i64, ptr #{lp}")
+      store!(p, f, place, "i64", r)
+    elsif name == "clone"
+      d = addr!(p, f, place)
+      line!("call void @rain_str_clone(ptr #{d}, ptr #{s})")
+    elsif name == "+"
+      b = pointer!(p, f, args[1])
+      d = addr!(p, f, place)
+      line!("call void @rain_str_add(ptr #{d}, ptr #{s}, ptr #{b})")
+    elsif name == "*"
+      set_site!(p, f, span)
+      n = value!(p, f, args[1])[1]
+      neg = fresh!
+      line!("#{neg} = icmp slt i64 #{n}, 0")
+      ns = operand_name!(p, f, args[0])
+      nn = operand_name!(p, f, args[1])
+      fail_if!(neg, "@rain_fail_str_repeat(ptr #{s}, i64 #{n}, ptr #{ns}, ptr #{nn})")
+      d = addr!(p, f, place)
+      line!("call void @rain_str_repeat(ptr #{d}, ptr #{s}, i64 #{n})")
+    elsif name == "==" || name == "!="
+      b = pointer!(p, f, args[1])
+      h = str_eq_helper!(p)
+      if name == "=="
+        line!("#{r} = call i1 #{h}(ptr #{s}, ptr #{b})")
+      else
+        e = fresh!
+        line!("#{e} = call i1 #{h}(ptr #{s}, ptr #{b})")
+        line!("#{r} = xor i1 #{e}, true")
+      end
+      store!(p, f, place, "i1", r)
+    elsif name == "<=>"
+      b = pointer!(p, f, args[1])
+      line!("#{r} = call i32 @rain_str_cmp(ptr #{s}, ptr #{b})")
+      store!(p, f, place, "i32", r)
+    elsif name == "[]"
+      set_site!(p, f, span)
+      start = value!(p, f, args[1])[1]
+      count = value!(p, f, args[2])[1]
+      ns = operand_name!(p, f, args[0])
+      n1 = operand_name!(p, f, args[1])
+      n2 = operand_name!(p, f, args[2])
+      d = addr!(p, f, place)
+      store_site!
+      line!("store i64 %depth1, ptr @rain_depth")
+      line!("call void @rain_str_slice(ptr #{d}, ptr #{s}, i64 #{start}, i64 #{count}, ptr #{ns}, ptr #{n1}, ptr #{n2})")
+    elsif name == "split" && args.size == 1
+      d = addr!(p, f, place)
+      line!("call void @rain_str_split_ws(ptr #{d}, ptr #{s})")
+    elsif name == "split_str" || name == "includes_str?" || name == "starts_with_str?" || name == "ends_with?"
+      b = pointer!(p, f, args[1])
+      if name == "split_str"
+        d = addr!(p, f, place)
+        line!("call void @rain_str_split(ptr #{d}, ptr #{s}, ptr #{b})")
+      else
+        fname = "rain_str_ends_with"
+        if name == "includes_str?"
+          fname = "rain_str_includes"
+        elsif name == "starts_with_str?"
+          fname = "rain_str_starts_with"
+        end
+        e = fresh!
+        line!("#{e} = call i32 @#{fname}(ptr #{s}, ptr #{b})")
+        line!("#{r} = icmp ne i32 #{e}, 0")
+        store!(p, f, place, "i1", r)
+      end
+    elsif name == "lines" || name == "chars" || name == "strip"
+      d = addr!(p, f, place)
+      fname = "rain_str_strip"
+      if name == "lines"
+        fname = "rain_str_lines"
+      elsif name == "chars"
+        fname = "rain_str_chars"
+      end
+      line!("call void @#{fname}(ptr #{d}, ptr #{s})")
+    elsif name == "<<"
+      b = pointer!(p, f, args[1])
+      line!("call void @rain_str_append(ptr #{s}, ptr #{b})")
+      store!(p, f, place, "{}", "zeroinitializer")
+    elsif name == "clear!"
+      line!("call void @rain_str_clear(ptr #{s})")
+      store!(p, f, place, "{}", "zeroinitializer")
+    elsif name == "bytes_hash"
+      line!("#{r} = call i64 @rain_str_hash(ptr #{s})")
+      store!(p, f, place, "i64", r)
+    elsif name == "bytes_hash_seeded"
+      seed = value!(p, f, args[1])[1]
+      line!("#{r} = call i64 @rain_str_hash_seeded(ptr #{s}, i64 #{seed})")
+      store!(p, f, place, "i64", r)
+    elsif name == "index_of"
+      b = pointer!(p, f, args[1])
+      line!("#{r} = call i64 @rain_str_index(ptr #{s}, ptr #{b})")
+      store!(p, f, place, "i64", r)
+    elsif name == "downcase" || name == "upcase"
+      d = addr!(p, f, place)
+      up = name == "upcase" ? 1 : 0
+      line!("call void @rain_str_case(ptr #{d}, ptr #{s}, i32 #{up})")
+    end
+  end
+
+  # ----- terminators -----
+
+  # Waits here while `rain dev` has the program stopped
+  # (`rain_dev_pause`), with this statement as the frame's place.
+  def safe_point!(p : Mir::Program, f : Mir::Function, span : Diagnostics::Span) : Nil
+    set_site!(p, f, span)
+    pv = fresh!
+    s = fresh!
+    line!("#{pv} = load atomic i8, ptr @rain_dev_pause monotonic, align 1")
+    line!("#{s} = icmp ne i8 #{pv}, 0")
+    park = label!("park")
+    go = label!("go")
+    line!("br i1 #{s}, label %#{park}, label %#{go}")
+    start_block!(park)
+    store_site!
+    line!("call void @rain_dev_park(i64 %depth1, ptr %stack)")
+    line!("br label %#{go}")
+    start_block!(go)
+  end
+
+  # A block's terminator.
+  def terminator!(p : Mir::Program, f : Mir::Function, t : Mir::Terminator) : Nil
+    case t
+    in Mir::Terminator::Goto(b)
+      line!("br label %bb#{b.index}")
+    in Mir::Terminator::If(c, a, b)
+      v = value!(p, f, c)[1]
+      line!("br i1 #{v}, label %bb#{a.index}, label %bb#{b.index}")
+    in Mir::Terminator::Return(op)
+      rty = ty(p, f.ret)
+      if ty(p, operand_ty(p, f, op)) != rty
+        # Only after `return` or a value of type `Never`.
+        line!("unreachable")
+        return
+      end
+      if ret_out(p, f)
+        # A big value goes where the caller said.
+        copy_into!(p, f, op, "%out")
+        line!("ret void")
+        return
+      end
+      v = value!(p, f, op)[1]
+      line!("ret #{rty} #{v}")
+    in Mir::Terminator::Unreachable
+      line!("unreachable")
+    end
+  end
+end
+
+module Ir
+  # Whether a block's terminator can jump back to it or an earlier block
+  # (the end of a loop, as lowering lays blocks out).
+  def self.jumps_back(t : Mir::Terminator, here : Int64) : Bool
+    case t
+    in Mir::Terminator::Goto(b) then return b.index <= here
+    in Mir::Terminator::If(_, a, b) then return a.index <= here || b.index <= here
+    else
+    end
+    false
+  end
+
+  # The `icmp` predicate of a comparison operator.
+  def self.icmp_pred(op : String, signed : Bool) : String
+    return "eq" if op == "=="
+    return "ne" if op == "!="
+    if signed
+      return "slt" if op == "<"
+      return "sle" if op == "<="
+      return "sgt" if op == ">"
+      return "sge"
+    end
+    return "ult" if op == "<"
+    return "ule" if op == "<="
+    return "ugt" if op == ">"
+    "uge"
+  end
+end

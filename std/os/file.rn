@@ -1,0 +1,514 @@
+require "./dir"
+require "./file/info"
+require "./io_module"
+require "./file/open_file"
+require "./io/loan"
+
+# How long a lock that's waited for is left alone between two tries.
+private LOCK_PAUSE = 100.milliseconds
+
+# An open file, read and written as an `Io`. It closes when it's dropped,
+# or with `close!`, which also says whether that went well.
+#
+# Lines, characters and single bytes are read ahead of the program, and
+# nothing shows it: every other call, and whoever has the descriptor, finds
+# the position where the program's reading stopped. Writing goes to the
+# system at once. A program reads a file that something else changes at the
+# same time as it was up to 64 KiB ago, or with a lock (`flock_shared`) as
+# it is. Several threads may use one `File`; each call is one step for the
+# others.
+#
+# ```rain
+# path = File.join(Dir.tempdir, "file-example")
+# _ = File.write(path, "one\ntwo\n")
+# file = File.open(path)
+# line = file.is_a?(File) ? file.gets : nil
+# line # => "one"
+# _ = File.delete(path)
+# ```
+struct File
+  include Io
+  # The path it was opened by. The file may have another by now.
+  getter path : String
+  @open : Shared(FileOpened)
+
+  private new
+
+  private(drop) def self.around(fd : Int64, path : String, both_ways : Bool = false) : File
+    File.new(path: path.clone, open: Shared.new(FileOpened.new(fd: fd, both_ways: both_ways)))
+  end
+
+  # `open` for reading alone, which needs `fs.read` and not `fs.write` too.
+  private(drop) def self.open_to_read(path : String) : File | IoError
+    fd = Os.open_read(path)
+    fd < 0 ? IoError.from_errno(-fd, "Error opening file with mode 'r'", path) : around(fd, path)
+  end
+
+  # Opens a file. `mode` is `r` (read), `w` (write; made if missing, emptied
+  # if not) or `a` (write, always at the end; made if missing), each with
+  # `+` to read and write; a `b` changes nothing. Another mode panics.
+  # `perm` holds the permissions of a file it makes, less the umask.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "open-example")
+  # file = File.open(path, "w+", perm: 0o600)
+  # file.is_a?(File) && file.print("hi").nil? && file.pos == 2 # => true
+  # File.open(path + ".missing").is_a?(IoError) # => true
+  # _ = File.delete(path)
+  # ```
+  def self.open(path : String, mode : String = "r", perm : Int64 = 0o644) : File | IoError
+    flags = write_flags(mode)
+    fd = if !permissions?(perm)
+           -INVALID
+         elsif flags.nil?
+           Os.open_read(path)
+         else
+           Os.open_write(path, flags, perm)
+         end
+    return IoError.from_errno(-fd, "Error opening file with mode '#{mode}'", path) if fd < 0
+    File.around(fd, path, both_ways: !flags.nil? && flags & ALSO_READ != 0)
+  end
+
+  # Opens a file, lends it to the block and closes it when the block is
+  # done, however that is. Returns the block's value, or why the file
+  # couldn't be opened or closed.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "block-example")
+  # File.open(path, "w") { |f| f.puts("hi") } # => nil
+  # File.open(path) { |f| f.gets } # => "hi"
+  # _ = File.delete(path)
+  # ```
+  def self.open(path : String, mode : String = "r", & : File -> T) : T | IoError forall T
+    file = try open(path, mode)
+    value = yield(file)
+    try file.close!
+    value
+  end
+
+  # The flags `Os.open_write` takes for a mode, or nil for only reading.
+  private def self.write_flags(mode : String) : Int64?
+    case mode.delete('b')
+    when "r" then nil
+    when "r+" then ALSO_READ
+    when "w" then CREATE | TRUNCATE
+    when "w+" then CREATE | TRUNCATE | ALSO_READ
+    when "a" then CREATE | APPEND
+    when "a+" then CREATE | APPEND | ALSO_READ
+    else
+      panic("invalid file mode #{mode.inspect}")
+    end
+  end
+
+  # Up to `max` bytes; none at the end. A pipe or terminal gives what it
+  # has, and is waited for only when that's nothing.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "read-bytes-example")
+  # _ = File.write(path, "abc")
+  # File.open(path) { |f| f.read_bytes(2) } # => [97, 98]
+  # _ = File.delete(path)
+  # ```
+  def read_bytes(max : Int64) : Array(UInt8) | IoError
+    pause = 0
+    while true
+      got = @open.borrow_mut.read!(max, @path)
+      return got if !got.is_a?(FileWait)
+      try FileWait.pause(mut pause)
+    end
+    [] of UInt8
+  end
+
+  # Makes the last `count` bytes come again. Where the file can seek, that's
+  # a move back from any position; a pipe or terminal gives an error for
+  # more than it still has.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "unread-example")
+  # _ = File.write(path, "abc")
+  # _ = File.open(path) do |f|
+  #   _ = f.read_bytes(3)
+  #   f.unread(2) # => nil
+  #   f.read # => "bc"
+  #   f.unread(4).is_a?(IoError) # => true
+  # end
+  # _ = File.delete(path)
+  # ```
+  def unread(count : Int64) : Nil | IoError = @open.borrow_mut.unread!(count, @path)
+
+  # Writes all the bytes, at the position or, in an `a` mode, at the end.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "write-example")
+  # File.open(path, "w") { |f| f.write([104_u8, 105_u8]) } # => nil
+  # File.read(path) # => "hi"
+  # _ = File.delete(path)
+  # ```
+  def write(bytes : Array(UInt8)) : Nil | IoError
+    done = @open.borrow_mut.write!(bytes, @path)
+    return done if !done.is_a?(FileWait)
+    pause = 0
+    written = 0
+    while written < bytes.size
+      if Os.fd_room(done.fd)
+        piece = bytes[written, MOST_AT_ONCE_BOTH_WAYS]
+        try outcome(Os.fd_write(done.fd, piece), "Error writing file", @path)
+        written += piece.size
+        pause = 0
+      else
+        try FileWait.pause(mut pause)
+      end
+    end
+    nil
+  end
+
+  # `Io#gets_until`, reading ahead. If the fiber is cancelled in the middle
+  # of a line that comes from a pipe, the part already read is lost.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "until-example")
+  # _ = File.write(path, "a;b")
+  # File.open(path) { |f| f.gets_until(";") } # => "a;"
+  # _ = File.delete(path)
+  # ```
+  def gets_until(delimiter : String, chomp : Bool = false, limit : Int64 = -1) : String | Nil | IoError
+    return "" if no_room?(limit)
+    search : IoLineSearch? = nil
+    mark = 0
+    pause = 0
+    while true
+      got = @open.borrow_mut.line!(mut search, mut mark, delimiter, chomp, limit, @path)
+      return got if !got.is_a?(FileWait)
+      try FileWait.pause(mut pause)
+    end
+    nil
+  end
+
+  # `Io#read_byte`, reading ahead.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "byte-example")
+  # _ = File.write(path, "a")
+  # File.open(path) { |f| f.read_byte } # => 97
+  # _ = File.delete(path)
+  # ```
+  def read_byte : UInt8 | Nil | IoError
+    pause = 0
+    while true
+      got = @open.borrow_mut.byte!(@path)
+      return got if !got.is_a?(FileWait)
+      try FileWait.pause(mut pause)
+    end
+    nil
+  end
+
+  # `Io#read_char`, reading ahead.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "char-example")
+  # _ = File.write(path, "é")
+  # File.open(path) { |f| f.read_char } # => 'é'
+  # _ = File.delete(path)
+  # ```
+  def read_char : Char | Nil | IoError
+    pause = 0
+    while true
+      got = @open.borrow_mut.char!(@path)
+      return got if !got.is_a?(FileWait)
+      try FileWait.pause(mut pause)
+    end
+    nil
+  end
+
+  private(drop) def lend_ahead(most : Int64) : Shared(IoLoan)? = @open.borrow_mut.lend_ahead!(most)
+
+  # The next lines, as many as one read brings, as one text; "" at the end.
+  private(drop) def some_lines : String | IoError
+    pause = 0
+    while true
+      got = @open.borrow_mut.lines!(@path)
+      return got if !got.is_a?(FileWait)
+      try FileWait.pause(mut pause)
+    end
+    ""
+  end
+
+  # Moves the position to `offset` bytes from the beginning (`whence` 0),
+  # from where it is (1) or from the end (2), and returns it. Another
+  # `whence` is an error.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "seek-example")
+  # _ = File.write(path, "hello")
+  # _ = File.open(path) do |f|
+  #   f.seek(-2, 2) # => 3
+  #   f.read # => "lo"
+  #   f.seek(-1).is_a?(IoError) # => true
+  # end
+  # _ = File.delete(path)
+  # ```
+  def seek(offset : Int64, whence : Int64 = 0) : Int64 | IoError
+    @open.borrow_mut.seek!(offset, whence, @path)
+  end
+
+  # The position, in bytes from the beginning.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "pos-example")
+  # _ = File.write(path, "one\ntwo\n")
+  # _ = File.open(path) do |f|
+  #   f.gets # => "one"
+  #   f.pos # => 4
+  # end
+  # _ = File.delete(path)
+  # ```
+  def pos : Int64 | IoError = @open.borrow_mut.position!(@path)
+
+  # Moves the position to the beginning, and returns it: 0.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "rewind-example")
+  # _ = File.write(path, "hi")
+  # _ = File.open(path) do |f|
+  #   f.read # => "hi"
+  #   f.rewind # => 0
+  #   f.read # => "hi"
+  # end
+  # _ = File.delete(path)
+  # ```
+  def rewind : Int64 | IoError = seek(0)
+
+  # The open file's size in bytes, whatever its path names by now. A pipe
+  # or terminal has none, which is an error.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "size-example")
+  # _ = File.write(path, "hello")
+  # File.open(path) { |f| f.size } # => 5
+  # _ = File.delete(path)
+  # ```
+  def size : Int64 | IoError = @open.borrow_mut.size(@path)
+
+  # Whether `close!` was called.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "closed-example")
+  # file = File.open(path, "w")
+  # file.is_a?(File) && !file.closed? && file.close!.nil? && file.closed? # => true
+  # _ = File.delete(path)
+  # ```
+  def closed? : Bool = @open.borrow.fd < 0
+
+  # Closes the file. Every later call but this one, which then does nothing,
+  # gives an error.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "close-example")
+  # file = File.open(path, "w")
+  # file.is_a?(File) && file.close!.nil? && file.close!.nil? # => true
+  # file.is_a?(File) && file.print("x").is_a?(IoError) # => true
+  # _ = File.delete(path)
+  # ```
+  def close! : Nil | IoError = @open.borrow_mut.close!(@path)
+
+  # The descriptor's number, -1 once closed, for calls that take one. It
+  # stays the `File`'s: don't close it. Its position is the file's, from
+  # here on after every call, so reading lines gets slower. (What a pipe
+  # gave ahead of the program can't go back and stays with the `File`.)
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "fd-example")
+  # _ = File.write(path, "one\ntwo\n")
+  # _ = File.open(path) do |f|
+  #   _ = f.gets
+  #   Os.fd_seek(f.fd, 0, 1) # => 4
+  # end
+  # _ = File.delete(path)
+  # ```
+  def fd : Int64 = @open.borrow_mut.lend!(@path)
+
+  # The descriptor's number for a child, which goes on where the program
+  # stopped.
+  private(drop) def lend_to_child : Int64 = @open.borrow_mut.lend_to_child!
+
+  # Cuts the file to `size` bytes, or extends it with zeros. The position
+  # stays.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "truncate-example")
+  # _ = File.write(path, "hello")
+  # File.open(path, "r+") { |f| f.truncate(4) } # => nil
+  # File.read(path) # => "hell"
+  # _ = File.delete(path)
+  # ```
+  def truncate(size : Int64 = 0) : Nil | IoError = @open.borrow_mut.truncate!(size, @path)
+
+  # Waits until what was written is on the disk; without `flush_metadata`,
+  # maybe not the times and the like.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "fsync-example")
+  # File.open(path, "w") { |f| f.fsync(flush_metadata: false) } # => nil
+  # _ = File.delete(path)
+  # ```
+  def fsync(flush_metadata : Bool = true) : Nil | IoError
+    @open.borrow_mut.sync(!flush_metadata, @path)
+  end
+
+  # Does nothing: writing holds nothing back.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "flush-example")
+  # File.open(path, "w") { |f| f.flush } # => nil
+  # _ = File.delete(path)
+  # ```
+  def flush : Nil | IoError = nil
+
+  # Takes a lock that other shared locks don't stand in the way of
+  # (`flock`): it holds back only programs that ask for one too. Until it's
+  # free, this fiber waits, or without `blocking` gets a `Busy` error. A
+  # lock the file has already is changed to this one.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "shared-lock-example")
+  # File.open(path, "w") { |f| f.flock_shared } # => nil
+  # _ = File.delete(path)
+  # ```
+  def flock_shared(blocking : Bool = true) : Nil | IoError | Cancelled = lock(SHARED_LOCK, blocking)
+
+  # Holds a shared lock while the block runs, and returns the block's value.
+  # The lock goes also when the block returns early or panics.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "shared-block-example")
+  # File.open(path, "w") { |f| f.flock_shared { 42 } } # => 42
+  # _ = File.delete(path)
+  # ```
+  def flock_shared(blocking : Bool = true, & : () -> T) : T | IoError | Cancelled forall T
+    try flock_shared(blocking)
+    held = FileHeldLock.new(open: @open.share, path: @path.clone)
+    value = yield
+    try held.release!
+    value
+  end
+
+  # Takes a lock that no other lock may stand beside; otherwise as
+  # `flock_shared`.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "exclusive-lock-example")
+  # _ = File.write(path, "")
+  # _ = File.open(path) do |f|
+  #   f.flock_exclusive # => nil
+  #   File.open(path) { |g| g.flock_shared(blocking: false).is_a?(IoError) } # => true
+  # end
+  # _ = File.delete(path)
+  # ```
+  def flock_exclusive(blocking : Bool = true) : Nil | IoError | Cancelled = lock(EXCLUSIVE_LOCK, blocking)
+
+  # Holds an exclusive lock while the block runs, and returns the block's
+  # value. The lock goes also when the block returns early or panics.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "exclusive-block-example")
+  # File.open(path, "w") { |f| f.flock_exclusive { 42 } } # => 42
+  # _ = File.delete(path)
+  # ```
+  def flock_exclusive(blocking : Bool = true, & : () -> T) : T | IoError | Cancelled forall T
+    try flock_exclusive(blocking)
+    held = FileHeldLock.new(open: @open.share, path: @path.clone)
+    value = yield
+    try held.release!
+    value
+  end
+
+  # Lets go of the lock, if there is one.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "unlock-example")
+  # _ = File.open(path, "w") do |f|
+  #   _ = f.flock_exclusive
+  #   f.flock_unlock # => nil
+  # end
+  # _ = File.delete(path)
+  # ```
+  def flock_unlock : Nil | IoError
+    try @open.borrow_mut.lock!(NO_LOCK, @path)
+    nil
+  end
+
+  private def lock(kind : Int64, blocking : Bool) : Nil | IoError | Cancelled
+    while true
+      # Each try is a step of its own: nothing is held while waiting.
+      taken = try @open.borrow_mut.lock!(kind, @path)
+      return nil if taken
+      if !blocking
+        return IoError.new(IoError::Kind::Busy, "Error applying file lock: file is already locked", @path)
+      end
+      try sleep(LOCK_PAUSE)
+    end
+    nil
+  end
+
+  # Sets when the file was last read and written. It goes by the path, so
+  # it's an error, or another file, once the file has moved.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "file-utime-example")
+  # File.open(path, "w") { |f| f.utime(Time.unix(1), Time.unix(2)) } # => nil
+  # _ = File.delete(path)
+  # ```
+  def utime(atime : Time, mtime : Time) : Nil | IoError = File.utime(atime, mtime, @path)
+
+  # `utime` with one time for both, now unless given.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "file-touch-example")
+  # File.open(path, "w") { |f| f.touch } # => nil
+  # _ = File.delete(path)
+  # ```
+  def touch(time : Time = Time.utc) : Nil | IoError = utime(time, time)
+
+  # Shows the path, with control characters escaped.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "a\nb")
+  # file = File.open(path, "w")
+  # file.is_a?(File) && file.inspect.ends_with?("a\\nb>") # => true
+  # _ = File.delete(path)
+  # ```
+  def inspect : String
+    shown = "#<File:"
+    @path.each_char { |c| shown << (c == '\\' ? "\\" : c.escaped('\\')) }
+    shown + ">"
+  end
+
+  # Closes the file when it's dropped, also by a panic that came out of one
+  # of the calls above (calls nested too deep can panic anywhere).
+  def finalize
+    whole = !@open.poisoned?
+    @open.clear_poison
+    _ = @open.borrow_mut.let_go!(whole)
+  end
+end
+
+# A lock that goes when it's dropped, unless `release!` let go of it.
+private struct FileHeldLock
+  @open : Shared(FileOpened)
+  @path : String
+  @held : Bool = true
+
+  def release! : Nil | IoError
+    @held = false
+    # A block that closed the file let go of the lock too.
+    return nil if @open.borrow.fd < 0
+    try @open.borrow_mut.lock!(NO_LOCK, @path)
+    nil
+  end
+
+  def finalize
+    return if !@held
+    @open.clear_poison
+    @open.borrow_mut.unlock!
+  end
+end

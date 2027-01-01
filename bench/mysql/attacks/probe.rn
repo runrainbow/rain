@@ -1,0 +1,83 @@
+# One use of the MySQL driver against `attack.py`'s hostile server:
+# `probe PORT HOST SSL_MODE ACTION [CA]`. Prints `ok ...` or `error KIND
+# MESSAGE`; a panic shows as the exit code.
+require "mysql"
+
+SECRET = "hunter2-Tr0ub4dor"
+
+def options(port : Int64, host : String, mode : String, action : String, ca : String?) : Mysql::Options
+  user = action == "nul-user" ? "ro\0ot" : "root"
+  password = action == "nul-password" ? "a\0b" : SECRET
+  database = action == "nul-database" ? "a\0b" : "app"
+  key = action == "ask-key"
+  Mysql::Options.new(host: host.clone, port: port, user: user, password: password, database: database, ssl_mode: Mysql::SslMode.parse(mode), ssl_ca: ca.clone, get_server_public_key: key, connect_timeout: 5.seconds, io_timeout: 5.seconds)
+end
+
+# Reads every row, every way a program might.
+def read_all(mut c : Mysql::Connection) : String | Mysql::MysqlError | Cancelled
+  n = 0
+  size = 0
+  while row = try c.next_row!
+    n += 1
+    i = 0
+    while i < row.size
+      s = row.string_or_nil(i)
+      size += s.bytesize if s.is_a?(String)
+      _ = row.int64(i)
+      _ = row.uint64(i)
+      _ = row.float64(i)
+      _ = row.bytes(i)
+      _ = row.value(i)
+      i += 1
+    end
+  end
+  "ok #{n} rows #{size} bytes"
+end
+
+def act(mut c : Mysql::Connection, action : String) : String | Mysql::MysqlError | Cancelled
+  if action.starts_with?("send:")
+    size = action[5..].to_i64 || 0
+    try c.query!("select ?", ["x" * size] of Mysql::Value)
+    return read_all(mut c)
+  end
+  if action == "sql-size"
+    try c.query!("select '" + "x" * 16_777_205 + "'")
+    return read_all(mut c)
+  end
+  if action == "prepared" || action == "lost-statement"
+    s = try c.prepare!("select ?")
+    r = c.execute!(s, [1] of Mysql::Value)
+    if action == "lost-statement"
+      _ = c.execute!(s, [1] of Mysql::Value)
+      _ = c.close_statement!(s)
+      _ = c.ping!
+      return "ok usable=#{c.usable?}"
+    end
+    return r if r.is_a?(Mysql::MysqlError)
+    return read_all(mut c)
+  end
+  if action == "infile"
+    try c.query!("load data local infile '/etc/hosts' into table t")
+    return read_all(mut c)
+  end
+  return "ok connected #{c.server_version}" if action == "connect" || action == "ask-key"
+  try c.query!("select 1")
+  read_all(mut c)
+end
+
+def run : String | Mysql::MysqlError | Cancelled
+  args = Os.args
+  o = options(args[0].to_i64 || 0, args[1], args[2], args[3], args.size > 4 ? args[4] : nil)
+  c = try Mysql.connect(o)
+  r = act(mut c, args[3])
+  c.close!
+  r
+end
+
+r = run
+line = case r
+       in String then r
+       in Mysql::MysqlError then "error #{r.kind} #{r.message}"
+       in Cancelled then "error Cancelled"
+       end
+puts line

@@ -1,0 +1,131 @@
+# The requests: what is written, to the byte.
+require "oauth2"
+require "http"
+require "./helper"
+
+def plain_client(authorize_uri : String = "/oauth2/authorize", host : String = "localhost", redirect_uri : String? = "uri") : Client
+  Client.new(host.clone, "client_id", "client_secret", authorize_uri: authorize_uri.clone, redirect_uri: redirect_uri.clone)
+end
+
+test "the authorize URL" do
+  assert_eq(plain_client.get_authorize_uri(scope: "foo bar", state: "xyz"), "https://localhost/oauth2/authorize?client_id=client_id&redirect_uri=uri&response_type=code&scope=foo+bar&state=xyz")
+  assert_eq(plain_client(redirect_uri: nil).get_authorize_uri, "https://localhost/oauth2/authorize?client_id=client_id&redirect_uri=&response_type=code")
+  whole = plain_client("https://login.example:8443/a?own=1&two=a%20b")
+  assert_eq(whole.get_authorize_uri(pkce: Pkce.new("ver", "cha"), params: [{"p q", "é&"}, {"r", ""}]), "https://login.example:8443/a?client_id=client_id&redirect_uri=uri&response_type=code&code_challenge=cha&code_challenge_method=S256&own=1&two=a%20b&p+q=%C3%A9%26&r=")
+  assert(!whole.get_authorize_uri(pkce: Pkce.new("ver", "cha")).includes?("ver"))
+  ported = Client.new("::1", "a&b", "s", port: 8080, scheme: "HTTP")
+  assert_eq(ported.get_authorize_uri, "http://[::1]:8080/oauth2/authorize?client_id=a%26b&redirect_uri=&response_type=code")
+end
+
+test "an authorize URI can't take the query, or the person, elsewhere" do
+  tail = "?client_id=client_id&redirect_uri=uri&response_type=code"
+  assert_eq(plain_client("/a#top").get_authorize_uri, "https://localhost/a" + tail)
+  assert_eq(plain_client("/a?x=1#top?y").get_authorize_uri, "https://localhost/a" + tail + "&x=1")
+  assert_eq(plain_client("https://h.example/#").get_authorize_uri, "https://h.example/" + tail)
+  assert_eq(plain_client("https://h.example").get_authorize_uri, "https://h.example/" + tail)
+  # The host shown is the host gone to.
+  assert_eq(plain_client("https://good.example@evil.example/a").get_authorize_uri, "https://evil.example/a" + tail)
+  # What isn't a path or a web address is no address at all.
+  assert_eq(plain_client("javascript:alert(1)").get_authorize_uri, "https://localhost/javascript:alert(1)" + tail)
+  assert_eq(plain_client("//evil.example/a").get_authorize_uri, "https://localhost///evil.example/a" + tail)
+  assert_eq(plain_client("authorize").get_authorize_uri, "https://localhost/authorize" + tail)
+  assert_eq(plain_client("/a\r\nset-cookie: x=1").get_authorize_uri, "https://localhost//a%0D%0Aset-cookie:%20x=1" + tail)
+  ["evil.example/", "user@evil.example", "evil.example#", "evil.example?", "a\\b", "a\r\nb: c", "evil.example:80"].each do |host|
+    url = plain_client(host: host).get_authorize_uri
+    assert(url.starts_with?("https://"))
+    authority = url.byte_slice(8, (url.index("/oauth2") || 0) - 8)
+    ["/", "@", "#", "?", "\\", "\n", ":"].each { |c| assert(!authority.includes?(c)) }
+  end
+  odd = Client.new("h.example", "id", "s", scheme: "javascript://x/?")
+  assert(odd.get_authorize_uri.starts_with?("https://h.example/"))
+end
+
+test "each grant's form, and the header that proves the client" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    c = client_at(port, redirect_uri: "https://app/cb")
+    _ = c.get_access_token_using_authorization_code("the code")
+    _ = c.get_access_token_using_authorization_code("c", pkce: Pkce.new("ver", "cha"))
+    _ = client_at(port).get_access_token_using_authorization_code("c")
+    _ = c.get_access_token_using_refresh_token("r/1")
+    _ = c.get_access_token_using_refresh_token("r", scope: "a b")
+    _ = c.get_access_token_using_client_credentials
+    _ = c.get_access_token_using_client_credentials(scope: "a b")
+    _ = c.get_access_token_using_resource_owner_credentials("ann", "p&w=é")
+    _ = c.get_access_token_using_resource_owner_credentials("ann", "pw", scope: "s")
+    "done"
+  })
+  assert_eq(all.map { |r| body_of_request(r) }, [
+    "redirect_uri=https%3A%2F%2Fapp%2Fcb&grant_type=authorization_code&code=the+code",
+    "redirect_uri=https%3A%2F%2Fapp%2Fcb&grant_type=authorization_code&code=c&code_verifier=ver",
+    "redirect_uri=&grant_type=authorization_code&code=c",
+    "grant_type=refresh_token&refresh_token=r%2F1",
+    "grant_type=refresh_token&refresh_token=r&scope=a+b",
+    "grant_type=client_credentials",
+    "grant_type=client_credentials&scope=a+b",
+    "grant_type=password&username=ann&password=p%26w%3D%C3%A9",
+    "grant_type=password&username=ann&password=pw&scope=s",
+    "no body",
+  ])
+  head = all[5].byte_slice(0, all[5].index("\r\n\r\n") || 0).split("\r\n")
+  assert_eq(head[0], "POST /oauth2/token HTTP/1.1")
+  assert(head.includes?("accept: application/json"))
+  assert(head.includes?("content-type: application/x-www-form-urlencoded"))
+  # "client+id:s3c%3Aret%26"
+  assert(head.includes?("authorization: Basic Y2xpZW50K2lkOnMzYyUzQXJldCUyNg=="))
+end
+
+test "id and secret in the form" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    show(client_at(port, Oauth2::AuthScheme::RequestBody).get_access_token_using_client_credentials)
+  })
+  assert_eq(body_of_request(all[0]), "client_id=client+id&client_secret=s3c%3Aret%26&grant_type=client_credentials")
+  assert(!all[0].downcase.includes?("authorization:"))
+end
+
+test "a caller's headers" do
+  all = with_endpoint([json_answer("as it came", "418 Teapot")], ->(port : Int64) : String {
+    headers = {"AUTHORIZATION" => "Basic evil", "Accept" => "text/plain", "x-a" => "1", "Content-TYPE" => "text/x"}
+    r = client_at(port).make_token_request([{"a", "1"}, {"a", "2"}], headers)
+    _ = client_at(port, Oauth2::AuthScheme::RequestBody).make_token_request([{"a", "1"}], {"Authorization" => "mine"})
+    r.is_a?(Http::Response) ? "#{r.status} #{r.body}" : "?"
+  })
+  assert_eq(all[2], "418 as it came")
+  assert(all[0].includes?("\r\nAccept: text/plain\r\n") && !all[0].includes?("application/json"))
+  assert(all[0].includes?("\r\nContent-TYPE: text/x\r\n") && !all[0].includes?("urlencoded"))
+  assert(!all[0].includes?("evil") && !all[0].includes?("AUTHORIZATION"))
+  assert(all[0].includes?("\r\nauthorization: Basic Y2xp"))
+  assert_eq(body_of_request(all[0]), "a=1&a=2")
+  assert(all[1].includes?("\r\nAuthorization: mine\r\n"))
+end
+
+test "a header that would add another is refused before anything is sent" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    r = client_at(port).make_token_request([{"a", "1"}], {"x-a" => "1\r\nx-b: 2"})
+    s = client_at(port).make_token_request([{"a", "1"}], {"authorization\r\nx" => "1"})
+    "#{r.is_a?(Http::ClientError)} #{s.is_a?(Http::ClientError)}"
+  })
+  assert_eq(all, ["true true"])
+end
+
+test "nothing is sent without a code, a verifier or a refresh token" do
+  all = with_endpoint([json_answer(GOOD)], ->(port : Int64) : String {
+    c = client_at(port)
+    [
+      show(c.get_access_token_using_authorization_code("")),
+      show(c.get_access_token_using_authorization_code("c", pkce: Pkce.from_verifier(""))),
+      show(c.get_access_token_using_refresh_token(nil)),
+      show(c.get_access_token_using_refresh_token("")),
+    ].map { |line| line.starts_with?("0 [-] [-] ").to_s }.join(" ")
+  })
+  assert_eq(all, ["true true true true"])
+end
+
+test "a refresh token is kept unless another comes" do
+  with_new = "{\"access_token\":\"abc\",\"refresh_token\":\"new\"}"
+  empty = "{\"access_token\":\"abc\",\"refresh_token\":\"\"}"
+  all = with_endpoint([json_answer(GOOD), json_answer(with_new), json_answer(empty)], ->(port : Int64) : String {
+    c = client_at(port)
+    [1, 2, 3].map { |n| show(c.get_access_token_using_refresh_token("old")) }.join("; ")
+  })
+  assert_eq(all[3], "token abc, refresh old; token abc, refresh new; token abc, refresh old")
+end

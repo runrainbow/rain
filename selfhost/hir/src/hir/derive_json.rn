@@ -1,0 +1,823 @@
+# crates/hir/src/derive_json.rs: `@[Derive(Json)]` and `@[Derive(Yaml)]`
+# (SPEC §11, §14): the methods that write a struct as JSON (or YAML) and
+# read it back, generated as Rain source from the fields' types and
+# parsed with every position at the annotation, so a problem in them is
+# reported there.
+#
+# For a struct `User` deriving `Json` the methods are:
+#
+# - `to_json(mut b : Json::Builder)`, `to_json : String` and
+#   `to_pretty_json : String`: an object with a key per field, in order;
+#   a nil field is left out.
+# - `self.from_json(text : String) : User | Json::ParseError` and
+#   `self.from_json_any(any : Json::Any) : User | Json::ParseError`: a
+#   missing key is an error unless the field is nilable or has a default;
+#   unknown keys are ignored.
+# - for JSON, `self.from_json_reader(mut r : Json::Reader) : User?`, which
+#   reads the fields straight from the text. `from_json` tries it first.
+#   It gives nil for anything but a plain success (an error, a key twice
+#   or written with an escape), and `from_json` then parses a tree and
+#   uses `from_json_any`: that path alone decides every error and every
+#   odd case.
+# - a private `self.json_read_FIELD(v : Json::Any)` per field, converting
+#   one value, and `self.json_field_FIELD(h)`, the field's value from the
+#   object or a "missing" error.
+#
+# Reading lends each value where it is in the parsed tree (`case` on the
+# `Any`, `if v = h[key]?`) rather than copying it out with `present`,
+# `read_array` or `read_object`: copying at every level made a recursive
+# type cost its depth times its size (security review 2026-11-04, H-47).
+#
+# `@[Json::Field(key: "name", ignore: true)]` renames or leaves out a
+# field (an ignored field needs a default or a nilable type).
+#
+# Rust's `Format` is `SerialFormat`, its `Kind` `SerialKind` (a `Box`
+# where Rust's has one); the free functions are `DeriveJson`'s class
+# methods. Rust's `source` takes a closure naming types; here the
+# fields carry their type's source name (`SerialField#type_name`).
+
+require "diagnostics"
+require "syntax"
+require "./program"
+require "./collect"
+
+# Which derive.
+@[Derive(Eq, Clone)]
+enum SerialFormat
+  # `@[Derive(Json)]`.
+  Json
+  # `@[Derive(Yaml)]`.
+  Yaml
+
+  # The drop's namespace: `Json` or `Yaml`.
+  def ns : String
+    case self
+    in Json then "Json"
+    in Yaml then "Yaml"
+    end
+  end
+
+  # The `Any` member that holds an object: `Object` or `Hash`.
+  def object : String
+    case self
+    in Json then "Object"
+    in Yaml then "Hash"
+    end
+  end
+
+  # The method suffix: `json` or `yaml`.
+  def word : String
+    case self
+    in Json then "json"
+    in Yaml then "yaml"
+    end
+  end
+end
+
+# What a field's type is, for writing and reading it.
+@[Derive(Clone)]
+enum SerialKind
+  # `String`.
+  Str
+  # An integer type, by name (`Int64`, `Int32`, `UInt8`, ...).
+  Int(name : String)
+  # `Float64` (false) or `Float32` (true).
+  Float(f32 : Bool)
+  # `Bool`.
+  BoolKind
+  # The format's own `Any`.
+  Any
+  # `Time`.
+  Time
+  # An enum whose members carry no data: its name and members.
+  Enum(name : String, members : ::Array(String))
+  # `Array(T)`: the element and its type's source name.
+  Array(elem : Box(SerialKind), name : String)
+  # `Hash(String, T)`: the value and its type's source name.
+  Hash(value : Box(SerialKind), name : String)
+  # `T?`: the inner kind and its source name.
+  Nilable(inner : Box(SerialKind), name : String)
+  # `{A, B, ...}`: each value's kind, written and read as an array of
+  # exactly that many values.
+  Tuple(items : ::Array(SerialKind))
+  # Another struct, read and written with its own methods, and whether
+  # this format's derive wrote them (so it has a `from_json_reader`).
+  Struct(name : String, derived : Bool)
+
+  # Whether it's `Nilable`.
+  def nilable? : ::Bool
+    case self
+    in Nilable then true
+    else
+      false
+    end
+  end
+end
+
+# A field to write and read: its name, type, kind and options.
+@[Derive(Clone)]
+struct SerialField
+  # Its name.
+  getter name : String
+  # Its type.
+  getter ty : Ty
+  # Its type as source (Rust's `_name_of(ty)`).
+  getter type_name : String
+  # How it's converted.
+  getter kind : SerialKind
+  # Its annotation's options and default.
+  getter opts : FieldOpts
+end
+
+struct Checker
+  # Adds the methods of `@[Derive(Json)]` or `@[Derive(Yaml)]` to `t`
+  # (`format` is `Json` or `Yaml`; Rust passes a `Format`).
+  def derive_serial!(t : TypeId, format : String, sc : CheckScope, span : Diagnostics::Span)
+    f = format == "Json" ? SerialFormat::Json : SerialFormat::Yaml
+    tn = @prog.types[t.index].name
+    derive = f.ns
+    if !@prog.types[t.index].params.empty?
+      err_at!("E0418", "`@[Derive(#{derive})]` on the generic type #{tn} isn't supported yet", span)
+      return
+    end
+    short = Collect.short_name(tn)
+    fields = [] of {Int64, String, Ty}
+    i = 0
+    while i < @prog.types[t.index].fields.size
+      fields << {i, @prog.types[t.index].fields[i].name, @prog.types[t.index].fields[i].ty}
+      i += 1
+    end
+    from = @prog.types[t.index].drop
+    kinds = [] of SerialField
+    fields.each do |fl|
+      opts = FieldOpts.new
+      if o = @field_opts[Collect.field_key(t, fl[0])]?
+        opts = o.clone
+      end
+      k = kind_of(fl[2], f, from)
+      case k
+      in SerialKind
+        kinds << SerialField.new(name: fl[1], ty: fl[2], type_name: source_ty_name(fl[2], from), kind: k, opts: opts)
+      in String
+        err_help!("E0418", "`@[Derive(#{derive})]` can't convert `@#{fl[1]}`: #{k} isn't supported", span, "supported: strings, numbers, booleans, Time, enums without data, arrays, hashes with String keys, tuples, nilable types, and structs that derive it too")
+        return
+      end
+    end
+    kinds.each do |sf|
+      if sf.opts.ignore && sf.opts.default.nil? && !sf.kind.nilable?
+        err_help!("E0418", "`@#{sf.name}` is ignored by `#{derive}` but has no default", span, "give it a default, or a nilable type")
+        return
+      end
+    end
+    text = DeriveJson.source(short, f, kinds)
+    parsed = Syntax::Parser.parse_at(text, span)
+    if !parsed.errors.empty?
+      # A bug in the generator: say so where the derive is.
+      err_at!("E0418", "`@[Derive(#{derive})]` generated invalid code: #{parsed.errors[0].message}", span)
+      return
+    end
+    # `rain query expand` shows the generated source itself.
+    before = @prog.derived.size
+    parsed.file.items.each do |item|
+      case item.kind
+      in DefItem(dd)
+        d = dd.value.clone
+        params = [] of ParamDef
+        d.params.each do |p|
+          ty = Ty::Error
+          if pt = p.type
+            ty = resolve_ty!(pt, sc)
+          end
+          params << ParamDef.new(name: p.name.text, ty: ty, mode: p.mode)
+        end
+        ret = Ty::Error
+        if r = d.ret
+          ret = resolve_ty!(r, sc)
+        else
+          ret = @prog.prim(Prim::Nil)
+        end
+        add_derived!(t, d, params, ret, sc, span)
+      else
+        nil
+      end
+    end
+    Collect.truncate(mut @prog.derived, before)
+    @prog.derived << {t, text}
+  end
+
+  # How a field of type `ty` is converted, or what isn't supported.
+  private def kind_of(ty : Ty, f : SerialFormat, from : Int64) : SerialKind | String
+    name = source_ty_name(ty, from)
+    nil_ty = @prog.prim(Prim::Nil)
+    if @prog.is_union(ty) && @prog.enum_of(ty).nil?
+      members = @prog.union_members(ty)
+      others = [] of Ty
+      members.each { |m| others << m if m != nil_ty }
+      if members.size == 2 && others.size == 1
+        inner = kind_of(others[0], f, from)
+        case inner
+        in SerialKind then return SerialKind::Nilable(Box.new(inner), source_ty_name(others[0], from))
+        in String then return inner
+        end
+      end
+      return "the union #{name}"
+    end
+    if p = @prog.prim_of(ty)
+      pname = p.name
+      case p
+      in String then return SerialKind::Str
+      in Bool then return SerialKind::BoolKind
+      in Float64 then return SerialKind::Float(false)
+      in Float32 then return SerialKind::Float(true)
+      in Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64 then return SerialKind::Int(pname)
+      else
+        return name
+      end
+    end
+    if h = @prog.head(ty)
+      t = h[0]
+      args = h[1]
+      if @prog.types[t.index].kind == TypeKind::Primitive(Prim::Array)
+        inner = kind_of(args[0], f, from)
+        case inner
+        in SerialKind then return SerialKind::Array(Box.new(inner), source_ty_name(args[0], from))
+        in String then return inner
+        end
+      end
+      if DeriveJson.is_tuple(@prog.types[t.index].name)
+        items = [] of SerialKind
+        args.each do |a|
+          k = kind_of(a, f, from)
+          case k
+          in SerialKind
+            # Writing one would need its getter narrowed, which a `case`
+            # on a call can't do yet.
+            return "#{name} (a tuple with a nilable value)" if k.nilable?
+            items << k
+          in String then return k
+          end
+        end
+        return SerialKind::Tuple(items)
+      end
+      if @prog.types[t.index].name == "Hash" && args.size == 2
+        if @prog.prim_of(args[0]) != Prim::String
+          return "#{name} (keys must be String)"
+        end
+        inner = kind_of(args[1], f, from)
+        case inner
+        in SerialKind then return SerialKind::Hash(Box.new(inner), source_ty_name(args[1], from))
+        in String then return inner
+        end
+      end
+    end
+    return SerialKind::Any if name == "#{f.ns}::Any"
+    return SerialKind::Time if name == "Time"
+    if e = @prog.enum_of(ty)
+      vs = @prog.types[e.index].variants
+      if vs.any? { |v| !@prog.types[v.index].fields.empty? }
+        return "the enum #{name}, whose members carry data,"
+      end
+      names = vs.map { |v| Collect.short_name(@prog.types[v.index].name) }
+      return SerialKind::Enum(name, names)
+    end
+    case ty
+    in Named(t)
+      if @prog.types[t.index].kind == TypeKind::Struct
+        return SerialKind::Struct(name, @serial_derives.includes?("#{t.index} #{f.ns}"))
+      end
+    else
+      nil
+    end
+    name
+  end
+end
+
+# derive_json.rs's free functions: the generated source.
+#
+# ```rain
+# DeriveJson.lit("a\"b") # => "\"a\\\"b\""
+# DeriveJson.is_tuple("Tuple3") # => true
+# ```
+module DeriveJson
+  # The generated methods as Rain source.
+  def self.source(short : String, f : SerialFormat, fields : Array(SerialField)) : String
+    ns = f.ns
+    w = f.word
+    out = ""
+    n = 0
+    # Writing.
+    out << "def to_#{w}(mut b : #{ns}::Builder)\n"
+    out << "  b.start_object!\n"
+    fields.each do |sf|
+      next if sf.opts.ignore
+      key = sf.name
+      if k = sf.opts.key
+        key = k
+      end
+      keylit = DeriveJson.lit(key)
+      case sf.kind
+      in Nilable(inner, inner_name)
+        # `case` narrows the field (`if x = @f` can't test a `Bool?`).
+        out << "  case @#{sf.name}\n  in Nil\n    nil\n  in #{inner_name}\n"
+        out << "    b.field!(#{keylit})\n"
+        DeriveJson.write_value(mut out, inner.value, "@#{sf.name}", w, 2, mut n)
+        out << "  end\n"
+      else
+        out << "  b.field!(#{keylit})\n"
+        DeriveJson.write_value(mut out, sf.kind, "@#{sf.name}", w, 1, mut n)
+      end
+    end
+    out << "  b.end_object!\nend\n\n"
+    out << "def to_#{w} : String\n  b = #{ns}::Builder.new\n  to_#{w}(mut b)\n  b.to_s\nend\n\n"
+    if f == SerialFormat::Json
+      out << "def to_pretty_json : String\n  b = Json::Builder.new(indent: \"  \")\n  to_json(mut b)\n  b.to_s\nend\n\n"
+    end
+    # Reading.
+    direct = ""
+    if f == SerialFormat::Json
+      direct = "  r = Json::Reader.from(text)\n  v = #{short}.from_json_reader(mut r)\n  return v if !v.nil? && r.done!\n"
+    end
+    out << "def self.from_#{w}(text : String) : #{short} | #{ns}::ParseError\n#{direct}  any = try #{ns}.parse(text)\n  #{short}.from_#{w}_any(any)\nend\n\n"
+    # Values are matched and lent where they are (see the file's header).
+    obj = f.object
+    DeriveJson.read_direct(mut out, short, fields, mut n) if f == SerialFormat::Json
+    out << "def self.from_#{w}_any(any : #{ns}::Any) : #{short} | #{ns}::ParseError\n"
+    out << "  return #{ns}.too_deep(#{DeriveJson.lit(short)}) if ::Os.stack_low\n"
+    out << "  case any\n  in #{ns}::Any::#{obj}(h)\n    #{short}.from_#{w}_hash(h)\n  else\n    #{ns}.not_object(any, #{DeriveJson.lit(short)})\n  end\nend\n\n"
+    out << "private def self.from_#{w}_hash(h : Hash(String, #{ns}::Any)) : #{short} | #{ns}::ParseError\n"
+    args = [] of String
+    i = 0
+    while i < fields.size
+      sf = fields[i].clone
+      name = sf.name
+      key = name
+      if k = sf.opts.key
+        key = k
+      end
+      keylit = DeriveJson.lit(key)
+      local = "f#{i}"
+      tn = sf.type_name
+      read = "try #{short}.#{w}_field_#{name}(h)"
+      if d = sf.opts.default
+        if sf.opts.ignore
+          out << "  #{local} : #{tn} = #{d}\n"
+        else
+          out << "  #{local} : #{tn} = #{d}\n"
+          out << "  #{local} = #{read} unless #{ns}.absent?(h[#{keylit}]?)\n"
+          # An explicit `null` makes a nilable field nil; others keep
+          # their default.
+          if sf.kind.nilable?
+            out << "  #{local} = nil if #{ns}.null_at?(h, #{keylit})\n"
+          end
+        end
+      elsif sf.opts.ignore
+        out << "  #{local} : #{tn} = nil\n"
+      elsif sf.kind.nilable?
+        out << "  #{local} : #{tn} = nil\n"
+        out << "  #{local} = #{read} unless #{ns}.absent?(h[#{keylit}]?)\n"
+      else
+        out << "  #{local} = #{read}\n"
+      end
+      args << "#{name}: #{local}"
+      i += 1
+    end
+    out << "  #{short}.new(#{args.join(", ")})\nend\n\n"
+    # One reader per field: its value from a present `Any`, and the
+    # field's value from the object or a "missing" error.
+    fields.each do |sf|
+      name = sf.name
+      key = name
+      if k = sf.opts.key
+        key = k
+      end
+      inner = sf.kind.clone
+      inner_name = sf.type_name
+      case sf.kind
+      in Nilable(ik, iname)
+        inner = ik.value.clone
+        inner_name = iname
+      else
+        nil
+      end
+      if !sf.opts.ignore
+        keylit = DeriveJson.lit(key)
+        out << "private def self.#{w}_field_#{name}(h : Hash(String, #{ns}::Any)) : #{inner_name} | #{ns}::ParseError\n  if v = h[#{keylit}]?\n    return #{short}.#{w}_read_#{name}(v) unless v.null?\n  end\n  #{ns}.missing(#{keylit})\nend\n\n"
+      end
+      out << "private def self.#{w}_read_#{name}(v : #{ns}::Any) : #{inner_name} | #{ns}::ParseError\n"
+      stmts = ""
+      value = DeriveJson.read_value(mut stmts, inner, "v", key, f, 1, mut n)
+      out << stmts
+      out << "  #{value}\nend\n\n"
+    end
+    out
+  end
+
+  # `self.from_json_reader`: the fields straight from the text, or nil and
+  # a stopped reader (see the file's comment).
+  #
+  # It leaves from as few places as it can: each `return` ends the life of
+  # every field, so one per field made compiling grow with the square of
+  # their number. What it can't take stops the reader instead, whose reads
+  # then give empty values and end the loops.
+  def self.read_direct(mut out : String, short : String, fields : Array(SerialField), mut n : Int64) : Nil
+    out << "def self.from_json_reader(mut r : Json::Reader) : #{short}?\n  return nil unless r.start_object!\n"
+    args = [] of String
+    needed = [] of String
+    # Fields held as `T?` until the end, for want of a value to start with.
+    unwrapped = ""
+    i = 0
+    while i < fields.size
+      sf = fields[i].clone
+      needed << "s#{i}" if sf.opts.default.nil? && !sf.kind.nilable?
+      tn = sf.type_name
+      value = "nil"
+      if d = sf.opts.default
+        value = d
+      elsif !sf.kind.nilable?
+        if e = DeriveJson.empty(sf.kind)
+          value = e
+        else
+          unwrapped << "  return nil if f#{i}.nil?\n"
+          tn << "?"
+        end
+      end
+      out << "  f#{i} : #{tn} = #{value}\n"
+      out << "  s#{i} = false\n" unless sf.opts.ignore
+      args << "#{sf.name}: f#{i}"
+      i += 1
+    end
+    out << "  while r.next_key!\n"
+    word = "if"
+    i = 0
+    while i < fields.size
+      sf = fields[i].clone
+      if sf.opts.ignore
+        i += 1
+        next
+      end
+      key = sf.name
+      if k = sf.opts.key
+        key = k
+      end
+      out << "    #{word} r.key?(#{DeriveJson.lit(key)})\n"
+      word = "elsif"
+      nilable = sf.kind.nilable?
+      inner = sf.kind.clone
+      case sf.kind
+      in Nilable(ik, _) then inner = ik.value.clone
+      else
+        nil
+      end
+      # A `null` is a missing key; an explicit one makes a nilable field
+      # nil whatever its default.
+      depth = 3
+      optional = nilable || !sf.opts.default.nil?
+      if optional
+        out << "      if r.value!(s#{i})\n"
+        depth = 4
+      else
+        out << "      r.need!(s#{i})\n"
+      end
+      got = DeriveJson.direct_value(mut out, inner, depth, mut n)
+      v = got[0]
+      test = ""
+      # Only a field with a default and no room for nil needs a test.
+      if got[1] && optional && !nilable
+        v = DeriveJson.held(mut out, v, got[1], depth, mut n)
+        test = " unless #{v}.nil?"
+      end
+      out << "#{DeriveJson.pad(depth)}f#{i} = #{v}#{test}\n"
+      out << "      else\n        f#{i} = nil\n" if nilable
+      out << "      end\n" if optional
+      out << "      s#{i} = true\n"
+      i += 1
+    end
+    if word == "if"
+      out << "    r.skip!\n"
+    else
+      out << "    else\n      r.skip!\n    end\n"
+    end
+    out << "  end\n"
+    out << "  r.stop_if!(!(#{needed.join(" && ")}))\n" unless needed.empty?
+    out << "  return nil if r.failed?\n#{unwrapped}  #{short}.new(#{args.join(", ")})\nend\n\n"
+  end
+
+  # A value to start a local of kind `k` with, if there's a cheap one.
+  def self.empty(k : SerialKind) : String?
+    case k
+    in Str then return "\"\""
+    in Int(t)
+      return "0_i64" if t == "Int64"
+      return "0_#{t.downcase.gsub("uint", "u").gsub("int", "i")}"
+    in Float(f32) then return f32 ? "0.0_f32" : "0.0"
+    in BoolKind then return "false"
+    in Array(_, t) then return "[] of #{t}"
+    in Hash(_, t) then return "{} of String => #{t}"
+    else
+      nil
+    end
+  end
+
+  # Statements that read the next value from the reader `r` as `k`, and the
+  # expression for it, with whether that may be nil: only when the reader
+  # stopped.
+  def self.direct_value(mut out : String, k : SerialKind, depth : Int64, mut n : Int64) : {String, Bool}
+    p = DeriveJson.pad(depth)
+    n += 1
+    v = "d#{n}"
+    case k
+    in Str then return {"r.string!", false}
+    in Int(t)
+      return {"r.int!", false} if t == "Int64"
+      conv = "to_u64"
+      min = "0"
+      max = "9223372036854775807"
+      if t == "Int8"
+        conv = "to_i8"
+        min = "-128"
+        max = "127"
+      elsif t == "Int16"
+        conv = "to_i16"
+        min = "-32768"
+        max = "32767"
+      elsif t == "Int32"
+        conv = "to_i32"
+        min = "-2147483648"
+        max = "2147483647"
+      elsif t == "UInt8"
+        conv = "to_u8"
+        max = "255"
+      elsif t == "UInt16"
+        conv = "to_u16"
+        max = "65535"
+      elsif t == "UInt32"
+        conv = "to_u32"
+        max = "4294967295"
+      end
+      return {"r.int_in!(#{min}, #{max}).#{conv}", false}
+    in Float(f32) then return {f32 ? "r.float32!" : "r.float!", false}
+    in BoolKind then return {"r.bool!", false}
+    in Any then return {"r.any!", false}
+    in Time then return {"r.time!", true}
+    in Struct(name, derived)
+      return {"#{name}.from_json_reader(mut r)", true} if derived
+      out << "#{p}#{v} : #{name}? = nil\n#{p}a#{v} = r.any!\n#{p}unless r.failed?\n"
+      out << "#{p}  b#{v} = #{name}.from_json_any(a#{v})\n#{p}  if b#{v}.is_a?(Json::ParseError)\n#{p}    r.stop_if!(true)\n"
+      out << "#{p}  else\n#{p}    #{v} = b#{v}\n#{p}  end\n#{p}end\n"
+      return {v, true}
+    in Enum(name, members)
+      out << "#{p}#{v} = case Json.enum_word(r.string!)\n"
+      members.each { |m| out << "#{p}  when #{DeriveJson.lit(m.downcase)} then #{name}::#{m}\n" }
+      first = members.empty? ? "" : members[0]
+      out << "#{p}  else\n#{p}    r.stop_if!(true)\n#{p}    #{name}::#{first}\n#{p}end\n"
+      return {v, false}
+    in Array(inner, iname)
+      out << "#{p}#{v} = [] of #{iname}\n#{p}_ = r.start_array!\n#{p}while r.next_item!\n"
+      got = DeriveJson.direct_value(mut out, inner.value, depth + 1, mut n)
+      x = DeriveJson.held(mut out, got[0], got[1], depth + 1, mut n)
+      test = got[1] ? " unless #{x}.nil?" : ""
+      out << "#{p}  #{v} << #{x}#{test}\n#{p}end\n"
+      return {v, false}
+    in Hash(inner, iname)
+      out << "#{p}#{v} = {} of String => #{iname}\n#{p}_ = r.start_object!\n#{p}while r.next_key!\n#{p}  k#{v} = r.key\n"
+      got = DeriveJson.direct_value(mut out, inner.value, depth + 1, mut n)
+      x = DeriveJson.held(mut out, got[0], got[1], depth + 1, mut n)
+      test = got[1] ? " unless #{x}.nil?" : ""
+      out << "#{p}  #{v}[k#{v}] = #{x}#{test}\n#{p}end\n"
+      return {v, false}
+    in Tuple(items)
+      out << "#{p}_ = r.start_array!\n"
+      values = [] of String
+      i = 0
+      while i < items.size
+        out << "#{p}r.stop_if!(!r.next_item!)\n"
+        got = DeriveJson.direct_value(mut out, items[i], depth, mut n)
+        out << "#{p}#{v}_#{i} = #{got[0]}\n"
+        out << "#{p}return nil if #{v}_#{i}.nil?\n" if got[1]
+        values << "#{v}_#{i}"
+        i += 1
+      end
+      out << "#{p}r.stop_if!(r.next_item!)\n"
+      return {"{#{values.join(", ")}}", false}
+    in Nilable(inner, iname)
+      out << "#{p}#{v} : #{iname}? = nil\n#{p}unless r.null!\n"
+      got = DeriveJson.direct_value(mut out, inner.value, depth + 1, mut n)
+      out << "#{p}  #{v} = #{got[0]}\n#{p}end\n"
+      return {v, false}
+    end
+  end
+
+  # `x` in a local of its own if it may be nil, so it can be tested and
+  # used.
+  def self.held(mut out : String, x : String, maybe : Bool, depth : Int64, mut n : Int64) : String
+    return x.clone unless maybe
+    n += 1
+    out << "#{DeriveJson.pad(depth)}e#{n} = #{x}\n"
+    "e#{n}"
+  end
+
+  # Whether a type's name is one of the tuple structs, `Tuple2` to
+  # `Tuple8`.
+  def self.is_tuple(name : String) : Bool
+    short = Collect.short_name(name)
+    return false if !short.starts_with?("Tuple")
+    digits = short.byte_slice(5)
+    return false if digits.empty?
+    v = 0
+    i = 0
+    while i < digits.bytesize
+      b = digits.byte_at(i).to_i64
+      return false if b < 48 || b > 57
+      v = v * 10 + (b - 48)
+      return false if v > 1000
+      i += 1
+    end
+    v >= 2 && v <= 8
+  end
+
+  # A Rain string literal.
+  def self.lit(s : String) : String
+    out = "\""
+    s.each_char do |c|
+      if c == '"'
+        out << "\\\""
+      elsif c == '\\'
+        out << "\\\\"
+      elsif c == '#'
+        out << "\\#"
+      elsif c == '\n'
+        out << "\\n"
+      else
+        out << c.to_s
+      end
+    end
+    out << "\""
+    out
+  end
+
+  # `depth` levels of indentation.
+  def self.pad(depth : Int64) : String = "  " * depth
+
+  # Statements that write `val` (a place) to the builder `b`.
+  def self.write_value(mut out : String, k : SerialKind, val : String, w : String, depth : Int64, mut n : Int64) : Nil
+    p = DeriveJson.pad(depth)
+    case k
+    in Str then out << "#{p}b.string!(#{val})\n"
+    in Int(t)
+      if t == "Int64"
+        out << "#{p}b.int!(#{val})\n"
+      else
+        out << "#{p}b.int!(#{val}.to_i64)\n"
+      end
+    in Float(f32)
+      if f32
+        out << "#{p}b.float!(#{val}.to_f64)\n"
+      else
+        out << "#{p}b.float!(#{val})\n"
+      end
+    in BoolKind then out << "#{p}b.bool!(#{val})\n"
+    in Any, Struct then out << "#{p}#{val}.to_#{w}(mut b)\n"
+    in Time then out << "#{p}b.time!(#{val})\n"
+    in Enum then out << "#{p}b.string!(#{val}.to_s.underscore)\n"
+    in Array(inner, _)
+      n += 1
+      x = "x#{n}"
+      out << "#{p}b.start_array!\n"
+      out << "#{p}#{val}.each do |#{x}|\n"
+      DeriveJson.write_value(mut out, inner.value, x, w, depth + 1, mut n)
+      out << "#{p}end\n"
+      out << "#{p}b.end_array!\n"
+    in Hash(inner, _)
+      n += 1
+      kv = "k#{n}"
+      vv = "v#{n}"
+      out << "#{p}b.start_object!\n"
+      out << "#{p}#{val}.each do |#{kv}, #{vv}|\n"
+      out << "#{p}  b.field!(#{kv})\n"
+      DeriveJson.write_value(mut out, inner.value, vv, w, depth + 1, mut n)
+      out << "#{p}end\n"
+      out << "#{p}b.end_object!\n"
+    in Tuple(items)
+      out << "#{p}b.start_array!\n"
+      i = 0
+      while i < items.size
+        DeriveJson.write_value(mut out, items[i], "#{val}.item#{i}", w, depth, mut n)
+        i += 1
+      end
+      out << "#{p}b.end_array!\n"
+    in Nilable(inner, inner_name)
+      out << "#{p}case #{val}\n#{p}in Nil\n#{p}  b.null!\n#{p}in #{inner_name}\n"
+      DeriveJson.write_value(mut out, inner.value, val, w, depth + 1, mut n)
+      out << "#{p}end\n"
+    end
+  end
+
+  # Statements that read `var` (a present `Any`) as `k`, and the
+  # expression for the value; errors name `key`.
+  def self.read_value(mut out : String, k : SerialKind, var : String, key : String, f : SerialFormat, depth : Int64, mut n : Int64) : String
+    ns = f.ns
+    w = f.word
+    obj = f.object
+    p = DeriveJson.pad(depth)
+    key_l = DeriveJson.lit(key)
+    case k
+    in Str then return "(try #{ns}.read_string(#{var}, #{key_l}))"
+    in Int(t)
+      return "(try #{ns}.read_int(#{var}, #{key_l}))" if t == "Int64"
+      return "(try #{ns}.read_int32(#{var}, #{key_l}))" if t == "Int32"
+      conv = "to_u64"
+      min = "0"
+      max = "9223372036854775807"
+      if t == "Int8"
+        conv = "to_i8"
+        min = "-128"
+        max = "127"
+      elsif t == "Int16"
+        conv = "to_i16"
+        min = "-32768"
+        max = "32767"
+      elsif t == "UInt8"
+        conv = "to_u8"
+        max = "255"
+      elsif t == "UInt16"
+        conv = "to_u16"
+        max = "65535"
+      elsif t == "UInt32"
+        conv = "to_u32"
+        max = "4294967295"
+      end
+      return "(try #{ns}.read_int_in(#{var}, #{key_l}, #{min}, #{max})).#{conv}"
+    in Float(f32)
+      return "(try #{ns}.read_float32(#{var}, #{key_l}))" if f32
+      return "(try #{ns}.read_float(#{var}, #{key_l}))"
+    in BoolKind then return "(try #{ns}.read_bool(#{var}, #{key_l}))"
+    in Any then return "#{var}.clone"
+    in Time then return "(try #{ns}.read_time(#{var}, #{key_l}))"
+    in Struct(name, _) then return "(try #{name}.from_#{w}_any(#{var}))"
+    in Enum(name, members)
+      n += 1
+      s = "s#{n}"
+      e = "e#{n}"
+      out << "#{p}#{s} = try #{ns}.read_string(#{var}, #{key_l})\n"
+      out << "#{p}#{e} = case #{ns}.enum_word(#{s})\n"
+      members.each do |m|
+        out << "#{p}  when #{DeriveJson.lit(m.downcase)} then #{name}::#{m}\n"
+      end
+      out << "#{p}  else return #{ns}.unknown_enum(\"#{name}\", #{s})\n"
+      out << "#{p}end\n"
+      return e
+    in Array(inner, iname)
+      n += 1
+      a = "a#{n}"
+      o = "o#{n}"
+      x = "x#{n}"
+      out << "#{p}#{o} = [] of #{iname}\n"
+      out << "#{p}case #{var}\n#{p}in #{ns}::Any::Array(#{a})\n"
+      out << "#{p}  #{a}.each do |#{x}|\n"
+      v = DeriveJson.read_value(mut out, inner.value, x, "#{key}[]", f, depth + 2, mut n)
+      out << "#{p}    #{o} << #{v}\n"
+      out << "#{p}  end\n"
+      out << "#{p}else\n#{p}  return #{ns}.not_array(#{var}, #{key_l})\n#{p}end\n"
+      return o
+    in Hash(inner, iname)
+      n += 1
+      h = "h#{n}"
+      o = "o#{n}"
+      kv = "k#{n}"
+      vv = "v#{n}"
+      out << "#{p}#{o} = {} of String => #{iname}\n"
+      out << "#{p}case #{var}\n#{p}in #{ns}::Any::#{obj}(#{h})\n"
+      out << "#{p}  #{h}.each do |#{kv}, #{vv}|\n"
+      v = DeriveJson.read_value(mut out, inner.value, vv, "#{key}{}", f, depth + 2, mut n)
+      out << "#{p}    #{o}[#{kv}.clone] = #{v}\n"
+      out << "#{p}  end\n"
+      out << "#{p}else\n#{p}  return #{ns}.not_object(#{var}, #{key_l})\n#{p}end\n"
+      return o
+    in Tuple(items)
+      n += 1
+      a = "a#{n}"
+      t = "t#{n}"
+      count = items.size
+      out << "#{p}#{t} = case #{var}\n#{p}in #{ns}::Any::Array(#{a})\n"
+      out << "#{p}  return #{ns}::ParseError.about(\"Expected #{count} values in \" + #{key_l} + \", found \#{#{a}.size}\") unless #{a}.size == #{count}\n"
+      values = [] of String
+      i = 0
+      while i < items.size
+        values << DeriveJson.read_value(mut out, items[i], "#{a}[#{i}]", "#{key}[#{i}]", f, depth + 1, mut n)
+        i += 1
+      end
+      out << "#{p}  {#{values.join(", ")}}\n"
+      out << "#{p}else\n#{p}  return #{ns}.not_array(#{var}, #{key_l})\n#{p}end\n"
+      return t
+    in Nilable(inner, iname)
+      n += 1
+      r = "r#{n}"
+      out << "#{p}#{r} : #{iname}? = nil\n"
+      out << "#{p}unless #{var}.null?\n"
+      v = DeriveJson.read_value(mut out, inner.value, var, key, f, depth + 1, mut n)
+      out << "#{p}  #{r} = #{v}\n"
+      out << "#{p}end\n"
+      return r
+    end
+  end
+end

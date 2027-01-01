@@ -1,0 +1,315 @@
+# A server that says what a test tells it to, and keeps what it's sent.
+require "tls"
+require "./helper"
+require "mysql"
+
+FIXTURES = "../tests/fixtures/mysql/"
+NONCE = "abcdefghijklmnopqrst"
+
+# The capability bits the tests look at or change.
+LOCAL_FILES = 0x80_u64
+MANY_STATEMENTS = 0x1_0000_u64
+TLS = 0x800_u64
+IN_DATABASE = 0x8_u64
+OK_ENDS_ROWS = 0x100_0000_u64
+# All a server has now, TLS among them.
+ALL = 0xFFFF_FFFF_u64
+NO_TLS = ALL ^ TLS
+
+# What the server does next.
+@[Derive(Clone)]
+enum Step
+  # Sends these bytes, whatever they are.
+  Send(bytes : Array(UInt8))
+  # Sends this many times the letter x, a little at a time, so that it
+  # takes no memory worth measuring here.
+  Flood(size : Int64)
+  # Waits for one message from the client.
+  Read
+  # Goes on with TLS, with this certificate's name in the fixtures.
+  Secure(name : String)
+  # Sends nothing more until the client has gone, keeping what it sends.
+  Wait
+end
+
+# A message as it came: its payload, and the size and number of each frame
+# it was in.
+@[Derive(Clone)]
+struct Message
+  getter payload : Array(UInt8)
+  getter sizes : Array(Int64)
+  getter numbers : Array(Int64)
+end
+
+# What came of a conversation.
+struct Talk
+  # What the client's side gave.
+  getter said : String
+  # What the client sent.
+  getter messages : Array(Message)
+
+  def payload(i : Int64) : Array(UInt8) = i < @messages.size ? @messages[i].payload.clone : [] of UInt8
+end
+
+# ----- making messages -----
+
+def number(n : UInt64, width : Int64) : Array(UInt8)
+  out = [] of UInt8
+  v = n
+  width.times do |_|
+    out << (v & 255).to_u8
+    v = v >> 8
+  end
+  out
+end
+
+def counted_number(n : UInt64) : Array(UInt8)
+  return [n.to_u8] if n < 251
+  return [252_u8] + number(n, 2) if n < 65_536
+  return [253_u8] + number(n, 3) if n < 16_777_216
+  [254_u8] + number(n, 8)
+end
+
+def counted(text : String) : Array(UInt8) = counted_number(text.bytesize.to_u64) + text.bytes
+
+def ended(text : String) : Array(UInt8) = text.bytes + [0_u8]
+
+def frame(n : Int64, payload : Array(UInt8)) : Array(UInt8) = number(payload.size.to_u64, 3) + [n.to_u8] + payload
+
+# The frames of several messages, numbered from `first`.
+def frames(first : Int64, payloads : Array(Array(UInt8))) : Array(UInt8)
+  out = [] of UInt8
+  payloads.each_with_index { |p, i| out.concat!(frame((first + i) % 256, p)) }
+  out
+end
+
+def greeting(plugin : String = "caching_sha2_password", offers : UInt64 = ALL, version : String = "8.4.0") : Array(UInt8)
+  out = [10_u8] + ended(version) + number(7, 4)
+  out.concat!(NONCE.byte_slice(0, 8).bytes + [0_u8])
+  out.concat!(number(offers & 0xFFFF, 2) + [255_u8] + number(2, 2) + number(offers >> 16, 2))
+  out.concat!([21_u8] + number(0, 8) + number(0, 2))
+  out.concat!(NONCE.byte_slice(8, 12).bytes + [0_u8] + ended(plugin))
+  out
+end
+
+def ok(affected : UInt64 = 0, insert_id : UInt64 = 0, status : UInt64 = 2, info : String = "") : Array(UInt8)
+  [0_u8] + counted_number(affected) + counted_number(insert_id) + number(status, 2) + number(0, 2) + info.bytes
+end
+
+# The OK that ends rows.
+def rows_end(status : UInt64 = 2) : Array(UInt8) = [254_u8, 0_u8, 0_u8] + number(status, 2) + number(0, 2)
+
+def old_end : Array(UInt8) = [254_u8, 0_u8, 0_u8, 2_u8, 0_u8]
+
+def failure(code : UInt64, state : String, text : String) : Array(UInt8) = [255_u8] + number(code, 2) + "##{state}#{text}".bytes
+
+def switch(plugin : String, nonce : String = NONCE) : Array(UInt8) = [254_u8] + ended(plugin) + ended(nonce)
+
+def column(name : String, type_code : UInt64, flags : UInt64 = 0, charset : UInt64 = 45, decimals : UInt64 = 0) : Array(UInt8)
+  out = counted("def") + counted("db") + counted("t") + counted("t") + counted(name) + counted(name)
+  out.concat!([12_u8] + number(charset, 2) + number(255, 4) + number(type_code, 1) + number(flags, 2) + number(decimals, 1) + number(0, 2))
+  out
+end
+
+# The greeting and an OK for the login; the tests about what comes after
+# start with it.
+def welcome(offers : UInt64 = NO_TLS) : Array(Step)
+  [Step::Send(frame(0, greeting(offers: offers))), Step::Read, Step::Send(frames(2, [[1_u8, 3_u8], ok]))]
+end
+
+# ----- the conversation -----
+
+struct Line
+  @link : TcpStream | Tls::Socket | Nil
+  @rest : Array(UInt8) = [] of UInt8
+  getter messages : Array(Message) = [] of Message
+
+  def self.over(own tcp : TcpStream) : Line = Line.new(link: tcp)
+
+  # At most `max` bytes more. A message's own bytes and no others are asked
+  # for, since TLS may begin right after them.
+  private def more!(max : Int64) : Bool
+    limit = Time.monotonic + 20.seconds
+    got = case @link
+          in TcpStream then @link.read_bytes(max, limit)
+          in Tls::Socket then @link.read_bytes!(max, limit)
+          in Nil then return false
+          end
+    return false if !got.is_a?(Array(UInt8)) || got.empty?
+    @rest.concat!(got)
+    true
+  end
+
+  private def take!(n : Int64) : Array(UInt8)?
+    while @rest.size < n
+      return nil unless more!(n - @rest.size)
+    end
+    taken = @rest[0, n]
+    @rest = @rest[n, @rest.size - n]
+    taken
+  end
+
+  # Whether a message came.
+  def read! : Bool
+    payload = [] of UInt8
+    sizes = [] of Int64
+    numbers = [] of Int64
+    while true
+      head = take!(4) || return false
+      size = head[0].to_i64 + head[1].to_i64 * 256 + head[2].to_i64 * 65_536
+      payload.concat!(take!(size) || return false)
+      sizes << size
+      numbers << head[3].to_i64
+      break if size < 16_777_215
+    end
+    @messages << Message.new(payload, sizes, numbers)
+    true
+  end
+
+  def send!(bytes : Array(UInt8))
+    limit = Time.monotonic + 20.seconds
+    # The client may have given up already, which is what many tests are
+    # about.
+    case @link
+    in TcpStream then _ = @link.write_bytes(bytes, limit)
+    in Tls::Socket then _ = @link.write_bytes!(bytes, limit)
+    in Nil then nil
+    end
+  end
+
+  def secure!(name : String) : Bool
+    context = Tls::Context.server(FIXTURES + name + ".pem", FIXTURES + name + ".key")
+    tcp = @link.take!
+    return false if !context.is_a?(Tls::Context) || !tcp.is_a?(TcpStream)
+    made = Tls::Socket.server(tcp, context, Time.monotonic + 20.seconds)
+    return false if !made.is_a?(Tls::Socket)
+    @link = made
+    true
+  end
+end
+
+private def serve(own tcp : TcpStream, steps : Array(Step)) : Array(Message)
+  line = Line.over(tcp)
+  steps.each do |step|
+    going = case step
+            in Send(bytes)
+              line.send!(bytes)
+              true
+            in Flood(size)
+              piece = ("x" * 65_536).bytes
+              left = size
+              while left > 0
+                line.send!(piece[0, left < piece.size ? left : piece.size])
+                left -= piece.size
+              end
+              true
+            in Read then line.read!
+            in Secure(name) then line.secure!(name)
+            in Wait
+              while line.read!
+                nil
+              end
+              false
+            end
+    return line.messages.clone if !going
+  end
+  line.messages.clone
+end
+
+# Runs `client` against a server that takes one connection and does
+# `steps`.
+def talk(steps : Array(Step), client : Options -> String) : Talk
+  server = TcpListener.bind("127.0.0.1", 0)
+  return Talk.new("no listener", [] of Message) if !server.is_a?(TcpListener)
+  options = Options.new(host: "localhost", port: server.port, io_timeout: 10.seconds)
+  result = scope(timeout: 60.seconds) do |s|
+    serving = s.spawn { serve(try server.accept, steps) }
+    said = client.call(options)
+    came = serving.wait
+    came.is_a?(Array(Message)) ? Talk.new(said, came) : Talk.new(said, [] of Message)
+  end
+  result.is_a?(Talk) ? result : Talk.new("the fake server failed", [] of Message)
+end
+
+# The same on a Unix socket.
+def talk_unix(steps : Array(Step), client : Options -> String) : Talk
+  path = File.tempname(".sock")
+  server = UnixListener.bind(path)
+  return Talk.new("no listener", [] of Message) if !server.is_a?(UnixListener)
+  options = Options.new(socket: path, io_timeout: 10.seconds)
+  result = scope(timeout: 60.seconds) do |s|
+    serving = s.spawn do
+      conn = try server.accept
+      # The same bytes either way: a second descriptor, since each stream
+      # closes its own.
+      serve(TcpStream.from_descriptor(Net.duplicate(conn.fd)), steps)
+    end
+    said = client.call(options)
+    came = serving.wait
+    came.is_a?(Array(Message)) ? Talk.new(said, came) : Talk.new(said, [] of Message)
+  end
+  result.is_a?(Talk) ? result : Talk.new("the fake server failed", [] of Message)
+end
+
+# How connecting went, in a word or a line, for a test to compare.
+def outcome(options : Options) : String
+  c = Mysql.connect(options)
+  case c
+  in Connection then "in with #{c.auth_plugin}"
+  in MysqlError then c.to_s
+  in Cancelled then "cancelled"
+  end
+end
+
+# What a statement's first column is, row by row, or its error.
+def answers(options : Options, sql : String) : String
+  c = Mysql.connect(options)
+  case c
+  in Connection
+    rows = c.query_all!(sql)
+    case rows
+    in Array(Row)
+      rows.map { |row| text_of(row.string_or_nil(0)) }.join(",")
+    in MysqlError then "#{rows} usable=#{c.usable?}"
+    in Cancelled then "cancelled"
+    end
+  in MysqlError then "login: #{c}"
+  in Cancelled then "cancelled"
+  end
+end
+
+def text_of(value : String | Nil | MysqlError) : String
+  case value
+  in String then value.clone
+  in Nil then "NULL"
+  in MysqlError then value.to_s
+  end
+end
+
+# Whether `part` is anywhere in `whole`.
+def holds?(whole : Array(UInt8), part : Array(UInt8)) : Bool
+  i = 0
+  while i + part.size <= whole.size
+    return true if whole[i, part.size] == part
+    i += 1
+  end
+  false
+end
+
+lib LibUsage
+  fun getrusage(who : LibC::Int, usage : Pointer(UInt8)) : LibC::Int
+end
+
+# The most memory this process has had at once, in bytes.
+def peak_memory : Int64
+  room = [] of UInt8
+  room.resize!(144, 0_u8)
+  unsafe do
+    LibUsage.getrusage(0_i32, room.to_unsafe)
+  end
+  # It comes after two times of 16 bytes each.
+  size = 0
+  8.times { |i| size = size * 256 + room[39 - i].to_i64 }
+  # macOS counts bytes, Linux KiB: no process is so small in bytes.
+  size < 1_000_000 ? size * 1024 : size
+end

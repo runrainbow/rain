@@ -1,0 +1,948 @@
+# crates/hir/src/body.rs, part 3 of 9: literals, strings, places, names,
+# fields and the first part of calls (Rust lines 2535-3365: `int_lit`
+# through `block_not_taken`), and the free function `parse_int` (Rust
+# lines 69-96). See body_cx.rn for how the port's body checker is shaped.
+#
+# Rust's `parse_int` gives a `u128`; Rain has no 128-bit integers, so
+# `Bodies.parse_int` gives the value's magnitude when it fits a `UInt64`
+# and says how large it is otherwise (`LitInt#size`): what `int_lit`
+# needs to report the same errors. `float_of` (a closure in `int_lit`) is
+# `lit_float_of!`.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+
+# An integer literal as `Bodies.parse_int` reads it (Rust's `(u128,
+# Option<&str>)`).
+@[Derive(Clone)]
+struct LitInt
+  # The value, when it fits a `UInt64` (`size` 0).
+  property magnitude : UInt64 = 0_u64
+  # 0: fits a `UInt64`; 1: larger, but no larger than `i128::MAX`; 2:
+  # larger than `i128::MAX`.
+  property size : Int64 = 0
+  # The suffix as written (`i64`, `u8`, `f64`), if any.
+  property suffix : String? = nil
+end
+
+module Bodies
+  # Parses an integer literal: value and suffix (Rust's `parse_int`); nil
+  # when it isn't a number of its radix or is larger than a `u128`.
+  def self.parse_int(text : String) : LitInt?
+    clean = ""
+    text.each_char { |c| clean << c.to_s if c != '_' }
+    digits = clean
+    radix = 10_u64
+    if clean.starts_with?("0x")
+      digits = clean.byte_slice(2, clean.bytesize - 2)
+      radix = 16_u64
+    elsif clean.starts_with?("0o")
+      digits = clean.byte_slice(2, clean.bytesize - 2)
+      radix = 8_u64
+    elsif clean.starts_with?("0b")
+      digits = clean.byte_slice(2, clean.bytesize - 2)
+      radix = 2_u64
+    end
+    # `f` is a hex digit, so a hex literal's suffix can only be `i…` or
+    # `u…`.
+    split = digits.bytesize
+    i = 0
+    while i < digits.bytesize
+      b = digits.byte_at(i)
+      if b == 105_u8 || b == 117_u8 || (b == 102_u8 && radix != 16_u64)
+        split = i
+        break
+      end
+      i += 1
+    end
+    num = digits.byte_slice(0, split)
+    rest = digits.byte_slice(split, digits.bytesize - split)
+    suffix : String? = nil
+    if !rest.empty?
+      if at = text.byte_rindex(rest)
+        suffix = text.byte_slice(at, text.bytesize - at)
+      end
+    end
+    return nil if num.empty?
+    # The value as four 32-bit limbs, least significant first.
+    l0 = 0_u64
+    l1 = 0_u64
+    l2 = 0_u64
+    l3 = 0_u64
+    mask = 4294967295_u64
+    j = 0
+    while j < num.bytesize
+      cb = num.byte_at(j).to_u64
+      d = 99_u64
+      if cb >= 48_u64 && cb <= 57_u64
+        d = cb - 48_u64
+      elsif cb >= 97_u64 && cb <= 122_u64
+        d = cb - 87_u64
+      elsif cb >= 65_u64 && cb <= 90_u64
+        d = cb - 55_u64
+      end
+      return nil if d >= radix
+      l0 = (l0 &* radix) &+ d
+      carry = l0 >> 32
+      l0 = l0 & mask
+      l1 = (l1 &* radix) &+ carry
+      carry = l1 >> 32
+      l1 = l1 & mask
+      l2 = (l2 &* radix) &+ carry
+      carry = l2 >> 32
+      l2 = l2 & mask
+      l3 = (l3 &* radix) &+ carry
+      carry = l3 >> 32
+      l3 = l3 & mask
+      return nil if carry != 0_u64
+      j += 1
+    end
+    size = 0
+    if l3 > 2147483647_u64
+      size = 2
+    elsif l3 != 0_u64 || l2 != 0_u64
+      size = 1
+    end
+    LitInt.new(magnitude: (l1 << 32) | l0, size: size, suffix: suffix)
+  end
+end
+
+struct Checker
+  # ----- literals -----
+
+  # An integer literal (`negate` for `-` before it).
+  def int_lit!(text : String, negate : Bool, span : Diagnostics::Span, expected : Ty?) : Expr
+    parsed = Bodies.parse_int(text)
+    if parsed.nil?
+      err!(Checker.dg("E0409", "`#{text}` is too large for any integer type", span))
+      return Bodies.error(span)
+    end
+    lit = parsed
+    if lit.size == 2
+      err!(Checker.dg("E0409", "`#{text}` is too large for any integer type", span))
+      return Bodies.error(span)
+    end
+    wide = lit.size == 1
+    mag = lit.magnitude
+    signed = I128.new(negative: negate && mag != 0_u64, magnitude: mag)
+    ty = Ty::Error
+    if s = lit.suffix
+      other = s.lstrip("_")
+      if other == "f64"
+        return lit_float_of!(text, signed, wide, Prim::Float64, span)
+      elsif other == "f32"
+        return lit_float_of!(text, signed, wide, Prim::Float32, span)
+      elsif p = Prim.from_suffix(other)
+        ty = @prog.prim(p)
+      else
+        return unsupported_expr!(span, "`#{other}` integers", "never")
+      end
+    else
+      ep : Prim? = nil
+      if t = expected
+        ep = @prog.prim_of(t)
+      end
+      if p = ep
+        if !p.int_range.nil?
+          ty = @prog.prim(p)
+        elsif p == Prim::Float64 || p == Prim::Float32
+          return lit_float_of!(text, signed, wide, p, span)
+        else
+          ty = @prog.prim(Prim::Int64)
+        end
+      else
+        ty = @prog.prim(Prim::Int64)
+      end
+    end
+    range : {I128, I128}? = nil
+    if tp = @prog.prim_of(ty)
+      range = tp.int_range
+    end
+    if r = range
+      lo = r[0]
+      hi = r[1]
+      if wide || signed < lo || signed > hi
+        name = @prog.ty_name(ty)
+        help = name == "Int64" || name == "UInt64" ? "use a smaller value" : "use an Int64 (no suffix), or a smaller value"
+        minus = negate ? "-" : ""
+        d = Checker.dg("E0409", "`#{minus}#{text}` doesn't fit in #{name}", span)
+        d.label = "#{name} holds #{lo} to #{hi}"
+        d.help = help
+        err!(d)
+        return Bodies.error(span)
+      end
+    else
+      panic("integer type")
+    end
+    Bodies.ex(ExprKind::Int(signed), ty, span)
+  end
+
+  # An integer literal as a float of type `p`, when it's exact (Rust's
+  # `float_of` closure in `int_lit`; `wide` for a value larger than a
+  # `UInt64`).
+  private def lit_float_of!(text : String, signed : I128, wide : Bool, p : Prim, span : Diagnostics::Span) : Expr
+    exact = p == Prim::Float32 ? 16777216_u64 : 9007199254740992_u64
+    if wide || signed.magnitude > exact
+      d = Checker.dg("E0409", "`#{text}` can't be represented exactly as a #{p.name}", span)
+      d.help = "write it as a float literal"
+      err!(d)
+      return Bodies.error(span)
+    end
+    v = signed.magnitude.to_f64
+    v = -v if signed.negative
+    Bodies.ex(ExprKind::Float(v), @prog.prim(p), span)
+  end
+
+  # A float literal.
+  def float_lit!(text : String, negate : Bool, span : Diagnostics::Span, expected : Ty?) : Expr
+    clean = ""
+    text.each_char { |c| clean << c.to_s if c != '_' }
+    num = clean
+    suffix : String? = nil
+    if i = clean.byte_index("f")
+      num = clean.byte_slice(0, i)
+      suffix = clean.byte_slice(i, clean.bytesize - i)
+    end
+    p = Prim::Float64
+    if s = suffix
+      p = Prim::Float32 if s == "f32"
+    else
+      if t = expected
+        p = Prim::Float32 if @prog.prim_of(t) == Prim::Float32
+      end
+    end
+    parsed = num.to_f64
+    if v0 = parsed
+      fits = v0.finite? && (p == Prim::Float64 || v0.to_f32.finite?)
+      if fits
+        v = v0
+        v = v0.to_f32.to_f64 if p == Prim::Float32
+        v = -v if negate
+        return Bodies.ex(ExprKind::Float(v), @prog.prim(p), span)
+      end
+    end
+    err!(Checker.dg("E0409", "`#{text}` doesn't fit in #{p.name}", span))
+    Bodies.error(span)
+  end
+
+  # A string literal, interpolated or not.
+  def string!(lit : Syntax::StrLit, span : Diagnostics::Span) : Expr
+    string = @prog.prim(Prim::String)
+    if lit.parts.size == 1
+      case lit.parts[0]
+      in Text(t) then return Bodies.ex(ExprKind::Str(t), string, span)
+      else
+        nil
+      end
+    end
+    parts = [] of Expr
+    lit.parts.each do |p|
+      case p
+      in Text(t) then parts << Bodies.ex(ExprKind::Str(t), string, span)
+      in Interp(e)
+        v = expr!(e.value, Want::Value)
+        parts << stringify!(v, "interpolate")
+      end
+    end
+    Bodies.ex(ExprKind::Interp(parts), string, span)
+  end
+
+  # For a call of a doc test's `rain_doc_expect(x, expected)` where `x`'s
+  # type has `inspect` (each member's, for a union): a call of
+  # `rain_doc_expect_text(x's inspect, expected)` instead, so `# => value`
+  # compares the value's `inspect` (SPEC §16).
+  def doc_expect_inspect!(fid : FuncId, mut slots : Array(Expr?)) : FuncId?
+    return nil if @prog.funcs[fid.index].name != "rain_doc_expect"
+    case @prog.funcs[fid.index].owner
+    in Free then nil
+    else
+      return nil
+    end
+    return nil if slots.empty?
+    ty = Ty::Error
+    if s0 = slots[0]
+      ty = s0.ty
+    else
+      return nil
+    end
+    members = [ty]
+    if @prog.is_union(ty) && @prog.enum_of(ty).nil?
+      members = @prog.union_members(ty)
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    # Each member shown by its `inspect` (or `to_s`); at least one must
+    # have its own `inspect`, or the interpreter's rendering is as good.
+    # A method counts when what it requires of the type's parameters
+    # holds (`Array(P)#inspect` needs `P : Inspectable`).
+    iface : Ty? = nil
+    if it = core_type_named("Inspectable")
+      iface = Ty::Named(it)
+    end
+    any = false
+    all = true
+    members.each do |m|
+      next if m == nil_ty
+      i = lit_has_method!(m, "inspect", iface)
+      any = any || i
+      # Rust's `all &= ...` always evaluates its right side.
+      shown = i || lit_has_method!(m, "to_s", iface)
+      all = all && shown
+    end
+    # `nil` alone, or with members shown by `to_s` only (`Nil | IoError`),
+    # goes through the text path too, so release mode can compare it.
+    all = all && (any || members.includes?(nil_ty))
+    return nil if !all
+    text : FuncId? = nil
+    if fi = @prog.free_funcs[@cx.sc.drop].index_of("rain_doc_expect_text")
+      return nil if @prog.free_funcs[@cx.sc.drop].values[fi].empty?
+      text = @prog.free_funcs[@cx.sc.drop].values[fi][0]
+    else
+      return nil
+    end
+    taken = replace(mut slots[0], nil)
+    return nil if taken.nil?
+    v = taken.clone
+    # A union is read once per member test, so it goes in a temporary
+    # first; anything else is read once, where it is.
+    if members.size == 1 && !@prog.is_union(v.ty)
+      slots[0] = inspected!(v)
+      return text
+    end
+    sp = v.span
+    placed = as_place!(v)
+    parts = placed[0].clone
+    parts << inspected!(placed[1].clone)
+    string = @prog.prim(Prim::String)
+    slots[0] = Bodies.ex(ExprKind::Block(parts), string, sp)
+    text
+  end
+
+  # Whether a value of type `m` has a method `name` without parameters
+  # that counts for `doc_expect_inspect` (Rust's `has` closure there).
+  private def lit_has_method!(m : Ty, name : String, iface : Ty?) : Bool
+    methods_of!(m, name).each do |g|
+      if @prog.funcs[g.index].params.empty?
+        return true if !@prog.requires.has_key?(g)
+        if i = iface
+          return true if satisfies!(m, i)
+        end
+      end
+    end
+    false
+  end
+
+  # A place reading the value of `v` that can be read more than once:
+  # `v` itself if it's a place; for a field or getter of something that
+  # isn't, the same field of a temporary holding that thing (so a lent
+  # value isn't kept: `Box.new(payload: "x").payload`); otherwise a
+  # temporary holding `v`. The statements setting the temporaries come
+  # first.
+  def as_place!(own v : Expr) : {Array(Expr), Expr}
+    return {[] of Expr, v} if is_place(v)
+    t = v.ty
+    sp = v.span
+    case v.kind
+    in Field(recv, index)
+      inner = as_place!(recv.value.clone)
+      field = ExprKind::Field(Box.new(inner[1].clone), index)
+      return {inner[0].clone, Bodies.ex(field, t, sp)}
+    in Call(func, recv, args, targs, block)
+      getter = false
+      case @prog.funcs[func.index].body
+      in Getter then getter = true
+      else
+        nil
+      end
+      if getter
+        if r = recv
+          inner = as_place!(r.value.clone)
+          call = ExprKind::Call(func, Box.new(inner[1].clone), args.clone, targs.clone, block.clone)
+          return {inner[0].clone, Bodies.ex(call, t, sp)}
+        end
+      end
+    else
+      nil
+    end
+    id = temp!(t, sp)
+    set = Bodies.ex(ExprKind::Assign(id, Box.new(v)), t, sp)
+    {[set], Bodies.ex(ExprKind::Local(id), t, sp)}
+  end
+
+  # Replaces the positional arguments from index `s` (a splat parameter's)
+  # with one array literal of them.
+  def gather_splat!(fid : FuncId, s : Int64, before : Int64, own args : Array(CallArg), map : SortedMap(ParamId, Ty), call : Diagnostics::Span) : Array(CallArg)
+    kept = [] of CallArg
+    rest = [] of CallArg
+    pos = 0
+    args.each do |a|
+      if a.name.nil? && !a.block?
+        pos += 1
+        if pos > before
+          rest << a.clone
+          next
+        end
+      end
+      kept << a.clone
+    end
+    pty0 = @prog.funcs[fid.index].params[s].ty
+    pty = @prog.subst!(pty0, map)
+    elem = Ty::Error
+    if e = @prog.array_elem(pty)
+      elem = e
+    end
+    want : Ty? = nil
+    want = elem if !@prog.has_params(elem)
+    if rest.empty? && want.nil?
+      # Nothing fixes a generic element type; the call reports it.
+      return kept
+    end
+    at = rest.empty? ? call : rest[0].span
+    items = [] of Expr
+    rest.each do |a|
+      v = Bodies.error(a.span)
+      case a.value
+      in Ast(e) then v = expr!(e, Want.of(want))
+      in Mut(e) then v = expr!(e, Want.of(want))
+      in Typed(x) then v = x.clone
+      in Block then next
+      end
+      if t = want
+        v = coerce!(v, t, "a splat argument")
+      end
+      want = v.ty if want.nil?
+      items << v
+    end
+    ety = Ty::Error
+    if w = want
+      ety = w
+    end
+    aty = ety == Ty::Error ? Ty::Error : @prog.array_of!(ety)
+    lit = Bodies.ex(ExprKind::ArrayLit(items), aty, at)
+    arg = CallArg.new(value: ArgIn::Typed(lit), span: at)
+    insert_at = 0
+    while insert_at < kept.size && kept[insert_at].name.nil? && !kept[insert_at].block?
+      insert_at += 1
+    end
+    insert_at = before if before < insert_at
+    kept.insert!(insert_at, arg)
+    kept
+  end
+
+  # A value as `assert_eq` shows it (`debug`: strings quoted, `nil` as
+  # `nil`) or `puts` prints it (`to_s`; `nil` as ""), others by `to_s`; a
+  # union by whichever member it holds. `v` must be a place or otherwise
+  # safe to read more than once.
+  def show!(own v : Expr, debug : Bool) : Expr
+    string = @prog.prim(Prim::String)
+    nil_ty = @prog.prim(Prim::Nil)
+    span = v.span
+    if v.ty == nil_ty
+      text = debug ? "nil" : ""
+      return Bodies.ex(ExprKind::Str(text), string, span)
+    end
+    if !@prog.is_union(v.ty) || !@prog.enum_of(v.ty).nil?
+      if v.ty == string && debug
+        n = Syntax::Name.new(text: "inspect", span: span)
+        return method_call!(v, n, [] of CallArg, span)
+      end
+      return stringify!(v, "show")
+    end
+    # `if is_member(0) then show(member 0) elsif ... else show(last)`.
+    members = @prog.union_members(v.ty)
+    # The chain built so far (Rust's `out`), at most one expression.
+    out = [] of Expr
+    i = members.size - 1
+    while i >= 0
+      part = view!(v.clone, members[i])
+      shown = show!(part, debug)
+      if out.empty?
+        out << shown
+      else
+        rest = out.delete_at!(0)
+        test = Bodies.ex(ExprKind::IsMember(Box.new(v.clone), [i]), @prog.prim(Prim::Bool), span)
+        out << Bodies.ex(ExprKind::If(Box.new(test), Box.new(shown), Box.new(rest)), string, span)
+      end
+      i -= 1
+    end
+    return Bodies.error(span) if out.empty?
+    out.delete_at!(0)
+  end
+
+  # Converts a value to String with its `to_s` method.
+  def stringify!(own v : Expr, what : String) : Expr
+    string = @prog.prim(Prim::String)
+    return v if v.ty == string || v.ty == Ty::Error || v.ty == Ty::Never
+    candidates = methods_of!(v.ty, "to_s")
+    found : FuncId? = nil
+    candidates.each do |f|
+      if found.nil? && @prog.funcs[f.index].params.empty?
+        found = f
+      end
+    end
+    if f = found
+      if @prog.funcs[f.index].ret == string
+        span = v.span
+        n = Syntax::Name.new(text: "to_s", span: span)
+        return resolve_call!([f], v, n, [] of CallArg, span, nil, nil)
+      end
+    end
+    name = @prog.ty_name(v.ty)
+    # A union has no methods of its own: say how to narrow it, not to give
+    # it a `to_s` it can't have.
+    if @prog.is_nilable(v.ty)
+      d = Checker.dg("E0405", "can't #{what} a #{name}: it may be nil", v.span)
+      d.help = "give it a value for nil, as in `\#{x || 0}` or `\#{x || \"\"}`, or check it first: `if x`"
+      err!(d)
+    elsif @prog.is_union(v.ty)
+      d = Checker.dg("E0405", "can't #{what} a #{name}: narrow it to one type first", v.span)
+      d.help = "narrow it with `case x in ...` or `if x.is_a?(T)`"
+      err!(d)
+    else
+      d = Checker.dg("E0405", "can't #{what} a #{name}: it has no `to_s : String` method", v.span)
+      d.help = "add `def to_s : String` to #{name}"
+      err!(d)
+    end
+    Bodies.error(v.span)
+  end
+
+  # L0009: a method written without a return type returns Nil (SPEC §3), so
+  # a value its last line computes is dropped: `def bump(x : Int64)` ending
+  # in `x + 1` returns nothing, and `puts bump(1)` prints an empty line.
+  # Only for a last line that's a value and nothing else, in a method that
+  # isn't a `!` method: an assignment, a `!` call or `<<` is there for what
+  # it does. The fix writes the value's type as the return type.
+  def dropped_value_lint!(d : Syntax::Def, body : Expr) : Nil
+    # A `!` method is there to change something; what its last line returns
+    # is beside the point (`File.delete?(path)`).
+    return if d.body.empty? || d.name.text.ends_with?("!")
+    last = d.body[d.body.size - 1]
+    return if !Checker.plain_value?(last.kind)
+    ty = body.ty
+    case body.kind
+    in ExprKind::Block(v) then ty = v.empty? ? Ty::Error : v[v.size - 1].ty
+    else
+    end
+    return if ty == Ty::Error || ty == Ty::Never || ty == @prog.prim(Prim::Nil)
+    tn = @prog.ty_name(ty)
+    # Where the return type goes: after the parameter list's `)`, or after
+    # the name when there are no parentheses.
+    at = d.name.span.finish
+    call = ""
+    if b = d.block_param
+      at = b.span.finish + 1
+      call = "(...)"
+    elsif !d.params.empty?
+      at = d.params[d.params.size - 1].span.finish + 1
+      call = "(...)"
+    elsif d.parens
+      at += 2
+    end
+    at = d.name.span.finish if !d.parens
+    name = d.name.text
+    x = Checker.dg("L0009", "`#{name}` has no return type, so it returns Nil and drops this #{tn}", last.span)
+    x.notes << "a method without a return type returns Nil, whatever its last line computes"
+    x.help = "to return it, write the return type: `def #{name}#{call} : #{tn}`"
+    x.fix!("return the #{tn}: add ` : #{tn}` to the signature", Diagnostics::Span.at(d.name.span.file, at), " : #{tn}", Diagnostics::Applicability::Auto)
+    err!(x)
+  end
+
+  # Whether a method's last line only computes a value (`dropped_value_lint!`).
+  private def self.plain_value?(k : Syntax::ExprKind) : Bool
+    case k
+    in Syntax::ExprKind::IntLit, Syntax::ExprKind::FloatLit, Syntax::ExprKind::CharLit, Syntax::ExprKind::StrExpr, Syntax::ExprKind::Heredoc then true
+    in Syntax::ExprKind::ArrayLit, Syntax::ExprKind::HashLit, Syntax::ExprKind::TupleLit, Syntax::ExprKind::RangeExpr then true
+    in Syntax::ExprKind::Ident, Syntax::ExprKind::FieldRead, Syntax::ExprKind::OtherField, Syntax::ExprKind::SelfValue then true
+    in Syntax::ExprKind::Index, Syntax::ExprKind::Binary, Syntax::ExprKind::Ternary, Syntax::ExprKind::Paren, Syntax::ExprKind::Unary then true
+    in Syntax::ExprKind::Call(_, name, _, _, _, _) then !name.text.ends_with?("!") && name.text != "<<" && name.text != "[]="
+    else
+      false
+    end
+  end
+
+  # ----- names -----
+
+  # A path used as a value: a constant, an enum variant without a
+  # payload, or an integer parameter.
+  def path_value!(p : Syntax::AstPath, span : Diagnostics::Span) : Expr
+    # `N`, an integer parameter: its value, an `Int64` (SPEC §5).
+    if q = int_param_named(p)
+      i64t = @prog.prim(Prim::Int64)
+      return Bodies.ex(ExprKind::IntParam(q), i64t, span)
+    end
+    item = resolve_path_value!(p, @cx.sc)
+    if it = item
+      case it
+      in Const(c)
+        ty = ensure_const!(c)
+        keep_by_clone!(c) if ty != Ty::Error
+        return Bodies.ex(ExprKind::Const(c), ty, span)
+      in Type(t)
+        return Bodies.error(span) if @prog.types[t.index].kind == TypeKind::Unsupported
+        # `Color::Red`: a variant without a payload.
+        if !@prog.types[t.index].variant_of.nil?
+          return variant_value!(t, [] of CallArg, span)
+        end
+        name = p.text
+        d = Checker.dg("E0417", "`#{name}` is a type, not a value", span)
+        d.help = "create a value with `#{name}.new(...)`"
+        err!(d)
+        return Bodies.error(span)
+      in DropNs, Alias
+        err!(Checker.dg("E0417", "`#{p.text}` is not a value", span))
+        return Bodies.error(span)
+      end
+    end
+    Bodies.error(span)
+  end
+
+  # The integer parameter in scope this path names (`N`), if any.
+  def int_param_named(p : Syntax::AstPath) : ParamId?
+    return nil if p.global || p.names.size != 1
+    i = @generic_env.size - 1
+    while i >= 0
+      if @generic_env[i].name == p.names[0].text
+        q = @generic_env[i].param
+        return @prog.params[q.index].int ? q : nil
+      end
+      i -= 1
+    end
+    nil
+  end
+
+  # The index of type `t`'s field `name`.
+  def field_index(t : TypeId, name : String) : Int64?
+    i = 0
+    while i < @prog.types[t.index].fields.size
+      return i if @prog.types[t.index].fields[i].name == name
+      i += 1
+    end
+    nil
+  end
+
+  # E0405 for an unknown field; an error expression.
+  def unknown_field!(t : TypeId, name : String, span : Diagnostics::Span) : Expr
+    names = [] of String
+    @prog.types[t.index].fields.each { |f| names << f.name }
+    tn = @prog.types[t.index].name
+    d = Checker.dg("E0405", "#{tn} has no field `@#{name}`", span)
+    if c = Diagnostics::Suggest.closest(name, names)
+      d.fix!("use `@#{c}`", span, "@#{c}", Diagnostics::Applicability::Suggestion)
+    end
+    err!(d)
+    Bodies.error(span)
+  end
+
+  # `@name` (recv nil) or `recv.@name`.
+  def field_read!(recv : Box(Syntax::Expr)?, name : String, span : Diagnostics::Span) : Expr
+    target = field_target!(recv, name, span)
+    return Bodies.error(span) if target.nil?
+    got = target.clone
+    recv_expr = got[0].clone
+    t = got[1]
+    if i = field_index(t, name)
+      ty = field_ty!(recv_expr.ty, t, i)
+      read = Bodies.ex(ExprKind::Field(Box.new(recv_expr), i), ty, span)
+      return narrowed!(read)
+    end
+    unknown_field!(t, name, span)
+  end
+
+  # The object whose field is accessed and its type, checking privacy.
+  # Rust's `Err(e)` is nil here: every error it gives is
+  # `Cx::error(span)`, which the caller makes (`Bodies.error(span)`).
+  def field_target!(recv : Box(Syntax::Expr)?, name : String, span : Diagnostics::Span) : {Expr, TypeId}?
+    if r = recv
+      rv = expr!(r.value, Want::Value)
+      h = @prog.head(rv.ty)
+      return nil if h.nil?
+      t = h[0]
+      same = false
+      if st = @cx.self_ty
+        same = st == t
+      end
+      if !same
+        tn = @prog.ty_name(rv.ty)
+        d = Checker.dg("E0415", "`@#{name}` is private to #{tn}", span)
+        d.label = "used outside the type"
+        has_getter = @prog.types[t.index].methods.has_key?(name)
+        if has_getter
+          dot = Diagnostics::Span.new(file: span.file, start: r.value.span.finish, finish: span.finish)
+          d.fix!("use the accessor `.#{name}`", dot, ".#{name}", Diagnostics::Applicability::Auto)
+        else
+          d.help = "declare it with `getter #{name} : Type` in #{tn} to read it from outside"
+        end
+        err!(d)
+        return nil
+      end
+      return {rv, t}
+    end
+    if !@cx.instance
+      msg = "`@#{name}` can only be used inside a struct's instance methods"
+      msg = "`@#{name}` can't be used in a class method; there is no instance" if !@cx.self_ty.nil?
+      err!(Checker.dg("E0415", msg, span))
+      return nil
+    end
+    if st = @cx.self_ty
+      me = self_type!(st)
+      return {Bodies.ex(ExprKind::SelfRef, me, span), st}
+    end
+    panic("instance")
+  end
+
+  # ----- calls -----
+
+  # An argument as written, before it's matched to a parameter.
+  def call_arg!(a : Syntax::Arg) : CallArg?
+    span = a.span
+    case a
+    in Pos(e) then return CallArg.new(value: ArgIn::Ast(e.clone), span: span)
+    in Mut(e) then return CallArg.new(value: ArgIn::Mut(e.clone), span: span)
+    in Named(n, e) then return CallArg.new(name: n.clone, value: ArgIn::Ast(e.clone), span: span)
+    in TypeArg(t)
+      # A bare constant parsed as a type argument: a value here.
+      case t.kind
+      in Named(path, targs)
+        if targs.empty?
+          v = path_value!(path, t.span)
+          return CallArg.new(value: ArgIn::Typed(v), span: span)
+        end
+      else
+        nil
+      end
+      unsupported_expr!(span, "type arguments", "M6")
+      return nil
+    in Splat
+      unsupported_expr!(span, "splat arguments", "M6")
+      return nil
+    in ShortBlock, BlockPass
+      unsupported_expr!(span, "blocks", "M6")
+      return nil
+    end
+  end
+
+  # `Name(...)` or `recv::Name(...)`: generic types and enum variants.
+  def const_call!(recv : Box(Syntax::Expr)?, name : Syntax::Name, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    # `Shape::Circle(1.0)`: a variant, built like a call.
+    if r = recv
+      case r.value.kind
+      in PathExpr(p)
+        if item = resolve_path_value!(p, @cx.sc)
+          case item
+          in Type(t)
+            if v = variant_named(t, name.text)
+              return variant_value!(v, args, span)
+            end
+          else
+            nil
+          end
+        end
+      else
+        nil
+      end
+    end
+    check_args_only!(args)
+    path = Syntax::AstPath.new(global: false, names: [name.clone], span: name.span)
+    if r = recv
+      case r.value.kind
+      in PathExpr(p)
+        names = p.names.clone
+        names << name.clone
+        path = Syntax::AstPath.new(global: p.global, names: names, span: p.span)
+      else
+        nil
+      end
+    end
+    found = resolve_path_value!(path, @cx.sc)
+    if item = found
+      case item
+      in Type(t)
+        return Bodies.error(span) if @prog.types[t.index].kind == TypeKind::Unsupported
+        d = Checker.dg("E0417", "`#{path.text}(...)` isn't a call", span)
+        d.help = "create a value with `#{path.text}.new(...)`; generic types arrive in M6"
+        err!(d)
+        return Bodies.error(span)
+      else
+        err!(Checker.dg("E0417", "`#{path.text}` can't be called", span))
+        return Bodies.error(span)
+      end
+    end
+    Bodies.error(span)
+  end
+
+  # A call with a receiver as written.
+  def method_call_ast!(recv : Syntax::Expr, name : Syntax::Name, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    # `s.spawn ...` on a scope's handle.
+    case recv.kind
+    in Ident(n)
+      if id = local_quiet(n)
+        if @prog.prim_of(@cx.locals[id.index].ty) == Prim::Scope && name.text == "spawn"
+          return spawn_call!(id, args, span)
+        end
+      end
+    else
+      nil
+    end
+    # `Box(Int64).new(...)` or `Ns::Box(Int64).new(...)`: a class method
+    # with explicit type arguments.
+    case recv.kind
+    in Call(trecv, tname, targs, _, tblock, _)
+      if tblock.nil? && lit_upper_start(tname.text) && lit_none_or_path(trecv) && !lit_variant_receiver!(trecv, tname.text)
+        path = Syntax::AstPath.new(global: false, names: [tname.clone], span: tname.span)
+        if tr = trecv
+          case tr.value.kind
+          in PathExpr(p)
+            names = p.names.clone
+            names << tname.clone
+            path = Syntax::AstPath.new(global: p.global, names: names, span: p.span)
+          else
+            nil
+          end
+        end
+        if item = resolve_path_value!(path, @cx.sc)
+          case item
+          in Type(t)
+            tys = [] of Ty
+            targs.each do |a|
+              ty = Ty::Error
+              case a
+              in TypeArg(tt) then ty = resolve_ty_arg!(tt, @cx.sc)
+              in Pos(e)
+                # `Hash({Char, Char}, Int64)`: a tuple type parses as a
+                # tuple of values here (it starts with `{`); and
+                # `StaticArray(Int32, 4)`'s `4` as a number.
+                if written = Bodies.expr_as_type(e)
+                  ty = resolve_ty_arg!(written, @cx.sc)
+                else
+                  d = Checker.dg("E0402", "expected a type argument", e.span)
+                  d.help = "write a type: `Array(Int64)`, `Hash(String, {Char, Char})`"
+                  err!(d)
+                  ty = Ty::Error
+                end
+              else
+                ty = Ty::Error
+              end
+              tys << ty
+            end
+            applied = apply_type!(t, tys.clone, recv.span, tname.text)
+            if applied == Ty::Error
+              check_args_only!(args)
+              return Bodies.error(span)
+            end
+            return class_call_with!(t, tys, name, args, span)
+          else
+            nil
+          end
+        end
+      end
+    else
+      nil
+    end
+    # `Type.method`, `Namespace.function`, or a call on a value.
+    case recv.kind
+    in PathExpr(p)
+      found = resolve_path_value!(p, @cx.sc)
+      if item = found
+        case item
+        in Type(t)
+          if @prog.types[t.index].kind == TypeKind::Unsupported
+            check_args_only!(args)
+            return Bodies.error(span)
+          end
+          # A drop's main type also reaches the drop's functions.
+          if d = main_type_drop(t)
+            if !@prog.types[t.index].class_methods.has_key?(name.text) && @prog.free_funcs[d].has_key?(name.text)
+              return drop_call!(d, name, args, span)
+            end
+          end
+          return class_call!(t, name, args, span)
+        in DropNs(d) then return drop_call!(d, name, args, span)
+        in Const then nil
+        in Alias
+          err!(Checker.dg("E0417", "`#{p.text}` is an alias; call methods on the type it names", recv.span))
+          return Bodies.error(span)
+        end
+      else
+        check_args_only!(args)
+        return Bodies.error(span)
+      end
+    else
+      nil
+    end
+    rv = expr!(recv, Want::Value)
+    method_call!(rv, name, args, span)
+  end
+
+  # Whether `text` starts with an ASCII capital letter.
+  private def lit_upper_start(text : String) : Bool
+    return false if text.empty?
+    b = text.byte_at(0)
+    b >= 65_u8 && b <= 90_u8
+  end
+
+  # Whether a type call's receiver is absent or a path (Rust's
+  # `trecv.as_ref().is_none_or(|r| matches!(r.kind, AK::Path(_)))`).
+  private def lit_none_or_path(trecv : Box(Syntax::Expr)?) : Bool
+    if r = trecv
+      case r.value.kind
+      in PathExpr then return true
+      else
+        return false
+      end
+    end
+    true
+  end
+
+  # Whether `trecv::tname` names an enum variant (`Shape::Circle(1.0).area`),
+  # resolving `trecv`'s path as Rust does.
+  private def lit_variant_receiver!(trecv : Box(Syntax::Expr)?, tname : String) : Bool
+    if r = trecv
+      case r.value.kind
+      in PathExpr(p)
+        if item = resolve_path_value!(p, @cx.sc)
+          case item
+          in Type(t) then return !variant_named(t, tname).nil?
+          else
+            return false
+          end
+        end
+      else
+        nil
+      end
+    end
+    false
+  end
+
+  # Checks arguments of a call that can't be made.
+  def check_args_only!(own args : Array(CallArg)) : Nil
+    args.each do |a|
+      case a.value
+      in Ast(e) then expr!(e, Want::Value)
+      in Mut(e) then expr!(e, Want::Value)
+      in Block(b) then block_not_taken!(b, nil)
+      in Typed then nil
+      end
+    end
+  end
+
+  # A block given to something that doesn't yield: reported (when `name`
+  # is given), and its body still checked.
+  def block_not_taken!(b : Syntax::Block, name : String?) : Nil
+    if n = name
+      d = Checker.dg("E0404", "`#{n}` doesn't take a block", b.span)
+      d.help = "a block goes to a method that `yield`s, or becomes the proc for the one proc parameter the arguments leave unfilled (SPEC §8)"
+      err!(d)
+    end
+    saved = @cx.names.size
+    b.params.each { |p| declare_local!(p.name.text, Ty::Error, p.name.span) }
+    @cx.jumps << Jump::Block(nil, Ty::Error)
+    block!(b.body, Want::Discard, b.span)
+    @cx.jumps.pop!
+    while @cx.names.size > saved
+      @cx.names.pop!
+    end
+  end
+end

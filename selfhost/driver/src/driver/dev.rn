@@ -1,0 +1,1224 @@
+# crates/driver/src/dev.rs: `rain dev` (SPEC §16): runs a program as a
+# native dev build and keeps it running while its files change.
+#
+# On a change the project is checked again (only the edited bodies, when
+# nothing else changed): with errors, they're printed and the old code
+# keeps running; with the same declarations, the new code is compiled
+# into a patch the program loads while it runs; otherwise the program
+# restarts, losing its state, and says why. A program that has exited (or
+# panicked) runs again on the next change. Messages go to stderr,
+# prefixed `rain dev:`; the program's output goes to stdout.
+#
+# How the port differs:
+#
+# - **Watching polls**: a fiber looks at each watched
+#   file's modification time and size every 100 ms, and an edit waits
+#   50 ms for the editor to finish writing. Rust follows the files'
+#   folders through the system's notifications (the `notify` crate) and
+#   waits 10 ms, and polls the same way where notifications can't be had,
+#   so the port behaves as Rust does on such a file system. Rain can't
+#   call kqueue or inotify without C imports of their structs (a later
+#   step).
+# - Rust's threads and channels are fibers and `DevMailbox`
+#   (dev_events.rn); its thread-local `CHECKED` is `DevCheck`, passed
+#   along.
+# - Rust's `drop::ParseCache` (files parsed once across full builds) isn't
+#   ported: a full build reads and parses every file again.
+# - The checker's input moves out of the project and back
+#   (`Analyze.hir_input!`, `give_back!`), and lowering takes the program
+#   and gives it back (`DevCmd.lower_keep`).
+# - `announce_std`'s line isn't printed (no `isatty`, gap 52).
+# - A new `rain` binary is told by its modification time and size, looked
+#   at with the watched files every 100 ms; Rust also compares its inode,
+#   which `File::Info` doesn't have (gap 44). Rust's `NEW_RAIN` flag is
+#   `DevLoop#new_rain`, set from `DevEvent::NewRain`.
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "json"
+require "./drop"
+require "./analyze"
+require "./check_cmd"
+require "./check_cache"
+require "./caps"
+require "./dump"
+require "./paths"
+require "./cache"
+require "./native"
+require "./main_build"
+require "./main_cmds"
+require "./native_dev"
+require "./native_inspect"
+require "./dev_api"
+require "./dev_events"
+require "./iface"
+require "./sys"
+require "./float"
+
+# What `rain dev` knows about the code that's running (Rust's `Live`).
+struct DevLive
+  property project : Project
+  property core : LoadedDrop
+  property session : Hir::Session
+  # Each file's body regions, in the text as last read.
+  property regions : Hash(Int64, Array({Int64, Int64})) = {} of Int64 => Array({Int64, Int64})
+  # Each lowered function's capabilities (a bit set), by symbol.
+  property caps : Hash(String, Int64) = {} of String => Int64
+  # The declarations' fingerprint.
+  property print : String = ""
+  # What it was built from.
+  property watch : WatchList = WatchList.new
+  # Functions checked again since the running code was built (by builds
+  # that failed): lowered with the next swap.
+  property stale : Hir::SortedSet(Hir::FuncId) = Hir::SortedSet(Hir::FuncId).new
+  # Functions that only moved since then: stubs in the next swap.
+  property moved : Hir::SortedSet(Hir::FuncId) = Hir::SortedSet(Hir::FuncId).new
+  # Who calls each function, once a generic or yielding body changed.
+  property callers : Hir::SortedMap(Hir::FuncId, Array(Hir::FuncId))? = nil
+end
+
+# A full build that compiled: what's running, and its MIR.
+struct DevBuilt
+  property live : DevLive
+  property mir : Mir::Program
+end
+
+# A full build that didn't: the project with its diagnostics, and the
+# files to watch.
+struct DevBroken
+  property project : Project
+  property watch : WatchList
+end
+
+# What `rain dev`'s latest check printed, each diagnostic as JSON with its
+# severity (Rust's thread-local `CHECKED`).
+struct DevCheck
+  property items : Array({String, Diagnostics::Severity}) = [] of {String, Diagnostics::Severity}
+
+  # A check starts: forgets the last one's diagnostics.
+  def begin! : Nil
+    @items = [] of {String, Diagnostics::Severity}
+  end
+
+  # Keeps diagnostics a check printed.
+  def record!(map : Diagnostics::SourceMap, diags : Array(Diagnostics::Diagnostic)) : Nil
+    diags.each do |d|
+      whole = Diagnostics::Render.json(map, [d.clone])
+      start = "{\"version\":1,\"diagnostics\":[".bytesize
+      fin = whole.byte_rindex("],\"summary\":")
+      if f = fin
+        @items << {whole.byte_slice(start, f - start), d.severity}
+      end
+    end
+  end
+
+  # The latest check's diagnostics, as `rain check --format=json` writes
+  # them (without the newline).
+  def json : String
+    list = [] of String
+    errors = 0
+    warnings = 0
+    panics = 0
+    @items.each do |i|
+      list << i[0]
+      errors += 1 if i[1] == Diagnostics::Severity::Error
+      warnings += 1 if i[1] == Diagnostics::Severity::Warning
+      panics += 1 if i[1] == Diagnostics::Severity::Panic
+    end
+    "{\"version\":1,\"diagnostics\":[#{list.join(",")}],\"summary\":{\"errors\":#{errors},\"warnings\":#{warnings},\"panics\":#{panics}}}"
+  end
+end
+
+# What a fast build did (Rust's `Fast`).
+enum DevFast
+  # Nothing that matters changed.
+  Unchanged
+  # New code to swap in.
+  Swap(mir : Mir::Program)
+  # The edit has errors (they're printed): the old code keeps running.
+  Failed
+  # The edit changed more than bodies: build everything.
+  Slow
+end
+
+# A file a fast build reads again.
+struct DevUpdate
+  property drop : Int64
+  property file : Int64
+  property id : Int64
+  property text : String
+  property tree : Syntax::AstFile
+  property regions : Array({Int64, Int64})
+end
+
+# Whether the program is running, or why not (Rust's `State`).
+enum DevState
+  Running
+  Exited
+  Panicked
+
+  # Its name in `/inspect`'s answer.
+  def name : String
+    case self
+    in Running then "running"
+    in Exited then "exited"
+    in Panicked then "panicked"
+    end
+  end
+end
+
+# The parts of `rain dev`'s loop.
+module DevCmd
+  # How long to let an editor finish writing after a change, in ms (Rust's
+  # polling value: see the header).
+  SETTLE_MS = 50
+
+  # Says something on stderr, prefixed `rain dev:`.
+  def self.note(msg : String) : Nil
+    STDERR.print("rain dev: #{msg}\n")
+  end
+
+  # Prints how many errors there are.
+  def self.report_count(diags : Array(Diagnostics::Diagnostic)) : Nil
+    n = Diagnostics::Render.count(diags, Diagnostics::Severity::Error)
+    STDERR.puts("error: #{n} error#{n == 1 ? "" : "s"}; run `rain explain <code>` for details")
+  end
+
+  # Prints a build's errors.
+  def self.report(project : Project, mut checked : DevCheck) : Nil
+    STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+    checked.record!(project.map, project.diagnostics)
+    n = Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error)
+    if n > 0
+      STDERR.puts("error: #{n} error#{n == 1 ? "" : "s"}; run `rain explain <code>` for details")
+    end
+  end
+
+  # The files a project was loaded from: what the watcher looks at.
+  def self.watched(project : Project, path : String) : Array(String)
+    out = [] of String
+    project.drops.each do |d|
+      if !d.std
+        d.files.each do |f|
+          out << f.path
+          f.templates.each { |t| out << t.path }
+          # The folders embedded files are in: a file added or removed
+          # there changes what a pattern matches.
+          f.embeds.each do |e|
+            e.files.each { |x| out << Cache.parent(x.path) }
+          end
+        end
+      end
+    end
+    if m = Drops.find_manifest(path)
+      out << m
+    end
+    project.drops.each do |d|
+      if !d.std && !d.manifest.nil? && !d.files.empty?
+        if m = Drops.find_manifest(d.files[0].path)
+          out << m
+        end
+      end
+    end
+    out.sort!
+    uniq = [] of String
+    out.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+    uniq
+  end
+
+  # A list to watch, stamped now.
+  def self.watch_of(files : Array(String)) : WatchList
+    WatchList.new(files: files.clone, stamps: DevWatch.stamp(files))
+  end
+
+  # The regions of a file's text that are bodies: each method's (from the
+  # end of its first line to its `end`, or a one-line method's expression),
+  # each test block's, and in the entry file each top-level statement.
+  def self.regions(ast : Syntax::AstFile, text : String, entry : Bool) : Array({Int64, Int64})
+    out = [] of {Int64, Int64}
+    DevCmd.walk_regions(ast.items, text, mut out)
+    if entry
+      ast.items.each do |e|
+        out << {e.span.start, e.span.finish} if !e.declaration?
+      end
+    end
+    out.sort! { |a, b| a[0] != b[0] ? (a[0] <=> b[0]) : (a[1] <=> b[1]) }
+    out
+  end
+
+  private def self.walk_regions(items : Array(Syntax::Expr), text : String, mut out : Array({Int64, Int64})) : Nil
+    items.each do |e|
+      case e.kind
+      in Syntax::ExprKind::DefItem(d)
+        if d.value.one_line
+          out << {d.value.body[0].span.start, e.span.finish} if !d.value.body.empty?
+        elsif !d.value.body.empty?
+          if r = DevCmd.body_region(text, d.value.name.span.start, e.span.finish)
+            out << r
+          end
+        end
+      in Syntax::ExprKind::Test(_, _, _, _, _)
+        if r = DevCmd.body_region(text, e.span.start, e.span.finish)
+          out << r
+        end
+      in Syntax::ExprKind::TypeItem(t) then DevCmd.walk_regions(t.value.body, text, mut out)
+      in Syntax::ExprKind::EnumItem(en) then DevCmd.walk_regions(en.value.body, text, mut out)
+      else
+      end
+    end
+  end
+
+  # From the end of the line at `head` (outside parentheses) to the `end`
+  # that finishes at `fin`.
+  private def self.body_region(text : String, head : Int64, fin : Int64) : {Int64, Int64}?
+    h = ProjectPrint.head_of(text, head).finish
+    return nil if fin < 3
+    e = fin - 3
+    return nil if text.byte_slice(e, 3) != "end"
+    return nil if h > e
+    {h, e}
+  end
+
+  # A text without its regions: what must stay the same for a fast build.
+  def self.outside(text : String, regions : Array({Int64, Int64})) : String
+    out = ""
+    at = 0
+    regions.each do |r|
+      out << text.byte_slice(at, r[0] - at) if r[0] >= at && r[0] <= text.bytesize
+      out << "\u{1}"
+      at = r[1]
+    end
+    out << text.byte_slice(at, text.bytesize - at) if at <= text.bytesize
+    out
+  end
+
+  # Lowers the functions in `only` (all with nil), `stubs` as stubs,
+  # giving the checked program back in `back`.
+  def self.lower_keep(own p : Hir::Program, own only : Hir::SortedSet(Hir::FuncId)?, stubs : Hir::SortedSet(Hir::FuncId), mut back : Hir::Program) : Mir::Program
+    l = Mir::Lowerer.make(p, only)
+    mir = l.run!(stubs)
+    back = replace(mut l.hir, Hir::Program.new)
+    mir
+  end
+
+  # Checks and lowers the whole project at `path`, keeping what a fast
+  # build needs.
+  def self.full_build(path : String, mut checked : DevCheck) : DevBuilt | DevBroken
+    checked.begin!
+    # Dependencies from their interface files where those are up to date;
+    # every drop from source if one didn't load.
+    r = DevCmd.full_build_once(path, mut checked, from_source: false)
+    return r if !r.is_a?(Nil)
+    r2 = DevCmd.full_build_once(path, mut checked, from_source: true)
+    return r2 if !r2.is_a?(Nil)
+    DevBroken.new(project: Drops.load_from_source(path, tests: false), watch: WatchList.new)
+  end
+
+  # One full build: nil when a body of an interface file didn't load.
+  def self.full_build_once(path : String, mut checked : DevCheck, from_source : Bool) : DevBuilt | DevBroken | Nil
+    t = Os.clock_mono
+    project = from_source ? Drops.load_from_source(path, tests: false) : Drops.load_with_interfaces(path)
+    CheckCmd.timing("load", t)
+    # Stamped as read, so an edit made while checking still counts.
+    watch = DevCmd.watch_of(DevCmd.watched(project, path))
+    if !Analyze.checks?(project)
+      Driver.mark_root_causes(mut project.diagnostics)
+      return DevBroken.new(project: project, watch: watch)
+    end
+    # `rain check`'s cache: a session checks every body, but the ownership
+    # check reuses the results of unchanged ones, and the cache is saved.
+    cache = CheckCache.open(path, project)
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    t = Os.clock_mono
+    ck = Hir::Checker.make(input)
+    ck.collect!
+    t = CheckCmd.timing("collect", t)
+    ck.resolve_signatures!
+    t = CheckCmd.timing("signatures", t)
+    ck.record_def_spans!
+    bc = cache.start!(ck.prog, input.map)
+    bc.stripped = stripped
+    session = Hir::Session.check(mut ck, bc)
+    CheckCmd.timing("bodies", t)
+    Analyze.give_back!(mut input, mut project, mut core)
+    replace(mut session.diags, [] of Diagnostics::Diagnostic).each { |d| project.diagnostics << d.clone }
+    if !session.state.prog.unloadable.empty?
+      CheckCmd.unloadable_note(session.state.prog)
+      return nil
+    end
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      Driver.mark_root_causes(mut project.diagnostics)
+      return DevBroken.new(project: project, watch: watch)
+    end
+    # A return or block type inferred from a body changed: the saved
+    # ownership results may not hold.
+    session.forget_unchanged! if !cache.inferred_unchanged(session.state.prog)
+    t = Os.clock_mono
+    back = Hir::Program.new
+    mir = DevCmd.lower_keep(replace(mut session.state.prog, Hir::Program.new), nil, Hir::SortedSet(Hir::FuncId).new, mut back)
+    session.state.prog = back
+    t = CheckCmd.timing("lower", t)
+    checked_fns = CheckCmd.borrowck(project, project.map, mut session.state.prog, mir)
+    t = CheckCmd.timing("borrowck", t)
+    found_in = CacheClosures.found_in(session.state.prog, mir, checked_fns)
+    diags = [] of Diagnostics::Diagnostic
+    checked_fns.each { |x| diags << x[1].clone }
+    mir.diags.each { |d| diags << d.clone }
+    projects = Analyze.listing_projects(project)
+    per_fn = Caps.per_function(projects, mir)
+    used = Caps.by_drop(projects, mir, per_fn)
+    Caps.check_with(projects, used).each { |d| diags << d.clone }
+    Driver.sort_by_span(diags).each { |d| project.diagnostics << d.clone }
+    t = Os.clock_mono
+    saved = cache.save(project.map, session.state.prog, mir, per_fn, project.diagnostics, found_in)
+    CheckCmd.timing("cache", t)
+    # Interface files for dependencies read from source (the core library
+    # is lent to the project meanwhile).
+    project.core = core
+    CheckCmd.write_interfaces(project, session.state.prog, saved)
+    core2 = Analyze.take_core!(mut project)
+    # Rechecks change bodies: nothing later may reuse results by it.
+    session.forget_unchanged!
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      Driver.mark_root_causes(mut project.diagnostics)
+      return DevBroken.new(project: project, watch: watch)
+    end
+    Driver.mark_root_causes(mut project.diagnostics)
+    # Warnings still show.
+    if !project.diagnostics.empty?
+      STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+      checked.record!(project.map, project.diagnostics)
+    end
+    caps = {} of String => Int64
+    k = 0
+    while k < mir.funcs.size
+      if !mir.funcs[k].skipped && k < per_fn.caps.size
+        caps[mir.funcs[k].symbol] = per_fn.caps[k]
+      end
+      k += 1
+    end
+    regs = {} of Int64 => Array({Int64, Int64})
+    d = 0
+    while d < project.drops.size
+      if !project.drops[d].std
+        f = 0
+        while f < project.drops[d].files.size
+          id = project.drops[d].files[f].id
+          regs[id] = DevCmd.regions(project.drops[d].files[f].ast, project.map.text(id), d == 0 && f == 0)
+          f += 1
+        end
+      end
+      d += 1
+    end
+    live = DevLive.new(project: project, core: core2, session: session, regions: regs, caps: caps, print: cache.print, watch: watch)
+    DevBuilt.new(live: live, mir: mir)
+  end
+
+  # Takes an edit of `changed` files that touches only bodies: checks the
+  # changed bodies again and lowers just those functions (and the ones
+  # that moved, or inline changed generic or yielding code).
+  def self.fast_build(mut live : DevLive, changed : Array(String), mut checked : DevCheck) : DevFast
+    edits = [] of Hir::FileEdit
+    updates = [] of DevUpdate
+    changed.each do |path|
+      found_d = -1
+      found_k = -1
+      d = 0
+      while d < live.project.drops.size && found_d < 0
+        if !live.project.drops[d].std
+          k = 0
+          while k < live.project.drops[d].files.size
+            if live.project.drops[d].files[k].path == path
+              found_d = d
+              found_k = k
+              break
+            end
+            k += 1
+          end
+        end
+        d += 1
+      end
+      return DevFast::Slow if found_d < 0
+      # A dependency read from its interface file has no bodies to check
+      # again here.
+      return DevFast::Slow if live.project.drops[found_d].from_interface
+      id = live.project.drops[found_d].files[found_k].id
+      text = File.read(path)
+      return DevFast::Slow if text.is_a?(IoError)
+      old_text = live.project.map.text(id)
+      next if old_text == text
+      parsed = Syntax::Parser.parse(id, text)
+      return DevFast::Slow if !parsed.errors.empty? || !Syntax::Naming.check(parsed.file).empty?
+      new_regions = DevCmd.regions(parsed.file, text, found_d == 0 && found_k == 0)
+      old_regions = [] of {Int64, Int64}
+      if got_regions = live.regions[id]?
+        old_regions = got_regions.clone
+      end
+      return DevFast::Slow if old_regions.size != new_regions.size || DevCmd.outside(old_text, old_regions) != DevCmd.outside(text, new_regions)
+      regs = [] of Hir::EditRegion
+      j = 0
+      while j < old_regions.size
+        o = old_regions[j]
+        n = new_regions[j]
+        same = old_text.byte_slice(o[0], o[1] - o[0]) == text.byte_slice(n[0], n[1] - n[0])
+        regs << Hir::EditRegion.new(old_start: o[0], old_end: o[1], new_start: n[0], new_end: n[1], changed: !same)
+        j += 1
+      end
+      edits << Hir::FileEdit.new(file: id, regions: regs)
+      updates << DevUpdate.new(drop: found_d, file: found_k, id: id, text: text, tree: parsed.file.clone, regions: new_regions)
+    end
+    return DevFast::Unchanged if edits.empty?
+    updates.each do |u|
+      live.project.map.replace!(u.id, u.text)
+      live.project.drops[u.drop].files[u.file].ast = u.tree.clone
+      live.regions[u.id] = u.regions.clone
+    end
+    checked.begin!
+    t = Os.clock_mono
+    input = Analyze.hir_input!(mut live.project, mut live.core)
+    r = live.session.recheck!(input, edits)
+    given = replace(mut r.input, Hir::Input.new(map: Diagnostics::SourceMap.new))
+    Analyze.give_back!(mut given, mut live.project, mut live.core)
+    CheckCmd.timing("recheck", t)
+    return DevFast::Slow if r.declarations_changed
+    r.rechecked.each { |f| live.stale.add!(f) }
+    if !r.diagnostics.empty?
+      STDERR.print(Diagnostics::Render.human(live.project.map, r.diagnostics))
+      checked.record!(live.project.map, r.diagnostics)
+    end
+    if Diagnostics::Render.count(r.diagnostics, Diagnostics::Severity::Error) > 0
+      DevCmd.report_count(r.diagnostics)
+      return DevFast::Failed
+    end
+    # A moved generic or yielding function is lowered still: its callers
+    # carry copies of its code.
+    r.moved.each do |f|
+      if DevCmd.inlined?(live.session.state.prog, f)
+        live.stale.add!(f)
+      else
+        live.moved.add!(f)
+      end
+    end
+    lower = live.stale.clone
+    todo = [] of Hir::FuncId
+    live.stale.each { |f| todo << f if DevCmd.inlined?(live.session.state.prog, f) }
+    if !todo.empty?
+      if live.callers.nil?
+        live.callers = DevCmd.callers_of(live.session.state.prog)
+      end
+      callers = Hir::SortedMap(Hir::FuncId, Array(Hir::FuncId)).new
+      if known = live.callers
+        callers = known.clone
+      end
+      r.rechecked.each do |f|
+        calls = [] of Hir::FuncId
+        DevCmd.calls_of(live.session.state.prog.funcs[f.index].body, mut calls)
+        calls.each { |c| DevCmd.add_caller(mut callers, c, f) }
+      end
+      while !todo.empty?
+        if fp = todo.pop!
+          if cs = callers[fp]?
+            cs.each do |c|
+              if !lower.includes?(c)
+                lower.add!(c)
+                todo << c if DevCmd.inlined?(live.session.state.prog, c)
+              end
+            end
+          end
+        end
+      end
+      live.callers = callers
+    end
+    t = Os.clock_mono
+    back = Hir::Program.new
+    mir = DevCmd.lower_keep(replace(mut live.session.state.prog, Hir::Program.new), lower, live.moved, mut back)
+    live.session.state.prog = back
+    CheckCmd.timing("lower", t)
+    diags = Mir::Borrowck.check(mir)
+    mir.diags.each { |d| diags << d.clone }
+    # Capabilities: stubs bring what they used before.
+    summaries = {} of Int64 => CapSummary
+    k = 0
+    while k < mir.funcs.size
+      if mir.funcs[k].skipped
+        bits = 0_i64
+        if x = live.caps[mir.funcs[k].symbol]?
+          bits = x
+        end
+        summaries[k] = CapSummary.new(caps: bits, uses: Caps.no_uses)
+      end
+      k += 1
+    end
+    projects = Analyze.listing_projects(live.project)
+    per_fn = Caps.per_function_cached(projects, mir, summaries)
+    used = Caps.by_drop(projects, mir, per_fn)
+    Caps.check_with(projects, used).each { |d| diags << d.clone }
+    if !diags.empty?
+      sorted = Driver.sort_by_span(diags)
+      STDERR.print(Diagnostics::Render.human(live.project.map, sorted))
+      checked.record!(live.project.map, sorted)
+      if Diagnostics::Render.count(sorted, Diagnostics::Severity::Error) > 0
+        DevCmd.report_count(sorted)
+        return DevFast::Failed
+      end
+    end
+    k = 0
+    while k < mir.funcs.size
+      if !mir.funcs[k].skipped && k < per_fn.caps.size
+        live.caps[mir.funcs[k].symbol] = per_fn.caps[k]
+      end
+      k += 1
+    end
+    DevFast::Swap(mir)
+  end
+
+  # Whether code that calls `f` carries copies of its code: a yielding or
+  # generic function.
+  def self.inlined?(p : Hir::Program, f : Hir::FuncId) : Bool
+    !p.funcs[f.index].block.nil? || !p.generic_params(f).empty?
+  end
+
+  # The functions a body calls.
+  def self.calls_of(b : Hir::FuncBody, mut out : Array(Hir::FuncId)) : Nil
+    case b
+    in Hir::FuncBody::Code(body) then body.calls(mut out)
+    else
+    end
+  end
+
+  private def self.add_caller(mut m : Hir::SortedMap(Hir::FuncId, Array(Hir::FuncId)), callee : Hir::FuncId, caller : Hir::FuncId) : Nil
+    m.update!(callee, [] of Hir::FuncId) do |l|
+      x = l.clone
+      x << caller if !x.includes?(caller)
+      x
+    end
+  end
+
+  # Who calls each function, in the checked program.
+  def self.callers_of(p : Hir::Program) : Hir::SortedMap(Hir::FuncId, Array(Hir::FuncId))
+    out = Hir::SortedMap(Hir::FuncId, Array(Hir::FuncId)).new
+    i = 0
+    while i < p.funcs.size
+      calls = [] of Hir::FuncId
+      DevCmd.calls_of(p.funcs[i].body, mut calls)
+      calls.each { |c| DevCmd.add_caller(mut out, c, Hir::FuncId.new(i)) }
+      i += 1
+    end
+    out
+  end
+
+  # Diagnostics as the list `rain check --format=json` prints.
+  def self.diagnostics_json(map : Diagnostics::SourceMap, diags : Array(Diagnostics::Diagnostic)) : JsonValue
+    v = Json.parse(Diagnostics::Render.json(map, diags))
+    return JsonValue::Null if v.is_a?(Json::ParseError)
+    if d = v["diagnostics"]?
+      return DevApiServer.from_any(d)
+    end
+    JsonValue::Null
+  end
+
+  # A location as JSON: file, line, column.
+  def self.location(map : Diagnostics::SourceMap, span : Diagnostics::Span) : JsonValue
+    lc = map.line_col(span.file, span.start)
+    JsonValue::Obj([{"file", JsonValue::Str(map.name(span.file))}, {"line", JsonValue::Int(lc.line)}, {"col", JsonValue::Int(lc.col)}])
+  end
+
+  # An answer with `{"error": ...}`.
+  def self.error(status : Int64, message : String) : ApiAnswer = ApiAnswer.new(status: status, body: DevApiServer.error(message))
+
+  # Checks and lowers the project with an eval snippet added: a private
+  # function taking `locals` whose last line's value goes to `SEE_FN`, in
+  # a file that sees every file of the main drop and every drop it
+  # requires. The MIR and the source map, or an answer if that fails.
+  def self.build_eval(path : String, print : String, code : String, locals : Array({String, String})) : {Mir::Program, Diagnostics::SourceMap} | ApiAnswer
+    project = Drops.load(path)
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      return ApiAnswer.new(status: 409, body: JsonValue::Obj([{"error", JsonValue::Str("the program's files have errors")}, {"diagnostics", DevCmd.diagnostics_json(project.map, project.diagnostics)}]))
+    end
+    probe = ProjectPrint.project_print(project)
+    lines = code.rstrip.split("\n")
+    return DevCmd.error(400, "`code` is empty") if code.rstrip.empty?
+    params = [] of String
+    locals.each { |l| params << "#{l[0]} : #{l[1]}" }
+    text = "private def #{DEV_SEE_FN}(x : T) forall T\nend\n\nprivate def #{DEV_EVAL_FN}(#{params.join(", ")})\n"
+    k = 0
+    while k + 1 < lines.size
+      text << "  #{lines[k]}\n"
+      k += 1
+    end
+    text << "  #{DEV_SEE_FN}(#{lines[lines.size - 1].strip})\nend\n"
+    id = project.map.add!("(eval)", text)
+    parsed = Syntax::Parser.parse(id, text)
+    if !parsed.errors.empty?
+      parsed.errors.each { |d| project.diagnostics << d.clone }
+      return DevCmd.failed_eval(project, text)
+    end
+    return DevCmd.error(409, "there's no program") if project.drops.empty?
+    requires = [] of String
+    drop_requires = [] of String
+    project.drops[0].files.each do |f|
+      requires << f.path
+      f.drop_requires.each { |r| drop_requires << r if !drop_requires.includes?(r) }
+    end
+    drop_requires.sort!
+    project.drops[0].files << DropFile.new(id: id, path: "(eval)", ast: parsed.file.clone, requires: requires, drop_requires: drop_requires)
+    if !Analyze.checks?(project)
+      return DevCmd.failed_eval(project, text)
+    end
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    ck = Hir::Check.begin(input)
+    got = ProjectPrint.hash("#{probe}\n#{ProjectPrint.declarations(ck.prog, input.map, id)}")
+    bc = Hir::BodyCache.new
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      return DevCmd.failed_eval(project, text)
+    end
+    if got != print
+      return DevCmd.error(409, "the program's declarations changed since it was built; wait for it to restart")
+    end
+    mir = Mir::Lower.lower(replace(mut checked.program, Hir::Program.new))
+    diags = Mir::Borrowck.check(mir)
+    mir.diags.each { |d| diags << d.clone }
+    if !diags.empty?
+      diags.each { |d| project.diagnostics << d.clone }
+      if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+        return DevCmd.failed_eval(project, text)
+      end
+    end
+    {mir, replace(mut project.map, Diagnostics::SourceMap.new)}
+  end
+
+  # A snippet that doesn't check: its diagnostics and the wrapper they
+  # point into.
+  private def self.failed_eval(project : Project, text : String) : ApiAnswer
+    ApiAnswer.new(status: 400, body: JsonValue::Obj([{"diagnostics", DevCmd.diagnostics_json(project.map, project.diagnostics)}, {"source", JsonValue::Str(text.clone)}]))
+  end
+
+  # The folder for `.rain/dev-api.json`: the drop's root, or a single
+  # file's folder.
+  def self.api_dir(path : String) : String
+    if path.ends_with?(".rn")
+      p = Cache.parent(path)
+      return p.empty? ? "." : p
+    end
+    if m = Drops.find_manifest(path)
+      return Cache.parent(m)
+    end
+    path.clone
+  end
+
+  # Watches the files of `watch`, pushing each change: it looks at their
+  # times and sizes every 100 ms. It looks at the `rain` binary too, and
+  # pushes `NewRain` once when it was replaced (`exe_replaced`).
+  def self.watch_files(watch : DevWatch, events : DevMailbox) : Nil
+    w = watch.share
+    ev = events.share
+    spawn_detached do
+      exe = Os.executable_path
+      start = DevCmd.exe_stamp(exe)
+      last = DevCmd.exe_stamp(exe)
+      told = false
+      while true
+        _ = sleep(100.milliseconds)
+        if s = start
+          if !told && DevCmd.exe_replaced(s, DevCmd.exe_stamp(exe), mut last)
+            told = true
+            ev.push(DevEvent::NewRain)
+          end
+        end
+        changed = w.changed
+        ev.push(DevEvent::Changed(changed)) if !changed.empty?
+      end
+    end
+  end
+
+  # The `rain` binary's modification time and size, if it's there.
+  def self.exe_stamp(path : String) : ExeStamp?
+    i = File.info(path)
+    return nil if i.is_a?(IoError)
+    ExeStamp.new(seconds: i.modification_seconds, nanoseconds: i.modification_nanoseconds, size: i.size)
+  end
+
+  # Whether the `rain` binary was replaced: it differs from `start` and is
+  # the same as at the last look (`last`, updated here), so one still being
+  # written isn't run; one that's gone isn't a change (Rust's
+  # `exe_replaced`).
+  #
+  # ```rain
+  # a = ExeStamp.new(seconds: 1, nanoseconds: 0, size: 100)
+  # b = ExeStamp.new(seconds: 2, nanoseconds: 0, size: 120)
+  # last : ExeStamp? = a.clone
+  # DevCmd.exe_replaced(a, b.clone, mut last) # => false
+  # DevCmd.exe_replaced(a, b.clone, mut last) # => true
+  # ```
+  def self.exe_replaced(start : ExeStamp, now : ExeStamp?, mut last : ExeStamp?) : Bool
+    stable = false
+    changed = false
+    if n = now
+      changed = n != start
+      if l = last
+        stable = n == l
+      end
+    end
+    last = now
+    stable && changed
+  end
+
+  # Waits for a file to change, leaving out programs' ends and refusing
+  # API requests (there's no program to ask): true when it was the `rain`
+  # binary.
+  def self.wait_for_change(events : DevMailbox, checked : DevCheck) : Bool
+    while true
+      case ev = events.receive
+      in DevEvent::Changed(_) then return false
+      in DevEvent::NewRain then return true
+      in DevEvent::Api(req)
+        if a = DevCmd.diagnostics_answer(req, checked)
+          _ = req.reply.send(a)
+        else
+          _ = req.reply.send(DevCmd.error(409, "the program doesn't compile; fix the errors first"))
+        end
+      in DevEvent::Panic(raw) then STDERR.print("#{PanicPositions.raw_text(raw)}\n")
+      in DevEvent::Ended(_)
+      end
+    end
+    false
+  end
+
+  # Waits a moment for an editor to finish writing; drops the changes and
+  # program ends that came meanwhile (Rust's `settle`, whose requests are
+  # dropped too): true when a new `rain` binary was among them.
+  def self.settle(events : DevMailbox) : Bool
+    _ = sleep(DevCmd::SETTLE_MS.milliseconds)
+    new_rain = false
+    while ev = events.try_receive
+      case ev
+      in DevEvent::NewRain then new_rain = true
+      in DevEvent::Changed(_)
+      in DevEvent::Api(_)
+      in DevEvent::Ended(_)
+      in DevEvent::Panic(_)
+      end
+    end
+    new_rain
+  end
+
+  # `GET /diagnostics`: the latest check's diagnostics, whether or not
+  # the program is running.
+  def self.diagnostics_answer(req : ApiRequest, checked : DevCheck) : ApiAnswer?
+    return nil if req.method != "GET" || req.path != "/diagnostics"
+    v = Json.parse(checked.json)
+    body = JsonValue::Null
+    body = DevApiServer.from_any(v) if !v.is_a?(Json::ParseError)
+    ApiAnswer.new(status: 200, body: body)
+  end
+
+  # Says what a swap changed.
+  def self.report_swap(swap : Mir::Swap) : Nil
+    if swap.changed.empty?
+      DevCmd.note("no code changed")
+      return
+    end
+    n = swap.changed.size
+    shown = [] of String
+    swap.changed.each { |c| shown << c if shown.size < 5 }
+    more = n > 5 ? ", ..." : ""
+    DevCmd.note("swapped #{n} function#{n == 1 ? "" : "s"} (#{shown.join(", ")}#{more})")
+  end
+
+  # `rain dev` (docs/dev.md): the program runs as a native dev build in a
+  # child process, and each edit that keeps the declarations is compiled
+  # into a patch it loads.
+  def self.dev(path : String, api : Bool, threads : Int64, panic_flag : Bool?, args : Array(String)) : Int64
+    l = DevLoop.new(path: path.clone, api: api, threads: threads, panic_flag: panic_flag, args: args.clone, exe: Os.executable_path)
+    DevCmd.watch_files(l.watch, l.events)
+    if api
+      a = DevApiServer.start(DevCmd.api_dir(path), l.events)
+      if a.is_a?(String)
+        STDERR.puts("error: can't start the agent API: #{a}")
+        return 1
+      end
+      DevCmd.note("agent API on http://127.0.0.1:#{a.port} (token in #{Paths.display(a.file)})")
+    end
+    ready : DevBuilt? = nil
+    while true
+      b = l.build_until_ok!(replace(mut ready, nil))
+      ready = l.run_session!(b)
+    end
+    0
+  end
+end
+
+# `rain dev`'s loop: what stays across sessions (a session is one run of
+# the program, until it restarts).
+struct DevLoop
+  property path : String
+  property api : Bool
+  property threads : Int64
+  property panic_flag : Bool?
+  property args : Array(String)
+  property events : DevMailbox = DevMailbox.new
+  property watch : DevWatch = DevWatch.new
+  property checked : DevCheck = DevCheck.new
+  property generation : Int64 = 0
+  # The standard library's line was printed (Rust's `ANNOUNCED`).
+  property announced : Bool = false
+  # The `rain` binary as it started, and whether it was replaced since
+  # (Rust's `EXE` and `NEW_RAIN`).
+  property exe : String = ""
+  property new_rain : Bool = false
+
+  # With no program running: replaces this process with the new `rain`
+  # binary, with the same arguments and environment (Rust's
+  # `restart_as_new_rain`); if that fails, says so and goes on.
+  def restart_if_new_rain! : Nil
+    return if !@new_rain
+    @new_rain = false
+    DevCmd.note("the rain binary changed; restarting with the new one")
+    e = Process.exec(@exe, ARGV)
+    DevCmd.note("can't start the new rain binary (#{e.message}); going on with this one")
+  end
+
+  # Builds until it compiles (`ready`, if a build made it already).
+  def build_until_ok!(own ready : DevBuilt?) : DevBuilt
+    restart_if_new_rain!
+    if !ready.nil?
+      return ready
+    end
+    while true
+      restart_if_new_rain!
+      # A cold cache can take a while: say so.
+      DevCmd.note("building")
+      b = DevCmd.full_build(@path, mut @checked)
+      return b if b.is_a?(DevBuilt)
+      DevCmd.report(b.project, mut @checked)
+      @watch.set(b.watch)
+      DevCmd.note("waiting for changes")
+      @new_rain = true if DevCmd.wait_for_change(@events, @checked)
+      @new_rain = true if DevCmd.settle(@events)
+    end
+    build_until_ok!(nil)
+  end
+
+  # Runs the program built in `b` until it has to restart: the next
+  # build, if one is made already.
+  def run_session!(own b : DevBuilt) : DevBuilt?
+    @watch.set(b.live.watch)
+    @generation += 1
+    name = "main"
+    if !b.live.project.drops.empty?
+      name = b.live.project.drops[0].name
+    end
+    # For E0906, if the link can't find a C function.
+    externs = b.mir.externs.clone
+    links = b.mir.links.clone
+    abort = b.live.project.main_panic_abort
+    if !@panic_flag.nil?
+      abort = @panic_flag == true
+    end
+    started = DevRunning.start(b.live.session.state.prog, replace(mut b.mir, Mir::Program.new), b.live.project.map, name, @api, @events, @generation, @threads, abort, @args, announce: !@announced)
+    if started.is_a?(String)
+      missing = BuildCmd.missing_c_functions(externs, links, started)
+      if missing.empty?
+        # As Rust's `eprintln!`: a message ending in a newline gets
+        # another.
+        STDERR.print("error: #{started}\n")
+      else
+        STDERR.print(Diagnostics::Render.human(b.live.project.map, missing))
+        @checked.record!(b.live.project.map, missing)
+        DevCmd.report_count(missing)
+      end
+      DevCmd.note("waiting for changes")
+      @new_rain = true if DevCmd.wait_for_change(@events, @checked)
+      @new_rain = true if DevCmd.settle(@events)
+      return nil
+    end
+    running = started
+    @announced = true if running.announced
+    DevCmd.note("running")
+    tell!(mut running)
+    state = DevState::Running
+    changed = [] of String
+    while true
+      handle!(@events.receive, mut running, mut b, mut state, mut changed)
+      while ev = @events.try_receive
+        handle!(ev, mut running, mut b, mut state, mut changed)
+      end
+      # The `rain` binary was rebuilt: the program stops as on a restart,
+      # then the new binary starts over (`build_until_ok!`).
+      if @new_rain
+        running.close!
+        return nil
+      end
+      # An eval's patch failed: the program can't take more.
+      if running.broken
+        DevCmd.note("restarting: a patch failed to load (state is lost)")
+        running.close!
+        return nil
+      end
+      next if changed.empty?
+      # Let an editor finish writing; programs' ends are seen next time
+      # round.
+      _ = sleep(DevCmd::SETTLE_MS.milliseconds)
+      while ev = @events.try_receive
+        handle!(ev, mut running, mut b, mut state, mut changed)
+      end
+      if state != DevState::Running
+        # It runs again with the new code.
+        running.close!
+        return nil
+      end
+      t = Os.clock_mono
+      paths = replace(mut changed, [] of String)
+      fast = DevCmd.fast_build(mut b.live, paths, mut @checked)
+      CheckCmd.timing("dev build", t)
+      case fast
+      in DevFast::Unchanged
+      in DevFast::Failed
+        tell!(mut running)
+        DevCmd.note("the old code keeps running until the errors are fixed")
+      in DevFast::Swap(mir)
+        t = Os.clock_mono
+        swapped = running.swap!(mir, b.live.project.map)
+        CheckCmd.timing("swap", t)
+        if swapped.is_a?(DevFail)
+          DevCmd.note("restarting: #{swapped.message} (state is lost)")
+          running.close!
+          return nil
+        end
+        b.live.stale = Hir::SortedSet(Hir::FuncId).new
+        b.live.moved = Hir::SortedSet(Hir::FuncId).new
+        tell!(mut running)
+        told!(mut running, swapped)
+        DevCmd.report_swap(swapped)
+      in DevFast::Slow
+        nb = DevCmd.full_build(@path, mut @checked)
+        if nb.is_a?(DevBroken)
+          DevCmd.report(nb.project, mut @checked)
+          tell!(mut running)
+          @watch.set(nb.watch)
+          DevCmd.note("the old code keeps running until the errors are fixed")
+        elsif nb.live.print != b.live.print
+          DevCmd.note("restarting: declarations changed (state is lost)")
+          running.close!
+          return nb
+        else
+          t = Os.clock_mono
+          swapped = running.swap!(nb.mir, nb.live.project.map)
+          CheckCmd.timing("swap", t)
+          if swapped.is_a?(DevFail)
+            DevCmd.note("restarting: #{swapped.message} (state is lost)")
+            running.close!
+            return nb
+          end
+          tell!(mut running)
+          told!(mut running, swapped)
+          DevCmd.report_swap(swapped)
+          @watch.set(nb.live.watch)
+          b = nb
+        end
+      end
+    end
+    nil
+  end
+
+  # Tells the program a swap is in, if it changed code.
+  private def told!(mut running : DevRunning, swap : Mir::Swap) : Nil
+    return if swap.changed.empty?
+    if e = running.swapped!
+      DevCmd.note("couldn't tell the program about the swap: #{e.message}")
+    end
+  end
+
+  # Sends the program the latest check's diagnostics.
+  private def tell!(mut running : DevRunning) : Nil
+    if e = running.tell_diagnostics!(@checked.json)
+      DevCmd.note("couldn't tell the program about the check: #{e.message}")
+    end
+  end
+
+  # One event while the program runs.
+  private def handle!(own ev : DevEvent, mut running : DevRunning, mut b : DevBuilt, mut state : DevState, mut changed : Array(String)) : Nil
+    case ev
+    in DevEvent::Changed(paths)
+      paths.each { |x| changed << x }
+    in DevEvent::Ended(g)
+      if g == @generation && state == DevState::Running
+        # A panic's report is the program's own (exit code 101).
+        if running.exit_code! == 101
+          state = DevState::Panicked
+          DevCmd.note("the program panicked; waiting for changes")
+        else
+          state = DevState::Exited
+          DevCmd.note("the program exited; waiting for changes")
+        end
+      end
+    in DevEvent::NewRain
+      @new_rain = true
+    in DevEvent::Panic(raw)
+      STDERR.print(running.positions.render(raw))
+    in DevEvent::Api(req)
+      a = answer!(req, mut running, b.live, mut state)
+      _ = req.reply.send(a)
+    end
+  end
+
+  # The JSON of `GET /inspect`.
+  def self.inspect_json(map : Diagnostics::SourceMap, fibers : Array(FiberInfo), state : String) : JsonValue
+    fs = [] of JsonValue
+    fibers.each do |f|
+      frames = [] of JsonValue
+      f.frames.each do |fr|
+        locals = [] of {String, JsonValue}
+        fr.locals.each do |l|
+          locals << {l.name, JsonValue::Obj([{"type", JsonValue.opt(l.ty)}, {"value", JsonValue::Str(l.value)}])}
+        end
+        frames << JsonValue::Obj([{"id", JsonValue::Int(fr.id)}, {"function", JsonValue::Str(fr.function)}, {"at", DevCmd.location(map, fr.span)}, {"locals", JsonValue::Obj(locals)}])
+      end
+      fs << JsonValue::Obj([{"id", JsonValue::Int(f.id)}, {"state", JsonValue::Str(f.state)}, {"frames", JsonValue::Arr(frames)}])
+    end
+    JsonValue::Obj([{"version", JsonValue::Int(1)}, {"state", JsonValue::Str(state.clone)}, {"fibers", JsonValue::Arr(fs)}])
+  end
+
+  # Answers an API request for the running program.
+  private def answer!(req : ApiRequest, mut running : DevRunning, live : DevLive, mut state : DevState) : ApiAnswer
+    if a = DevCmd.diagnostics_answer(req, @checked)
+      return a
+    end
+    if req.method == "GET" && req.path == "/inspect"
+      return DevLoop.answer_inspect(mut running, live, state)
+    end
+    if req.method == "POST" && req.path == "/eval"
+      return answer_eval(req, mut running, live, state)
+    end
+    if req.method == "POST" && req.path == "/snapshot"
+      return DevCmd.error(409, "the program isn't running") if state != DevState::Running
+      return DevLoop.answer_snapshot(running.snapshot!)
+    end
+    if req.method == "POST" && req.path == "/rollback"
+      return DevLoop.answer_rollback(req, mut running, mut state)
+    end
+    DevCmd.error(404, "no endpoint #{req.method} #{req.path}; there are GET /inspect, GET /diagnostics, POST /eval, POST /snapshot and POST /rollback")
+  end
+
+  private def self.answer_inspect(mut running : DevRunning, live : DevLive, state : DevState) : ApiAnswer
+    name = DevLoop.state_name(state)
+    if state != DevState::Running
+      return ApiAnswer.new(status: 200, body: DevLoop.inspect_json(live.project.map, [] of FiberInfo, name))
+    end
+    got = running.inspect!(live.project.map)
+    return DevCmd.error(500, got.message) if got.is_a?(DevFail)
+    ApiAnswer.new(status: 200, body: DevLoop.inspect_json(live.project.map, got, name))
+  end
+
+  # A state's name (`DevState#name`, on a value flow typing hasn't
+  # narrowed).
+  def self.state_name(state : DevState) : String = state.name
+
+  private def answer_eval(req : ApiRequest, mut running : DevRunning, live : DevLive, state : DevState) : ApiAnswer
+    code = ""
+    has_code = false
+    frame : Int64? = nil
+    if body = req.body
+      if c = body["code"]?
+        if text = c.as_s_or_nil
+          code = text
+          has_code = true
+        end
+      end
+      if fv = body["frame"]?
+        if n = fv.as_i_or_nil
+          frame = n if n >= 0
+        end
+      end
+    end
+    if !has_code
+      return DevCmd.error(400, "send {\"code\": \"...\"}, and optionally \"frame\": an id from /inspect")
+    end
+    return DevCmd.error(409, "the program isn't running") if state != DevState::Running
+    locals = [] of {String, String}
+    if fr = frame
+      found = running.frame_locals(fr)
+      return DevCmd.error(404, "there's no frame #{fr}") if found.nil?
+      locals = found
+    end
+    built = DevCmd.build_eval(@path, live.print, code, locals)
+    return built if built.is_a?(ApiAnswer)
+    r = running.eval!(built[0], built[1], frame)
+    if r.is_a?(DevFail)
+      return DevCmd.error(409, "can't run it now: #{r.message}")
+    end
+    if r.is_a?(EvalPanic)
+      if p = running.parse_panic(r.raw)
+        d = BuildCmd.panic_diagnostic(built[1], p)
+        list = DevCmd.diagnostics_json(built[1], [d])
+        return ApiAnswer.new(status: 200, body: JsonValue::Obj([{"panic", DevLoop.first_of(list)}]))
+      end
+      return ApiAnswer.new(status: 500, body: JsonValue::Obj([{"error", JsonValue::Str("the snippet panicked")}, {"report", JsonValue::Str(r.raw)}]))
+    end
+    if v = r
+      return ApiAnswer.new(status: 200, body: JsonValue::Obj([{"value", JsonValue::Str(v[0])}, {"type", JsonValue::Str(v[1])}]))
+    end
+    ApiAnswer.new(status: 200, body: JsonValue::Obj([{"value", JsonValue::Null}]))
+  end
+
+  private def self.answer_snapshot(s : Int64 | {Int64, String}) : ApiAnswer
+    if s.is_a?(Int64)
+      return ApiAnswer.new(status: 200, body: JsonValue::Obj([{"id", JsonValue::Str("s#{s}")}]))
+    end
+    DevCmd.error(s[0], s[1])
+  end
+
+  private def self.answer_rollback(req : ApiRequest, mut running : DevRunning, mut state : DevState) : ApiAnswer
+    id : Int64? = nil
+    if body = req.body
+      if v = body["id"]?
+        if s = v.as_s_or_nil
+          if s.starts_with?("s")
+            id = DevLoop.usize(s.byte_slice(1, s.bytesize - 1))
+          end
+        end
+      end
+    end
+    missing = ApiAnswer.new(status: 404, body: DevApiServer.error("no such snapshot; send {\"id\": \"s1\"}"))
+    return missing if id.nil?
+    n = id
+    r = running.rollback!(n, alive: state == DevState::Running)
+    return DevCmd.error(500, "the rollback failed: #{r.message}") if r.is_a?(DevFail)
+    return missing if r == false
+    DevCmd.note("rolled back to s#{n}; running") if state != DevState::Running
+    state = DevState::Running
+    ApiAnswer.new(status: 200, body: JsonValue::Obj([{"ok", JsonValue::Boolean(true)}]))
+  end
+
+  # A list's first item, or null.
+  def self.first_of(list : JsonValue) : JsonValue
+    case list
+    in JsonValue::Arr(items)
+      return items[0].clone if !items.empty?
+    else
+    end
+    JsonValue::Null
+  end
+
+  # A `usize` as Rust parses one: digits only (a `+` first too).
+  #
+  # ```rain
+  # DevLoop.usize("12") # => 12
+  # DevLoop.usize("x").nil? # => true
+  # ```
+  def self.usize(s : String) : Int64?
+    t = s.starts_with?("+") ? s.byte_slice(1, s.bytesize - 1) : s.clone
+    return nil if t.empty?
+    t.each_char { |c| return nil if c < '0' || c > '9' }
+    t.to_i64
+  end
+end

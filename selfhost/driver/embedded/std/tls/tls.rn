@@ -1,0 +1,133 @@
+# TLS over OpenSSL 3 (`require "tls"`, the `Tls` namespace; SPEC §14):
+# contexts with certificates and what to trust, and `Tls::Socket`, a TLS
+# connection over a `TcpStream` whose calls park the fiber while they wait,
+# like the TCP socket's. Servers can pick a certificate by the name a
+# client asks for (`Context#on_server_name!`). HTTPS is in `require "http"`.
+#
+#     ctx = try Tls::Context.server("cert.pem", "key.pem")
+#     tcp = try listener.accept
+#     tls = try Tls::Socket.server(tcp, ctx)
+#
+# `Tls::PublicKey` and `Tls::PrivateKey` encrypt and decrypt small secrets
+# with RSA (OAEP), as MySQL's password plugins do without TLS.
+#
+# Not on WASM (E0910). Programs need only `net` (and `fs.read` to load
+# files).
+#
+# ```rain
+# require "tls"
+#
+# Tls::Context.client.is_a?(Tls::Context) # => true
+# ```
+
+require "./lib"
+require "./context"
+require "./socket"
+require "./rsa"
+require "./error"
+
+# The DNS names in the subjectAltName extension of the first certificate
+# in PEM text (a chain file's first is the server's own), lowercased and
+# in the certificate's order; wildcards (`*.example.com`) as written.
+# Other kinds of names (IP addresses, e-mail) and the subject's common
+# name are left out, so a certificate without SAN DNS names gives an
+# empty array. So are names no host can have: empty ones, and those with a
+# space, a control character (a zero byte, a line break) or a byte past
+# ASCII. A `TlsError` if the text holds no certificate OpenSSL can read.
+# What a server picking certificates by name (SNI) reads them with.
+#
+# ```rain
+# require "tls"
+#
+# Tls.certificate_names("not PEM").is_a?(Tls::TlsError) # => true
+# ```
+def certificate_names(pem : String) : Array(String) | TlsError
+  names = [] of String
+  read = false
+  unsafe do
+    LibCrypto.err_clear_error
+    bio = LibCrypto.bio_new(LibCrypto.bio_s_mem)
+    if bio != 0
+      if pem.empty? || LibCrypto.bio_write(bio, pem, pem.bytesize.to_i32) > 0
+        cert = LibCrypto.pem_read_x509(bio, 0_u64, 0_u64, "")
+        if cert != 0
+          read = true
+          # NID_subject_alt_name; null when the extension isn't there.
+          stack = LibCrypto.x509_get_ext_d2i(cert, 85_i32, 0_u64, 0_u64)
+          if stack != 0
+            count = LibCrypto.sk_num(stack)
+            i = 0_i32
+            while i < count
+              kind = 0_i32
+              text = LibCrypto.general_name_get0_value(LibCrypto.sk_value(stack, i), pointerof(kind))
+              # GEN_DNS: an IA5String.
+              if kind == 2_i32 && text != 0
+                data = LibCrypto.asn1_string_get0_data(text)
+                size = LibCrypto.asn1_string_length(text).to_i64
+                bytes = [] of UInt8
+                usable = size > 0
+                j = 0
+                while !data.null? && j < size
+                  # `!` to `~`: a zero byte in a name makes C programs read
+                  # another, shorter one (CVE-2009-2408).
+                  usable = false if data[j] < 33_u8 || data[j] > 126_u8
+                  bytes << data[j]
+                  j += 1
+                end
+                names << String.from_bytes(bytes).downcase if usable
+              end
+              i += 1_i32
+            end
+            LibCrypto.general_names_free(stack)
+          end
+          LibCrypto.x509_free(cert)
+        end
+      end
+      LibCrypto.bio_free(bio)
+    end
+    # Decoders may leave entries even when they succeed; nothing stays in
+    # this thread's error queue (SPEC §9).
+    LibCrypto.err_clear_error if read
+  end
+  return TlsError.from_queue("Reading the certificate") unless read
+  names
+end
+
+# The OpenSSL library the program runs with, as OpenSSL names it:
+# "OpenSSL 3.5.9 29 Sep 2026". It's the system's (Homebrew's `openssl@3`,
+# the distribution's `libssl3`), loaded when the program starts, so it can
+# be older or newer than the one the program was built against; log it,
+# or compare `library_version_number` with a release that has the fixes
+# you need.
+#
+# ```rain
+# require "tls"
+#
+# Tls.library_version.starts_with?("OpenSSL 3.") # => true
+# ```
+def library_version : String
+  unsafe do
+    p = LibCrypto.openssl_version(0)
+    return String.from_c(p) unless p.null?
+  end
+  ""
+end
+
+# OpenSSL's version as a number, 0xMNN00PP0: 3.5.9 is 0x30500090 and
+# 3.6.5 is 0x30600050. A fix that came out on two release lines needs a
+# check per line: CVE-2026-72897 is fixed in 3.5.9 and 3.6.5, so with
+# `v = Tls.library_version_number`, `(v >= 0x30500090 && v < 0x30600000) ||
+# v >= 0x30600050` (3.6.0 to 3.6.4 are above 3.5.9 but not fixed).
+#
+# ```rain
+# require "tls"
+#
+# Tls.library_version_number >= 0x30000000 # => true
+# ```
+def library_version_number : Int64
+  n : LibC::ULong = 0
+  unsafe do
+    n = LibCrypto.openssl_version_num
+  end
+  n.to_i64
+end

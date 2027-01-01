@@ -1,0 +1,359 @@
+# A server that says what a test tells it to, and keeps what it's sent.
+require "postgres"
+require "./helper"
+require "base64"
+require "crypto"
+require "digest"
+require "tls"
+
+FIXTURES = "../tests/fixtures/postgres/"
+SALT = "c29tZSBzYWx0IGhlcmU="
+
+# What the server does next.
+@[Derive(Clone)]
+enum Step
+  # Sends these bytes, whatever they are.
+  Send(bytes : Array(UInt8))
+  # Sends this many times the letter x, a little at a time, so that it
+  # takes no memory worth measuring here.
+  Flood(size : Int64)
+  # Waits for one message from the client.
+  Read
+  # Waits for all of a command, up to the message that ends it.
+  Command
+  # Goes on with TLS, with this certificate's name in the fixtures.
+  Secure(name : String)
+  # The first message of a SCRAM login, in which NONCE stands for the
+  # client's.
+  Challenge(text : String)
+  # The last one, with the proof of `password` and `after` behind it.
+  Prove(password : String, after : String)
+  # Sends nothing more until the client has gone, keeping what it sends.
+  Wait
+end
+
+# A message as it came. The first ones, which have no letter, have 0.
+@[Derive(Clone)]
+struct Message
+  getter letter : UInt8
+  getter body : Array(UInt8)
+end
+
+# What came of a conversation.
+struct Talk
+  # What the client's side gave.
+  getter said : String
+  # What the client sent.
+  getter messages : Array(Message)
+
+  # The letters of the messages, `-` for the first ones.
+  def letters : String = @messages.map { |m| m.letter == 0 ? "-" : String.from_bytes([m.letter]) }.join("")
+
+  def text(i : Int64) : String = i < @messages.size ? String.from_bytes(@messages[i].body) : ""
+
+  # Whether the client sent `part` anywhere.
+  def sent?(part : String) : Bool = @messages.any? { |m| holds?(m.body, part.bytes) }
+end
+
+# ----- making messages -----
+
+def number(n : Int64, width : Int64) : Array(UInt8)
+  out = [] of UInt8
+  width.times { |i| out << ((n >> ((width - 1 - i) * 8)) & 255).to_u8 }
+  out
+end
+
+def ended(text : String) : Array(UInt8) = text.bytes + [0_u8]
+
+# A message: its letter, its length and `body`.
+def msg(letter : String, body : Array(UInt8) = [] of UInt8) : Array(UInt8) = letter.bytes + number(body.size + 4, 4) + body
+
+# One that says it has `size` bytes after its length, whatever it has.
+def lying(letter : String, size : Int64, body : Array(UInt8) = [] of UInt8) : Array(UInt8) = letter.bytes + number(size + 4, 4) + body
+
+def all(parts : Array(Array(UInt8))) : Array(UInt8)
+  out = [] of UInt8
+  parts.each { |p| out.concat!(p.clone) }
+  out
+end
+
+def login_step(n : Int64, rest : Array(UInt8) = [] of UInt8) : Array(UInt8) = msg("R", number(n, 4) + rest)
+
+def scram_offer(names : Array(String) = ["SCRAM-SHA-256"]) : Array(UInt8) = login_step(10, all(names.map { |n| ended(n) }) + [0_u8])
+
+def setting(name : String, value : String) : Array(UInt8) = msg("S", ended(name) + ended(value))
+
+def ready(state : String = "I") : Array(UInt8) = msg("Z", state.bytes)
+
+# All that follows a login that went well.
+def let_in : Array(UInt8)
+  all([login_step(0), setting("server_version", "17.2"), setting("client_encoding", "UTF8"), msg("K", number(4242, 4) + number(1, 4)), ready])
+end
+
+def field(letter : String, text : String) : Array(UInt8) = letter.bytes + ended(text)
+
+def failure(state : String, text : String, severity : String = "ERROR") : Array(UInt8)
+  msg("E", field("S", severity) + field("V", severity) + field("C", state) + field("M", text) + [0_u8])
+end
+
+def notice(text : String) : Array(UInt8) = msg("N", field("S", "NOTICE") + field("V", "NOTICE") + field("C", "00000") + field("M", text) + [0_u8])
+
+def column(name : String, type_oid : Int64, form : Int64 = 0) : Array(UInt8)
+  ended(name) + number(0, 4) + number(0, 2) + number(type_oid, 4) + number(65_535, 2) + number(4_294_967_295, 4) + number(form, 2)
+end
+
+def columns(parts : Array(Array(UInt8))) : Array(UInt8) = msg("T", number(parts.size, 2) + all(parts))
+
+def row(values : Array(String)) : Array(UInt8)
+  msg("D", number(values.size, 2) + all(values.map { |v| number(v.bytesize, 4) + v.bytes }))
+end
+
+def done(tag : String) : Array(UInt8) = msg("C", ended(tag))
+
+# What comes before a statement's rows: one column of TEXT, unless told.
+def opened(type_oid : Int64 = 25) : Array(UInt8) = all([msg("1"), msg("2"), columns([column("c", type_oid)])])
+
+# The answer to a statement with these rows.
+def rows_of(values : Array(String)) : Array(UInt8) = all([opened, all(values.map { |v| row([v]) }), done("SELECT #{values.size}"), ready])
+
+# A login without a password, over a plain connection; the tests about what
+# comes after start with it.
+def welcome : Array(Step) = [Step::Read, Step::Send(let_in)]
+
+# ----- the conversation -----
+
+struct Line
+  @link : TcpStream | Tls::Socket | Nil
+  @rest : Array(UInt8) = [] of UInt8
+  # Whether the login has begun: from then on messages have a letter.
+  @begun : Bool = false
+  # The SCRAM login's messages so far, which its proofs are about.
+  @covered : String = ""
+  @challenge : String = ""
+  getter messages : Array(Message) = [] of Message
+
+  def self.over(own tcp : TcpStream) : Line = Line.new(link: tcp)
+
+  # At most `max` bytes more. A message's own bytes and no others are asked
+  # for, since TLS may begin right after them.
+  private def more!(max : Int64) : Bool
+    limit = Time.monotonic + 20.seconds
+    got = case @link
+          in TcpStream then @link.read_bytes(max, limit)
+          in Tls::Socket then @link.read_bytes!(max, limit)
+          in Nil then return false
+          end
+    return false if !got.is_a?(Array(UInt8)) || got.empty?
+    @rest.concat!(got)
+    true
+  end
+
+  private def take!(n : Int64) : Array(UInt8)?
+    while @rest.size < n
+      return nil unless more!(n - @rest.size)
+    end
+    taken = @rest[0, n]
+    @rest = @rest[n, @rest.size - n]
+    taken
+  end
+
+  # Whether a message came.
+  def read! : Bool
+    letter = @begun ? (take!(1) || return false)[0] : 0_u8
+    head = take!(4) || return false
+    size = 0
+    head.each { |b| size = size * 256 + b.to_i64 }
+    body = take!(size - 4) || return false
+    @begun = true if !@begun && body.size > 4 && body[1] == 3_u8
+    @messages << Message.new(letter, body)
+    true
+  end
+
+  def command! : Bool
+    while read!
+      return true if @messages[@messages.size - 1].letter == 83_u8
+    end
+    false
+  end
+
+  def send!(bytes : Array(UInt8))
+    limit = Time.monotonic + 20.seconds
+    # The client may have given up already, which is what many tests are
+    # about.
+    case @link
+    in TcpStream then _ = @link.write_bytes(bytes, limit)
+    in Tls::Socket then _ = @link.write_bytes!(bytes, limit)
+    in Nil then nil
+    end
+  end
+
+  def secure!(name : String) : Bool
+    context = Tls::Context.server(FIXTURES + name + ".pem", FIXTURES + name + ".key")
+    tcp = @link.take!
+    return false if !context.is_a?(Tls::Context) || !tcp.is_a?(TcpStream)
+    made = Tls::Socket.server(tcp, context, Time.monotonic + 20.seconds)
+    return false if !made.is_a?(Tls::Socket)
+    @link = made
+    true
+  end
+
+  private def last : String = @messages.empty? ? "" : String.from_bytes(@messages[@messages.size - 1].body)
+
+  def challenge!(text : String)
+    # The method, a zero, a length, a header up to the second comma, and
+    # the part that counts.
+    said = last
+    at = said.byte_index(",,") || 0
+    bare = said.byte_slice(at + 2)
+    nonce = bare.byte_slice((bare.byte_index("r=") || 0) + 2)
+    @challenge = text.gsub("NONCE", nonce)
+    @covered = "#{bare},#{@challenge}"
+    send!(login_step(11, @challenge.bytes))
+  end
+
+  def prove!(password : String, after : String)
+    answer = last
+    covered = "#{@covered},#{answer.byte_slice(0, answer.byte_index(",p=") || 0)}"
+    salt = Base64.decode(SALT)
+    count = (@challenge.split("i=")[1].split(",")[0]).to_i64 || 4096
+    if salt.is_a?(Array(UInt8))
+      salted = Crypto::Pkcs5.pbkdf2_hmac_bytes(password.bytes, salt, count, Digest::Algorithm::Sha256, key_size: 32)
+      if salted.is_a?(Array(UInt8))
+        proof = Digest::Hmac.digest_bytes(Digest::Hmac.digest_bytes(salted, "Server Key".bytes), covered.bytes)
+        send!(login_step(12, "v=#{Base64.strict_encode_bytes(proof)}#{after}".bytes))
+      end
+    end
+  end
+end
+
+private def serve(own tcp : TcpStream, steps : Array(Step)) : Array(Message)
+  line = Line.over(tcp)
+  steps.each do |step|
+    going = case step
+            in Send(bytes)
+              line.send!(bytes)
+              true
+            in Flood(size)
+              piece = ("x" * 65_536).bytes
+              left = size
+              while left > 0
+                line.send!(piece[0, left < piece.size ? left : piece.size])
+                left -= piece.size
+              end
+              true
+            in Read then line.read!
+            in Command then line.command!
+            in Secure(name) then line.secure!(name)
+            in Challenge(text)
+              line.challenge!(text)
+              true
+            in Prove(password, after)
+              line.prove!(password, after)
+              true
+            in Wait
+              while line.read!
+                nil
+              end
+              false
+            end
+    return line.messages.clone if !going
+  end
+  line.messages.clone
+end
+
+# Runs `client` against a server that takes one connection and does
+# `steps`. The options it's given use no TLS and no password.
+def talk(steps : Array(Step), client : Options -> String) : Talk
+  server = TcpListener.bind("127.0.0.1", 0)
+  return Talk.new("no listener", [] of Message) if !server.is_a?(TcpListener)
+  options = Options.new(host: "localhost", port: server.port, user: "ada", ssl_mode: SslMode::Disabled, io_timeout: 10.seconds)
+  result = scope(timeout: 60.seconds) do |s|
+    serving = s.spawn { serve(try server.accept, steps) }
+    said = client.call(options)
+    came = serving.wait
+    came.is_a?(Array(Message)) ? Talk.new(said, came) : Talk.new(said, [] of Message)
+  end
+  result.is_a?(Talk) ? result : Talk.new("the fake server failed", [] of Message)
+end
+
+# How connecting went, in a word or a line, for a test to compare.
+def outcome(options : Options) : String
+  c = Postgres.connect(options)
+  case c
+  in Connection then "in"
+  in PostgresError then c.to_s
+  in Cancelled then "cancelled"
+  end
+end
+
+# What a statement's first column is, row by row, or its error, and whether
+# the connection is still good.
+def ask!(mut c : Connection, sql : String = "select") : String
+  rows = c.query_all!(sql)
+  said = case rows
+         in Array(Row) then rows.map { |row| text_of(row.string_or_nil(0)) }.join(",")
+         in PostgresError then rows.to_s
+         in Cancelled then "cancelled"
+         end
+  "#{said}#{c.usable? ? "" : " (closed)"}"
+end
+
+# Logs in and asks `times` times.
+def asked(options : Options, times : Int64 = 1) : String
+  made = Postgres.connect(options)
+  return "login: #{made}" if made.is_a?(PostgresError)
+  return "cancelled" if made.is_a?(Cancelled)
+  c = made
+  said = [] of String
+  times.times { |_| said << ask!(mut c) }
+  said.join(" | ")
+end
+
+# The same against a server that lets everyone in, waits for each command
+# and gives these answers.
+def answered(answers : Array(Array(UInt8))) : Talk
+  steps = welcome
+  answers.each do |a|
+    steps << Step::Command
+    steps << Step::Send(a.clone)
+  end
+  steps << Step::Wait
+  count = answers.size
+  talk(steps) { |o| asked(o, count) }
+end
+
+def text_of(value : String | Nil | PostgresError) : String
+  case value
+  in String then value.clone
+  in Nil then "NULL"
+  in PostgresError then value.to_s
+  end
+end
+
+# Whether `part` is anywhere in `whole`.
+def holds?(whole : Array(UInt8), part : Array(UInt8)) : Bool
+  i = 0
+  while i + part.size <= whole.size
+    return true if whole[i, part.size] == part
+    i += 1
+  end
+  false
+end
+
+lib LibUsage
+  fun getrusage(who : LibC::Int, usage : Pointer(UInt8)) : LibC::Int
+end
+
+# The most memory this process has had at once, in bytes.
+def peak_memory : Int64
+  room = [] of UInt8
+  room.resize!(144, 0_u8)
+  unsafe do
+    LibUsage.getrusage(0_i32, room.to_unsafe)
+  end
+  # It comes after two times of 16 bytes each.
+  size = 0
+  8.times { |i| size = size * 256 + room[39 - i].to_i64 }
+  # macOS counts bytes, Linux KiB: no process is so small in bytes.
+  size < 1_000_000 ? size * 1024 : size
+end

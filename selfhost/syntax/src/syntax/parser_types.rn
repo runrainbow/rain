@@ -1,0 +1,354 @@
+# crates/syntax/src/parser/types.rs: type expressions and `case ... in`
+# patterns, as methods of `Parser` (parser.rn).
+
+require "diagnostics"
+require "./ast"
+require "./token"
+require "./lexer"
+require "./parser"
+
+struct Parser
+  # A type: `A`, `A | B`, `T?`, `Array(T)`, `{A, B}`, `(A) -> B`, `self`.
+  private(drop) def ty! : Type | Abort
+    try enter!
+    r = ty_inner!
+    @depth -= 1
+    r
+  end
+
+  private(drop) def ty_inner! : Type | Abort
+    start = peek_span.start
+    first = try ty_arrow!
+    return first if !at_op("|")
+    members = [first]
+    while at_op("|")
+      advance!
+      members << try ty_arrow!
+    end
+    Type.new(kind: TypeKind::Union(members), span: span_from(start))
+  end
+
+  # A constraint in `forall T : A & B`.
+  private(drop) def ty_single_for_constraint! : Type | Abort = ty_arrow!
+
+  private(drop) def can_start_type : Bool
+    i = cur
+    case @toks[i].tok
+    in Const then return true
+    else
+      nil
+    end
+    @toks[i].op?("::") || @toks[i].op?("{") || @toks[i].op?("(") || @toks[i].kw?("self")
+  end
+
+  # `mut` before a proc type's parameter (`mut List -> Nil`), if it's
+  # there.
+  private def eat_proc_mut! : Bool
+    case @toks[cur].tok
+    in Ident(w)
+      return false if w != "mut"
+    else
+      return false
+    end
+    advance!
+    true
+  end
+
+  # A single type, optionally followed by `-> R` (a one-parameter proc).
+  private(drop) def ty_arrow! : Type | Abort
+    start = peek_span.start
+    mutable = eat_proc_mut!
+    single = try ty_single!
+    if mutable && !at_op("->")
+      return unexpected!("`->` after a proc type's `mut` parameter")
+    end
+    if at_op("->")
+      advance!
+      ret : Box(Type)? = nil
+      if can_start_type
+        ret = Box.new(try ty!)
+      end
+      return Type.new(kind: TypeKind::ProcType([single], [mutable], ret), span: span_from(start))
+    end
+    single
+  end
+
+  # A generic argument: a type, or an integer (`StaticArray(UInt8, 16)`;
+  # a minus sign is kept so the checker can explain it, E0513).
+  private(drop) def ty_arg! : Type | Abort
+    arg = try ty_arg_inner!
+    # `N + 1`: arithmetic on sizes isn't in Rain yet (E0513).
+    i = cur
+    if @toks[i].op?("+") || @toks[i].op?("-") || @toks[i].op?("*") || @toks[i].op?("/") || @toks[i].op?("//") || @toks[i].op?("%") || @toks[i].op?("**")
+      return fatal!(Diag.at(Diagnostics::Codes::E0513, "an integer type argument can't be computed: write a number or an integer parameter", @toks[i].span, help: "arithmetic on sizes (`N + 1`) may come later (SPEC §5); take the size as another parameter"))
+    end
+    arg
+  end
+
+  private(drop) def ty_arg_inner! : Type | Abort
+    next_int = false
+    case @toks[at(1)].tok
+    in Int then next_int = true
+    else
+      nil
+    end
+    neg = at_op("-") && next_int
+    is_int = false
+    case @toks[cur].tok
+    in Int then is_int = true
+    else
+      nil
+    end
+    return ty! if !neg && !is_int
+    start = peek_span.start
+    advance! if neg
+    text = ""
+    bt = bump!
+    case bt.tok
+    in Int(s) then text = s
+    else
+      nil
+    end
+    text = "-#{text}" if neg
+    Type.new(kind: TypeKind::IntArg(text), span: span_from(start))
+  end
+
+  private(drop) def ty_single! : Type | Abort
+    t = peek
+    start = t.span.start
+    if t.kw?("self")
+      advance!
+      return ty_suffixes!(Type.new(kind: TypeKind::SelfType, span: t.span), start)
+    elsif t.op?("{")
+      advance!
+      elems = [try ty!]
+      while eat_op!(",")
+        elems << try ty!
+      end
+      try expect_op!("}")
+      return ty_suffixes!(Type.new(kind: TypeKind::TupleType(elems), span: span_from(start)), start)
+    elsif t.op?("(")
+      advance!
+      params = [] of Type
+      muts = [] of Bool
+      if !at_op(")")
+        while true
+          # `(mut A, B) -> R`; in `(mut A -> B)` the `mut` is the inner
+          # proc's, which `ty!` reads.
+          save = @pos
+          mutable = eat_proc_mut!
+          one : Type? = try ty!
+          inner = false
+          case one.kind
+          in ProcType(ps, _, _) then inner = ps.size == 1
+          else
+            nil
+          end
+          if mutable && inner && !@toks[save + 1].op?("(")
+            @pos = save
+            one = try ty!
+            mutable = false
+          end
+          muts << mutable
+          params << one
+          break if !eat_op!(",")
+        end
+      end
+      try expect_op!(")")
+      if at_op("->")
+        advance!
+        ret : Box(Type)? = nil
+        if can_start_type
+          ret = Box.new(try ty!)
+        end
+        return Type.new(kind: TypeKind::ProcType(params, muts, ret), span: span_from(start))
+      end
+      if params.size != 1 || muts[0]
+        return unexpected!("`->` after a proc type's parameters")
+      end
+      if one = params.pop!
+        return ty_suffixes!(one, start)
+      end
+      return unexpected!("a type")
+    else
+      is_path = t.op?("::")
+      is_typeof = false
+      case t.tok
+      in Const then is_path = true
+      in Ident(n) then is_typeof = n == "typeof"
+      else
+        nil
+      end
+      if is_path
+        path = try path!
+        args = [] of Type
+        if at_op("(") && !@toks[cur].space_before
+          advance!
+          args << try ty_arg!
+          while eat_op!(",")
+            args << try ty_arg!
+          end
+          try expect_op!(")")
+        end
+        return ty_suffixes!(Type.new(kind: TypeKind::Named(path, args), span: span_from(start)), start)
+      elsif is_typeof
+        return fatal!(Diag.at(Diagnostics::Codes::E0108, "`typeof` isn't in Rain", t.span, help: "write the type"))
+      end
+      return unexpected!("a type")
+    end
+  end
+
+  # The suffixes after a single type: `T?`, `T*`, `T**` (the end of the
+  # Rust `ty_single`).
+  private(drop) def ty_suffixes!(own ty : Type, start : Int64) : Type | Abort
+    out = ty
+    # Suffixes: `T?`, `T*`, `T**`.
+    while true
+      n = cur
+      break if @toks[n].space_before
+      if @toks[n].op?("?")
+        advance!
+        out = Type.new(kind: TypeKind::Nilable(Box.new(out)), span: span_from(start))
+      elsif @toks[n].op?("*")
+        advance!
+        out = Type.new(kind: TypeKind::PointerType(Box.new(out)), span: span_from(start))
+      elsif @toks[n].op?("**")
+        advance!
+        inner = Type.new(kind: TypeKind::PointerType(Box.new(out)), span: span_from(start))
+        out = Type.new(kind: TypeKind::PointerType(Box.new(inner)), span: span_from(start))
+      else
+        break
+      end
+    end
+    out
+  end
+
+  # A `case ... in` pattern.
+  private(drop) def pattern! : AstPattern | Abort
+    try enter!
+    r = pattern_inner!
+    @depth -= 1
+    r
+  end
+
+  private(drop) def pattern_inner! : AstPattern | Abort
+    t = peek
+    start = t.span.start
+    word : String? = nil
+    literal = t.kw?("true") || t.kw?("false") || t.kw?("nil")
+    string = false
+    interpolated = false
+    path = t.op?("::")
+    case t.tok
+    in Ident(n) then word = n
+    in Int, Float, CharTok then literal = true
+    in Str(parts)
+      string = true
+      parts.each do |p|
+        case p
+        in Interp then interpolated = true
+        else
+          nil
+        end
+      end
+    in Const then path = true
+    else
+      nil
+    end
+    next_number = false
+    case @toks[at(1)].tok
+    in Int, Float then next_number = true
+    else
+      nil
+    end
+    if w = word
+      advance!
+      if w == "_"
+        return pat(PatternKind::Wildcard, start)
+      else
+        declare!(w)
+        return pat(PatternKind::Bind(Name.new(text: w, span: t.span)), start)
+      end
+    elsif literal
+      e = try literal_pattern!
+      return pat(PatternKind::Literal(Box.new(e)), start)
+    elsif string
+      if interpolated
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "a string pattern can't use interpolation", t.span))
+      end
+      e = try literal_pattern!
+      return pat(PatternKind::Literal(Box.new(e)), start)
+    elsif t.op?("-") && next_number
+      e = try literal_pattern!
+      return pat(PatternKind::Literal(Box.new(e)), start)
+    elsif path
+      p = try path!
+      if at_op("(") && !@toks[cur].space_before
+        advance!
+        fields = [] of PatternField
+        skip_newlines!
+        while !at_op(")")
+          lt = peek
+          label : Name? = nil
+          case lt.tok
+          in Label(l)
+            advance!
+            label = Name.new(text: l, span: span_of(lt.span.start, lt.span.finish - 1))
+          else
+            nil
+          end
+          sub = try pattern!
+          fields << PatternField.new(label: label, pattern: sub)
+          skip_newlines!
+          break if !eat_op!(",")
+          skip_newlines!
+        end
+        try expect_op!(")")
+        return pat(PatternKind::Destructure(p, fields), start)
+      else
+        return pat(PatternKind::PathPat(p), start)
+      end
+    elsif t.op?("{")
+      # `{a, 0}`: a tuple's values.
+      advance!
+      ps = [] of AstPattern
+      skip_newlines!
+      while !at_op("}")
+        ps << try pattern!
+        skip_newlines!
+        break if !eat_op!(",")
+        skip_newlines!
+      end
+      try expect_op!("}")
+      if ps.size < 2
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "a tuple pattern needs at least two values", span_from(start)))
+      end
+      return pat(PatternKind::TuplePat(ps), start)
+    else
+      return unexpected!("a pattern")
+    end
+  end
+
+  private(drop) def pat(own kind : PatternKind, start : Int64) : AstPattern = AstPattern.new(kind: kind, span: span_from(start))
+
+  private(drop) def literal_pattern! : Expr | Abort
+    t = bump!
+    start = t.span.start
+    case t.tok
+    in Int(s) then return Expr.new(kind: ExprKind::IntLit(s), span: t.span)
+    in Float(s) then return Expr.new(kind: ExprKind::FloatLit(s), span: t.span)
+    in CharTok(c) then return Expr.new(kind: ExprKind::CharLit(c), span: t.span)
+    in Str(parts)
+      lit = try str_lit!(parts)
+      return Expr.new(kind: ExprKind::StrExpr(lit), span: t.span)
+    else
+      nil
+    end
+    return Expr.new(kind: ExprKind::BoolLit(true), span: t.span) if t.kw?("true")
+    return Expr.new(kind: ExprKind::BoolLit(false), span: t.span) if t.kw?("false")
+    return Expr.new(kind: ExprKind::NilLit, span: t.span) if t.kw?("nil")
+    # `-`, the only other token the callers let through.
+    inner = try literal_pattern!
+    Expr.new(kind: ExprKind::Unary(UnOp::Neg, Box.new(inner)), span: span_from(start))
+  end
+end

@@ -1,0 +1,610 @@
+# `String` (std/alloc/string.rn): characters and bytes, searching, cutting, replacing, case and
+# reading floats. Expected values come from the documentation, from Unicode's data (case
+# mappings, White_Space, how invalid UTF-8 is replaced; worked out with Python in `expected.py`),
+# or from a slow and obvious version written here.
+lib LibC
+  fun strdup(text : String) : UInt8*
+  fun free(pointer : UInt8*)
+end
+
+# Text of few different characters, of 1, 2, 3 and 4 bytes, so that much of it repeats.
+def few(picks : Array(UInt8)) : String
+  picks.map { |b| ['a', 'b', 'é', '€', '😀'][(b % 5_u8).to_i64] }.join
+end
+
+# Every character index where `wanted` is in `text`, overlapping ones too.
+def places(text : String, wanted : String) : Array(Int64)
+  chars = text.chars
+  size = wanted.size
+  out = [] of Int64
+  (chars.size - size + 1).times { |i| out << i if chars[i, size] == wanted.chars }
+  out
+end
+
+# ----- characters and bytes -----
+
+test "size counts characters, bytesize UTF-8 bytes" do
+  text = "a¢€😀"
+  assert_eq(text.size, 4)
+  assert_eq(text.bytesize, 1 + 2 + 3 + 4)
+  assert_eq(text.bytes, [0x61_u8, 0xc2_u8, 0xa2_u8, 0xe2_u8, 0x82_u8, 0xac_u8, 0xf0_u8, 0x9f_u8, 0x98_u8, 0x80_u8])
+  assert_eq(text.chars, ['a', '¢', '€', '😀'])
+  # A combining mark is a character of its own, and so is NUL.
+  assert_eq("e\u{301}\0".size, 3)
+  assert_eq("e\u{301}\0".bytesize, 4)
+  assert_eq("".size, 0)
+  assert_eq("".bytes.size, 0)
+  assert_eq("".chars.size, 0)
+end
+
+property "characters and bytes are the same text, whichever way it's read" do |text : String|
+  chars = text.chars
+  bytes = text.bytes
+  assert_eq(chars.size, text.size)
+  assert_eq(bytes.size, text.bytesize)
+  assert_eq(chars.sum { |c| c.bytesize }, text.bytesize)
+  assert_eq(chars.join, text)
+  assert_eq(String.from_bytes(bytes), text)
+  walked = [] of Char
+  text.each_char { |c| walked << c }
+  assert_eq(walked, chars)
+  text.each_char_with_index do |c, i|
+    assert_eq(c, chars[i])
+    assert_eq(text[i], c)
+    assert_eq(text.char_at(i), c)
+  end
+  stepped = [] of UInt8
+  text.each_byte { |b| stepped << b }
+  assert_eq(stepped, bytes)
+  bytes.each_with_index do |b, i|
+    assert_eq(text.byte_at(i), b)
+    assert_eq(text.byte_at_or_nil(i), b)
+  end
+  assert_eq(text.first_char, chars.first)
+  assert_eq(text.reverse, chars.reverse.join)
+  assert_eq(text.ascii_only?, chars.all? { |c| c.ord < 128 })
+  assert_eq(text.empty?, chars.empty?)
+  nil
+end
+
+test "nothing is outside the ends" do
+  text = "é€"
+  assert_eq(text.char_at(1), '€')
+  assert_eq(text.char_at(2), nil)
+  assert_eq(text.char_at(-1), nil)
+  assert_eq(text.byte_at_or_nil(4), 0xac_u8)
+  assert_eq(text.byte_at_or_nil(5), nil)
+  assert_eq(text.byte_at_or_nil(-1), nil)
+  assert_eq("".first_char, nil)
+end
+
+test "char_at_byte finds a character only where one starts" do
+  text = "é😀"
+  assert_eq(text.char_at_byte(0), 'é')
+  assert_eq(text.char_at_byte(1), nil)
+  assert_eq(text.char_at_byte(2), '😀')
+  [-1, 3, 4, 5, 6].each { |i| assert_eq(text.char_at_byte(i), nil) }
+end
+
+test "invalid UTF-8 becomes U+FFFD, one for each part that could have started a character" do
+  # Unicode 16, section 3.9, "U+FFFD Substitution of Maximal Subparts".
+  assert_eq(String.from_bytes([0xf0_u8, 0x9f_u8, 0x98_u8, 0x61_u8]), "\u{fffd}a")
+  assert_eq(String.from_bytes([0xe2_u8, 0x82_u8]), "\u{fffd}")
+  assert_eq(String.from_bytes([0xc3_u8, 0xc3_u8, 0xa9_u8]), "\u{fffd}é")
+  assert_eq(String.from_bytes([0x61_u8, 0x80_u8, 0x62_u8]), "a\u{fffd}b")
+  # NUL in two bytes, a surrogate, and a code point past U+10FFFF.
+  assert_eq(String.from_bytes([0xc0_u8, 0x80_u8]), "\u{fffd}" * 2)
+  assert_eq(String.from_bytes([0xed_u8, 0xa0_u8, 0x80_u8]), "\u{fffd}" * 3)
+  assert_eq(String.from_bytes([0xf4_u8, 0x90_u8, 0x80_u8, 0x80_u8]), "\u{fffd}" * 4)
+end
+
+test "from_bytes takes a run of the array, up to its end" do
+  bytes = "x€\0y".bytes
+  assert_eq(String.from_bytes(bytes, 1, 3), "€")
+  assert_eq(String.from_bytes(bytes, 4, 1), "\0")
+  assert_eq(String.from_bytes(bytes, 5, Int64::MAX), "y")
+  assert_eq(String.from_bytes(bytes, 6, 1), "")
+  assert_eq(String.from_bytes(bytes, 0, 0), "")
+  assert_eq(String.from_bytes(bytes, 0, 2), "x\u{fffd}")
+end
+
+test "from_c copies up to the NUL, and replaces what isn't UTF-8" do
+  unsafe do
+    p = LibC.strdup("é, ok")
+    whole = String.from_c(p)
+    # From the second byte of `é`.
+    cut = String.from_c(p + 1)
+    p[3] = 0_u8
+    short = String.from_c(p)
+    LibC.free(p)
+    assert_eq(whole, "é, ok")
+    assert_eq(cut, "\u{fffd}, ok")
+    assert_eq(short, "é,")
+  end
+end
+
+# ----- building, copying, comparing -----
+
+property "joining keeps both sides, and changes neither" do |a : String, b : String|
+  joined = a + b
+  assert_eq(joined.bytes, a.bytes + b.bytes)
+  grown = a.clone
+  grown << b
+  assert_eq(grown, joined)
+  assert_eq(joined.size, a.size + b.size)
+  assert_eq(a * 3, a + a + a)
+  assert_eq(a * 1, a)
+  assert_eq(a * 0, "")
+  nil
+end
+
+test "changing a copy leaves the original" do
+  original = "né"
+  copy = original.clone
+  text = original.to_s
+  copy << "!"
+  text.clear!
+  assert_eq(original, "né")
+  assert_eq(copy, "né!")
+  assert(text.empty?)
+  text << "new"
+  assert_eq(text, "new")
+  # Methods that change nothing still give a copy, not the same text.
+  same = original.gsub("x", "y")
+  same << "?"
+  assert_eq(original, "né")
+end
+
+test "a string grows far past its first buffer" do
+  text = ""
+  1000.times { |i| text << "#{i}," }
+  assert_eq(text.size, 10 + 90 * 2 + 900 * 3 + 1000)
+  assert(text.starts_with?("0,1,2,"))
+  assert(text.ends_with?(",998,999,"))
+  assert_eq(text.count(","), 1000)
+end
+
+test "order is by code point, a beginning before the whole" do
+  # In UTF-16 the last two would be the other way round.
+  sorted = ["", "\0", "A", "a", "a\0", "aa", "b", "z", "é", "\u{ffff}", "😀"]
+  sorted.each_with_index do |a, i|
+    sorted.each_with_index do |b, j|
+      assert_eq(a <=> b, i <=> j)
+      assert_eq(a == b, i == j)
+      assert_eq(a != b, i != j)
+      assert_eq(a < b, i < j)
+      assert_eq(a >= b, i >= j)
+    end
+  end
+end
+
+test "equal text has equal hashes, however it was made" do
+  made = "n"
+  made << "é"
+  assert_eq(made.hash, "né".hash)
+  assert_eq(made.bytes_hash_seeded(7), "né".bytes_hash_seeded(7))
+  assert(made.hash != "ne".hash)
+  assert("\0".hash != "".hash)
+  assert("ab".bytes_hash_seeded(7) != "ba".bytes_hash_seeded(7))
+end
+
+test "bytes_hash is FNV-1a in 64 bits" do
+  # RFC 9923's results for "", "a" and "foobar", as signed numbers: 0xcbf29ce484222325,
+  # 0xaf63dc4c8601ec8c and 0x85944171f73967e8.
+  assert_eq("".bytes_hash, -3750763034362895579)
+  assert_eq("a".bytes_hash, -5808556873153909620)
+  assert_eq("foobar".bytes_hash, -8821353812377114648)
+  assert_eq("é".bytes_hash, 775207407765167617)
+end
+
+test "inspect escapes what would end or change the literal" do
+  assert_eq("".inspect, "\"\"")
+  assert_eq("\\\"'".inspect, "\"\\\\\\\"'\"")
+  assert_eq("\n\r\t\e\0".inspect, "\"\\n\\r\\t\\e\\u0000\"")
+  # `#` only before `{`, where it would start an interpolation.
+  assert_eq("#a # #".inspect, "\"#a # #\"")
+  assert_eq("##\u{7b}x}".inspect, "\"#\\\#{x}\"")
+  assert_eq("é😀".inspect, "\"é😀\"")
+end
+
+# ----- parts -----
+
+property "a part is the same characters, taken one by one" do |picks : Array(UInt8), start : UInt8, count : UInt8|
+  text = few(picks)
+  chars = text.chars
+  from = start.to_i64 % (chars.size + 1)
+  n = count.to_i64 % 12
+  wanted = ""
+  chars.each_with_index { |c, i| wanted << c.to_s if i >= from && i < from + n }
+  assert_eq(text[from, n], wanted)
+  assert_eq(text[from, n]?, wanted)
+  nil
+end
+
+test "a part starts inside the text or right at its end" do
+  assert_eq("aé"[2, 1], "")
+  assert_eq("aé"[1, Int64::MAX], "é")
+  assert_eq("aé"[2, 0]?, "")
+  assert_eq("aé"[3, 0]?, nil)
+  assert_eq("aé"[-1, 1]?, nil)
+  assert_eq("aé"[0, -1]?, nil)
+end
+
+test "a range counts from the end when it's negative, and may leave its end out" do
+  text = "añb€c"
+  assert_eq(text[1..3], "ñb€")
+  assert_eq(text[1...3], "ñb")
+  assert_eq(text[-2..-1], "€c")
+  assert_eq(text[-5...-1], "añb€")
+  assert_eq(text[3..], "€c")
+  assert_eq(text[..1], "añ")
+  assert_eq(text[2..99], "b€c")
+  assert_eq(text[5..], "")
+  assert_eq(text[3..1], "")
+  assert_eq(text[1..-9], "")
+  assert_eq(text[4..4]?, "c")
+  assert_eq(text[-5..0]?, "a")
+  assert_eq(text[6..]?, nil)
+  assert_eq(text[-6..]?, nil)
+end
+
+test "byte_slice counts bytes, and replaces a character it cuts" do
+  text = "a€b"
+  assert_eq(text.byte_slice(1, 3), "€")
+  assert_eq(text.byte_slice(4, 9), "b")
+  assert_eq(text.byte_slice(5, 1), "")
+  assert_eq(text.byte_slice(1, 0), "")
+  assert_eq(text.byte_slice(0, 3), "a\u{fffd}")
+  assert_eq(text.byte_slice(1), "€b")
+  assert_eq(text.byte_slice(5), "")
+end
+
+test "bytes_at? compares at a byte, not a character" do
+  text = "é=Ok["
+  assert(text.bytes_at?(0, "é="))
+  assert(text.bytes_at?(3, "Ok["))
+  assert(!text.bytes_at?(1, "="))
+  assert(!text.bytes_at?(3, "ok"))
+  assert(text.bytes_at?(3, "oK", ignore_case: true))
+  # Only ASCII letters have a case here: neither `É` nor the characters 32 past `[` and `@`.
+  assert(!text.bytes_at?(0, "É", ignore_case: true))
+  assert(!text.bytes_at?(5, "\u{7b}", ignore_case: true))
+  assert(!"@".bytes_at?(0, "`", ignore_case: true))
+  assert(!text.bytes_at?(4, "k[]"))
+  assert(!text.bytes_at?(-1, "é"))
+  assert(!text.bytes_at?(7, ""))
+end
+
+# ----- searching -----
+
+property "searches find what looking at every place finds" do |picks : Array(UInt8), others : Array(UInt8), from : UInt8|
+  text = few(picks)
+  # Nothing, one or two characters: often there, often not.
+  wanted = few(others.first(2))
+  at = places(text, wanted)
+  first = from.to_i64 % (text.size + 1)
+  assert_eq(text.includes?(wanted), !at.empty?)
+  assert_eq(text.includes_str?(wanted), !at.empty?)
+  assert_eq(text.index(wanted), at.first)
+  assert_eq(text.index_of(wanted), at.first || -1)
+  assert_eq(text.index(wanted, first), at.find { |i| i >= first })
+  assert_eq(text.index_str(wanted, first), at.find { |i| i >= first })
+  assert_eq(text.rindex(wanted), at.last)
+  assert_eq(text.starts_with?(wanted), at.first == 0)
+  assert_eq(text.starts_with_str?(wanted), at.first == 0)
+  assert_eq(text.ends_with?(wanted), at.last == text.size - wanted.size)
+  # The same places, in bytes.
+  in_bytes = at.map { |i| text[0, i].bytesize }
+  offset = text[0, first].bytesize
+  assert_eq(text.byte_index(wanted), in_bytes.first)
+  assert_eq(text.byte_index(wanted, offset), in_bytes.find { |i| i >= offset })
+  assert_eq(text.byte_rindex(wanted), in_bytes.last)
+  assert_eq(text.byte_rindex(wanted, offset), in_bytes.select { |i| i <= offset }.last)
+  nil
+end
+
+test "nothing is found past the end, or in less text than is looked for" do
+  assert_eq("aé".index("é", 2), nil)
+  assert_eq("aé".index("", 2), 2)
+  assert_eq("aé".index("", 3), nil)
+  assert_eq("aé".index_str("a", 9), nil)
+  assert_eq("aé".byte_index("a", 1), nil)
+  assert_eq("aé".byte_index("é", 99), nil)
+  assert_eq("abab".byte_rindex("ab", 1), 0)
+  assert_eq("abab".byte_rindex("ab", 99), 2)
+  assert_eq("a".index("aa"), nil)
+  assert_eq("a".rindex("aa"), nil)
+  assert(!"a".starts_with?("aa"))
+  assert(!"a".ends_with?("aa"))
+  assert(!"".includes?("a"))
+end
+
+test "includes_char? compares whole characters" do
+  assert("a€b".includes_char?('€'))
+  assert("a\0".includes_char?('\0'))
+  # `₭` and `€` differ in their last byte only.
+  assert(!"a€b".includes_char?('₭'))
+  # `é` as one character isn't in `e` and a combining accent.
+  assert(!"e\u{301}".includes_char?('é'))
+end
+
+# ----- splitting and replacing -----
+
+property "splitting, counting and replacing agree on where the matches are" do |picks : Array(UInt8), others : Array(UInt8), limit : UInt8|
+  text = few(picks)
+  wanted = few(others.first(2)) + (others.empty? ? "a" : "")
+  # From left to right, each match starting after the one before ends.
+  pieces = [] of String
+  done = 0
+  places(text, wanted).each do |i|
+    next if i < done
+    pieces << text[done, i - done]
+    done = i + wanted.size
+  end
+  pieces << text[done, text.size - done]
+  assert_eq(text.split(wanted), pieces)
+  assert_eq(text.split_str(wanted), pieces)
+  assert_eq(text.count(wanted), pieces.size - 1)
+  assert_eq(text.gsub(wanted, "<é>"), pieces.join("<é>"))
+  assert_eq(text.gsub_str(wanted, ""), pieces.join)
+  # The last of `most` pieces holds the rest.
+  most = limit.to_i64 % 4 + 1
+  head = pieces.first(most - 1)
+  tail = pieces.skip(most - 1)
+  head << tail.join(wanted) unless tail.empty?
+  assert_eq(text.split(wanted, most), head)
+  assert_eq(text.split_str(wanted, most), head)
+  first = pieces.size == 1 ? text : pieces[0] + "<é>" + pieces.skip(1).join(wanted)
+  assert_eq(text.sub(wanted, "<é>"), first)
+  assert_eq(text.sub_str(wanted, "<é>"), first)
+  if wanted.size == 1
+    assert_eq(text.tr(wanted[0], '¢'), pieces.join("¢"))
+    assert_eq(text.delete(wanted[0]), pieces.join)
+  end
+  nil
+end
+
+test "split keeps the empty pieces, at both ends too" do
+  assert_eq(",é,,".split(","), ["", "é", "", ""])
+  assert_eq("".split(","), [""])
+  assert_eq("a€€b".split("€€"), ["a", "b"])
+  assert_eq("aaa".split("aa"), ["", "a"])
+  assert_eq("é😀\0".split(""), ["é", "😀", "\0"])
+  assert_eq("a,b".split(",", 1), ["a,b"])
+  assert_eq("a,b,".split(",", 9), ["a", "b", ""])
+end
+
+test "a replacement isn't searched again, and a backslash in it is only itself" do
+  assert_eq("aa".gsub("a", "aa"), "aaaa")
+  assert_eq("aab".gsub("ab", "b"), "ab")
+  assert_eq("a.b".gsub(".", "\\0"), "a\\0b")
+  assert_eq("a.b".sub(".", "\\1"), "a\\1b")
+end
+
+test "split without a separator cuts at runs of ASCII whitespace" do
+  assert_eq("\t one\u{b}\u{c}two\r\nthree ".split, ["one", "two", "three"])
+  # A no-break space and a next-line character aren't ASCII.
+  assert_eq("a\u{a0}b\u{85}c d".split, ["a\u{a0}b\u{85}c", "d"])
+  assert_eq("".split.size, 0)
+  assert_eq(" \n ".split.size, 0)
+end
+
+test "lines end at a newline, with or without a carriage return before it" do
+  assert_eq("é\r\nb\n\nc".lines, ["é", "b", "", "c"])
+  assert_eq("\n".lines, [""])
+  assert_eq("\n\n".lines, ["", ""])
+  assert_eq("".lines.size, 0)
+  # Only one carriage return belongs to the ending; elsewhere it's text.
+  assert_eq("a\rb\r\r\nc".lines, ["a\rb\r", "c"])
+  seen = [] of String
+  "a\r\n\nb".each_line { |line| seen << line }
+  assert_eq(seen, ["a", "", "b"])
+end
+
+# ----- trimming -----
+
+test "strip takes every kind of Unicode whitespace off the ends, and only there" do
+  # All of White_Space (Unicode 16, PropList.txt).
+  spaces = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+  text = "é #{spaces}😀"
+  assert_eq((spaces + text + spaces).strip, text)
+  assert_eq((spaces + text + spaces).lstrip, text + spaces)
+  assert_eq((spaces + text + spaces).rstrip, spaces + text)
+  assert_eq(spaces.strip, "")
+  assert_eq(spaces.lstrip, "")
+  assert_eq(spaces.rstrip, "")
+  assert_eq("".strip, "")
+  # A zero-width space and NUL aren't whitespace.
+  assert_eq("\u{200b}a\0".strip, "\u{200b}a\0")
+end
+
+test "strip with characters takes any of them, whole" do
+  assert_eq("é€éa€é".strip("€é"), "a")
+  assert_eq("é€éa€é".lstrip("€é"), "a€é")
+  assert_eq("é€éa€é".rstrip("€é"), "é€éa")
+  # `₭` shares its first two bytes with `€`.
+  assert_eq("€a€".strip("₭"), "€a€")
+  assert_eq("aaa".strip("a"), "")
+  assert_eq(" a ".strip("a"), " a ")
+  assert_eq(" a ".strip(""), " a ")
+end
+
+test "chomp takes one line ending" do
+  assert_eq("é\n".chomp, "é")
+  assert_eq("é\r".chomp, "é")
+  assert_eq("é\r\n".chomp, "é")
+  assert_eq("é\n\n".chomp, "é\n")
+  assert_eq("é\n\r".chomp, "é\n")
+  assert_eq("é ".chomp, "é ")
+  assert_eq("\r\n".chomp, "")
+  assert_eq("".chomp, "")
+end
+
+test "a prefix or suffix is taken off once, and only from its own end" do
+  assert_eq("€€a€€".lchop("€"), "€a€€")
+  assert_eq("€€a€€".chomp("€"), "€€a€")
+  assert_eq("€€a€€".rchop("€"), "€€a€")
+  assert_eq("ab".lchop("b"), "ab")
+  assert_eq("ab".rchop("a"), "ab")
+  assert_eq("ab".chomp("cab"), "ab")
+  assert_eq("ab".lchop("ab"), "")
+  assert_eq("ab".rchop("ab"), "")
+  assert_eq("ab".chomp(""), "ab")
+end
+
+test "lchop and rchop alone take one character, however many bytes it has" do
+  assert_eq("😀é".lchop, "é")
+  assert_eq("é😀".rchop, "é")
+  assert_eq("e\u{301}".rchop, "e")
+  assert_eq("é".lchop, "")
+  assert_eq("é".rchop, "")
+  assert_eq("".lchop, "")
+  assert_eq("".rchop, "")
+end
+
+# ----- padding -----
+
+property "padding fills up to a width in characters, and never cuts" do |picks : Array(UInt8), width : UInt8|
+  # Never empty: `left` below needs text to stop at.
+  text = few(picks) + "a"
+  wide = width.to_i64 % 40
+  missing = wide > text.size ? wide - text.size : 0
+  assert_eq(text.rjust(wide, '€'), "€" * missing + text)
+  assert_eq(text.ljust(wide, '€'), text + "€" * missing)
+  assert_eq(text.rjust(wide), " " * missing + text)
+  assert_eq(text.ljust(wide), text + " " * missing)
+  # The two sides differ by one at most.
+  centered = text.center(wide, '¢')
+  left = centered.size - centered.lstrip("¢").size
+  assert_eq(centered, "¢" * left + text + "¢" * (missing - left))
+  assert(left == missing // 2 || left == missing - missing // 2)
+  assert_eq(text.center(wide), centered.tr('¢', ' '))
+  nil
+end
+
+test "a negative width adds nothing" do
+  assert_eq("a".rjust(-1), "a")
+  assert_eq("a".ljust(Int64::MIN), "a")
+  assert_eq("a".center(-1), "a")
+end
+
+# ----- case -----
+
+test "upcase and downcase follow Unicode's full mappings" do
+  assert_eq("aZ09é[`".upcase, "AZ09É[`")
+  assert_eq("aZ09É[@".downcase, "az09é[@")
+  # Longer than before: SpecialCasing.txt.
+  assert_eq("ŷß".upcase, "ŶSS")
+  assert_eq("ŉ".upcase, "ʼN")
+  assert_eq("ﬁ".upcase, "FI")
+  assert_eq("\u{390}".upcase, "\u{399}\u{308}\u{301}")
+  assert_eq("\u{130}".downcase, "i\u{307}")
+  # Both sigmas have one capital; `ǅ` is neither.
+  assert_eq("σς".upcase, "ΣΣ")
+  assert_eq("\u{1c5}".upcase, "\u{1c4}")
+  assert_eq("\u{1c5}".downcase, "\u{1c6}")
+  # Deseret: letters of 4 bytes.
+  assert_eq("\u{10428}".upcase, "\u{10400}")
+  assert_eq("\u{10400}".downcase, "\u{10428}")
+  assert_eq("日本 1€".upcase, "日本 1€")
+  assert_eq("".upcase, "")
+end
+
+test "capitalize changes the first character and all the others" do
+  assert_eq("éCOLE É".capitalize, "École é")
+  assert_eq("1ABC".capitalize, "1abc")
+  assert_eq("\u{10428}\u{10400}".capitalize, "\u{10400}\u{10428}")
+  assert_eq("é".capitalize, "É")
+  assert_eq("".capitalize, "")
+end
+
+test "underscore starts a word at a capital, and at the last of several" do
+  assert_eq("parseHTTPUrl".underscore, "parse_http_url")
+  assert_eq("X".underscore, "x")
+  assert_eq("userID".underscore, "user_id")
+  assert_eq("Sha256Digest".underscore, "sha256_digest")
+  assert_eq("already_snake".underscore, "already_snake")
+  assert_eq("Snake_Case".underscore, "snake_case")
+  assert_eq("".underscore, "")
+end
+
+# ----- questions, escaping -----
+
+test "blank? and presence" do
+  assert("".blank?)
+  assert(" \t\r\n\u{b}\u{c}".blank?)
+  assert(!" é ".blank?)
+  assert(!"\0".blank?)
+  assert_eq(" \n".presence, nil)
+  assert_eq(" é ".presence, " é ")
+end
+
+test "ascii_only? is false from U+0080 on" do
+  assert("\0az\u{7f}".ascii_only?)
+  assert(!"az\u{80}".ascii_only?)
+  assert("".ascii_only?)
+end
+
+test "html_escape replaces the five characters, everywhere, once" do
+  assert_eq("&&lt;<>\"'é/`".html_escape, "&amp;&amp;lt;&lt;&gt;&quot;&#39;é/`")
+  assert_eq("".html_escape, "")
+end
+
+# ----- floats -----
+
+test "to_f64 reads decimal numbers to the nearest double" do
+  assert_eq("42".to_f64, 42.0)
+  assert_eq("+.5".to_f64, 0.5)
+  assert_eq("-3.".to_f64, -3.0)
+  assert_eq("1E3".to_f64, 1000.0)
+  assert_eq("125e-3".to_f64, 0.125)
+  assert_eq("2.5e+1".to_f64, 25.0)
+  assert_eq(" \t1.5\r\n".to_f64, 1.5)
+  assert_eq(("0" * 400 + "7").to_f64, 7.0)
+  # IEEE 754: ties go to the even neighbour, what's past the largest double is infinite,
+  # and half the smallest one is the edge between it and zero.
+  assert_eq("9007199254740993".to_f64, 9007199254740992.0)
+  assert_eq("9007199254740993.00000000000000000001".to_f64, 9007199254740994.0)
+  assert_eq("1.7976931348623157e308".to_f64, 1.7976931348623157e308)
+  assert_eq("1e400".to_f64, 1.0 / 0.0)
+  assert_eq("-1e400".to_f64, -1.0 / 0.0)
+  assert_eq("2.4703282292062327e-324".to_f64, 0.0)
+  assert_eq("2.4703282292062328e-324".to_f64, 5.0e-324)
+end
+
+test "to_f64 keeps zero's sign" do
+  zero = "-0.0".to_f64 || 1.0
+  assert_eq(1.0 / zero, -1.0 / 0.0)
+end
+
+test "to_f64 of anything else is nil" do
+  bad = ["", " ", ".", "-", "+", "e5", ".e5", "1e", "1e+", "1e5.0", "1.2.3", "--1", "1 2", "1_000", "1,5", "0x10", "1f", "inf", "NaN", "Infinity", "\0", "1\0", "１"]
+  bad.each { |text| assert_eq(text.to_f64, nil) }
+end
+
+property "a float reads back from its own text" do |x : Float64|
+  if !x.nan? && !x.infinite?
+    assert_eq(x.to_s.to_f64, x)
+    assert_eq("  #{x}\n".to_f64, x)
+  end
+  nil
+end
+
+test "an empty separator with a limit leaves the rest in the last piece" do
+  assert_eq("añb".split("", 2), ["a", "ñb"])
+  assert_eq("añb".split("", 1), ["añb"])
+  assert_eq("añb".split("", 3), ["a", "ñ", "b"])
+  assert_eq("añb".split("", 4), ["a", "ñ", "b"])
+end
+
+test "only a carriage return before a newline belongs to the line's end" do
+  assert_eq("one\r".lines, ["one\r"])
+  assert_eq("one\r\n\r".lines, ["one", "\r"])
+end
+
+test "byte searches that start outside the string find nothing there" do
+  assert_eq("xyz".byte_rindex("x", -1), nil)
+  assert_eq("xyz".byte_index("", 4), nil)
+  assert_eq("xyz".byte_index("q", -1), nil)
+  assert_eq("xyz".byte_index("", 3), 3)
+end

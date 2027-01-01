@@ -1,0 +1,90 @@
+# Waiting on sockets: descriptor numbers reused by one connection after
+# another (each wait registers the new socket), a read after a short read
+# (which waits rather than reading), the peer's close right after its last
+# bytes, and a write that fills the socket's buffer and waits to finish.
+
+# One round: the client waits a moment, then sends; the server waits to
+# read it, answers, and closes; the client reads the answer and then the
+# end of the stream.
+def round(server : TcpListener, port : Int64, n : Int64) : String | IoError | Cancelled
+  scope do |s|
+    c = s.spawn(port, n) do |p, k|
+      conn = try TcpStream.connect("127.0.0.1", p)
+      _ = sleep(1.milliseconds)
+      try conn.write("ping #{k}")
+      reply = try conn.read(100)
+      rest = try conn.read(100)
+      "#{reply}, then #{rest.empty? ? "the end" : rest}"
+    end
+    answered = answer(server)
+    puts "server: #{answered.message}" if answered.is_a?(IoError)
+    c.wait
+  end
+end
+
+# The server's side of a round.
+def answer(server : TcpListener) : Nil | IoError | Cancelled
+  conn = try server.accept
+  got = try conn.read(100)
+  # The connection closes as it's dropped, right after the reply.
+  try conn.write("pong (#{got})")
+  nil
+end
+
+# The client sends `size` bytes at once; the server reads them in small
+# pieces, so the client's write waits for room.
+def flood(server : TcpListener, port : Int64, size : Int64) : String | IoError | Cancelled
+  scope do |s|
+    c = s.spawn(port, size) do |p, n|
+      conn = try TcpStream.connect("127.0.0.1", p)
+      try conn.write("x" * n)
+      "sent #{n}"
+    end
+    total = drain(server, size)
+    sent = c.wait
+    case total
+    in Int64
+      case sent
+      in String then "#{sent}, read #{total}"
+      in Cancelled then "cancelled"
+      end
+    in IoError then total.message.clone
+    in Cancelled then "cancelled"
+    end
+  end
+end
+
+# Reads `size` bytes in small pieces; how many came.
+def drain(server : TcpListener, size : Int64) : Int64 | IoError | Cancelled
+  conn = try server.accept
+  total = 0
+  while total < size
+    piece = try conn.read(4096)
+    break if piece.empty?
+    total += piece.bytesize
+  end
+  total
+end
+
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts "bind failed: #{listener.message}"
+in TcpListener
+  port = listener.port
+  i = 0
+  while i < 40
+    r = round(listener, port, i)
+    case r
+    in String then puts r if i < 3 || i == 39
+    in IoError then puts "io error: #{r.message}"
+    in Cancelled then puts "cancelled"
+    end
+    i += 1
+  end
+  f = flood(listener, port, 4_000_000)
+  case f
+  in String then puts f
+  in IoError then puts "io error: #{f.message}"
+  in Cancelled then puts "cancelled"
+  end
+end

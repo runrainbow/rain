@@ -1,0 +1,110 @@
+require "yaml"
+require "./helper"
+
+# What's written reads back as the same value.
+def round_trips?(v : Yaml::Any) : Bool = parsed(Yaml.dump(v)) == v
+
+# A tree made of what a program was given: scalars of every kind, among them
+# strings that look like others, in collections as deep as it says.
+@[Derive(Debug)]
+struct Seed
+  getter text : String
+  getter number : Int64
+  getter float : Float64
+  getter kind : UInt8
+end
+
+def tree(seeds : Array(Seed), from : Int64, to : Int64) : Yaml::Any
+  if to - from <= 1
+    return Yaml::Any::Null if from >= to
+    return leaf(seeds[from])
+  end
+  middle = (from + to) // 2
+  if seeds[from].kind % 2_u8 == 0_u8
+    Yaml::Any::Array([leaf(seeds[from]), tree(seeds, from + 1, middle), tree(seeds, middle, to)])
+  else
+    h = {} of String => Yaml::Any
+    h[seeds[from].text] = tree(seeds, from + 1, middle)
+    h[WORDS[seeds[from].kind.to_i64 % WORDS.size]] = tree(seeds, middle, to)
+    Yaml::Any::Hash(h)
+  end
+end
+
+def leaf(seed : Seed) : Yaml::Any
+  case seed.kind % 8_u8
+  when 0_u8 then Yaml::Any::Int(seed.number)
+  when 1_u8 then Yaml::Any::Float(seed.float.nan? ? 0.5 : seed.float)
+  when 2_u8 then Yaml::Any::Bool(seed.number > 0)
+  when 3_u8 then Yaml::Any::Time(Time.unix(seed.number % 100000000000))
+  when 4_u8 then Yaml::Any::String(WORDS[seed.kind.to_i64 % WORDS.size])
+  when 5_u8 then Yaml::Any::Array([] of Yaml::Any)
+  when 6_u8 then Yaml::Any::String(seed.text)
+  else
+    Yaml::Any::Null
+  end
+end
+
+WORDS = ["<<", "", "a: b", "- a", "yes", "~", "1:30", "a #b", "?", "x\n y\n", "...", "---", "[", "é\u{2028}", "0x1", "2024-01-02", " ", "a,b", "}", "\t", "k", "a:", "'", "\"", "\\", "|", "&a", "*a", "!a", "%a", "=", "1e999", "\u{feff}", "\u{7f}", "\r"]
+
+property "strings round-trip" do |s : String|
+  round_trips?(Yaml::Any::String(s)) && Yaml.dump(Yaml::Any::String(s)).starts_with?("--- ")
+end
+
+property "integers round-trip" do |n : Int64|
+  parsed(Yaml.dump(Yaml::Any::Int(n))).as_i == n
+end
+
+property "floats round-trip" do |f : Float64|
+  back = parsed(Yaml.dump(Yaml::Any::Float(f)))
+  v = back.as_float_or_nil
+  !v.nil? && (v.to_bits == f.to_bits || f.nan? && v.nan?)
+end
+
+property "float texts read as the nearest float" do |f : Float64, digits : UInt64|
+  a = f.finite? ? Yaml.resolve(f.to_s).as_f : f
+  text = "#{digits}.#{digits}e-7"
+  (a == f || f.nan?) && Yaml.resolve(text).as_f == (text.to_f64 || 0.5)
+end
+
+property "sequences of strings round-trip" do |items : Array(String)|
+  round_trips?(Yaml::Any::Array(items.map { |x| Yaml::Any::String(x) }))
+end
+
+property "mappings round-trip" do |h : Hash(String, Int64)|
+  m = {} of String => Yaml::Any
+  h.each { |k, v| m[k] = Yaml::Any::Int(v) }
+  round_trips?(Yaml::Any::Hash(m))
+end
+
+property "trees round-trip, in a document and on one line" do |seeds : Array(Seed)|
+  v = tree(seeds, 0, seeds.size)
+  round_trips?(v) && (seeds.size < 2 || parsed(v.to_s) == v) && v.clone == v
+end
+
+property "a text's documents are as many as were put in" do |texts : Array(String)|
+  all = ""
+  texts.each { |t| all << Yaml.dump(Yaml::Any::String(t)) }
+  back = Yaml.parse_all(all)
+  back.is_a?(Yaml::ParseError) ? false : back.map { |v| v.as_s } == texts
+end
+
+fuzz "the parser never panics" do |data : Array(UInt8)|
+  _ = Yaml.parse(String.from_bytes(data))
+  _ = Yaml.resolve(String.from_bytes(data))
+  nil
+end
+
+fuzz "yaml round-trips what it parses" do |data : Array(UInt8)|
+  v = Yaml.parse(String.from_bytes(data))
+  if v.is_a?(Yaml::Any)
+    text = Yaml.dump(v)
+    back = Yaml.parse(text)
+    case back
+    in Yaml::Any
+      assert_eq(Yaml.dump(back), text)
+      panic("#{text.inspect} reads back as another value") if back != v && !text.includes?(".nan")
+    in Yaml::ParseError then panic("#{text.inspect} doesn't parse back: #{back.message}")
+    end
+  end
+  nil
+end

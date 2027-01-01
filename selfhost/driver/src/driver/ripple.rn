@@ -1,0 +1,1798 @@
+# crates/driver/src/ripple.rs: `rain ripple` (docs/ripple.md): after a
+# change, every definition that depends on what changed, transitive ones
+# included, innermost first, each with why and the tests that reach it;
+# and review marks, so the list carries over to a later session or another
+# agent.
+#
+# It reads the definition index (index.rn) and keeps its own small
+# database beside it in the cache (`ripple/HASH/ripple.db`): where the
+# list starts and the marks.
+#
+# How the port differs:
+# - Rust's `Src` enum (`Root`, `Item`, `Dep`, each with an index, ordered
+#   by variant then index) is an `Int64` code: the variant times 2^40 plus
+#   the index (`Ripple.src`), which sorts the same.
+# - Roots and dependency changes keep copies of their definitions where
+#   Rust keeps references.
+# - A transaction that fails is rolled back by hand where Rust's is when
+#   it's dropped.
+# - The ripple database is shared with the Rust compiler as the index is:
+#   the same schema, in the same cache folder.
+require "json"
+require "hir"
+require "diagnostics"
+require "sqlite"
+require "./index"
+require "./index_query"
+require "./paths"
+require "./cache"
+require "./native"
+require "./check_cmd"
+require "./query"
+require "./iface"
+require "./check_cache"
+
+# What `rain ripple` was asked to do (Rust's `Options`).
+struct RippleOptions
+  property done : Array(String) = [] of String
+  property done_all : Bool = false
+  property since : String? = nil
+  property json : Bool = false
+  property export : Bool = false
+  property import : String? = nil
+end
+
+# What a run printed, and how many items are left open (Rust's
+# `Outcome`).
+struct RippleOutcome
+  property text : String
+  property open : Int64
+end
+
+# An export as read (Rust's `Export`).
+@[Derive(Clone)]
+struct RippleExport
+  property drop : String = ""
+  property since_from : String = ""
+  property snapshot : String? = nil
+  property drops : String? = nil
+  property start_changed : Array(IndexDef) = [] of IndexDef
+  property start_absent : Array(String) = [] of String
+  property dep_versions : Hir::SortedMap(String, String) = Hir::SortedMap(String, String).new
+  property dep_defs : Array(IndexDef) = [] of IndexDef
+  property marks : Array({String, String, String}) = [] of {String, String, String}
+end
+
+# Something changed since the list's start (Rust's `Root`).
+@[Derive(Clone)]
+struct RippleRoot
+  # Its definition now (the old one when removed).
+  property defn : IndexDef
+  # Its definition at the start, if it had one.
+  property old : IndexDef? = nil
+  property change : String
+end
+
+# A dependency drop's definition that changed (Rust's `DepChange`).
+@[Derive(Clone)]
+struct RippleDepChange
+  property defn : IndexDef
+  property change : String
+end
+
+# What changed in the dependency drops (Rust's `Deps`).
+struct RippleDeps
+  property changes : Array(RippleDepChange) = [] of RippleDepChange
+  # Every dependency definition that changed or names one that did, with
+  # the changes it reaches (sorted).
+  property reached : Array({IndexDef, Array(Int64)}) = [] of {IndexDef, Array(Int64)}
+  property types : Array(IndexDef) = [] of IndexDef
+end
+
+# One item to review (Rust's `Item`).
+@[Derive(Clone)]
+struct RippleItem
+  # An index into the current definitions.
+  property defn : Int64
+  # Why it's on the list (`Ripple.src` codes), sorted.
+  property via : Array(Int64) = [] of Int64
+  property reason : String = ""
+  property depth : Int64 = 1
+  property item_hash : String = ""
+  property under_hash : String = ""
+  property tests : Array(String) = [] of String
+  property edited : Bool = false
+end
+
+# What the list holds now (Rust's `List`).
+struct RippleList
+  property roots : Array(RippleRoot) = [] of RippleRoot
+  property deps : RippleDeps = RippleDeps.new
+  property items : Array(RippleItem) = [] of RippleItem
+  property tests : Array(String) = [] of String
+end
+
+# Where the list starts, as stored (Rust's `Since`).
+struct RippleSince
+  property from : String = ""
+  property snapshot : String? = nil
+  property started : Bool = false
+end
+
+# What a run decided, to print after its transaction (Rust's `Out` and
+# what `run` keeps for it).
+struct RippleRun
+  property drop : String = ""
+  property cur : Array(IndexDef) = [] of IndexDef
+  property cur_versions : Hir::SortedMap(String, String) = Hir::SortedMap(String, String).new
+  property list : RippleList = RippleList.new
+  property done : Array(Bool) = [] of Bool
+  property checked : Array(Int64) = [] of Int64
+  property since : RippleSince = RippleSince.new
+  property notes : Array(String) = [] of String
+  property caught_up : Bool = false
+  property asked_done : Bool = false
+  property took_previous : Bool = false
+end
+
+# ripple.rs's functions.
+module Ripple
+  # The ripple database's schema.
+  SCHEMA = "1"
+
+  # The export's format version.
+  EXPORT_VERSION = 1
+
+  # The largest export `--import` reads.
+  EXPORT_LIMIT = 33554432
+
+  # A `Src` as an `Int64`: `Root` 0, `Item` 1, `Dep` 2, times 2^40, plus
+  # the index.
+  def self.src(kind : Int64, i : Int64) : Int64 = kind * 1099511627776 + i
+
+  # A `Src`'s kind.
+  def self.src_kind(s : Int64) : Int64 = s // 1099511627776
+
+  # A `Src`'s index.
+  def self.src_index(s : Int64) : Int64 = s % 1099511627776
+
+  def self.tables : String
+    <<-'SQL'
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS start (
+      key TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      file TEXT NOT NULL,
+      line INTEGER NOT NULL,
+      col INTEGER NOT NULL,
+      end_line INTEGER NOT NULL,
+      end_col INTEGER NOT NULL,
+      body_hash TEXT NOT NULL,
+      signature_hash TEXT NOT NULL,
+      definition_hash TEXT NOT NULL,
+      deps TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS marks (
+      key TEXT NOT NULL,
+      item_hash TEXT NOT NULL,
+      under_hash TEXT NOT NULL,
+      PRIMARY KEY (key, item_hash, under_hash)
+    ) WITHOUT ROWID;
+    SQL
+  end
+
+  # Where the list of the project whose index is `index_file` is kept.
+  def self.store_path(index_file : String) : String
+    hash = "none"
+    if n = Paths.file_name(Paths.dir_of(index_file))
+      hash = n
+    end
+    Paths.join(Paths.join(Paths.join(Native.cache_dir, "ripple"), hash), "ripple.db")
+  end
+
+  # Opens (making it if needed) the ripple database at `file`.
+  def self.open_store(file : String) : Sqlite::Db | Sqlite::SqlError
+    dir = Paths.dir_of(file)
+    _ = Dir.mkdir_p(dir)
+    Cache.used(dir)
+    db = try Sqlite::Db.open(file, read_only: false)
+    db.busy_timeout(10000)
+    schema = DefIndex.scalar(db, "SELECT value FROM meta WHERE key = 'schema'", [] of Sqlite::SqlValue)
+    if schema != Ripple::SCHEMA
+      ["meta", "start", "marks"].each { |t| try db.exec("DROP TABLE IF EXISTS #{t}", [] of Sqlite::SqlValue) }
+      try db.exec_batch(Ripple.tables)
+      try db.exec("INSERT INTO meta (key, value) VALUES ('schema', ?1)", [Ripple::SCHEMA] of Sqlite::SqlValue)
+    end
+    try db.exec_batch(DefIndex.dep_tables("start_"))
+    db
+  end
+
+  def self.meta(db : Sqlite::Db, key : String) : String? = DefIndex.meta(db, key)
+
+  def self.set_meta(db : Sqlite::Db, key : String, value : String) : Nil | Sqlite::SqlError
+    try db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [key.clone, value.clone] of Sqlite::SqlValue)
+    nil
+  end
+
+  # A definition as a stored row keeps it.
+  def self.stored_def(r : Sqlite::Row, from : Int64) : IndexDef
+    key = r.text(from)
+    d = IndexDef.new(key: key, name: r.text(from + 1), kind: r.text(from + 2), file: r.text(from + 3))
+    d.drop = key
+    if b = key.byte_index("|")
+      d.drop = key.byte_slice(0, b)
+    end
+    d.line = r.int(from + 4)
+    d.col = r.int(from + 5)
+    d.end_line = r.int(from + 6)
+    d.end_col = r.int(from + 7)
+    d.body_hash = r.text(from + 8)
+    d.signature_hash = r.text(from + 9)
+    d.definition_hash = r.text(from + 10)
+    deps = ""
+    if t = r.text_or_nil(from + 11)
+      deps = t
+    end
+    d.deps = DefIndex.deps_from_text(deps)
+    d
+  end
+
+  # The definitions the list starts from.
+  def self.read_start(db : Sqlite::Db) : Array(IndexDef) | Sqlite::SqlError
+    rows = try db.query("SELECT key, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, definition_hash, deps FROM start ORDER BY file, line, col, key", [] of Sqlite::SqlValue)
+    out = [] of IndexDef
+    rows.each { |r| out << Ripple.stored_def(r, 0) }
+    out
+  end
+
+  def self.write_start(db : Sqlite::Db, defs : Array(IndexDef)) : Nil | Sqlite::SqlError
+    try db.exec("DELETE FROM start", [] of Sqlite::SqlValue)
+    defs.each do |d|
+      try db.exec("INSERT OR REPLACE INTO start (key, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, definition_hash, deps) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", [d.key, d.name, d.kind, d.file, d.line, d.col, d.end_line, d.end_col, d.body_hash, d.signature_hash, d.definition_hash, DefIndex.deps_to_text(d.deps)] of Sqlite::SqlValue)
+    end
+    nil
+  end
+
+  # Definitions sorted by (file, span, key).
+  def self.sort_place(own defs : Array(IndexDef)) : Array(IndexDef)
+    defs.sort! { |a, b| a.place_cmp(b) }
+    defs
+  end
+
+  # The index's definitions with the versions it kept from before they
+  # changed (its `previous` table) put back.
+  def self.from_previous(idx : Sqlite::Db, current : Array(IndexDef)) : Array(IndexDef) | Sqlite::SqlError
+    by_key = Hir::SortedMap(String, IndexDef).new
+    current.each { |d| by_key[d.key] = d.clone }
+    rows = try idx.query("SELECT key, present, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, definition_hash, deps FROM previous", [] of Sqlite::SqlValue)
+    rows.each do |r|
+      key = r.text(0)
+      if r.int(1) == 0
+        _ = by_key.delete!(key)
+      else
+        d = IndexDef.new(key: key, name: r.text(2), kind: r.text(3), file: r.text(4))
+        d.drop = key
+        if b = key.byte_index("|")
+          d.drop = key.byte_slice(0, b)
+        end
+        d.line = r.int(5)
+        d.col = r.int(6)
+        d.end_line = r.int(7)
+        d.end_col = r.int(8)
+        d.body_hash = r.text(9)
+        d.signature_hash = r.text(10)
+        d.definition_hash = r.text(11)
+        deps = ""
+        if t = r.text_or_nil(12)
+          deps = t
+        end
+        d.deps = DefIndex.deps_from_text(deps)
+        by_key[key] = d
+      end
+    end
+    Ripple.sort_place(by_key.values.clone)
+  end
+
+  # Forgets the index's kept versions (best effort).
+  def self.clear_previous(idx : Sqlite::Db) : Nil
+    _ = idx.exec_batch("BEGIN IMMEDIATE; DELETE FROM previous; DELETE FROM meta WHERE key = 'previous_drops'; DELETE FROM previous_dep_drops; DELETE FROM previous_dep_definitions; COMMIT;")
+    nil
+  end
+
+  # `name hash` lines as a map.
+  def self.parse_drops(text : String) : Hir::SortedMap(String, String)
+    out = Hir::SortedMap(String, String).new
+    DefIndex.lines(text).each do |l|
+      if k = l.byte_index(" ")
+        out[l.byte_slice(0, k)] = l.byte_slice(k + 1, l.bytesize - k - 1)
+      end
+    end
+    out
+  end
+
+  def self.test?(kind : String) : Bool = kind == "test" || kind == "property" || kind == "fuzz"
+
+  # One drop's definitions in a database's dependency tables.
+  def self.dep_defs_of(db : Sqlite::Db, prefix : String, name : String) : Array(IndexDef) | Sqlite::SqlError
+    DefIndex.read_dep_defs(db, prefix, [name.clone])
+  end
+
+  # Makes the list's start in the dependency drops what `versions` says,
+  # each drop's rows from `prefix_of(name)`'s tables of `src` (or the
+  # export's rows), rewriting only the drops whose version differs.
+  def self.sync_start_deps(db : Sqlite::Db, versions : Hir::SortedMap(String, String), src : Sqlite::Db, prefixes : Hash(String, String), export_defs : Array(IndexDef)?, export_drops : Set(String)) : Nil | Sqlite::SqlError
+    have = DefIndex.read_dep_versions(db, "start_")
+    k = 0
+    while k < versions.keys.size
+      name = versions.keys[k]
+      if have[name]? != versions.values[k]
+        defs = [] of IndexDef
+        if export_drops.includes?(name)
+          if ed = export_defs
+            ed.each { |d| defs << d.clone if d.drop == name }
+          end
+        else
+          prefix = ""
+          if p = prefixes[name]?
+            prefix = p
+          end
+          defs = try Ripple.dep_defs_of(src, prefix, name)
+        end
+        try DefIndex.write_dep_drop(db, "start_", name, versions.values[k], defs)
+      end
+      k += 1
+    end
+    have.keys.each do |name|
+      try DefIndex.remove_dep_drop(db, "start_", name) if !versions.has_key?(name)
+    end
+    nil
+  end
+
+  # Whether the list starts at `cur`: nothing on it.
+  def self.start_is(db : Sqlite::Db, cur : Array(IndexDef), versions : Hir::SortedMap(String, String), drops : String) : Bool | Sqlite::SqlError
+    start = try Ripple.read_start(db)
+    a = [] of String
+    start.each { |d| a << "#{d.key}\u{0}#{d.kind}\u{0}#{d.body_hash}\u{0}#{d.signature_hash}" }
+    b = [] of String
+    cur.each { |d| b << "#{d.key}\u{0}#{d.kind}\u{0}#{d.body_hash}\u{0}#{d.signature_hash}" }
+    a = CheckCache.sorted_unique(a)
+    b = CheckCache.sorted_unique(b)
+    have = DefIndex.read_dep_versions(db, "start_")
+    a == b && have.keys == versions.keys && have.values == versions.values && Ripple.meta(db, "drops") == drops
+  end
+
+  # Makes the list start where `ex`'s did, put onto the code as it is now.
+  def self.take_export_start(tx : Sqlite::Db, idx : Sqlite::Db, cur : Array(IndexDef), cur_versions : Hir::SortedMap(String, String), ex : RippleExport, with_previous : Bool) : Nil | Sqlite::SqlError
+    under = cur.clone
+    if with_previous
+      under = try Ripple.from_previous(idx, cur)
+    end
+    by_key = Hir::SortedMap(String, IndexDef).new
+    under.each { |d| by_key[d.key] = d.clone }
+    ex.start_absent.each { |k| _ = by_key.delete!(k) }
+    ex.start_changed.each { |d| by_key[d.key] = d.clone }
+    defs = Ripple.sort_place(by_key.values.clone)
+    try Ripple.write_start(tx, defs)
+    try Ripple.set_meta(tx, "since", ex.since_from)
+    if s = ex.snapshot
+      try Ripple.set_meta(tx, "snapshot", s)
+    else
+      try tx.exec("DELETE FROM meta WHERE key = 'snapshot'", [] of Sqlite::SqlValue)
+    end
+    drops = "?"
+    if d = ex.drops
+      drops = d
+    end
+    try Ripple.set_meta(tx, "drops", drops)
+    versions = Hir::SortedMap(String, String).new
+    from_export = Set(String).new
+    k = 0
+    while k < ex.dep_versions.keys.size
+      n = ex.dep_versions.keys[k]
+      v = ex.dep_versions.values[k]
+      has_rows = false
+      ex.dep_defs.each { |d| has_rows = true if d.drop == n }
+      if cur_versions[n]? == v || has_rows
+        versions[n] = v
+        from_export << n if cur_versions[n]? != v
+      end
+      k += 1
+    end
+    try tx.exec("DELETE FROM start_dep_drops", [] of Sqlite::SqlValue)
+    try Ripple.sync_start_deps(tx, versions, idx, {} of String => String, ex.dep_defs, from_export)
+    nil
+  end
+
+  # Merges `ex`'s marks into the list's; how many were new.
+  def self.merge_marks(tx : Sqlite::Db, ex : RippleExport) : Int64 | Sqlite::SqlError
+    added = 0_i64
+    ex.marks.each do |m|
+      added += try tx.exec("INSERT OR IGNORE INTO marks (key, item_hash, under_hash) VALUES (?1, ?2, ?3)", [m[0], m[1], m[2]] of Sqlite::SqlValue)
+    end
+    added
+  end
+
+  # The export in `file`, when it is one; nil for anything else.
+  def self.export_in(file : String) : RippleExport | String | Nil
+    is = DefIndex.is_sqlite(file)
+    return nil if is.is_a?(String) || is
+    bytes = File.read_bytes(file)
+    return nil if bytes.is_a?(IoError)
+    v = Json.parse(String.from_bytes(bytes))
+    return nil if v.is_a?(Json::ParseError)
+    return nil if DefIndex.jstr(v, "format") != "rain-ripple-export"
+    if bytes.size > Ripple::EXPORT_LIMIT
+      return "#{Paths.display(file)} is larger than an export can be (#{Ripple::EXPORT_LIMIT // 1048576} MiB)"
+    end
+    got = Ripple.parse_export_json(v)
+    return "#{Paths.display(file)}: #{got}" if got.is_a?(String)
+    got
+  end
+
+  # The kind of reference, and the dependency, a definition is named as.
+  def self.dep_key(d : IndexDef) : String = IndexQuery.as_dep(d).sort_key
+
+  # What other definitions name when they use `d`: `d` itself, and for a
+  # method `T#m/n`, the same method of each type `T`'s declaration names.
+  def self.targets_of(d : IndexDef, types : Hash(String, IndexDef)) : Array(IndexDep)
+    out = [IndexQuery.as_dep(d)]
+    if d.kind == "method"
+      prefix = "#{d.drop}|"
+      own = d.key.starts_with?(prefix) ? d.key.byte_slice(prefix.bytesize, d.key.bytesize - prefix.bytesize) : d.key
+      if h = own.byte_index("#")
+        owner = own.byte_slice(0, h)
+        rest = own.byte_slice(h + 1, own.bytesize - h - 1)
+        if t = types["#{d.drop}|#{owner}"]?
+          t.deps.each do |p|
+            out << IndexDep.new(drop: p.drop, kind: "function", name: "#{p.name}##{rest}") if p.kind == "type"
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # Adds `i` to the set kept under `key`.
+  def self.add_to(mut m : Hash(String, Array(Int64)), key : String, i : Int64) : Nil
+    list = [] of Int64
+    if l = m[key]?
+      list = l.clone
+    end
+    list << i if !list.includes?(i)
+    m[key.clone] = list
+  end
+
+  # Compares the dependency drops' definitions at the list's start with
+  # today's: what changed, and every definition that reaches a change.
+  def self.dep_changes(base : Array(IndexDef), cur : Array(IndexDef), changed_drops : Array(String)) : RippleDeps
+    cur_by = {} of String => Int64
+    k = 0
+    while k < cur.size
+      cur_by[cur[k].key] = k
+      k += 1
+    end
+    base_by = {} of String => Int64
+    k = 0
+    while k < base.size
+      base_by[base[k].key] = k
+      k += 1
+    end
+    out = RippleDeps.new
+    cur.each do |d|
+      if changed_drops.includes?(d.drop)
+        change = ""
+        if o = base_by[d.key]?
+          body = base[o].body_hash != d.body_hash
+          sig = base[o].signature_hash != d.signature_hash || base[o].kind != d.kind
+          if body && sig
+            change = "signature and body"
+          elsif sig
+            change = "signature"
+          elsif body
+            change = "body"
+          end
+        else
+          change = "added"
+        end
+        out.changes << RippleDepChange.new(defn: d.clone, change: change) if !change.empty?
+      end
+    end
+    base.each do |o|
+      out.changes << RippleDepChange.new(defn: o.clone, change: "removed") if !cur_by.has_key?(o.key)
+    end
+    out.changes.sort! do |a, b|
+      if a.defn.drop != b.defn.drop
+        a.defn.drop <=> b.defn.drop
+      else
+        a.defn.place_cmp(b.defn)
+      end
+    end
+    types = {} of String => IndexDef
+    type_keys = [] of String
+    base.each do |x|
+      if IndexQuery.ref_kind(x.kind) == "type"
+        type_keys << x.key if !types.has_key?(x.key)
+        types[x.key] = x.clone
+      end
+    end
+    cur.each do |x|
+      if IndexQuery.ref_kind(x.kind) == "type"
+        type_keys << x.key if !types.has_key?(x.key)
+        types[x.key] = x.clone
+      end
+    end
+    all = [] of IndexDef
+    cur.each { |d| all << d.clone }
+    base.each { |o| all << o.clone if !cur_by.has_key?(o.key) }
+    named_by = {} of String => Array(Int64)
+    k = 0
+    while k < all.size
+      all[k].deps.each { |x| Ripple.add_to(mut named_by, x.sort_key, k) }
+      if o = base_by[all[k].key]?
+        base[o].deps.each { |x| Ripple.add_to(mut named_by, x.sort_key, k) }
+      end
+      k += 1
+    end
+    at = {} of String => Int64
+    k = 0
+    while k < all.size
+      at[all[k].key] = k
+      k += 1
+    end
+    reaches = {} of Int64 => Array(Int64)
+    c = 0
+    while c < out.changes.size
+      if start = at[out.changes[c].defn.key]?
+        work = [start]
+        seen = Set(Int64).new
+        while !work.empty?
+          i = work[work.size - 1]
+          work.pop!
+          next if seen.includes?(i)
+          seen << i
+          list = [] of Int64
+          if l = reaches[i]?
+            list = l.clone
+          end
+          list << c if !list.includes?(c)
+          reaches[i] = list
+          Ripple.targets_of(all[i], types).each do |t|
+            if l = named_by[t.sort_key]?
+              l.each { |j| work << j }
+            end
+          end
+        end
+      end
+      c += 1
+    end
+    keys = [] of Int64
+    reaches.each { |i, _| keys << i }
+    keys.sort!
+    keys.each do |i|
+      cs = reaches[i].clone
+      cs.sort!
+      out.reached << {all[i].clone, cs}
+    end
+    type_keys.sort!
+    type_keys.each { |k2| out.types << types[k2].clone }
+    out
+  end
+
+  # The list (Rust's `compute`).
+  def self.compute(base : Array(IndexDef), cur : Array(IndexDef), deps : RippleDeps, test_inputs : Array({String, String})) : RippleList
+    d = IndexQuery.diff(base, cur)
+    roots = [] of RippleRoot
+    # `old_of[new key]`: a current definition's version at the start.
+    old_of = {} of String => IndexDef
+    base_by_key = {} of String => Int64
+    k = 0
+    while k < base.size
+      base_by_key[base[k].key] = k
+      k += 1
+    end
+    cur.each do |c|
+      if o = base_by_key[c.key]?
+        old_of[c.key] = base[o].clone
+      end
+    end
+    d.changed.each do |x|
+      change = "body"
+      if x[2] && x[3]
+        change = "signature and body"
+      elsif x[3]
+        change = "signature"
+      end
+      roots << RippleRoot.new(defn: cur[x[1]].clone, old: base[x[0]].clone, change: change)
+    end
+    d.renamed.each do |x|
+      old_of[cur[x[1]].key] = base[x[0]].clone
+      if base[x[0]].signature_hash != cur[x[1]].signature_hash
+        roots << RippleRoot.new(defn: cur[x[1]].clone, old: base[x[0]].clone, change: "signature")
+      end
+    end
+    # A removed and an added definition of the same name and kind: one
+    # changed signature.
+    paired = Set(String).new
+    d.removed.each do |r|
+      if Ripple.count_named(base, d.removed, base[r]) == 1
+        pick = -1
+        d.added.each do |a|
+          pick = a if pick < 0 && cur[a].name == base[r].name && cur[a].kind == base[r].kind
+        end
+        if pick >= 0 && Ripple.count_named(cur, d.added, cur[pick]) == 1
+          paired << cur[pick].key
+          paired << base[r].key
+          old_of[cur[pick].key] = base[r].clone
+          change = cur[pick].body_hash == base[r].body_hash ? "signature" : "signature and body"
+          roots << RippleRoot.new(defn: cur[pick].clone, old: base[r].clone, change: change)
+        end
+      end
+    end
+    d.added.each do |a|
+      roots << RippleRoot.new(defn: cur[a].clone, change: "added") if !paired.includes?(cur[a].key)
+    end
+    d.removed.each do |r|
+      roots << RippleRoot.new(defn: base[r].clone, old: base[r].clone, change: "removed") if !paired.includes?(base[r].key)
+    end
+    kept = [] of RippleRoot
+    roots.each { |r| kept << r.clone if !Ripple.test?(r.defn.kind) }
+    roots = kept
+    roots.sort! { |a, b| a.defn.place_cmp(b.defn) }
+
+    # Types by key, for the methods' targets.
+    types = {} of String => IndexDef
+    deps.types.each { |x| types[x.key] = x.clone if IndexQuery.ref_kind(x.kind) == "type" }
+    base.each { |x| types[x.key] = x.clone if IndexQuery.ref_kind(x.kind) == "type" }
+    cur.each { |x| types[x.key] = x.clone if IndexQuery.ref_kind(x.kind) == "type" }
+    # What each definition names, now or at the start.
+    deps_of = [] of Array(String)
+    cur.each do |c|
+      s = [] of String
+      c.deps.each { |x| s << x.sort_key }
+      if o = old_of[c.key]?
+        o.deps.each { |x| s << x.sort_key }
+      end
+      deps_of << CheckCache.sorted_unique(s)
+    end
+    named_by = {} of String => Array(Int64)
+    k = 0
+    while k < cur.size
+      deps_of[k].each { |x| Ripple.add_to(mut named_by, x, k) }
+      k += 1
+    end
+    owner = {} of String => Array(Int64)
+    r = 0
+    while r < roots.size
+      ts = Ripple.targets_of(roots[r].defn, types)
+      if o = roots[r].old
+        if o.key != roots[r].defn.key
+          Ripple.targets_of(o, types).each { |t| ts << t.clone }
+        end
+      end
+      ts.each { |t| Ripple.add_to(mut owner, t.sort_key, Ripple.src(0, r)) }
+      r += 1
+    end
+    k = 0
+    while k < deps.reached.size
+      Ripple.targets_of(deps.reached[k][0], types).each { |t| Ripple.add_to(mut owner, t.sort_key, Ripple.src(2, k)) }
+      k += 1
+    end
+    # Everything that names a change, then what names those, and so on.
+    found = Set(Int64).new
+    work = [] of Int64
+    owner.each do |t, _|
+      if l = named_by[t]?
+        l.each { |j| work << j }
+      end
+    end
+    while !work.empty?
+      i = work[work.size - 1]
+      work.pop!
+      next if Ripple.test?(cur[i].kind) || found.includes?(i)
+      found << i
+      Ripple.targets_of(cur[i], types).each do |t|
+        if l = named_by[t.sort_key]?
+          l.each { |j| work << j }
+        end
+      end
+    end
+    found_list = found.to_a
+    found_list.sort!
+    found_list.each do |i|
+      Ripple.targets_of(cur[i], types).each { |t| Ripple.add_to(mut owner, t.sort_key, Ripple.src(1, i)) }
+    end
+    # Why each is on the list, leaving out itself.
+    root_keys = {} of String => Int64
+    r = 0
+    while r < roots.size
+      root_keys[roots[r].defn.key] = r if roots[r].change != "removed"
+      r += 1
+    end
+    items = [] of RippleItem
+    found_list.each do |i|
+      via = [] of Int64
+      deps_of[i].each do |x|
+        if l = owner[x]?
+          l.each do |s|
+            own = false
+            kind = Ripple.src_kind(s)
+            idx = Ripple.src_index(s)
+            if kind == 1
+              own = idx == i
+            elsif kind == 0
+              own = roots[idx].defn.key == cur[i].key
+            end
+            via << s if !own
+          end
+        end
+      end
+      via.sort!
+      uv = [] of Int64
+      via.each { |s| uv << s if uv.empty? || uv[uv.size - 1] != s }
+      next if uv.empty?
+      signature = false
+      direct = false
+      uv.each do |s|
+        kind = Ripple.src_kind(s)
+        if kind == 0
+          ch = roots[Ripple.src_index(s)].change
+          signature = true if ch == "signature" || ch == "signature and body" || ch == "removed"
+        end
+        direct = true if kind == 0 || kind == 1
+      end
+      reason = signature ? "signature" : (direct ? "review" : "dependency")
+      items << RippleItem.new(defn: i, via: uv, reason: reason, depth: 1, item_hash: DefIndex.hash(["item", cur[i].kind, cur[i].body_hash, cur[i].signature_hash]), edited: root_keys.has_key?(cur[i].key))
+    end
+    local = {} of Int64 => Int64
+    k = 0
+    while k < items.size
+      local[items[k].defn] = k
+      k += 1
+    end
+    k = 0
+    while k < items.size
+      kept_via = [] of Int64
+      items[k].via.each { |s| kept_via << s if Ripple.src_kind(s) != 1 || local.has_key?(Ripple.src_index(s)) }
+      items[k].via = kept_via
+      k += 1
+    end
+    # Innermost first: an item after every item it names.
+    edges = [] of Array(Int64)
+    items.each do |it|
+      e = [] of Int64
+      it.via.each do |s|
+        if Ripple.src_kind(s) == 1
+          if n = local[Ripple.src_index(s)]?
+            e << n
+          end
+        end
+      end
+      edges << e
+    end
+    DefIndex.components(edges).each do |group|
+      depth = 1_i64
+      group.each do |n|
+        edges[n].each do |m|
+          if !group.includes?(m) && items[m].depth + 1 > depth
+            depth = items[m].depth + 1
+          end
+        end
+      end
+      group.each { |n| items[n].depth = depth }
+    end
+    # What's under each item: the changes it's on the list for.
+    n = 0
+    while n < items.size
+      seen = Set(Int64).new
+      under = [] of String
+      work2 = [n]
+      while !work2.empty?
+        m = work2[work2.size - 1]
+        work2.pop!
+        next if seen.includes?(m)
+        seen << m
+        items[m].via.each do |s|
+          kind = Ripple.src_kind(s)
+          idx = Ripple.src_index(s)
+          if kind == 1
+            if j = local[idx]?
+              work2 << j
+            end
+          elsif kind == 0
+            under << "#{roots[idx].defn.key} #{roots[idx].change} #{roots[idx].defn.body_hash} #{roots[idx].defn.signature_hash}"
+          else
+            deps.reached[idx][1].each do |c|
+              under << "dep #{deps.changes[c].defn.key} #{deps.changes[c].change} #{deps.changes[c].defn.body_hash} #{deps.changes[c].defn.signature_hash}"
+            end
+          end
+        end
+      end
+      parts = ["under"]
+      CheckCache.sorted_unique(under).each { |u| parts << u }
+      items[n].under_hash = DefIndex.hash(parts)
+      n += 1
+    end
+    items.sort! do |a, b|
+      x = cur[a.defn]
+      y = cur[b.defn]
+      if a.depth != b.depth
+        a.depth <=> b.depth
+      elsif x.file != y.file
+        x.file <=> y.file
+      elsif x.start_byte != y.start_byte
+        x.start_byte <=> y.start_byte
+      else
+        sc = x.span_cmp(y)
+        sc != 0 ? sc : x.key <=> y.key
+      end
+    end
+
+    # The tests that reach each item.
+    by_dep = {} of String => Array(Int64)
+    k = 0
+    while k < cur.size
+      Ripple.targets_of(cur[k], types).each do |t|
+        list = [] of Int64
+        if l = by_dep[t.sort_key]?
+          list = l.clone
+        end
+        list << k
+        by_dep[t.sort_key] = list
+      end
+      k += 1
+    end
+    wanted = {} of Int64 => Array(Int64)
+    k = 0
+    while k < items.size
+      list = [] of Int64
+      if l = wanted[items[k].defn]?
+        list = l.clone
+      end
+      list << k
+      wanted[items[k].defn] = list
+      k += 1
+    end
+    root_at = Set(Int64).new
+    key_at = {} of String => Int64
+    k = 0
+    while k < cur.size
+      root_at << k if root_keys.has_key?(cur[k].key)
+      key_at[cur[k].key] = k
+      k += 1
+    end
+    item_tests = [] of Array(String)
+    items.size.times { item_tests << [] of String }
+    all_tests = [] of String
+    t = 0
+    while t < cur.size
+      if Ripple.test?(cur[t].kind)
+        seen = Set(Int64).new
+        work3 = [t]
+        while !work3.empty?
+          i = work3[work3.size - 1]
+          work3.pop!
+          next if seen.includes?(i)
+          seen << i
+          cur[i].deps.each do |x|
+            if l = by_dep[x.sort_key]?
+              l.each { |j| work3 << j }
+            end
+          end
+        end
+        seen.each do |i|
+          if ns = wanted[i]?
+            ns.each { |nn| item_tests[nn] << cur[t].key }
+            all_tests << cur[t].key
+          end
+          all_tests << cur[t].key if root_at.includes?(i) && i != t
+        end
+      end
+      t += 1
+    end
+    test_inputs.each do |ti|
+      key = ti[1]
+      if key.starts_with?("type ")
+        key = key.byte_slice(5, key.bytesize - 5)
+      elsif key.starts_with?("const ")
+        key = key.byte_slice(6, key.bytesize - 6)
+      end
+      if ki = key_at[key]?
+        if ns = wanted[ki]?
+          ns.each { |nn| item_tests[nn] << ti[0] }
+          all_tests << ti[0]
+        end
+        all_tests << ti[0] if root_at.includes?(ki)
+      end
+    end
+    k = 0
+    while k < items.size
+      items[k].tests = Ripple.in_order(cur, key_at, item_tests[k])
+      k += 1
+    end
+    RippleList.new(roots: roots, deps: deps.clone_deps, items: items, tests: Ripple.in_order(cur, key_at, all_tests))
+  end
+
+  # Tests by key, each once: the drop's own in file order, then others by
+  # key.
+  def self.in_order(cur : Array(IndexDef), key_at : Hash(String, Int64), keys : Array(String)) : Array(String)
+    places = [] of {Int64, String, Int64, String}
+    ks = CheckCache.sorted_unique(keys.clone)
+    j = 0
+    while j < ks.size
+      key : String = ks[j]
+      if i = key_at[key]?
+        places << {0_i64, cur[i].file, cur[i].start_byte, key}
+      else
+        places << {1_i64, "", 0_i64, key}
+      end
+      j += 1
+    end
+    places.sort! do |a, b|
+      if a[0] != b[0]
+        a[0] <=> b[0]
+      elsif a[1] != b[1]
+        a[1] <=> b[1]
+      elsif a[2] != b[2]
+        a[2] <=> b[2]
+      else
+        a[3] <=> b[3]
+      end
+    end
+    out = [] of String
+    places.each { |x| out << x[3] }
+    out
+  end
+
+  # How many of `list` (indices into `defs`) have `x`'s name and kind.
+  def self.count_named(defs : Array(IndexDef), list : Array(Int64), x : IndexDef) : Int64
+    n = 0
+    list.each { |i| n += 1 if defs[i].name == x.name && defs[i].kind == x.kind }
+    n
+  end
+
+  def self.at(d : IndexDef) : String = "#{d.file}:#{d.line}:#{d.col}"
+
+  # `rain ripple [PATH]`.
+  def self.run(path : String, opts : RippleOptions) : RippleOutcome | String
+    if !DefIndex.enabled
+      return "`rain ripple` works from the definition index, which RAIN_INDEX=0 turns off; run it without RAIN_INDEX=0"
+    end
+    # An export to import is read (and refused if it's bad) before
+    # anything is written.
+    import : RippleExport? = nil
+    if f = opts.import
+      ig = Ripple.read_export(f)
+      return ig if ig.is_a?(String)
+      import = ig
+    end
+    since_export : RippleExport? = nil
+    if f = opts.since
+      sg = Ripple.export_in(f)
+      return "#{sg}; nothing was changed" if sg.is_a?(String)
+      since_export = sg if sg.is_a?(RippleExport)
+    end
+    idx_file = DefIndex.db_path(path)
+    had_index = File.exists?(idx_file)
+    if errors = CheckCmd.check_quietly(path)
+      return "#{errors}error: `rain ripple` lists what to review once the drop checks cleanly; fix these first (a changed signature shows up here, as errors where it's used), then run it again\n"
+    end
+    idx = DefIndex.open_write(idx_file)
+    if idx.is_a?(Sqlite::SqlError)
+      return "the definition index couldn't be opened (#{idx.message}); run `rain ripple` again"
+    end
+    cur = DefIndex.read_defs(idx)
+    return cur.message.clone if cur.is_a?(Sqlite::SqlError)
+    if DefIndex.meta(idx, "inputs").nil?
+      return "the definition index couldn't be written (another `rain` held it); run `rain ripple` again"
+    end
+    st = RippleRun.new
+    if m = DefIndex.meta(idx, "drop")
+      st.drop = m
+    end
+    cur_drops_text = ""
+    if m = DefIndex.meta(idx, "drops")
+      cur_drops_text = m
+    end
+    st.cur = cur
+    st.cur_versions = DefIndex.read_dep_versions(idx, "")
+    test_inputs = [] of {String, String}
+    rows = idx.query("SELECT DISTINCT test, input FROM test_inputs ORDER BY test, input", [] of Sqlite::SqlValue)
+    return rows.message.clone if rows.is_a?(Sqlite::SqlError)
+    rows.each { |r| test_inputs << {r.text(0), r.text(1)} }
+    store_file = Ripple.store_path(idx_file)
+    store = Ripple.open_store(store_file)
+    return "#{Paths.display(store_file)}: #{store.message}" if store.is_a?(Sqlite::SqlError)
+    began = store.exec_batch("BEGIN IMMEDIATE")
+    return began.message.clone if began.is_a?(Sqlite::SqlError)
+    res = Ripple.run_in(store, idx, opts, import, since_export, had_index, cur_drops_text, test_inputs, mut st)
+    if !res.nil?
+      _ = store.exec_batch("ROLLBACK")
+      if res.is_a?(Sqlite::SqlError)
+        return res.message.clone
+      end
+      return res
+    end
+    done = store.exec_batch("COMMIT")
+    if done.is_a?(Sqlite::SqlError)
+      _ = store.exec_batch("ROLLBACK")
+      return done.message.clone
+    end
+    Ripple.clear_previous(idx) if st.took_previous || st.caught_up
+    open = 0
+    st.done.each { |x| open += 1 if !x }
+    if opts.export
+      text = Ripple.export_json(store, st)
+      return text.message.clone if text.is_a?(Sqlite::SqlError)
+      return RippleOutcome.new(text: text, open: open)
+    end
+    RippleOutcome.new(text: opts.json ? Ripple.out_json(st) : Ripple.out_text(st), open: open)
+  end
+
+  # The part of `run` inside the ripple database's transaction: nil, or
+  # why it failed.
+  private def self.run_in(tx : Sqlite::Db, idx : Sqlite::Db, opts : RippleOptions, import : RippleExport?, since_export : RippleExport?, had_index : Bool, cur_drops_text : String, test_inputs : Array({String, String}), mut st : RippleRun) : Nil | String | Sqlite::SqlError
+    cur = st.cur
+    cur_versions = st.cur_versions.clone
+    imported_start = false
+    if ex = import
+      if ex.drop != st.drop
+        return "that's an export of drop `#{ex.drop}`; this is drop `#{st.drop}`"
+      end
+      # No list yet, or nothing on it: it starts where the exported one did.
+      empty = Ripple.meta(tx, "since").nil?
+      if !empty
+        empty = try Ripple.start_is(tx, cur, cur_versions, cur_drops_text)
+      end
+      if empty && opts.since.nil?
+        try Ripple.take_export_start(tx, idx, cur, cur_versions, ex, with_previous: true)
+        st.took_previous = true
+        imported_start = true
+      end
+      added = try Ripple.merge_marks(tx, ex)
+      tail = imported_start ? "; the list starts where the exported one did" : "; the list's start was kept (it had one already)"
+      st.notes << "imported #{ex.marks.size} marks (#{added} new)#{tail}"
+    end
+    quiet_fresh = false
+    base = [] of IndexDef
+    base_drops : String? = nil
+    if ex = since_export
+      if ex.drop != st.drop
+        return "that's an export of drop `#{ex.drop}`; this is drop `#{st.drop}`"
+      end
+      try Ripple.take_export_start(tx, idx, cur, cur_versions, ex, with_previous: false)
+      added = try Ripple.merge_marks(tx, ex)
+      st.notes << "#{added} marks from the export were new" if added > 0
+      st.took_previous = true
+      quiet_fresh = true
+      base = try Ripple.read_start(tx)
+      base_drops = ex.drops.clone
+      st.since = RippleSince.new(from: ex.since_from, snapshot: ex.snapshot.clone, started: true)
+    elsif file = opts.since
+      listing = DefIndex.read_listing(file)
+      return listing if listing.is_a?(String)
+      base = listing[1].clone
+      snap = DefIndex.open_read(file)
+      drops : String? = nil
+      try tx.exec("DELETE FROM start_dep_drops", [] of Sqlite::SqlValue)
+      if s = snap
+        drops = DefIndex.meta(s, "drops")
+        snap_versions = DefIndex.read_dep_versions(s, "")
+        try Ripple.sync_start_deps(tx, snap_versions, s, {} of String => String, nil, Set(String).new)
+      end
+      if drops.nil?
+        st.notes << "#{file} doesn't record the dependency drops' hashes, so changes inside them aren't listed"
+      end
+      try Ripple.write_start(tx, base)
+      try Ripple.set_meta(tx, "since", "snapshot")
+      try Ripple.set_meta(tx, "snapshot", file)
+      shown = "?"
+      if dd = drops
+        shown = dd
+      end
+      try Ripple.set_meta(tx, "drops", shown)
+      base_drops = drops
+      st.since = RippleSince.new(from: "snapshot", snapshot: file, started: true)
+    elsif from = Ripple.meta(tx, "since")
+      base = try Ripple.read_start(tx)
+      if dm = Ripple.meta(tx, "drops")
+        base_drops = dm if dm != "?"
+      end
+      kept_snap : String? = nil
+      kept_snap = Ripple.meta(tx, "snapshot") if from == "snapshot"
+      st.since = RippleSince.new(from: from, snapshot: kept_snap, started: false)
+    else
+      # The first list of this drop: from the versions the index kept from
+      # before the changes since it was made.
+      base = try Ripple.from_previous(idx, cur)
+      first_drops = cur_drops_text.clone
+      if pd = DefIndex.meta(idx, "previous_drops")
+        first_drops = pd
+      end
+      kept = DefIndex.read_dep_versions(idx, "previous_")
+      versions = cur_versions.clone
+      k = 0
+      while k < kept.keys.size
+        versions[kept.keys[k]] = kept.values[k]
+        k += 1
+      end
+      prefixes = {} of String => String
+      kept.keys.each { |n| prefixes[n] = "previous_" }
+      try tx.exec("DELETE FROM start_dep_drops", [] of Sqlite::SqlValue)
+      try Ripple.sync_start_deps(tx, versions, idx, prefixes, nil, Set(String).new)
+      if !had_index
+        st.notes << "there was no definition index before this check (deleted, trimmed or never built), so nothing earlier is known: the list starts here; `rain ripple --since SNAPSHOT` starts from a snapshot"
+      end
+      try Ripple.write_start(tx, base)
+      try Ripple.set_meta(tx, "since", "index")
+      try tx.exec("DELETE FROM meta WHERE key = 'snapshot'", [] of Sqlite::SqlValue)
+      try Ripple.set_meta(tx, "drops", first_drops)
+      st.took_previous = true
+      base_drops = first_drops
+      st.since = RippleSince.new(from: "index", started: true)
+    end
+    st.since.started = st.since.started || imported_start
+    try Ripple.set_meta(tx, "drop", st.drop)
+    base_map : Hir::SortedMap(String, String)? = nil
+    if bd = base_drops
+      base_map = Ripple.parse_drops(bd)
+    end
+    cur_drops = Ripple.parse_drops(cur_drops_text)
+    # A dependency drop the list has no start for starts from now.
+    base_versions = DefIndex.read_dep_versions(tx, "start_")
+    fresh = [] of String
+    k = 0
+    while k < cur_versions.keys.size
+      n = cur_versions.keys[k]
+      v = cur_versions.values[k]
+      if !base_versions.has_key?(n)
+        defs = try Ripple.dep_defs_of(idx, "", n)
+        try DefIndex.write_dep_drop(tx, "start_", n, v, defs)
+        base_versions[n] = v
+        if bm = base_map
+          if was = bm[n]?
+            fresh << n if cur_drops[n]? != was
+          end
+        end
+      end
+      k += 1
+    end
+    if !fresh.empty? && !quiet_fresh
+      names = [] of String
+      fresh.each { |n| names << "`#{n}`" }
+      st.notes << "the list didn't know #{names.join(", ")}'s definitions at its start (it began before Rain kept them), so changes there until now aren't listed; they're followed from now"
+    end
+    # Dependency drops, definition by definition.
+    changed_drops = [] of String
+    k = 0
+    while k < cur_versions.keys.size
+      if b = base_versions[cur_versions.keys[k]]?
+        changed_drops << cur_versions.keys[k] if b != cur_versions.values[k]
+      end
+      k += 1
+    end
+    deps = RippleDeps.new
+    if !changed_drops.empty?
+      base_defs = try DefIndex.read_dep_defs(tx, "start_", changed_drops)
+      cur_defs = try DefIndex.read_dep_defs(idx, "", cur_versions.keys)
+      deps = Ripple.dep_changes(base_defs, cur_defs, changed_drops)
+    end
+    list = Ripple.compute(base, cur, deps, test_inputs)
+    # Marks.
+    marks = Set(String).new
+    mrows = try tx.query("SELECT key, item_hash, under_hash FROM marks", [] of Sqlite::SqlValue)
+    mrows.each { |r| marks << "#{r.text(0)}\u{0}#{r.text(1)}\u{0}#{r.text(2)}" }
+    done = [] of Bool
+    list.items.each { |it| done << marks.includes?(Ripple.mark_text(cur, it)) }
+    checked = [] of Int64
+    opts.done.each do |name|
+      hits = [] of Int64
+      k = 0
+      while k < list.items.size
+        hits << k if Ripple.matches(cur[list.items[k].defn], name)
+        k += 1
+      end
+      open = [] of Int64
+      hits.each { |n| open << n if !done[n] }
+      if hits.empty?
+        return "`#{name}` isn't on the list; `rain ripple` shows what's on it (names as `rain query definitions` gives them, or keys)"
+      elsif open.empty?
+        st.notes << "`#{name}` was checked off already"
+      elsif open.size == 1
+        checked << open[0]
+      else
+        keys = [] of String
+        open.each { |n| keys << cur[list.items[n].defn].key }
+        return "`#{name}` is #{keys.size} items: #{keys.join(", ")}; give a key"
+      end
+    end
+    if opts.done_all
+      k = 0
+      while k < list.items.size
+        checked << k if !done[k]
+        k += 1
+      end
+    end
+    checked.sort!
+    uniq = [] of Int64
+    checked.each { |n| uniq << n if uniq.empty? || uniq[uniq.size - 1] != n }
+    checked = uniq
+    checked.each do |n|
+      it = list.items[n]
+      try tx.exec("INSERT OR IGNORE INTO marks (key, item_hash, under_hash) VALUES (?1, ?2, ?3)", [cur[it.defn].key, it.item_hash, it.under_hash] of Sqlite::SqlValue)
+      done[n] = true
+    end
+    # Nothing left to review: the list starts again from here.
+    caught_up = true
+    done.each { |x| caught_up = false if !x }
+    if caught_up
+      try Ripple.write_start(tx, cur)
+      try Ripple.set_meta(tx, "since", "review")
+      try tx.exec("DELETE FROM meta WHERE key = 'snapshot'", [] of Sqlite::SqlValue)
+      try Ripple.set_meta(tx, "drops", cur_drops_text)
+      try Ripple.sync_start_deps(tx, cur_versions, idx, {} of String => String, nil, Set(String).new)
+      try tx.exec("DELETE FROM marks", [] of Sqlite::SqlValue) if !list.items.empty?
+      list.items.each do |it|
+        try tx.exec("INSERT OR IGNORE INTO marks (key, item_hash, under_hash) VALUES (?1, ?2, ?3)", [cur[it.defn].key, it.item_hash, it.under_hash] of Sqlite::SqlValue)
+      end
+    end
+    st.list = list
+    st.done = done
+    st.checked = checked
+    st.caught_up = caught_up
+    st.asked_done = !opts.done.empty? || opts.done_all
+    nil
+  end
+
+  # An item's mark as one text.
+  def self.mark_text(cur : Array(IndexDef), it : RippleItem) : String = "#{cur[it.defn].key}\u{0}#{it.item_hash}\u{0}#{it.under_hash}"
+
+  # Whether `--done NAME` names definition `d`.
+  def self.matches(d : IndexDef, name : String) : Bool
+    d.name == name || d.key == name || d.key == "#{d.drop}|#{name}"
+  end
+
+  # The export of the list as it is after this run.
+  def self.export_json(store : Sqlite::Db, st : RippleRun) : String | Sqlite::SqlError
+    start = try Ripple.read_start(store)
+    cur_by = {} of String => Int64
+    k = 0
+    while k < st.cur.size
+      cur_by[st.cur[k].key] = k
+      k += 1
+    end
+    start_keys = Set(String).new
+    start.each { |d| start_keys << d.key }
+    item_keys = Set(String).new
+    st.list.items.each { |it| item_keys << st.cur[it.defn].key }
+    changed = [] of JsonValue
+    start.each do |d|
+      keep = true
+      if c = cur_by[d.key]?
+        keep = !Ripple.same_row(d, st.cur[c]) || (item_keys.includes?(d.key) && d.definition_hash != st.cur[c].definition_hash)
+      end
+      changed << DefIndex.def_json(d) if keep
+    end
+    absent = [] of String
+    st.cur.each { |d| absent << d.key if !start_keys.includes?(d.key) }
+    dep_versions = DefIndex.read_dep_versions(store, "start_")
+    differ = [] of String
+    k = 0
+    while k < dep_versions.keys.size
+      differ << dep_versions.keys[k] if st.cur_versions[dep_versions.keys[k]]? != dep_versions.values[k]
+      k += 1
+    end
+    dep_defs = [] of JsonValue
+    (try DefIndex.read_dep_defs(store, "start_", differ)).each { |d| dep_defs << DefIndex.def_json(d) }
+    marks = [] of JsonValue
+    mrows = try store.query("SELECT key, item_hash, under_hash FROM marks ORDER BY key, item_hash, under_hash", [] of Sqlite::SqlValue)
+    mrows.each { |r| marks << JsonValue::Obj([{"key", JsonValue::Str(r.text(0))}, {"item_hash", JsonValue::Str(r.text(1))}, {"under_hash", JsonValue::Str(r.text(2))}]) }
+    from = "index"
+    if f = Ripple.meta(store, "since")
+      from = f
+    end
+    snapshot = JsonValue::Null
+    if from == "snapshot"
+      snapshot = JsonValue.opt(Ripple.meta(store, "snapshot"))
+    end
+    drops = JsonValue::Null
+    if dm = Ripple.meta(store, "drops")
+      drops = JsonValue::Str(dm) if dm != "?"
+    end
+    items = [] of JsonValue
+    done_n = 0
+    k = 0
+    while k < st.list.items.size
+      d = st.cur[st.list.items[k].defn]
+      items << JsonValue::Obj([{"key", JsonValue::Str(d.key)}, {"name", JsonValue::Str(d.name)}, {"done", JsonValue::Boolean(st.done[k])}])
+      done_n += 1 if st.done[k]
+      k += 1
+    end
+    dv = [] of {String, JsonValue}
+    k = 0
+    while k < dep_versions.keys.size
+      dv << {dep_versions.keys[k], JsonValue::Str(dep_versions.values[k])}
+      k += 1
+    end
+    v = JsonValue::Obj([
+      {"format", JsonValue::Str("rain-ripple-export")},
+      {"version", JsonValue::Int(Ripple::EXPORT_VERSION)},
+      {"drop", JsonValue::Str(st.drop)},
+      {"since", JsonValue::Obj([{"from", JsonValue::Str(from)}, {"snapshot", snapshot}])},
+      {"drops", drops},
+      {"start", JsonValue::Obj([{"changed", JsonValue::Arr(changed)}, {"absent", JsonValue.strs(absent)}])},
+      {"dep_drops", JsonValue::Obj(dv)},
+      {"dep_definitions", JsonValue::Arr(dep_defs)},
+      {"marks", JsonValue::Arr(marks)},
+      {"items", JsonValue::Arr(items)},
+      {"summary", JsonValue::Obj([{"items", JsonValue::Int(st.done.size)}, {"done", JsonValue::Int(done_n)}])},
+    ])
+    "#{v.to_s}\n"
+  end
+
+  # What the list reads of a row (not its definition hash).
+  def self.same_row(a : IndexDef, b : IndexDef) : Bool
+    return false if a.name != b.name || a.kind != b.kind || a.body_hash != b.body_hash || a.signature_hash != b.signature_hash || a.deps.size != b.deps.size
+    k = 0
+    while k < a.deps.size
+      return false if a.deps[k].sort_key != b.deps[k].sort_key
+      k += 1
+    end
+    true
+  end
+
+  # Reads an export from `path` (`-`: standard input), at most
+  # `EXPORT_LIMIT` bytes.
+  def self.read_export(path : String) : RippleExport | String
+    name = Paths.display(path)
+    bytes = [] of UInt8
+    if path == "-"
+      while bytes.size <= Ripple::EXPORT_LIMIT
+        chunk = Os.fd_read(0, 65536)
+        break if chunk.empty?
+        chunk.each { |b| bytes << b }
+      end
+    else
+      read = File.read_bytes(path)
+      return "#{name}: #{DefIndex.io_text(read)}" if read.is_a?(IoError)
+      bytes = read
+    end
+    if bytes.size > Ripple::EXPORT_LIMIT
+      return "#{name} is larger than an export can be (#{Ripple::EXPORT_LIMIT // 1048576} MiB)"
+    end
+    v = Json.parse(String.from_bytes(bytes))
+    return "#{name}: not JSON (#{v.message}); nothing was imported" if v.is_a?(Json::ParseError)
+    got = Ripple.parse_export_json(v)
+    return "#{name}: #{got}; nothing was imported" if got.is_a?(String)
+    got
+  end
+
+  # A string field of an export: present, of at most 4096 bytes, without
+  # tabs, newlines or NULs.
+  def self.field(v : Json::Any?, what : String) : String | RippleBad
+    s : String? = nil
+    if x = v
+      s = x.as_s_or_nil
+    end
+    return RippleBad.new("`#{what}` isn't a string") if s.nil?
+    t = s
+    if t.bytesize > 4096 || t.includes?("\t") || t.includes?("\n") || t.includes?("\u{0}")
+      return RippleBad.new("`#{what}` isn't a key, name or hash")
+    end
+    t
+  end
+
+  # Definition rows of an export.
+  def self.rows(v : Json::Any?, what : String) : Array(IndexDef) | RippleBad
+    arr : Array(Json::Any)? = nil
+    if x = v
+      arr = x.as_a_or_nil
+    end
+    return RippleBad.new("`#{what}` isn't a list") if arr.nil?
+    out = [] of IndexDef
+    arr.each do |x|
+      d = DefIndex.def_from_json(x)
+      return RippleBad.new("a row of `#{what}` isn't a definition") if d.nil?
+      [{d.key, "key"}, {d.name, "name"}, {d.kind, "kind"}, {d.drop, "drop"}, {d.file, "file"}, {d.body_hash, "body_hash"}, {d.signature_hash, "signature_hash"}, {d.definition_hash, "definition_hash"}].each do |p|
+        got = Ripple.field(Json::Any::String(p[0]), p[1])
+        return got if got.is_a?(RippleBad)
+      end
+      d.deps.each do |dep|
+        [dep.drop, dep.kind, dep.name].each do |s|
+          got = Ripple.field(Json::Any::String(s), "dependencies")
+          return got if got.is_a?(RippleBad)
+        end
+      end
+      out << d
+    end
+    out
+  end
+
+  # Parses an export, refusing anything that isn't one of this version.
+  def self.parse_export_json(v : Json::Any) : RippleExport | String
+    if DefIndex.jstr(v, "format") != "rain-ripple-export"
+      return "not a `rain ripple --export`"
+    end
+    vn : Int64? = nil
+    shown = "null"
+    if vv = DefIndex.jget(v, "version")
+      vn = vv.as_i_or_nil
+      shown = DefIndex.json_text(vv)
+    end
+    if vn != Ripple::EXPORT_VERSION
+      return "an export of version #{shown}; this compiler reads version #{Ripple::EXPORT_VERSION}"
+    end
+    since = DefIndex.jget(v, "since")
+    since_from_v : Json::Any? = nil
+    snap_v : Json::Any? = nil
+    if s = since
+      since_from_v = DefIndex.jget(s, "from")
+      snap_v = DefIndex.jget(s, "snapshot")
+    end
+    since_from = Ripple.field(since_from_v, "since.from")
+    return since_from.message.clone if since_from.is_a?(RippleBad)
+    if since_from != "index" && since_from != "snapshot" && since_from != "review"
+      return "`since.from` is `#{since_from}`"
+    end
+    ex = RippleExport.new(since_from: since_from)
+    if sv = snap_v
+      if !DefIndex.null?(sv)
+        st = sv.as_s_or_nil
+        return "`since.snapshot` isn't a path" if st.nil? || st.bytesize > 4096
+        ex.snapshot = st
+      end
+    end
+    if dv = DefIndex.jget(v, "drops")
+      if !DefIndex.null?(dv)
+        dt = dv.as_s_or_nil
+        return "`drops` isn't text" if dt.nil?
+        if dt.bytesize > 1048576 || dt.includes?("\t") || dt.includes?("\u{0}")
+          return "`drops` isn't drops' names and hashes"
+        end
+        ex.drops = dt
+      end
+    end
+    start = DefIndex.jget(v, "start")
+    absent_v : Json::Any? = nil
+    changed_v : Json::Any? = nil
+    if s = start
+      absent_v = DefIndex.jget(s, "absent")
+      changed_v = DefIndex.jget(s, "changed")
+    end
+    absent : Array(Json::Any)? = nil
+    if av = absent_v
+      absent = av.as_a_or_nil
+    end
+    return "`start.absent` isn't a list" if absent.nil?
+    absent.each do |k|
+      got = Ripple.field(k, "start.absent")
+      return got.message.clone if got.is_a?(RippleBad)
+      ex.start_absent << got
+    end
+    dd : Hash(String, Json::Any)? = nil
+    if x = DefIndex.jget(v, "dep_drops")
+      dd = x.as_h_or_nil
+    end
+    return "`dep_drops` isn't an object" if dd.nil?
+    names = [] of String
+    dd.each { |n, _| names << n }
+    names.sort!
+    names.each do |n|
+      a = Ripple.field(Json::Any::String(n), "dep_drops")
+      return a.message.clone if a.is_a?(RippleBad)
+      b = Ripple.field(dd[n], "dep_drops")
+      return b.message.clone if b.is_a?(RippleBad)
+      ex.dep_versions[a] = b
+    end
+    marks : Array(Json::Any)? = nil
+    if x = DefIndex.jget(v, "marks")
+      marks = x.as_a_or_nil
+    end
+    return "`marks` isn't a list" if marks.nil?
+    marks.each do |m|
+      a = Ripple.field(DefIndex.jget(m, "key"), "marks.key")
+      return a.message.clone if a.is_a?(RippleBad)
+      b = Ripple.field(DefIndex.jget(m, "item_hash"), "marks.item_hash")
+      return b.message.clone if b.is_a?(RippleBad)
+      c = Ripple.field(DefIndex.jget(m, "under_hash"), "marks.under_hash")
+      return c.message.clone if c.is_a?(RippleBad)
+      ex.marks << {a, b, c}
+    end
+    drop = Ripple.field(DefIndex.jget(v, "drop"), "drop")
+    return drop.message.clone if drop.is_a?(RippleBad)
+    ex.drop = drop
+    sc = Ripple.rows(changed_v, "start.changed")
+    return sc.message.clone if sc.is_a?(RippleBad)
+    ex.start_changed = sc
+    ddefs = Ripple.rows(DefIndex.jget(v, "dep_definitions"), "dep_definitions")
+    return ddefs.message.clone if ddefs.is_a?(RippleBad)
+    ex.dep_defs = ddefs
+    ex
+  end
+
+  # How the text names a dependency drop's definition: its key without the
+  # drop.
+  def self.dep_label(d : IndexDef) : String
+    prefix = "#{d.drop}|"
+    return d.key.byte_slice(prefix.bytesize, d.key.bytesize - prefix.bytesize) if d.key.starts_with?(prefix)
+    d.key.clone
+  end
+
+  # How the text names `d`: its name, or its key without the drop for one
+  # of several of that name.
+  def self.label(cur : Array(IndexDef), d : IndexDef) : String
+    n = 0
+    cur.each { |x| n += 1 if x.name == d.name }
+    return Ripple.dep_label(d) if n > 1
+    d.name.clone
+  end
+
+  def self.src_name(st : RippleRun, s : Int64) : String
+    kind = Ripple.src_kind(s)
+    i = Ripple.src_index(s)
+    return Ripple.label(st.cur, st.list.roots[i].defn) if kind == 0
+    return Ripple.label(st.cur, st.cur[i]) if kind == 1
+    d = st.list.deps.reached[i][0]
+    "#{Ripple.dep_label(d)} (#{d.drop})"
+  end
+
+  # An item's `via`, each name once, sorted by key.
+  def self.via_json(st : RippleRun, it : RippleItem) : JsonValue
+    seen = Hir::SortedMap(String, JsonValue).new
+    it.via.each do |s|
+      kind = Ripple.src_kind(s)
+      i = Ripple.src_index(s)
+      key = ""
+      v = JsonValue::Null
+      if kind == 0
+        key = st.list.roots[i].defn.key
+        v = JsonValue::Obj([{"key", JsonValue::Str(key)}, {"name", JsonValue::Str(st.list.roots[i].defn.name)}])
+      elsif kind == 1
+        key = st.cur[i].key
+        v = JsonValue::Obj([{"key", JsonValue::Str(key)}, {"name", JsonValue::Str(st.cur[i].name)}])
+      else
+        d = st.list.deps.reached[i][0]
+        key = d.key
+        v = JsonValue::Obj([{"key", JsonValue::Str(key)}, {"name", JsonValue::Str(d.name)}, {"drop", JsonValue::Str(d.drop)}])
+      end
+      seen[key] = v if !seen.has_key?(key)
+    end
+    JsonValue::Arr(seen.values.clone)
+  end
+
+  # A test by key: its name if it's one of the drop's own, else the name
+  # from its key.
+  def self.test_name(cur : Array(IndexDef), key : String) : String
+    cur.each { |d| return d.name.clone if d.key == key }
+    if k = key.byte_index("|")
+      return key.byte_slice(k + 1, key.bytesize - k - 1)
+    end
+    key.clone
+  end
+
+  # The first `most` tests' names, and how many more.
+  def self.some_tests(cur : Array(IndexDef), keys : Array(String), most : Int64) : String
+    names = [] of String
+    k = 0
+    while k < keys.size && k < most
+      names << Ripple.test_name(cur, keys[k])
+      k += 1
+    end
+    more = keys.size - most
+    names << "and #{more} more" if more > 0
+    names.join(", ")
+  end
+
+  def self.test_json(cur : Array(IndexDef), key : String) : JsonValue
+    cur.each do |d|
+      if d.key == key
+        return JsonValue::Obj([{"key", JsonValue::Str(d.key)}, {"name", JsonValue::Str(d.name)}, {"file", JsonValue::Str(d.file)}, {"line", JsonValue::Int(d.line)}])
+      end
+    end
+    JsonValue::Obj([{"key", JsonValue::Str(key.clone)}, {"name", JsonValue::Str(Ripple.test_name(cur, key))}, {"file", JsonValue::Null}, {"line", JsonValue::Null}])
+  end
+
+  def self.item_json(st : RippleRun, it : RippleItem) : JsonValue
+    d = st.cur[it.defn]
+    tests = [] of JsonValue
+    it.tests.each { |t| tests << Ripple.test_json(st.cur, t) }
+    JsonValue::Obj([
+      {"key", JsonValue::Str(d.key)},
+      {"name", JsonValue::Str(d.name)},
+      {"kind", JsonValue::Str(d.kind)},
+      {"file", JsonValue::Str(d.file)},
+      {"span", DefIndex.span_json(d)},
+      {"reason", JsonValue::Str(it.reason)},
+      {"depth", JsonValue::Int(it.depth)},
+      {"via", Ripple.via_json(st, it)},
+      {"edited", JsonValue::Boolean(it.edited)},
+      {"tests", JsonValue::Arr(tests)},
+    ])
+  end
+
+  # `drops_changed`: each dependency drop with a changed definition.
+  def self.drops_json(st : RippleRun) : JsonValue
+    by = Hir::SortedMap(String, Array(JsonValue)).new
+    st.list.deps.changes.each do |c|
+      d = c.defn
+      list = [] of JsonValue
+      if l = by[d.drop]?
+        list = l
+      end
+      list << JsonValue::Obj([{"key", JsonValue::Str(d.key)}, {"name", JsonValue::Str(d.name)}, {"kind", JsonValue::Str(d.kind)}, {"file", JsonValue::Str(d.file)}, {"span", DefIndex.span_json(d)}, {"change", JsonValue::Str(c.change)}])
+      by[d.drop] = list
+    end
+    out = [] of JsonValue
+    k = 0
+    while k < by.keys.size
+      out << JsonValue::Obj([{"drop", JsonValue::Str(by.keys[k])}, {"changed", JsonValue::Arr(by.values[k].clone)}])
+      k += 1
+    end
+    JsonValue::Arr(out)
+  end
+
+  def self.out_json(st : RippleRun) : String
+    open = [] of JsonValue
+    closed = [] of JsonValue
+    k = 0
+    while k < st.list.items.size
+      if st.done[k]
+        closed << Ripple.item_json(st, st.list.items[k])
+      else
+        open << Ripple.item_json(st, st.list.items[k])
+      end
+      k += 1
+    end
+    changed = [] of JsonValue
+    st.list.roots.each do |r|
+      changed << JsonValue::Obj([{"key", JsonValue::Str(r.defn.key)}, {"name", JsonValue::Str(r.defn.name)}, {"kind", JsonValue::Str(r.defn.kind)}, {"file", JsonValue::Str(r.defn.file)}, {"span", DefIndex.span_json(r.defn)}, {"change", JsonValue::Str(r.change)}])
+    end
+    tests = [] of JsonValue
+    st.list.tests.each { |t| tests << Ripple.test_json(st.cur, t) }
+    entries = [
+      {"version", JsonValue::Int(1)},
+      {"format", JsonValue::Str("rain-ripple")},
+      {"drop", JsonValue::Str(st.drop)},
+      {"since", JsonValue::Obj([{"from", JsonValue::Str(st.since.from)}, {"snapshot", JsonValue.opt(st.since.snapshot)}, {"started", JsonValue::Boolean(st.since.started)}])},
+      {"notes", JsonValue.strs(st.notes)},
+      {"changed", JsonValue::Arr(changed)},
+      {"drops_changed", Ripple.drops_json(st)},
+      {"items", JsonValue::Arr(open)},
+      {"done", JsonValue::Arr(closed)},
+      {"tests", JsonValue::Arr(tests)},
+      {"caught_up", JsonValue::Boolean(st.caught_up)},
+    ]
+    if st.asked_done
+      list = [] of JsonValue
+      st.checked.each do |n|
+        d = st.cur[st.list.items[n].defn]
+        list << JsonValue::Obj([{"key", JsonValue::Str(d.key)}, {"name", JsonValue::Str(d.name)}])
+      end
+      entries << {"checked_off", JsonValue::Arr(list)}
+    end
+    "#{JsonValue::Obj(entries).to_s}\n"
+  end
+
+  # `s` padded with spaces to `w` characters.
+  def self.pad(s : String, w : Int64) : String
+    out = s.clone
+    n = s.size
+    while n < w
+      out << " "
+      n += 1
+    end
+    out
+  end
+
+  def self.out_text(st : RippleRun) : String
+    out = ""
+    st.notes.each { |n| out << "note: #{n}\n" }
+    st.checked.each { |n| out << "checked off #{Ripple.label(st.cur, st.cur[st.list.items[n].defn])}\n" }
+    since = "since everything was last reviewed"
+    if st.since.from == "snapshot"
+      snap = "?"
+      if s = st.since.snapshot
+        snap = s
+      end
+      since = "since snapshot #{snap}"
+    elsif st.since.from == "index"
+      since = "since the index was made or a list last caught up"
+    end
+    open = [] of Int64
+    closed = [] of Int64
+    k = 0
+    while k < st.list.items.size
+      if st.done[k]
+        closed << k
+      else
+        open << k
+      end
+      k += 1
+    end
+    changes = st.list.roots.size + st.list.deps.changes.size
+    if changes == 0 && st.list.items.empty?
+      out << "nothing changed #{since}; nothing to review\n"
+      return Diagnostics::Render.visible(out)
+    end
+    out << "#{since}: #{changes} changed, #{open.size} to review, #{closed.size} done\n"
+    out << "changed:\n"
+    width = 0_i64
+    # Rust's widths are bytes; its padding counts characters.
+    st.list.roots.each { |r| width = Ripple.label(st.cur, r.defn).bytesize if Ripple.label(st.cur, r.defn).bytesize > width }
+    st.list.deps.changes.each { |c| width = Ripple.dep_label(c.defn).bytesize if Ripple.dep_label(c.defn).bytesize > width }
+    st.list.roots.each { |r| out << "  #{Ripple.pad(Ripple.label(st.cur, r.defn), width)}  #{r.change}  #{Ripple.at(r.defn)}\n" }
+    in_drop = ""
+    st.list.deps.changes.each do |c|
+      if c.defn.drop != in_drop
+        in_drop = c.defn.drop
+        out << "  in drop `#{in_drop}`:\n"
+      end
+      out << "    #{Ripple.pad(Ripple.dep_label(c.defn), width)}  #{c.change}  #{Ripple.at(c.defn)}\n"
+    end
+    if open.empty?
+      out << (st.list.items.empty? ? "nothing to review: nothing depends on what changed\n" : "nothing left to review\n")
+    else
+      direct = 0
+      open.each { |n| direct += 1 if st.list.items[n].depth == 1 }
+      out << "to review, innermost first (#{direct} next to a change, #{open.size - direct} further out):\n"
+      w = 0_i64
+      open.each { |n| w = Ripple.label(st.cur, st.cur[st.list.items[n].defn]).bytesize if Ripple.label(st.cur, st.cur[st.list.items[n].defn]).bytesize > w }
+      open.each do |n|
+        it = st.list.items[n]
+        via = [] of String
+        it.via.each do |s|
+          nm = Ripple.src_name(st, s)
+          via << nm if !via.includes?(nm)
+        end
+        name = Ripple.label(st.cur, st.cur[it.defn])
+        edited = it.edited ? " (edited too)" : ""
+        out << "  #{Ripple.pad(name, w)}  #{Ripple.pad(it.reason, 10)}  #{Ripple.at(st.cur[it.defn])}  uses #{via.join(", ")}#{edited}\n"
+        if !it.tests.empty?
+          out << "  #{Ripple.pad("", w)}  tests: #{Ripple.some_tests(st.cur, it.tests, 4)}\n"
+        end
+      end
+    end
+    if !closed.empty?
+      names = [] of String
+      closed.each { |n| names << Ripple.label(st.cur, st.cur[st.list.items[n].defn]) }
+      out << "#{closed.size} done: #{names.join(", ")}\n"
+    end
+    if !st.list.tests.empty?
+      out << "tests to run first: #{Ripple.some_tests(st.cur, st.list.tests, 12)}\n"
+    end
+    reasons = [] of String
+    open.each { |n| reasons << st.list.items[n].reason }
+    CheckCache.sorted_unique(reasons).each do |r|
+      if r == "signature"
+        out << "signature: something it uses changed its signature; the checker flags uses that no longer fit, so look for ones that still check but mean something else\n"
+      elsif r == "review"
+        out << "review: something under it changed its body; it still checks, so look at what it relies on (units, edge cases, panics)\n"
+      else
+        out << "dependency: it uses something in a dependency drop that changed, or that uses what changed there\n"
+      end
+    end
+    if st.caught_up
+      out << "everything is reviewed: the list starts again from here\n"
+    else
+      out << "check an item off with `rain ripple --done NAME` once you've looked at it\n"
+    end
+    # An imported export's snapshot path and names may hold control
+    # characters; shown, not sent to the terminal.
+    Diagnostics::Render.visible(out)
+  end
+end
+
+# Why an export was refused.
+struct RippleBad
+  property message : String
+end
+
+struct RippleDeps
+  # A copy (the list keeps one).
+  def clone_deps : RippleDeps
+    RippleDeps.new(changes: @changes.clone, reached: @reached.clone, types: @types.clone)
+  end
+end

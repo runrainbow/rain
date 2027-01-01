@@ -1,0 +1,399 @@
+# Logging: messages with a severity and named values, from loggers named for
+# the part of a program they serve, to the backends they were given
+# (`require "log"`).
+#
+# There's no global logger. A `Log` is a value, made by hand, by
+# `Log.stdout` or by a `Builder`'s rules, and passed to what logs.
+#
+# What's logged often comes from outside, so a line is safe to print
+# whatever the message holds (see `short_format`), and nothing in a message
+# is ever looked up, expanded or run.
+#
+# ```rain
+# require "log"
+#
+# memory = Log::Backend.memory
+# log = Log.new("db", memory.share, Log::Severity::Info)
+# log.info("connected", Log::Metadata.new.extend("ms", 12))
+# log.debug { "not written, and this block doesn't run" }
+# memory.entries.map { |e| e.message } # => ["connected"]
+# ```
+require "./backend"
+require "./builder"
+require "./entry"
+require "./metadata"
+require "./severity"
+require "./value"
+
+# A logger: a name for what logs, the backend its entries go to, the least
+# severity it lets through, and the values that go with each entry.
+#
+# ```rain
+# memory = Log::Backend.memory
+# log = Log.new("app", memory.share, Log::Severity::Warn)
+# log.warn("disk nearly full", error: "3% left")
+# log.info("this isn't written")
+# memory.entries.size # => 1
+# ```
+struct Log
+  # Its name, parts of parts joined with `.`.
+  #
+  # ```rain
+  # Log.stdout("app").for("db").source # => "app.db"
+  # ```
+  getter source : String
+
+  # Where its entries go; nil drops them.
+  #
+  # ```rain
+  # Log.new("app", nil, Log::Severity::Info).backend.nil? # => true
+  # ```
+  getter backend : Backend?
+
+  # The level it was made with.
+  #
+  # ```rain
+  # log = Log.stdout("app")
+  # log.level = Log::Severity::Debug
+  # log.initial_level # => Info
+  # ```
+  getter initial_level : Severity
+
+  # The level set since, or nil.
+  #
+  # ```rain
+  # Log.stdout("app").changed_level # => nil
+  # ```
+  getter changed_level : Severity? = nil
+
+  # The values that go with each of its entries.
+  #
+  # ```rain
+  # Log.stdout("app").with_context("id", 7).context.to_s # => "id: 7"
+  # ```
+  getter context : Metadata = Metadata.new
+
+  # The least severity it lets through: the level it was given last.
+  #
+  # ```rain
+  # Log.stdout("app").level # => Info
+  # ```
+  def level : Severity = @changed_level || @initial_level
+
+  # Changes the level. If the backend is a broadcast, its targets take this
+  # level too in place of their own, for this logger's entries.
+  #
+  # ```rain
+  # log = Log.stdout("app")
+  # log.level = Log::Severity::Error
+  # log.enabled?(Log::Severity::Warn) # => false
+  # ```
+  def level=(value : Severity)
+    @changed_level = value
+  end
+
+  # A logger for a part of what this one serves, with the same backend,
+  # level and context.
+  #
+  # ```rain
+  # Log.stdout("app").for("db").source # => "app.db"
+  # Log.stdout("").for("db").source # => "db"
+  # ```
+  def for(name : String) : Log
+    joined = @source.empty? || name.empty? ? @source + name : "#{@source}.#{name}"
+    copy(joined)
+  end
+
+  # A copy with the level changed, as `level=` changes it.
+  #
+  # ```rain
+  # Log.stdout("app").with_level(Log::Severity::Debug).level # => Debug
+  # ```
+  def with_level(level : Severity) : Log
+    log = copy(@source)
+    log.level = level
+    log
+  end
+
+  # A copy with one more value in its context.
+  #
+  # ```rain
+  # Log.stdout("app").with_context("id", 7).context["id"].as_i # => 7
+  # ```
+  def with_context(key : String, value : Plain) : Log
+    log = copy(@source)
+    log.set_context!(key, value)
+    log
+  end
+
+  # Sets a value in its context.
+  #
+  # ```rain
+  # log = Log.stdout("app")
+  # log.set_context!("id", 7)
+  # log.context.to_s # => "id: 7"
+  # ```
+  def set_context!(key : String, value : Plain)
+    @context.set!(key, value)
+  end
+
+  # Empties its context.
+  #
+  # ```rain
+  # log = Log.stdout("app").with_context("id", 7)
+  # log.clear_context!
+  # log.context.empty? # => true
+  # ```
+  def clear_context!
+    @context = Metadata.new
+  end
+
+  # Whether an entry of this severity would be written: it reaches the
+  # level, and there's a backend that takes it.
+  #
+  # ```rain
+  # Log.stdout("app").enabled?(Log::Severity::Debug) # => false
+  # ```
+  def enabled?(severity : Severity) : Bool
+    return false unless severity.reaches?(level)
+    backend = @backend
+    backend ? backend.takes?(severity, @changed_level) : false
+  end
+
+  # Logs a message with this severity.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Info)
+  # log.emit(Log::Severity::Error, "failed", Log::Metadata.new, "timeout")
+  # memory.entries[0].error # => "timeout"
+  # ```
+  def emit(severity : Severity, message : String, data : Metadata, error : String?)
+    deliver(severity, message, data, error) if enabled?(severity)
+  end
+
+  # Logs the block's value with this severity. The block runs only if it
+  # would be written; if it gives nil, nothing is.
+  #
+  # ```rain
+  # Log.stdout("app").emit(Log::Severity::Debug) { "not even made" }
+  # ```
+  def emit(severity : Severity, & : () -> String?)
+    # Left early, not an `if`, here and in the methods below: this is copied
+    # to each call, and a call that writes nothing then skips the clean-up
+    # of what the block would have made.
+    return unless enabled?(severity)
+    deliver_text(severity, yield)
+  end
+
+  # Logs a step of a computation, for following it closely, at level
+  # `Trace`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.trace("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "TRACE"
+  # ```
+  def trace(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Trace, message, data, error)
+  end
+
+  # Logs the block's value at level `Trace`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.trace { "message" }
+  # memory.entries[0].severity.label # => "TRACE"
+  # ```
+  def trace(& : () -> String?)
+    return unless enabled?(Severity::Trace)
+    deliver_text(Severity::Trace, yield)
+  end
+
+  # Logs what helps to find a fault, at level `Debug`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.debug("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "DEBUG"
+  # ```
+  def debug(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Debug, message, data, error)
+  end
+
+  # Logs the block's value at level `Debug`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.debug { "message" }
+  # memory.entries[0].severity.label # => "DEBUG"
+  # ```
+  def debug(& : () -> String?)
+    return unless enabled?(Severity::Debug)
+    deliver_text(Severity::Debug, yield)
+  end
+
+  # Logs something normal that happened, at level `Info`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.info("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "INFO"
+  # ```
+  def info(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Info, message, data, error)
+  end
+
+  # Logs the block's value at level `Info`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.info { "message" }
+  # memory.entries[0].severity.label # => "INFO"
+  # ```
+  def info(& : () -> String?)
+    return unless enabled?(Severity::Info)
+    deliver_text(Severity::Info, yield)
+  end
+
+  # Logs something normal but worth seeing, at level `Notice`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.notice("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "NOTICE"
+  # ```
+  def notice(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Notice, message, data, error)
+  end
+
+  # Logs the block's value at level `Notice`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.notice { "message" }
+  # memory.entries[0].severity.label # => "NOTICE"
+  # ```
+  def notice(& : () -> String?)
+    return unless enabled?(Severity::Notice)
+    deliver_text(Severity::Notice, yield)
+  end
+
+  # Logs something odd that may need a look, at level `Warn`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.warn("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "WARN"
+  # ```
+  def warn(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Warn, message, data, error)
+  end
+
+  # Logs the block's value at level `Warn`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.warn { "message" }
+  # memory.entries[0].severity.label # => "WARN"
+  # ```
+  def warn(& : () -> String?)
+    return unless enabled?(Severity::Warn)
+    deliver_text(Severity::Warn, yield)
+  end
+
+  # Logs something that failed, at level `Error`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.error("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "ERROR"
+  # ```
+  def error(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Error, message, data, error)
+  end
+
+  # Logs the block's value at level `Error`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.error { "message" }
+  # memory.entries[0].severity.label # => "ERROR"
+  # ```
+  def error(& : () -> String?)
+    return unless enabled?(Severity::Error)
+    deliver_text(Severity::Error, yield)
+  end
+
+  # Logs a failure the program can't go on from (it does go on: this only
+  # logs), at level `Fatal`.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.fatal("message", Log::Metadata.new.extend("n", 1))
+  # memory.entries[0].severity.label # => "FATAL"
+  # ```
+  def fatal(message : String, data : Metadata = NO_DATA, error : String? = nil)
+    emit(Severity::Fatal, message, data, error)
+  end
+
+  # Logs the block's value at level `Fatal`, if that's enabled (see `emit`).
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # log = Log.new("app", memory.share, Log::Severity::Trace)
+  # log.fatal { "message" }
+  # memory.entries[0].severity.label # => "FATAL"
+  # ```
+  def fatal(& : () -> String?)
+    return unless enabled?(Severity::Fatal)
+    deliver_text(Severity::Fatal, yield)
+  end
+
+  private def copy(own source : String) : Log
+    backend = @backend
+    Log.new(source, backend ? backend.share : nil, @initial_level, @changed_level, @context.clone)
+  end
+
+  # Writes what a block gave. A method of its own, so that little of it is
+  # copied to each place that logs with a block.
+  private def deliver_text(severity : Severity, own message : String?) : Nil
+    deliver(severity, message, NO_DATA, nil) if message
+  end
+
+  # Writes a message known to be enabled.
+  private def deliver(severity : Severity, message : String, data : Metadata, error : String?)
+    backend = @backend || return
+    if backend.short?
+      backend.write_line(render(@source, severity, message, data, error, @context, Time.utc), severity)
+    else
+      e = Entry.new(@source, severity, message.clone, data.clone, error.clone, @context.clone)
+      backend.write(e, @changed_level)
+    end
+  end
+end
+
+# Lent to each call without data, so that one below the level doesn't even
+# make an empty `Metadata`.
+private NO_DATA = Metadata.new
+
+# A logger that writes to standard output.
+#
+# ```rain
+# log = Log.stdout("app")
+# log.level # => Info
+# ```
+def stdout(source : String, level : Severity = Severity::Info) : Log = Log.new(source.clone, Backend.stdout, level)

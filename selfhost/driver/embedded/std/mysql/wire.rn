@@ -1,0 +1,430 @@
+require "tls"
+require "./errors"
+require "./bytes"
+
+# The most payload one frame carries; a payload this long or longer goes on
+# in the next frame.
+private FRAME_MAX = 16_777_215
+# How much a read asks for: a few of the server's 16 KiB buffers.
+private READ_SIZE = 65_536
+# How much is gathered before it's sent, when a message is larger.
+private SEND_SIZE = 262_144
+# How much of a large message is gathered in one piece.
+private BLOCK_SIZE = 1_048_576
+# The largest message taken before the login is done. What a server sends
+# until then is a few names, a nonce, an RSA key or an error, all of them
+# well under 4 KiB; this is the size its buffer has by default.
+private LOGIN_MAX = 16_384
+
+# One connection's bytes, in messages: what's sent is cut into numbered
+# frames, and what comes is checked and put together again.
+#
+# Received bytes stay where the read put them: `data` holds them, and the
+# message `receive!` found is `data` from `from` up to `stop`. Several
+# messages usually come in one read, so most cost no copy and no call to
+# the system. A failure closes the connection at once; every later call
+# says so.
+private struct Wire
+  @link : TcpStream | Tls::Socket | Nil
+  @io_timeout : Duration?
+  @max_packet : Int64
+  # Whether the login is done, so messages may be large, and an error the
+  # server sent holds nothing secret.
+  @settled : Bool = false
+  # The number the next frame has, sent or received.
+  @sequence : Int64 = 0
+
+  @out : Array(UInt8) = [] of UInt8
+  # Payload bytes of the message being written that aren't in a frame yet,
+  # and those the open frame still takes.
+  @unframed : Int64 = 0
+  @frame_left : Int64 = 0
+  @last_frame : Int64 = 0
+
+  getter data : Array(UInt8) = [] of UInt8
+  # Where the first byte not yet handed out is.
+  @at : Int64 = 0
+  getter from : Int64 = 0
+  getter stop : Int64 = 0
+
+  def open? : Bool = !@link.nil?
+
+  def max_packet : Int64 = @max_packet
+
+  def tls? : Bool = @link.is_a?(Tls::Socket)
+
+  def cipher : String
+    link = @link
+    link.is_a?(Tls::Socket) ? link.cipher : ""
+  end
+
+  # Whether bytes have come that no message has used.
+  def unread? : Bool = @at < @data.size
+
+  def close!
+    @link = nil
+  end
+
+  # Gives up the connection because of `why`.
+  def fail!(own why : MysqlError) : MysqlError
+    close!
+    why
+  end
+
+  private def deadline : Duration?
+    if limit = @io_timeout
+      Time.monotonic + limit
+    else
+      nil
+    end
+  end
+
+  def settle!
+    @settled = true
+  end
+
+  # Runs TLS over the connection from here on.
+  def start_tls!(context : Tls::Context, host : String, verify_name : Bool) : Nil | MysqlError | Cancelled
+    link = @link.take!
+    case link
+    in TcpStream
+      made = Tls::Socket.client(link, context, host, verify_name: verify_name)
+      case made
+      in Tls::Socket then @link = made
+      in Tls::TlsError then return MysqlError.of(MysqlError::Kind::Tls, printable(made.message, 300))
+      in Cancelled then return made
+      end
+    in Tls::Socket, Nil then return MysqlError.usage("the connection is closed")
+    end
+    nil
+  end
+
+  # ----- sending -----
+
+  # Begins a new exchange: a command's first frame is number 0.
+  def restart!
+    @sequence = 0
+  end
+
+  # Begins a message of `size` bytes, all of which the `put` calls after
+  # it must add; `end_message!` ends it.
+  def begin_message!(size : Int64)
+    @unframed = size
+    open_frame!
+  end
+
+  private def open_frame!
+    n = @unframed < FRAME_MAX ? @unframed : FRAME_MAX
+    @unframed -= n
+    @frame_left = n
+    @last_frame = n
+    @out << (n & 255).to_u8
+    @out << ((n >> 8) & 255).to_u8
+    @out << (n >> 16).to_u8
+    @out << @sequence.to_u8
+    @sequence = (@sequence + 1) & 255
+  end
+
+  # A frame that's full says more follows, so a message that ends with one
+  # needs an empty frame after it.
+  def end_message!
+    open_frame! if @last_frame == FRAME_MAX
+  end
+
+  def put_byte!(b : UInt8)
+    open_frame! if @frame_left == 0
+    @out << b
+    @frame_left -= 1
+  end
+
+  # The low `width` bytes of `n`, lowest first.
+  def put_int!(n : UInt64, width : Int64)
+    v = n
+    i = 0
+    while i < width
+      put_byte!((v & 255).to_u8)
+      v = v >> 8
+      i += 1
+    end
+  end
+
+  def put_lenenc!(n : Int64)
+    case lenenc_width(n)
+    when 1 then put_byte!(n.to_u8)
+    when 3
+      put_byte!(252_u8)
+      put_int!(n.to_u64, 2)
+    when 4
+      put_byte!(253_u8)
+      put_int!(n.to_u64, 3)
+    else
+      put_byte!(254_u8)
+      put_int!(n.to_u64, 8)
+    end
+  end
+
+  # Adds all of `bytes`, sending what's gathered whenever it's a lot, so a
+  # large value isn't held a second time.
+  def put_bytes!(bytes : Array(UInt8)) : Nil | MysqlError | Cancelled
+    from = 0
+    while from < bytes.size
+      open_frame! if @frame_left == 0
+      n = bytes.size - from
+      n = @frame_left if n > @frame_left
+      n = SEND_SIZE if n > SEND_SIZE
+      append_run(bytes, from, n, mut @out)
+      from += n
+      @frame_left -= n
+      try flush! if @out.size >= SEND_SIZE
+    end
+    nil
+  end
+
+  # Adds text; short text goes byte by byte, which needs no copy of it.
+  def put_text!(text : String) : Nil | MysqlError | Cancelled
+    if text.bytesize > 64
+      return put_bytes!(text.bytes)
+    end
+    i = 0
+    while i < text.bytesize
+      put_byte!(text.byte_at(i))
+      i += 1
+    end
+    nil
+  end
+
+  # Sends what's been put.
+  def flush! : Nil | MysqlError | Cancelled
+    try send_out!
+    @out.clear!
+    nil
+  end
+
+  private def send_out! : Nil | MysqlError | Cancelled
+    limit = deadline
+    sent = case @link
+           in TcpStream then @link.write_bytes(@out, limit)
+           in Tls::Socket then @link.write_bytes!(@out, limit)
+           in Nil then return MysqlError.usage("the connection is closed")
+           end
+    case sent
+    in Nil then nil
+    in Cancelled
+      close!
+      sent
+    in IoError
+      why = MysqlError.from_io(MysqlError::Kind::Io, "sending to the server", sent)
+      parting = parting_error!
+      fail!(parting || why)
+    end
+  end
+
+  # Sends what's been put, then overwrites it: a message that held a
+  # password or a proof of one.
+  def flush_secret! : Nil | MysqlError | Cancelled
+    sent = send_out!
+    @out.wipe!
+    @out.clear!
+    sent
+  end
+
+  # ----- receiving -----
+
+  # More bytes from the server, at most `max`, waiting for some to come.
+  private def read_some!(max : Int64, limit : Duration?) : Array(UInt8) | MysqlError | Cancelled
+    got = case @link
+          in TcpStream then @link.read_bytes(max, limit)
+          in Tls::Socket then @link.read_bytes!(max, limit)
+          in Nil then return MysqlError.usage("the connection is closed")
+          end
+    case got
+    in Array(UInt8)
+      return fail!(MysqlError.of(MysqlError::Kind::Io, "the server closed the connection")) if got.empty?
+      got
+    in Cancelled
+      close!
+      got
+    in IoError then fail!(MysqlError.from_io(MysqlError::Kind::Io, "waiting for the server", got))
+    end
+  end
+
+  # Adds what comes next to the unread bytes of `data`, which move to its
+  # front: a read's worth at most, since a longer message is gathered by
+  # `gather!`.
+  private def fill!(limit : Duration?) : Nil | MysqlError | Cancelled
+    more = try read_some!(READ_SIZE, limit)
+    if @at < @data.size
+      kept = slice_run(@data, @at, @data.size - @at)
+      append_run(more, 0, more.size, mut kept)
+      @data = kept
+    else
+      @data = more
+    end
+    @at = 0
+    nil
+  end
+
+  # The payload size in the frame header at `@at`, which must be there,
+  # once its number and size have been checked.
+  private def frame_size!(so_far : Int64) : Int64 | MysqlError
+    if @data[@at + 3].to_i64 != @sequence
+      parting = parting_error!
+      return fail!(parting || MysqlError.protocol("the server's messages are out of order"))
+    end
+    n = little(@data, @at, 3).to_i64
+    if !@settled && n > LOGIN_MAX
+      return fail!(MysqlError.of(MysqlError::Kind::TooLarge, "the server sent a message larger than a login has (#{LOGIN_MAX} bytes)"))
+    end
+    if n > @max_packet - so_far
+      return fail!(MysqlError.of(MysqlError::Kind::TooLarge, "the server sent a message larger than max_packet (#{@max_packet} bytes)"))
+    end
+    n
+  end
+
+  # Why the server ended the connection, when it said so before it did: an
+  # error nobody asked for, which it sends to a client that was idle for
+  # too long or sent too large a message. Only text is taken from it; the
+  # connection is over either way.
+  private def parting_error! : MysqlError?
+    return nil if !@settled
+    while @data.size - @at < 5 || @data.size - @at - 4 < little(@data, @at, 3).to_i64
+      # What it said last has come already.
+      return nil if @data.size - @at > READ_SIZE || fill!(Time.monotonic + 50.milliseconds).is_a?(MysqlError | Cancelled)
+    end
+    size = little(@data, @at, 3).to_i64
+    return nil if size == 0 || @data[@at + 4] != 255_u8
+    error = server_error(@data, Scan.new(at: @at + 5, stop: @at + 4 + size))
+    return nil if !error.server?
+    MysqlError.of(MysqlError::Kind::Io, "the server ended the connection: #{error.message} (error #{error.code})")
+  end
+
+  # Whether a whole message is in `data` already. It's false for one in
+  # several frames, or whose frame has something wrong: `receive!` sees to
+  # those.
+  def ready? : Bool
+    return false if @data.size - @at < 4
+    n = little(@data, @at, 3).to_i64
+    n < FRAME_MAX && n <= @data.size - @at - 4 && n <= @max_packet && @data[@at + 3].to_i64 == @sequence
+  end
+
+  # Whether the message `ready?` saw is a row: not an error, nor the end of
+  # the rows.
+  def row_next? : Bool
+    return false if @data.size - @at < 5
+    @data[@at + 4] < 254_u8
+  end
+
+  # Moves on to the message `ready?` saw.
+  def take_ready!
+    @from = @at + 4
+    @stop = @from + little(@data, @at, 3).to_i64
+    @at = @stop
+    @sequence = (@sequence + 1) & 255
+  end
+
+  # Waits for the next message: `data` from `from` up to `stop`.
+  def receive! : Nil | MysqlError | Cancelled
+    while @data.size - @at < 4
+      try fill!(deadline)
+    end
+    n = try frame_size!(0)
+    if n > @data.size - @at - 4
+      return gather!(n) if n > READ_SIZE
+      while n > @data.size - @at - 4
+        try fill!(deadline)
+      end
+    elsif n == FRAME_MAX
+      return gather!(n)
+    end
+    take_ready!
+    nil
+  end
+
+  # Puts a large message, whose first frame has `first` bytes, together at
+  # the front of a new `data`. The first frame is gathered in blocks, and
+  # memory for the whole is set aside only once that has come: with 16 MiB
+  # in hand, another 16 MiB the next header claims is no more than double.
+  # Few large arrays are also quicker to get than one that keeps growing.
+  private def gather!(first : Int64) : Nil | MysqlError | Cancelled
+    blocks = [[] of UInt8]
+    pass_header!
+    left = first
+    while left > 0
+      n = try chunk!(left)
+      blocks << [] of UInt8 if blocks[blocks.size - 1].size >= BLOCK_SIZE
+      append_run(@data, @at, n, mut blocks[blocks.size - 1])
+      @at += n
+      left -= n
+    end
+    size = first
+    total = first
+    whole = [] of UInt8
+    filled = 0
+    while true
+      more = size == FRAME_MAX
+      size = more ? try next_frame!(total) : 0
+      total += size
+      # With room for what a read may bring besides.
+      whole.resize!(total + READ_SIZE, 0_u8)
+      while part = blocks.shift!
+        copy_run(part, 0, part.size, mut whole, filled)
+        filled += part.size
+      end
+      break if !more
+      pass_header!
+      while filled < total
+        n = try chunk!(total - filled)
+        copy_run(@data, @at, n, mut whole, filled)
+        @at += n
+        filled += n
+      end
+    end
+    whole.resize!(total, 0_u8)
+    append_run(@data, @at, @data.size - @at, mut whole)
+    @from = 0
+    @stop = total
+    @at = total
+    @data = whole
+    nil
+  end
+
+  private def pass_header!
+    @at += 4
+    @sequence = (@sequence + 1) & 255
+  end
+
+  # The size of the frame that goes on with a message of `so_far` bytes.
+  private def next_frame!(so_far : Int64) : Int64 | MysqlError | Cancelled
+    while @data.size - @at < 4
+      try fill!(deadline)
+    end
+    frame_size!(so_far)
+  end
+
+  # How many of the next `wanted` bytes are at `@at`, after waiting for
+  # some when there are none.
+  private def chunk!(wanted : Int64) : Int64 | MysqlError | Cancelled
+    if @at == @data.size
+      @data = try read_some!(wanted > READ_SIZE ? SEND_SIZE : READ_SIZE, deadline)
+      @at = 0
+    end
+    here = @data.size - @at
+    here < wanted ? here : wanted
+  end
+
+  # The first byte of the message, which says what it is; -1 when it's
+  # empty.
+  def first : Int64 = @from < @stop ? @data[@from].to_i64 : -1
+
+  # A walk through the message from its byte `skip`.
+  def scan(skip : Int64) : Scan = Scan.new(at: @from + skip, stop: @stop)
+
+  # Gives away `data`, all but the bytes nothing has used yet.
+  def take_data! : Array(UInt8)
+    rest = slice_run(@data, @at, @data.size - @at)
+    @at = 0
+    @from = 0
+    @stop = 0
+    replace(mut @data, rest)
+  end
+end

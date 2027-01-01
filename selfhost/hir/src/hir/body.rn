@@ -1,0 +1,998 @@
+# crates/hir/src/body.rs, part 1 of 9: checking bodies (functions, field
+# and parameter defaults, constants, the entry file's statements, tests,
+# properties), Rust lines 1-1165: `check_bodies` through `check_main`,
+# with `default_thunk`, `methods_of`, `keep_by_clone` and the free
+# functions `ex`, `is_numeric_literal`, `rain_literal`, `def_span` and
+# `changes_self` (`module Bodies`). The body checker itself (Rust's `Cx`)
+# is in the other parts:
+#
+# - body_cx.rn (part 2): `Cx` and its types, flow typing, locals,
+#   coercion, conditions, blocks, `expr` (Rust lines 1167-2533);
+# - body_lit.rn (part 3): literals, places, names, fields, call arguments
+#   (2535-3365, and `parse_int`);
+# - body_call.rn (part 4): method calls and the built-in calls
+#   (3366-4466);
+# - body_resolve.rn (part 5): `resolve_call`, blocks, `yield`
+#   (4467-5512);
+# - body_generic.rn (part 6): generic calls, variants, symbols, regex,
+#   tuple, range and array literals, procs (5513-6563);
+# - body_scope.rn (part 7): proc calls, lent iterators, arenas, `scope`,
+#   spawning, pointers, `sizeof`, `super` (6564-7577);
+# - body_ops.rn (part 8): `try`, hashes, `nil?`, `is_a?`, unions,
+#   operators, branches, `case ... when`, `return`, assignments
+#   (7578-9497);
+# - patterns.rn: body/patterns.rs (`case ... in`).
+#
+# Rust's `BodyCache` is the `skip_bodies` flag: the port's only cache is
+# `rain dump hir --no-bodies`'s `SkipBodies`, which says every body can be
+# left out, loads none, and needs none, so `loaded_body` and
+# `load_stripped` (bodies loaded from a cache or an interface file) have
+# no port: the port loads every drop from source.
+#
+# With every body left out (`skip_bodies`), Rust still checks:
+# - every field default (`ensure_field_defaults`), constant value
+#   (`ensure_const`, regex literals' hidden constants included) and the
+#   parameter defaults of every function (`check_defaults`), with any
+#   `default_thunk` functions they make;
+# - the bodies of private methods whose return type comes from their
+#   body (`ret_state` Pending), of private methods that infer their
+#   block's type (`infer_block`), and of functions whose body uses
+#   `template`, `embed`, `embed_text`, `__FILE__`, `__DIR__` or
+#   `__LINE__` (`check_fn`), and in turn what checking those calls
+#   (`ensure_ret`, `ensure_body`) and the generic or yielding callees
+#   left out that they call (`check_inlined_callees`);
+# - `main` and `test` blocks that use those macros, and every `property`
+#   and `fuzz` block (`check_property`).
+# Everything else is listed in `Program#skipped` and `Program#unchanged`
+# with a `FuncBody::Missing` body.
+
+require "diagnostics"
+require "syntax"
+require "./program"
+require "./collect"
+require "./body_cache"
+require "./strip"
+require "./body_cx"
+require "./body_lit"
+require "./body_call"
+require "./body_resolve"
+require "./body_generic"
+require "./body_scope"
+require "./body_ops"
+require "./patterns"
+
+# Rust's free functions in body.rs (some are in body_lit.rn and
+# body_ops.rn, next to where Rust has them).
+module Bodies
+  # Rust's `ex`: an expression.
+  def self.ex(own kind : ExprKind, ty : Ty, span : Diagnostics::Span) : Expr = Expr.new(kind: kind, ty: ty, span: span)
+
+  # Rust's `Cx::error`: an error expression.
+  def self.error(span : Diagnostics::Span) : Expr = Expr.new(kind: ExprKind::Error, ty: Ty::Error, span: span)
+
+  # Whether `e` is a number as written (`3`, `-2.5`, `(1)`).
+  def self.is_numeric_literal(e : Syntax::Expr) : Bool
+    case e.kind
+    in IntLit, FloatLit then true
+    in Unary(op, x)
+      return false if op != Syntax::UnOp::Neg
+      case x.value.kind
+      in IntLit, FloatLit then true
+      else
+        false
+      end
+    in Paren(inner) then Bodies.is_numeric_literal(inner.value)
+    else
+      false
+    end
+  end
+
+  # A Rain string literal for `s`.
+  def self.rain_literal(s : String) : String
+    out = "\""
+    s.each_char do |c|
+      if c == '"'
+        out << "\\\""
+      elsif c == '\\'
+        out << "\\\\"
+      elsif c == '#'
+        out << "\\#"
+      elsif c == '\n'
+        out << "\\n"
+      elsif c.ord < 0x20
+        out << "\\u{#{c.ord.to_s(16)}}"
+      else
+        out << c.to_s
+      end
+    end
+    out << "\""
+    out
+  end
+
+  # Where a definition's body is said to be, for its block (its name).
+  def self.def_span(d : Syntax::Def) : Diagnostics::Span = d.name.span
+
+  # Whether a method may change `self` (SPEC §1.10), as MIR lowering
+  # decides.
+  def self.changes_self(name : String) : Bool
+    setter = name.ends_with?("=") && name != "==" && name != "!=" && name != "<=" && name != ">=" && name != "==="
+    name.ends_with?("!") || setter || name == "<<" || name.starts_with?("into_")
+  end
+end
+
+struct Checker
+  # Checks every body, or with `skip_bodies` leaves out those Rust's
+  # `SkipBodies` cache leaves out.
+  def check_bodies!(skip_bodies : Bool)
+    @cache = BodyCache.skipping if skip_bodies
+    check_bodies_cached!
+  end
+
+  # Checks every body, leaving out or loading those `cache` allows
+  # (Rust's `check_bodies(cache)`; `cache.active` for Rust's `Some`).
+  def check_bodies_with!(own cache : BodyCache)
+    @cache = cache
+    check_bodies_cached!
+  end
+
+  # Rust's `check_bodies`, with the cache in `@cache`.
+  private def check_bodies_cached! : Nil
+    active = @cache.active
+    # Field defaults, which also make the generated `new`'s parameter
+    # optional.
+    while !@pending_field_defaults.empty?
+      ensure_field_defaults!(@pending_field_defaults[0].type_id)
+    end
+    c = 0
+    while c < @prog.consts.size
+      ensure_const!(ConstId.new(c))
+      c += 1
+    end
+    i = 0
+    while i < @pending_fns.size
+      id = @pending_fns[i].id
+      span = @pending_fns[i].span
+      set_def_span!(id, span)
+      missing = false
+      case @prog.funcs[id.index].body
+      in Missing then missing = true
+      else
+        nil
+      end
+      # A dependency's body left out of its interface file: loaded, never
+      # checked (there's no source for it here). Unless the check leaves
+      # bodies out, and its record says its result (the ownership check's
+      # included) still holds.
+      if stripped(i)
+        if active && missing && @cache.skip(@prog.func_key(id), span, @input.map)
+          @prog.unchanged.add!(id)
+          if @leave_out && !@cache.must_check
+            check_defaults!(i)
+            @prog.skipped.add!(id)
+            i += 1
+            next
+          end
+        end
+        load_stripped!(i)
+        i += 1
+        next
+      end
+      # Unchanged and clean last time: the ownership check can reuse its
+      # result even when the body is checked (its return or block type is
+      # inferred from it; they're compared afterwards).
+      ensure_pending_def!(i)
+      fresh = active && missing && !@pending_defs[i].body.any? { |e| Strip.uses_file_macros(e) } && @cache.skip(@prog.func_key(id), span, @input.map)
+      @prog.unchanged.add!(id) if fresh
+      if fresh && @leave_out && @ret_state[id.index] == RetState::Known && !@infer_block.includes?(id)
+        # A saved body, loaded instead of checked (builds).
+        key = @prog.func_key(id)
+        if body = @cache.load!(key, span, mut @prog)
+          check_defaults!(i)
+          loaded_body!(body)
+          @prog.funcs[id.index].body = FuncBody::Code(body)
+          @prog.loaded.add!(id)
+          i += 1
+          next
+        end
+        if !@cache.must_check
+          # Callers may still use its parameters' defaults.
+          check_defaults!(i)
+          @prog.skipped.add!(id)
+          i += 1
+          next
+        end
+      end
+      check_fn!(i)
+      i += 1
+    end
+    check_main!(active)
+    check_tests!(active)
+    check_inlined_callees!(active) if active
+  end
+
+  # Checks type `t`'s field defaults if they haven't been yet: before its
+  # `new` is called (perhaps from a default of a type declared earlier),
+  # or in order.
+  def ensure_field_defaults!(t : TypeId)
+    mine = [] of PendingFieldDefault
+    rest = [] of PendingFieldDefault
+    @pending_field_defaults.each do |e|
+      if e.type_id == t
+        mine << e.clone
+      else
+        rest << e.clone
+      end
+    end
+    @pending_field_defaults = rest
+    saved_env = replace(mut @generic_env, [] of GenericName)
+    mine.each do |pf|
+      if d = pf.field.default
+        i = pf.index
+        ty = @prog.types[pf.type_id.index].fields[i].ty
+        # A generic struct's defaults may name its parameters.
+        @generic_env = type_env(pf.type_id)
+        saved = replace(mut @cx, Cx.make(pf.scope, nil, instance: false, ret: ty))
+        v = value!(d, ty)
+        locals = replace(mut @cx.locals, [] of LocalDef)
+        @cx = saved
+        what = "field default #{@prog.types[pf.type_id.index].name}.#{@prog.types[pf.type_id.index].fields[i].name}"
+        v2 = default_thunk!(v, locals, pf.scope, what)
+        @generic_env = [] of GenericName
+        @prog.types[pf.type_id.index].fields[i].default = v2.clone
+        new_fn : FuncId? = nil
+        if mi = @prog.types[pf.type_id.index].class_methods.index_of("new")
+          if !@prog.types[pf.type_id.index].class_methods.values[mi].empty?
+            new_fn = @prog.types[pf.type_id.index].class_methods.values[mi][0]
+          end
+        end
+        if nf = new_fn
+          case @prog.funcs[nf.index].body
+          in Constructor then @prog.funcs[nf.index].params[i].default = v2
+          else
+            nil
+          end
+        end
+      end
+    end
+    @generic_env = saved_env
+  end
+
+  # Records where every function with source is defined, before any body
+  # is checked.
+  def record_def_spans!
+    i = 0
+    while i < @pending_fns.size
+      set_def_span!(@pending_fns[i].id, @pending_fns[i].span)
+      i += 1
+    end
+  end
+
+  # Records where function `id` is defined (`Program#def_spans`).
+  def set_def_span!(id : FuncId, span : Diagnostics::Span)
+    # A type's hidden invariant method has no definition of its own: its
+    # clauses are the type's (SPEC §3, "Contracts").
+    return if @prog.funcs[id.index].name == Checker.invariant_name
+    while @prog.def_spans.size <= id.index
+      @prog.def_spans << nil
+    end
+    @prog.def_spans[id.index] = span
+  end
+
+  # For `main` or a test (key `key`, at `span`) that the cache says can
+  # be left out (Rust's `saved_body`): true to leave it out (Rust's
+  # `Some(..)`), with its saved body in `@saved_tmp` when one was loaded
+  # (builds; Rust's `Some(Some(body))`), false to check it.
+  private def saved_body!(active : Bool, key : String, span : Diagnostics::Span, allowed : Bool) : Bool
+    @saved_tmp = nil
+    return false if !active || !allowed || !@cache.skip(key, span, @input.map)
+    @saw_unchanged = true
+    return false if !@leave_out
+    if body = @cache.load!(key, span, mut @prog)
+      loaded_body!(body)
+      @saved_tmp = body
+      return true
+    end
+    return false if @cache.must_check
+    true
+  end
+
+  # Checks the bodies of `funcs` that a cache left out, and then those of
+  # the generic and yielding code they call (`Partial`).
+  def check_left_out!(funcs : Array(FuncId))
+    funcs.each do |f|
+      if @prog.skipped.delete!(f)
+        if i = @fn_source[f.index]
+          check_fn!(i)
+        end
+      end
+    end
+    check_inlined_callees!(skip_bodies: false)
+  end
+
+  # Checks the bodies of skipped functions that checked code depends on:
+  # generic code and methods that yield, whose bodies become part of
+  # their callers when lowered. (`SkipBodies` names no other code
+  # lowering needed last time.)
+  private def check_inlined_callees!(skip_bodies : Bool) : Nil
+    scanned = [] of Bool
+    by_key = {} of String => Int64
+    loop_again = true
+    while loop_again
+      need = [] of FuncId
+      i = 0
+      while i < @prog.funcs.size
+        has_code = false
+        case @prog.funcs[i].body
+        in Code then has_code = true
+        else
+          nil
+        end
+        while scanned.size <= i
+          scanned << false
+        end
+        if !has_code || scanned[i]
+          i += 1
+          next
+        end
+        scanned[i] = true
+        if skip_bodies && !@prog.skipped.empty?
+          wanted = @cache.needs(@prog.func_key(FuncId.new(i)))
+          if !wanted.empty?
+            if by_key.empty?
+              keys = @prog.func_keys
+              j = 0
+              while j < keys.size
+                by_key[keys[j]] = j
+                j += 1
+              end
+            end
+            wanted.each do |k|
+              if g = by_key[k]?
+                need << FuncId.new(g) if @prog.skipped.includes?(FuncId.new(g))
+              end
+            end
+          end
+        end
+        calls = [] of FuncId
+        case @prog.funcs[i].body
+        in Code(body) then body.calls(mut calls)
+        else
+          nil
+        end
+        @prog.funcs[i].params.each do |p|
+          if d = p.default
+            d.calls(mut calls)
+          end
+        end
+        calls.each do |f|
+          if @prog.skipped.includes?(f) && (!@prog.funcs[f.index].block.nil? || !@prog.generic_params(f).empty?)
+            need << f
+          end
+        end
+        i += 1
+      end
+      if need.empty?
+        loop_again = false
+      else
+        need.each do |f|
+          if @prog.skipped.delete!(f)
+            if k = @fn_source[f.index]
+              check_fn!(k)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Checks function `pending_fns[i]`'s parameter defaults, once.
+  def check_defaults!(i : Int64)
+    ensure_pending_def!(i)
+    id = @pending_fns[i].id
+    sc = @pending_fns[i].scope
+    return if !@defaults_done.add!(id)
+    env = func_env(id)
+    saved_env = replace(mut @generic_env, env)
+    req = [] of {ParamId, ParamId}
+    if r = @prog.requires[id]?
+      req = r
+    end
+    saved_req = replace(mut @requiring, req)
+    self_ty : TypeId? = nil
+    case @prog.funcs[id.index].owner
+    in Instance(t) then self_ty = t
+    in Class(t) then self_ty = t
+    in Free then nil
+    end
+    params = @pending_defs[i].params.clone
+    pi = 0
+    while pi < params.size
+      if d = params[pi].default
+        ty = @prog.funcs[id.index].params[pi].ty
+        saved = replace(mut @cx, Cx.make(sc, self_ty, instance: false, ret: nil))
+        v = value!(d, ty)
+        locals = replace(mut @cx.locals, [] of LocalDef)
+        @cx = saved
+        owner = ""
+        case @prog.funcs[id.index].owner
+        in Instance(t) then owner = "#{@prog.types[t.index].name}#"
+        in Class(t) then owner = "#{@prog.types[t.index].name}."
+        in Free then nil
+        end
+        what = "parameter default #{owner}#{@prog.funcs[id.index].name} #{pi}"
+        v2 = default_thunk!(v, locals, sc, what)
+        @prog.funcs[id.index].params[pi].default = v2
+      end
+      pi += 1
+    end
+    @generic_env = saved_env
+    @requiring = saved_req
+  end
+
+  # A default value is copied into each call that leaves it out, so it
+  # can't use locals of its own (a hash literal makes one): such a default
+  # becomes a call to a private function holding it.
+  def default_thunk!(own v : Expr, own locals : Array(LocalDef), sc : CheckScope, what : String) : Expr
+    return v if locals.empty? || v.ty == Ty::Error
+    ty = v.ty
+    span = v.span
+    file = file_id(sc)
+    # In a generic type, the function is generic over its parameters, and
+    # each use passes them on.
+    type_params = @generic_env.map { |g| g.param }
+    targs = type_params.map { |p| Ty::Param(p) }
+    # Named after what it computes (`<constant A>`, `<field default
+    # P.list>`), so each thunk has a linker symbol of its own (native code
+    # names functions by drop, name and arity) that is the same in every
+    # build and in every drop that calls it. Not private: calls in other
+    # drops reach it (a default is copied into each call), so a drop's
+    # library must keep it. Its name can't be written in Rain, and `rain
+    # doc` skips it.
+    body = Body.new(locals: locals, expr: v, exit: span)
+    id = new_func!(FuncDef.new(name: "<#{what}>", owner: Owner::Free, type_params: type_params, ret: ty, body: FuncBody::Code(body), is_private: false, private_drop: false, drop: sc.drop, file: file, span: span), known_ret: true)
+    Bodies.ex(ExprKind::Call(id, nil, [] of Expr?, targs, nil), ty, span)
+  end
+
+  # Checks constant `c`'s value if it hasn't been (E0418 when it refers to
+  # itself, E0312 for a value with `finalize`), setting its `ty` and
+  # `value`; its type.
+  def ensure_const!(c : ConstId) : Ty
+    case @const_state[c.index]
+    in Known then return @prog.consts[c.index].ty
+    in InProgress
+      err_at!("E0418", "this constant's value refers to itself", @prog.consts[c.index].span)
+      return Ty::Error
+    in Pending then nil
+    end
+    @const_state[c.index] = RetState::InProgress
+    found : PendingConst? = nil
+    @pending_consts.each do |pc|
+      found = pc.clone if found.nil? && pc.id == c
+    end
+    if found.nil?
+      @const_state[c.index] = RetState::Known
+      return Ty::Error
+    end
+    saved = replace(mut @cx, Cx.make(found.scope, nil, instance: false, ret: nil))
+    v = value!(found.value, nil)
+    # A value that needs temporaries (a hash literal) is computed by a
+    # function of its own, as a default is.
+    locals = replace(mut @cx.locals, [] of LocalDef)
+    @cx = saved
+    what = "constant #{@prog.consts[c.index].name}"
+    v2 = default_thunk!(v, locals, found.scope, what)
+    ty = v2.ty
+    if t = finalized_type(ty, 0)
+      span = @prog.consts[c.index].span
+      tn = @prog.types[t.index].name
+      cn = @prog.consts[c.index].name
+      why = Ty::Named(t) == ty ? "`#{tn}` has `finalize`" : "its field of type `#{tn}` has `finalize`"
+      err_help!("E0312", "constant `#{cn}` can't hold a #{@prog.ty_name(ty)}: #{why}, which would never run", span, "constants live until the program ends; create the value where it's used instead")
+    end
+    @prog.consts[c.index].ty = ty
+    @prog.consts[c.index].value = v2
+    @const_state[c.index] = RetState::Known
+    ty
+  end
+
+  # The type with `finalize` inside `ty` (itself, or through fields), if
+  # any.
+  def finalized_type(ty : Ty, depth : Int64) : TypeId?
+    t : TypeId? = nil
+    case ty
+    in Named(id) then t = id
+    else
+      return nil
+    end
+    return nil if t.nil?
+    is_struct = false
+    case @prog.types[t.index].kind
+    in Struct then is_struct = true
+    else
+      nil
+    end
+    return nil if !is_struct || depth > 64
+    return t if @prog.types[t.index].methods.has_key?("finalize")
+    @prog.types[t.index].fields.each do |f|
+      if r = finalized_type(f.ty, depth + 1)
+        return r
+      end
+    end
+    nil
+  end
+
+  # Checks a function's body now if it hasn't been (for a private method
+  # whose block type comes from its body).
+  def ensure_body!(id : FuncId)
+    if i = @fn_source[id.index]
+      check_fn!(i)
+    end
+  end
+
+  # Makes sure function `id` has a known return type, checking its body
+  # now if it's a private method whose return type is inferred.
+  def ensure_ret!(id : FuncId, use_span : Diagnostics::Span) : Ty
+    case @ret_state[id.index]
+    in Known then return @prog.funcs[id.index].ret
+    in InProgress
+      name = @prog.funcs[id.index].name
+      err_help!("E0406", "`#{name}` calls itself, so its return type can't be inferred", use_span, "write the return type: `private def #{name}(...) : Type`")
+      return Ty::Error
+    in Pending
+      if i = @fn_source[id.index]
+        check_fn!(i)
+      end
+      return @prog.funcs[id.index].ret
+    end
+  end
+
+  # Whether function `pending_fns[i]`'s body was left out of its drop's
+  # interface file, which the program was loaded from (Rust's
+  # `stripped`).
+  def stripped(i : Int64) : Bool
+    return false if @pending_fns[i].derived || !@cache.stripped?(@pending_fns[i].scope.drop)
+    return Strip.strippable(find_pending_def(i)) if !@pending_found.empty? && !@pending_found[i]
+    Strip.strippable(@pending_defs[i])
+  end
+
+  # Loads function `pending_fns[i]`'s body from its drop's interface
+  # file, as checking it would have given it (`stripped`). One that can't
+  # be loaded goes in `Program#unloadable`.
+  def load_stripped!(i : Int64) : Nil
+    id = @pending_fns[i].id
+    span = @pending_fns[i].span
+    d = @pending_fns[i].scope.drop
+    case @prog.funcs[id.index].body
+    in Missing then nil
+    else
+      return
+    end
+    return if @done_fns.includes?(id)
+    @done_fns << id
+    check_defaults!(i)
+    @prog.skipped.delete!(id)
+    key = @prog.func_key(id)
+    if body = @cache.load_stripped!(d, key, span, mut @prog)
+      loaded_body!(body)
+      @prog.funcs[id.index].body = FuncBody::Code(body)
+      @prog.from_interface.add!(id)
+    else
+      @prog.unloadable.add!(id)
+    end
+  end
+
+  # A body loaded instead of checked: what checking it would have
+  # recorded outside it (the `keep_by` of the regex constants it reads).
+  def loaded_body!(body : Body) : Nil
+    cs = [] of ConstId
+    Checker.body_consts(body.expr, mut cs)
+    cs.each { |c| keep_by_clone!(c) }
+  end
+
+  private def self.body_consts(e : Expr, mut out : Array(ConstId)) : Nil
+    case e.kind
+    in ExprKind::Const(c) then out << c
+    else
+      nil
+    end
+    e.each_child { |c| Checker.body_consts(c, mut out) }
+  end
+
+  # Checks function `pending_fns[i]`'s body (and its parameter defaults
+  # first): sets its body to `FuncBody::Code`, its inferred return type,
+  # and `ret_state` to Known; an `@[Intrinsic]` body must be empty (E0418).
+  def check_fn!(i : Int64)
+    ensure_pending_def!(i)
+    if stripped(i)
+      load_stripped!(i)
+      return
+    end
+    id = @pending_fns[i].id
+    sc = @pending_fns[i].scope
+    item_span = @pending_fns[i].span
+    case @prog.funcs[id.index].body
+    in Missing, Intrinsic then nil
+    else
+      return
+    end
+    return if @done_fns.includes?(id)
+    @done_fns << id
+    # Generic names the body may use; restored after, since checking a
+    # body can check another (inferred return types).
+    env = func_env(id)
+    saved_env = replace(mut @generic_env, env)
+    req = [] of {ParamId, ParamId}
+    if r = @prog.requires[id]?
+      req = r
+    end
+    saved_req = replace(mut @requiring, req)
+    inferring = @ret_state[id.index] == RetState::Pending
+    @ret_state[id.index] = RetState::InProgress if inferring
+    self_ty : TypeId? = nil
+    instance = false
+    case @prog.funcs[id.index].owner
+    in Instance(t)
+      self_ty = t
+      instance = true
+    in Class(t) then self_ty = t
+    in Free then nil
+    end
+    # Parameter defaults, checked without access to other parameters.
+    check_defaults!(i)
+    is_intrinsic = false
+    case @prog.funcs[id.index].body
+    in Intrinsic then is_intrinsic = true
+    else
+      nil
+    end
+    if is_intrinsic
+      if !@pending_defs[i].body.empty?
+        err_at!("E0418", "an `@[Intrinsic]` method has an empty body", @pending_defs[i].body[0].span)
+      end
+      @generic_env = saved_env
+      @requiring = saved_req
+      return
+    end
+    declared : Ty? = nil
+    declared = @prog.funcs[id.index].ret if !inferring
+    nil_t = @prog.prim(Prim::Nil)
+    d = @pending_defs[i].clone
+    saved = replace(mut @cx, Cx.make(sc, self_ty, instance, declared))
+    @cx.func = id
+    pi = 0
+    while pi < d.params.size
+      ty = @prog.funcs[id.index].params[pi].ty
+      declare_local!(d.params[pi].name.text, ty, d.params[pi].name.span)
+      pi += 1
+    end
+    contracts = check_contract!(id, d.contracts, declared, !@prog.funcs[id.index].block.nil?)
+    discard = false
+    if dt = declared
+      discard = dt == nil_t
+    end
+    body = Bodies.error(Bodies.def_span(d))
+    if discard
+      b = block!(d.body, Want::Discard, Bodies.def_span(d))
+      dropped_value_lint!(d, b) if d.ret.nil?
+      bspan = b.span
+      body = Bodies.ex(ExprKind::Block([b, Bodies.ex(ExprKind::Nil, nil_t, bspan)]), nil_t, bspan)
+    else
+      body = block!(d.body, Want.of(declared), Bodies.def_span(d))
+    end
+    if t = declared
+      body = coerce!(body, t, "the method's return type") if !discard
+    end
+    ret = @prog.funcs[id.index].ret
+    if inferring
+      rt = body.ty
+      returns = replace(mut @cx.returns, [] of Ty)
+      k = 0
+      while k < returns.size
+        rr = returns[k]
+        if rt == Ty::Never || rt == Ty::Error
+          rt = rr
+        elsif rr != rt && rr != Ty::Never && rr != Ty::Error
+          a = @prog.ty_name(rt)
+          bn = @prog.ty_name(rr)
+          err_help!("E0403", "this method returns both #{a} and #{bn}", d.name.span, "give it a return type, or make every path return the same type")
+          rt = Ty::Error
+          k = returns.size
+        end
+        k += 1
+      end
+      ret = rt == Ty::Never ? nil_t : rt
+    end
+    arena_lint!
+    ret_lent = lent_iterator_ty(@prog.funcs[id.index].ret)
+    lent_iterators!(body, !ret_lent)
+    link_proc_vars!(mut body)
+    locals = replace(mut @cx.locals, [] of LocalDef)
+    @cx = saved
+    exit = body.span
+    if d.one_line
+      exit = d.body[0].span if !d.body.empty?
+    else
+      exit = end_keyword(item_span)
+    end
+    @prog.funcs[id.index].body = FuncBody::Code(Body.new(locals: locals, expr: body, exit: exit, contracts: contracts))
+    @prog.funcs[id.index].ret = ret
+    @ret_state[id.index] = RetState::Known
+    check_predicate!(d.name, ret) if d.ret.nil?
+    @generic_env = saved_env
+    @requiring = saved_req
+  end
+
+  # Rust's `check_tests(cache)`: a function for each `test` block (left
+  # out when the cache allows), and `check_property` for `property` and
+  # `fuzz` blocks.
+  def check_tests!(skip_bodies : Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    tests = replace(mut @pending_tests, [] of PendingTest)
+    tests.each do |pt|
+      if pt.kind != Syntax::TestKind::Test
+        check_property!(pt)
+        next
+      end
+      @saw_unchanged = false
+      plain = !pt.body.any? { |e| Strip.uses_file_macros(e) }
+      test_key = Program.test_key(@input.drops[pt.scope.drop].name, pt.name)
+      left_out = saved_body!(skip_bodies, test_key, pt.span, plain)
+      if left_out
+        file = file_id(pt.scope)
+        tbody = FuncBody::Missing
+        loaded = false
+        if sb = replace(mut @saved_tmp, nil)
+          tbody = FuncBody::Code(sb)
+          loaded = true
+        end
+        id = new_func!(FuncDef.new(name: "test #{Syntax::RustDebug.str(pt.name)}", owner: Owner::Free, ret: nil_ty, body: tbody, is_private: true, private_drop: false, drop: pt.scope.drop, file: file, span: pt.span), known_ret: true)
+        set_def_span!(id, pt.span)
+        @prog.unchanged.add!(id)
+        if loaded
+          @prog.loaded.add!(id)
+        else
+          @prog.skipped.add!(id)
+        end
+        @prog.tests << TestDef.new(name: pt.name, func: id, drop: pt.scope.drop, span: pt.span, kind: pt.kind)
+        next
+      end
+      saved = replace(mut @cx, Cx.make(pt.scope, nil, instance: false, ret: nil_ty))
+      b = block!(pt.body, Want::Discard, pt.span)
+      expr = Bodies.ex(ExprKind::Block([b, Bodies.ex(ExprKind::Nil, nil_ty, pt.span)]), nil_ty, pt.span)
+      arena_lint!
+      lent_iterators!(expr, ok: true)
+      locals = replace(mut @cx.locals, [] of LocalDef)
+      @cx = saved
+      file = file_id(pt.scope)
+      exit = end_keyword(pt.span)
+      id = new_func!(FuncDef.new(name: "test #{Syntax::RustDebug.str(pt.name)}", owner: Owner::Free, ret: nil_ty, body: FuncBody::Code(Body.new(locals: locals, expr: expr, exit: exit)), is_private: true, private_drop: false, drop: pt.scope.drop, file: file, span: pt.span), known_ret: true)
+      set_def_span!(id, pt.span)
+      if @saw_unchanged
+        @saw_unchanged = false
+        @prog.unchanged.add!(id)
+      end
+      @prog.tests << TestDef.new(name: pt.name, func: id, drop: pt.scope.drop, span: pt.span, kind: pt.kind)
+    end
+  end
+
+  # Rust's `check_property`: a `property` or `fuzz` block is a function
+  # that draws its inputs from `TestGen.start` (generated code) and runs
+  # the body, panicking when a property is false; for a property, also a
+  # function that draws the same inputs and prints them.
+  private def check_property!(pt : PendingTest) : Nil
+    nil_ty = @prog.prim(Prim::Nil)
+    bool_ty = @prog.prim(Prim::Bool)
+    sc = pt.scope
+    from = sc.drop
+    at = pt.span
+    at = pt.params[0].span if !pt.params.empty?
+    text = "__rain_gen = TestGen.start\n"
+    ok = true
+    if pt.kind == Syntax::TestKind::Fuzz
+      bytes = false
+      if pt.params.size == 1
+        if t = pt.params[0].type
+          ty = resolve_ty!(t, sc)
+          bytes = @prog.ty_name(ty) == "Array(UInt8)"
+        end
+      end
+      if !bytes
+        err_help!("E0420", "a `fuzz` block takes one input, `data : Array(UInt8)`", at, "write `fuzz \"name\" do |data : Array(UInt8)| ... end`")
+        return
+      end
+      text << "#{pt.params[0].name.text} = __rain_gen.bytes!\n"
+    else
+      n = 0
+      pt.params.each do |p|
+        if t = p.type
+          ty = resolve_ty!(t, sc)
+          if ty == Ty::Error
+            ok = false
+            next
+          end
+          if what = gen_stmts(ty, p.name.text, from, "", mut text, mut n, 0)
+            err_help!("E0420", "can't generate inputs of type #{what}", p.span, "generated types: numbers, Bool, Char, String, arrays, hashes, nilable types, plain enums, and structs of those")
+            ok = false
+          end
+        end
+      end
+    end
+    return if !ok
+    parsed = Syntax::Parser.parse_at(text, at)
+    prologue = parsed.file.items.clone
+    file = file_id(sc)
+    exit = end_keyword(pt.span)
+    saved = replace(mut @cx, Cx.make(sc, nil, instance: false, ret: nil_ty))
+    stmts = [] of Expr
+    prologue.each { |s| stmts << expr!(s, Want::Discard) }
+    if pt.kind == Syntax::TestKind::Property
+      b = block!(pt.body, Want::Value, pt.span)
+      last_span = pt.span
+      last_span = pt.body[pt.body.size - 1].span if !pt.body.empty?
+      if b.ty == bool_ty
+        okv = declare_local!("__rain_property_ok", bool_ty, pt.span)
+        stmts << Bodies.ex(ExprKind::Assign(okv, Box.new(b)), bool_ty, pt.span)
+        check = Syntax::Parser.parse_at("panic(\"the property was false for these inputs\") unless __rain_property_ok\n", last_span)
+        items = check.file.items.clone
+        items.each { |s| stmts << expr!(s, Want::Discard) }
+      else
+        if b.ty != Ty::Error && b.ty != Ty::Never && b.ty != nil_ty
+          got = @prog.ty_name(b.ty)
+          err_help!("E0421", "a property's block must end with a Bool, not #{got}", last_span, "end with the condition that must hold, like `decode(encode(x)) == x`")
+        end
+        stmts << b
+      end
+    else
+      stmts << block!(pt.body, Want::Discard, pt.span)
+    end
+    stmts << Bodies.ex(ExprKind::Nil, nil_ty, pt.span)
+    expr = Bodies.ex(ExprKind::Block(stmts), nil_ty, pt.span)
+    arena_lint!
+    lent_iterators!(expr, ok: true)
+    locals = replace(mut @cx.locals, [] of LocalDef)
+    @cx = saved
+    id = new_func!(FuncDef.new(name: "#{pt.kind.keyword} #{Syntax::RustDebug.str(pt.name)}", owner: Owner::Free, ret: nil_ty, body: FuncBody::Code(Body.new(locals: locals, expr: expr, exit: exit)), is_private: true, private_drop: false, drop: sc.drop, file: file, span: pt.span), known_ret: true)
+    set_def_span!(id, pt.span)
+    describe : FuncId? = nil
+    if pt.kind == Syntax::TestKind::Property
+      # The same draws into hidden names (an input may be called `p`).
+      text2 = "__rain_gen = TestGen.start\n"
+      n = 0
+      pt.params.each do |p|
+        if t = p.type
+          ty = resolve_ty!(t, sc)
+          gen_stmts(ty, "__rain_in_#{p.name.text}", from, "", mut text2, mut n, 0)
+        end
+      end
+      pt.params.each do |p|
+        text2 << "print(\"#{p.name.text} = \")\np(__rain_in_#{p.name.text})\n"
+      end
+      parsed2 = Syntax::Parser.parse_at(text2, at)
+      items2 = parsed2.file.items.clone
+      saved2 = replace(mut @cx, Cx.make(sc, nil, instance: false, ret: nil_ty))
+      stmts2 = [] of Expr
+      items2.each { |s| stmts2 << expr!(s, Want::Discard) }
+      stmts2 << Bodies.ex(ExprKind::Nil, nil_ty, pt.span)
+      expr2 = Bodies.ex(ExprKind::Block(stmts2), nil_ty, pt.span)
+      locals2 = replace(mut @cx.locals, [] of LocalDef)
+      @cx = saved2
+      describe = new_func!(FuncDef.new(name: "describe #{Syntax::RustDebug.str(pt.name)}", owner: Owner::Free, ret: nil_ty, body: FuncBody::Code(Body.new(locals: locals2, expr: expr2, exit: exit)), is_private: true, private_drop: false, drop: sc.drop, file: file, span: pt.span), known_ret: true)
+    end
+    @prog.tests << TestDef.new(name: pt.name, func: id, drop: sc.drop, span: pt.span, kind: pt.kind, describe: describe)
+  end
+
+  # Rust's `check_main(cache)`: the entry file's statements as `main` (left
+  # out when the cache allows).
+  def check_main!(skip_bodies : Bool)
+    stmts = replace(mut @main_stmts, [] of MainStmt)
+    return if stmts.empty?
+    sc = stmts[0].scope
+    nil_ty = @prog.prim(Prim::Nil)
+    whole = Diagnostics::Span.new(file: stmts[0].expr.span.file, start: stmts[0].expr.span.start, finish: stmts[stmts.size - 1].expr.span.finish)
+    plain = !stmts.any? { |s| Strip.uses_file_macros(s.expr) }
+    @saw_unchanged = false
+    if saved_body!(skip_bodies, "#{@input.drops[sc.drop].name}|main", whole, plain)
+      file = file_id(sc)
+      mbody = FuncBody::Missing
+      loaded = false
+      if sb = replace(mut @saved_tmp, nil)
+        mbody = FuncBody::Code(sb)
+        loaded = true
+      end
+      id = new_func!(FuncDef.new(name: "main", owner: Owner::Free, ret: nil_ty, body: mbody, is_private: true, private_drop: false, drop: sc.drop, file: file, span: whole), known_ret: true)
+      set_def_span!(id, whole)
+      @prog.unchanged.add!(id)
+      if loaded
+        @prog.loaded.add!(id)
+      else
+        @prog.skipped.add!(id)
+      end
+      @prog.main = id
+      return
+    end
+    saved = replace(mut @cx, Cx.make(sc, nil, instance: false, ret: nil_ty))
+    out = [] of Expr
+    stmts.each do |s|
+      @cx.stmt = s.expr.span
+      e = expr!(s.expr, Want::Discard)
+      @cx.stmt = nil
+      check_discarded!(s.expr, e)
+      out << e
+    end
+    out << Bodies.ex(ExprKind::Nil, nil_ty, whole)
+    exit = stmts[stmts.size - 1].expr.span
+    arena_lint!
+    expr = Bodies.ex(ExprKind::Block(out), nil_ty, whole)
+    lent_iterators!(expr, ok: true)
+    link_proc_vars!(mut expr)
+    locals = replace(mut @cx.locals, [] of LocalDef)
+    @cx = saved
+    file = file_id(sc)
+    id = new_func!(FuncDef.new(name: "main", owner: Owner::Free, ret: nil_ty, body: FuncBody::Code(Body.new(locals: locals, expr: expr, exit: exit)), is_private: true, private_drop: false, drop: sc.drop, file: file, span: whole), known_ret: true)
+    set_def_span!(id, whole)
+    if @saw_unchanged
+      @saw_unchanged = false
+      @prog.unchanged.add!(id)
+    end
+    @prog.main = id
+  end
+end
+
+struct Checker
+  # Methods named `name` on a value of type `ty`: its own, then those of
+  # the interfaces it includes (their concrete methods are mixed in) or,
+  # for a type parameter, of its constraints.
+  def methods_of!(ty : Ty, name : String) : Array(FuncId)
+    out = [] of FuncId
+    if h = @prog.head(ty)
+      if mi = @prog.types[h[0].index].methods.index_of(name)
+        @prog.types[h[0].index].methods.values[mi].each { |f| out << f }
+      end
+    end
+    interfaces_of!(ty).each do |i|
+      ih = @prog.head(i)
+      next if ih.nil?
+      m = ih[0]
+      fs = [] of FuncId
+      if mi = @prog.types[m.index].methods.index_of(name)
+        fs = @prog.types[m.index].methods.values[mi].clone
+      else
+        next
+      end
+      fs.each do |f|
+        # A method of the same count of arguments replaces it, but one
+        # that yields doesn't replace one that doesn't (`count` and
+        # `count { ... }`).
+        ar = @prog.funcs[f.index].params.size
+        yields = !@prog.funcs[f.index].block.nil?
+        replaced = out.any? { |g| @prog.funcs[g.index].params.size == ar && !@prog.funcs[g.index].block.nil? == yields }
+        out << f if !replaced
+      end
+    end
+    out
+  end
+
+  # Sets hidden constant `c`'s `keep_by`, the `clone` lowering copies it
+  # with where it's kept, when a body reads it.
+  def keep_by_clone!(c : ConstId) : Nil
+    kept = !@prog.consts[c.index].keep_by.nil?
+    hidden = @prog.consts[c.index].hidden
+    ty = @prog.consts[c.index].ty
+    return if kept || !(hidden || copied_where_kept!(ty))
+    clone : FuncId? = nil
+    methods_of!(ty, "clone").each do |f|
+      clone = f if clone.nil? && @prog.funcs[f.index].params.empty?
+    end
+    @prog.consts[c.index].keep_by = clone
+  end
+
+  # Whether a constant of type `ty` is copied where it's kept: a `String`,
+  # or an `Array` whose elements are `Clone` (SPEC §3, Q18).
+  def copied_where_kept!(ty : Ty) : Bool
+    return true if @prog.prim_of(ty) == Prim::String
+    h = @prog.head(ty)
+    return false if h.nil?
+    return false if @prog.types[h[0].index].kind != TypeKind::Primitive(Prim::Array)
+    methods_of!(h[1][0], "clone").any? { |f| @prog.funcs[f.index].params.empty? }
+  end
+end

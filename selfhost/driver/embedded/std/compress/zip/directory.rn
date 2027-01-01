@@ -1,0 +1,134 @@
+require "../bytes"
+require "./ending"
+require "./entry"
+require "./label"
+require "./record"
+require "./storage"
+
+# Where to look for one of a directory's entries.
+private struct Location
+  # Its header in the directory's bytes.
+  getter header : Int64
+  # Where its local header is in the archive.
+  getter offset : Int64
+  # Where the next entry begins, or the directory: all of this one is before
+  # that.
+  property limit : Int64 = 0
+end
+
+# An archive's directory, checked as far as that's possible without looking
+# at the entries.
+private struct Directory
+  # Its bytes, and where to look for each of its entries.
+  @data : Array(UInt8)
+  @locations : Array(Location)
+  # The first entry with each name.
+  @indices : Hash(String, Int64)
+  # The names that more than one entry has.
+  @repeated : Hash(String, Bool)
+  # The archive's comment.
+  getter comment : String
+
+  # Reads the directory of an archive, and adds its entries to `entries`,
+  # which is empty.
+  def self.read(storage : Storage, mut entries : Array(Zip::Entry)) : Directory | IoError
+    ending = try Ending.read(storage)
+    data = try storage.piece(ending.offset, ending.size)
+    locations = [] of Location
+    indices = {} of String => Int64
+    repeated = {} of String => Bool
+    at = 0
+    ending.count.times do
+      return wrong_size if data.size - at < CENTRAL_SIZE || little(data, at, 4) != CENTRAL_SIGNATURE
+      record = Record.central(data, at)
+      return wrong_size if record.stop > data.size
+      # A disk number that doesn't fit is in the Zip64 field, but only
+      # someone with 65,535 disks has one.
+      return bad_archive("it's a part of one on several disks") if little(data, at + 34, 2) != 0_u64
+      if !record.with_zip64!(data)
+        return bad_entry(record.name(data), "has no right Zip64 sizes")
+      end
+      # What's left for the data. An offset can be so large that taking more
+      # from it would overflow.
+      room = record.offset > ending.offset ? -1 : ending.offset - record.offset - LOCAL_SIZE - record.name_size
+      if record.compressed > room
+        return bad_entry(record.name(data), "isn't all before the directory")
+      end
+      entry = record.entry(data)
+      if indices.has_key?(entry.filename)
+        repeated[entry.filename] = true
+      else
+        indices[entry.filename] = entries.size
+      end
+      entries << entry
+      # Its end as far as it's known, until `set_limits!` has the next's
+      # start.
+      locations << Location.new(at, record.offset, ending.offset - room + record.compressed)
+      at = record.stop
+    end
+    return wrong_size if at != data.size
+    shared = set_limits!(mut locations, ending.offset)
+    if !shared.nil?
+      return bad_entry(entries[shared].filename, "overlaps another")
+    end
+    Directory.new(data, locations, indices, repeated, ending.comment)
+  end
+
+  # Which entry is the first called `name`.
+  def index(name : String) : Int64? = @indices[name]?
+
+  # Whether another entry has that name too.
+  def repeated?(name : String) : Bool = @repeated.has_key?(name)
+
+  # Whether an entry has two names.
+  def two_names?(record : Record) : Bool = record.two_names?(@data)
+
+  def location(index : Int64) : Location = @locations[index]
+
+  # The header of the entry at `index`.
+  def record(index : Int64) : Record
+    record = Record.central(@data, @locations[index].header)
+    # `read` made sure of these.
+    _ = record.with_zip64!(@data)
+    record
+  end
+
+  # Whether an entry's local header, in `bytes`, says what its `record` here
+  # does, so that a reader that only sees that one finds the same.
+  def agrees?(record : Record, local : Record, bytes : Array(UInt8)) : Bool
+    return false if local.method != record.method || local.encrypted? != record.encrypted? || local.name_size != record.name_size
+    i = 0
+    while i < local.name_size
+      return false if bytes[local.name_at + i] != @data[record.name_at + i]
+      i += 1
+    end
+    return true if local.crc == record.crc && local.compressed == record.compressed && local.size == record.size
+    # With a descriptor, the header may leave any of them 0.
+    local.descriptor? && (local.crc == 0_u64 || local.crc == record.crc) && (local.compressed == 0 || local.compressed == record.compressed) && (local.size == 0 || local.size == record.size)
+  end
+
+  private def self.wrong_size : IoError = bad_archive("its directory isn't what its end record says")
+
+  # Sets where each entry has to end, and returns the index of one that
+  # can't. The local headers may be longer than is known here (their extra
+  # fields are their own), so reading an entry has to check again.
+  private def self.set_limits!(mut locations : Array(Location), directory : Int64) : Int64?
+    order = locations.map_with_index { |location, i| {location.offset, i} }
+    # Nearly every archive's directory is in the entries' order.
+    sorted = true
+    i = 1
+    while i < order.size
+      sorted = false if order[i - 1][0] > order[i][0]
+      i += 1
+    end
+    order.sort! { |a, b| a[0] <=> b[0] } if !sorted
+    limit = directory
+    while last = order.pop!
+      index = last[1]
+      return index if locations[index].limit > limit
+      locations[index].limit = limit
+      limit = last[0]
+    end
+    nil
+  end
+end

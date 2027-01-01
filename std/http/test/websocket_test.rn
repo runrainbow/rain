@@ -1,0 +1,76 @@
+# `WebSocket.connect` against servers that mean harm.
+require "http"
+
+# What `body` gives for a WebSocket client's connection to a server that
+# answers its request with what `answer` makes of the client's key, then
+# reads nothing more, and stays connected until `body` is done.
+def against(answer : String -> Array(UInt8), body : (Http::WebSocket | Http::ClientError) -> String) : String
+  listener = TcpListener.bind("127.0.0.1", 0)
+  return "no listener" unless listener.is_a?(TcpListener)
+  port = listener.port
+  got = "nothing"
+  done = Channel(Bool).new(1)
+  _ = scope do |s|
+    s.spawn do
+      conn = listener.accept
+      if conn.is_a?(TcpStream)
+        head = conn.read(4096)
+        if head.is_a?(String)
+          key = ""
+          head.split("\r\n").each { |l| key = l[19, l.size - 19] if l.starts_with?("sec-websocket-key: ") }
+          _ = conn.write_bytes(answer.call(key))
+        end
+        _ = done.receive
+      end
+      nil
+    end
+    w = Http::WebSocket.connect("ws://127.0.0.1:#{port}/", timeout: 3.seconds)
+    got = case w
+          in Http::WebSocket, Http::ClientError then body.call(w)
+          else
+            "another error"
+          end
+    _ = done.send(true)
+    nil
+  end
+  got
+end
+
+test "a server's answer can't write to a terminal or forge a log line" do
+  got = against(
+    ->(key : String) { ("HTTP/1.1 200 OK\nlogin ok\e]0;owned\a\u{9b}2J" + "A" * 5000 + "\r\n\r\n").bytes },
+    ->(w : Http::WebSocket | Http::ClientError) { w.is_a?(Http::ClientError) ? w.message.clone : "connected" },
+  )
+  assert(got.starts_with?("The server didn't upgrade to a WebSocket: "))
+  assert(!got.includes?("\e") && !got.includes?("\n") && !got.includes?("\u{9b}"))
+  assert(got.size < 250)
+end
+
+test "an address that's refused doesn't show its password" do
+  ["wss//ann:secret@example.com/", "https://ann:secret@example.com/?token=secret", "ws://ann:secret@exa mple.com/"].each do |url|
+    w = Http::WebSocket.connect(url)
+    assert(w.is_a?(Http::ClientError) && !w.message.includes?("secret"))
+  end
+end
+
+test "a side that reads nothing can't hold receive past its deadline" do
+  got = against(
+    ->(key : String) {
+      out = "HTTP/1.1 101 X\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: #{Http::WebSocket.accept_key(key)}\r\n\r\n".bytes
+      # A masked frame, which a client must refuse with a close frame.
+      [0x81_u8, 0x81_u8, 0_u8, 0_u8, 0_u8, 0_u8, 65_u8].each { |b| out << b }
+      out
+    },
+    ->(w : Http::WebSocket | Http::ClientError) {
+      return "refused" unless w.is_a?(Http::WebSocket)
+      # Fill what the system keeps for a side that doesn't read.
+      _ = w.send("x" * 16_000_000, deadline: Time.monotonic + 1.seconds)
+      start = Time.monotonic
+      # The close frame nearly always finds no room, which is an error; now
+      # and then the system makes some, which isn't. Neither may wait.
+      _ = w.receive(deadline: start + 200.milliseconds)
+      Time.monotonic - start > 5.seconds ? "late" : "in time"
+    },
+  )
+  assert_eq(got, "in time")
+end

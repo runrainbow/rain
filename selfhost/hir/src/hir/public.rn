@@ -1,0 +1,403 @@
+# What other drops see of a drop's declarations: its interface trees
+# without the private declarations no other drop's check or build can
+# reach (docs/interfaces.md, "Hashes"; SPEC §3, drop-private;
+# crates/hir/src/public.rs).
+#
+# A drop's interface hash is made from this view, so editing a private
+# helper, even its signature, doesn't make dependents check again. Its
+# own check still sees every declaration (its records are keyed by all
+# of them, `Strip.strip_file`).
+#
+# Other drops can't name a private declaration, but code they compile
+# can reach one: a generic or yielding body (monomorphized or inlined in
+# the caller's build), an interface's methods (compiled for each type
+# that includes it), a default (copied into each call), a field's type
+# (the layout). So a private declaration stays in the view when its
+# name is written anywhere such code, or a public declaration, could
+# reach it from:
+#
+# - every public declaration's signature, annotations, fields, constants,
+#   aliases, `include`s and `delegate`s, and a method's whole text when
+#   its body is compiled elsewhere (a one-line body other drops don't
+#   compile only counts as text: what it calls isn't reached through it);
+# - the names the compiler calls on its own (`to_s` for interpolation,
+#   `==`, `hash`, `clone`, `inspect`, `each`, `finalize`, ...);
+# - and, in turn, the text of every private declaration kept so.
+#
+# Names are matched as words, with no resolution: a public method `size`
+# anywhere keeps every private `size`. That only keeps more than needed.
+# A private instance method of a module is always kept: it's included
+# into other drops' types. `test` blocks are left out: no other drop
+# compiles them.
+#
+# Differences from the Rust file: Rain keeps no references in values, so
+# `ViewFile` owns its tree and text, and a `Unit` holds a copy of its
+# item rather than a reference; `Ctx` is `ViewCtx` (its `module` is `in_module`, a keyword), `Walk` is `ViewWalk`,
+# `IMPLICIT` is `Public.implicit`, and the free functions are `Public`'s
+# class methods (`left_out`'s nested `walk` is `Public.private_names`).
+# The sets of names and positions are `Set`s: only membership is asked of
+# them, so their order doesn't matter.
+
+require "diagnostics"
+require "syntax"
+require "./strip"
+
+# One file of a drop: its tree as parsed from source, its id and text.
+#
+# ```rain
+# p = Syntax::Parser.parse(0, "x = 1\n")
+# ViewFile.new(tree: p.file.clone, id: 0, text: "x = 1\n").id # => 0
+# ```
+@[Derive(Clone)]
+struct ViewFile
+  # The tree from source (not an interface file's stripped tree, whose
+  # left-out bodies would hide names).
+  getter tree : Syntax::AstFile
+  # Its id (spans point into it).
+  getter id : Int64
+  # Its text.
+  getter text : String
+end
+
+# Inside a generic type or a module (its methods are compiled elsewhere).
+@[Derive(Clone)]
+private struct ViewCtx
+  getter generic : Bool
+  getter in_module : Bool
+end
+
+# A private declaration: kept once its name is reached.
+@[Derive(Clone)]
+private struct Unit
+  getter name : String
+  getter item : Syntax::Expr
+  getter file : Int64
+  # Kept whatever names say (a module's instance method).
+  getter always : Bool
+  # Inside a generic type or a module (its methods are compiled
+  # elsewhere).
+  getter ctx : ViewCtx
+end
+
+private struct ViewWalk
+  getter tokens : Array(Array(Syntax::Token))
+  getter names : Set(String)
+  getter units : Array(Unit) = [] of Unit
+
+  # Adds the names written in `span` of file `file`.
+  private(drop) def reach!(file : Int64, span : Diagnostics::Span) : Nil
+    toks = @tokens[file].size
+    # `partition_point`: the first token starting at or after the span.
+    lo = 0_i64
+    hi = toks
+    while lo < hi
+      mid = lo + (hi - lo) // 2
+      if @tokens[file][mid].span.start < span.start
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    found = [] of String
+    k = lo
+    while k < toks && @tokens[file][k].span.start < span.finish
+      Public.token_names(@tokens[file][k], mut found)
+      k += 1
+    end
+    found.each { |n| @names << n }
+  end
+
+  private(drop) def reach_annotations!(file : Int64, annotations : Array(Syntax::Annotation)) : Nil
+    annotations.each { |a| reach!(file, a.span) }
+  end
+
+  # A private declaration, kept: what it names counts too.
+  private(drop) def kept!(file : Int64, item : Syntax::Expr, ctx : ViewCtx) : Nil
+    case item.kind
+    in TypeItem(t)
+      reach_annotations!(file, t.value.annotations)
+      type_body!(file, item, t.value.body, t.value.keyword, generic: !t.value.params.empty?, ctx: ctx)
+    in EnumItem(en)
+      reach_annotations!(file, en.value.annotations)
+      type_body!(file, item, en.value.body, Syntax::TypeKeyword::Struct, generic: false, ctx: ctx)
+    in DefItem(d)
+      reach_annotations!(file, d.value.annotations)
+      reach!(file, item.span)
+    else
+      reach!(file, item.span)
+    end
+  end
+
+  # A type's header (up to its first member) and members.
+  private(drop) def type_body!(file : Int64, item : Syntax::Expr, body : Array(Syntax::Expr), keyword : Syntax::TypeKeyword, generic : Bool, ctx : ViewCtx) : Nil
+    head_end = item.span.finish
+    head_end = body[0].span.start if !body.empty?
+    reach!(file, Diagnostics::Span.new(file: item.span.file, start: item.span.start, finish: head_end))
+    is_module = case keyword
+                in Module then true
+                else
+                  false
+                end
+    inner = ViewCtx.new(generic: ctx.generic || generic, in_module: is_module)
+    items!(file, body, inner)
+  end
+
+  private(drop) def items!(file : Int64, items : Array(Syntax::Expr), ctx : ViewCtx) : Nil
+    items.each { |item| item!(file, item, ctx) }
+  end
+
+  private(drop) def unit!(name : String, file : Int64, item : Syntax::Expr, ctx : ViewCtx, always : Bool) : Nil
+    @units << Unit.new(name: name.clone, item: item.clone, file: file, always: always, ctx: ctx)
+  end
+
+  private(drop) def item!(file : Int64, item : Syntax::Expr, ctx : ViewCtx) : Nil
+    case item.kind
+    in DefItem(d)
+      # A module's instance method becomes a method of each type
+      # including it, in any drop.
+      included = ctx.in_module && !d.value.class_method
+      if d.value.is_private
+        unit!(d.value.name.text, file, item, ctx, always: included)
+        return
+      end
+      reach_annotations!(file, d.value.annotations)
+      compiled_elsewhere = ctx.generic || included || !d.value.forall_params.empty? || !d.value.block_param.nil? || Strip.body_yields(d.value.body)
+      # Otherwise only the signature: the body is compiled in this
+      # drop, and other drops check against the written types (a
+      # one-line body kept in the tree is hashed, but what it calls
+      # isn't reached through it).
+      signature_end = item.span.finish
+      signature_end = d.value.body[0].span.start if !d.value.body.empty? && !compiled_elsewhere
+      reach!(file, Diagnostics::Span.new(file: item.span.file, start: item.span.start, finish: signature_end))
+    in TypeItem(t)
+      if t.value.is_private
+        unit!(t.value.name.text, file, item, ctx, always: false)
+        return
+      end
+      reach_annotations!(file, t.value.annotations)
+      type_body!(file, item, t.value.body, t.value.keyword, generic: !t.value.params.empty?, ctx: ctx)
+    in EnumItem(en)
+      if en.value.is_private
+        unit!(en.value.name.text, file, item, ctx, always: false)
+        return
+      end
+      reach_annotations!(file, en.value.annotations)
+      type_body!(file, item, en.value.body, Syntax::TypeKeyword::Struct, generic: false, ctx: ctx)
+    in Alias(name, _, is_private)
+      if is_private
+        unit!(name.text, file, item, ctx, always: false)
+      else
+        reach!(file, item.span)
+      end
+    in PrivateConst(inner)
+      if n = Public.const_name(inner.value)
+        unit!(n, file, item, ctx, always: false)
+      end
+    in FieldDecl(f)
+      reach_annotations!(file, f.value.annotations)
+      reach!(file, item.span)
+    in Test
+      # Never compiled by another drop.
+      nil
+    in Include, Delegate, MemberItem, PrivateNew
+      reach!(file, item.span)
+    else
+      # Code outside definitions (a program's entry file): only its own
+      # drop runs it.
+      reach!(file, item.span) if item.declaration?
+    end
+  end
+end
+
+# The public view of a drop's files.
+#
+# ```rain
+# src = "private def a : Int64 = 1\n\ndef b : Int64 = 2\n"
+# p = Syntax::Parser.parse(0, src)
+# Public.left_out([ViewFile.new(tree: p.file.clone, id: 0, text: src)]) # => ["a"]
+# ```
+module Public
+  # Names the compiler calls without their being written: interpolation,
+  # comparisons, derives, drops, `case`, indexing.
+  def self.implicit : Array(String) = ["to_s", "inspect", "clone", "hash", "==", "!=", "===", "<=>", "=~", "size", "[]", "[]?", "[]=", "each", "finalize", "to_json", "to_yaml", "call", "new"]
+
+  # `files` as interface files keep them (`Strip.strip_file`), less the
+  # private declarations no other drop can reach and `test` blocks (see
+  # the file's header). Names are drop-wide, so this takes every file.
+  def self.public_view(files : Array(ViewFile)) : Array(Syntax::AstFile)
+    tokens = files.map { |f| Syntax::Lexer.lex(f.id, f.text).tokens.clone }
+    names = Set(String).new
+    Public.implicit.each { |s| names << s }
+    w = ViewWalk.new(tokens: tokens, names: names)
+    top = ViewCtx.new(generic: false, in_module: false)
+    i = 0_i64
+    while i < files.size
+      w.items!(i, files[i].tree.items, top)
+      i += 1
+    end
+    # Keep private declarations whose names are reached, and what they
+    # reach in turn, until nothing more is.
+    kept = Set(String).new
+    more = true
+    while more
+      more = false
+      k = 0_i64
+      while k < w.units.size
+        key = "#{w.units[k].file}:#{w.units[k].item.span.start}"
+        if !kept.includes?(key) && (w.units[k].always || w.names.includes?(w.units[k].name))
+          kept << key
+          u = w.units[k].clone
+          w.kept!(u.file, u.item, u.ctx)
+          more = true
+        end
+        k += 1
+      end
+    end
+    dropped = Set(String).new
+    w.units.each do |u|
+      if !kept.includes?("#{u.file}:#{u.item.span.start}")
+        dropped << "#{u.item.span.file}:#{u.item.span.start}"
+      end
+    end
+    files.map do |f|
+      s = Strip.strip_file(f.tree)
+      Syntax::AstFile.new(items: Public.filter(s.items, dropped), comments: [] of Syntax::Comment)
+    end
+  end
+
+  # `items` without the declarations at `dropped` and `test` blocks.
+  private def self.filter(items : Array(Syntax::Expr), dropped : Set(String)) : Array(Syntax::Expr)
+    out = [] of Syntax::Expr
+    items.each do |item|
+      at = "#{item.span.file}:#{item.span.start}"
+      case item.kind
+      in Test then next
+      in DefItem, Alias, PrivateConst
+        next if dropped.includes?(at)
+        out << item.clone
+      in TypeItem(t)
+        next if dropped.includes?(at)
+        decl = Strip.with_type_body(t.value, Public.filter(t.value.body, dropped))
+        out << Syntax::Expr.new(kind: Syntax::ExprKind::TypeItem(Box.new(decl)), span: item.span)
+      in EnumItem(en)
+        next if dropped.includes?(at)
+        decl = Strip.with_enum_body(en.value, Public.filter(en.value.body, dropped))
+        out << Syntax::Expr.new(kind: Syntax::ExprKind::EnumItem(Box.new(decl)), span: item.span)
+      else
+        out << item.clone
+      end
+    end
+    out
+  end
+
+  # The names a token can stand for in a call or a type.
+  private(drop) def self.token_names(t : Syntax::Token, mut out : Array(String)) : Nil
+    case t.tok
+    in Ident(s)
+      out << s
+      # `x.name = v` calls `name=`.
+      out << "#{s}="
+    in Label(s)
+      out << s
+      out << "#{s}="
+    in Const(s)
+      out << s
+    in Op(o)
+      out << o
+      if o == "["
+        out << "[]"
+        out << "[]?"
+        out << "[]="
+      elsif o == "!="
+        out << "=="
+      elsif o.bytesize > 1 && o.ends_with?("=") && o != "==" && o != "<=" && o != ">="
+        # `a += b` calls `+`.
+        out << o.byte_slice(0, o.bytesize - 1)
+      end
+    in Str(parts)
+      Public.part_names(parts, mut out)
+    in Heredoc(parts, _)
+      Public.part_names(parts, mut out)
+    else
+      nil
+    end
+  end
+
+  # The names in a string's interpolations, and `to_s` for each.
+  private def self.part_names(parts : Array(Syntax::LexPart), mut out : Array(String)) : Nil
+    parts.each do |p|
+      case p
+      in Interp(toks)
+        out << "to_s"
+        toks.each { |x| Public.token_names(x, mut out) }
+      else
+        nil
+      end
+    end
+  end
+
+  # The constant a `private NAME = value` declares.
+  private(drop) def self.const_name(inner : Syntax::Expr) : String?
+    case inner.kind
+    in Assign(target, _)
+      case target.value.kind
+      in PathExpr(p) then return p.names[0].text.clone
+      else
+        nil
+      end
+    else
+      nil
+    end
+    nil
+  end
+
+  # The private declarations of `files` the view leaves out, by name
+  # (each as often as it's declared): for tests and `RAIN_TIMINGS`.
+  def self.left_out(files : Array(ViewFile)) : Array(String)
+    all = [] of String
+    files.each { |f| Public.private_names(f.tree.items, mut all) }
+    seen = [] of String
+    Public.public_view(files).each { |v| Public.private_names(v.items, mut seen) }
+    seen.each do |n|
+      i = 0_i64
+      while i < all.size
+        if all[i] == n
+          all.delete_at!(i)
+          break
+        end
+        i += 1
+      end
+    end
+    all.sort!
+    all
+  end
+
+  # The names of the private declarations in `items`, types' members
+  # included: `left_out`'s `walk`.
+  private def self.private_names(items : Array(Syntax::Expr), mut out : Array(String)) : Nil
+    items.each do |i|
+      case i.kind
+      in DefItem(d)
+        out << d.value.name.text if d.value.is_private
+      in TypeItem(t)
+        out << t.value.name.text if t.value.is_private
+      in EnumItem(en)
+        out << en.value.name.text if en.value.is_private
+      in Alias(name, _, is_private)
+        out << name.text if is_private
+      in PrivateConst(inner)
+        if n = Public.const_name(inner.value)
+          out << n
+        end
+      else
+        nil
+      end
+      case i.kind
+      in TypeItem(t) then Public.private_names(t.value.body, mut out)
+      in EnumItem(en) then Public.private_names(en.value.body, mut out)
+      else
+        nil
+      end
+    end
+  end
+end

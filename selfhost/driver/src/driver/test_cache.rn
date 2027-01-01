@@ -1,0 +1,732 @@
+# crates/driver/src/test_cache.rs: `rain test --cached` (docs/testing.md,
+# "Cached tests"): a test whose inputs haven't changed since it last
+# passed, with the same compiler build and flags, is skipped and reported
+# as cached. Results live in the drop's definition index (tables
+# `test_results` and `test_inputs`).
+#
+# A test's inputs are the definitions it can reach and the hash of each;
+# a test that can reach the world outside the program never counts as
+# cached unless its drop says so (`test: cache_outside`).
+#
+# How the port differs: an input's hash is made from text the port
+# writes the way Rust's `{:?}` does (a parameter's mode, a type's kind),
+# which matters only to the compiler that reads it back: results are kept
+# by compiler build, and the port's is its own. Rust's
+# `std::mem::discriminant` text for a function without a definition span
+# is the body's variant name.
+require "digest"
+require "sqlite"
+require "hir"
+require "syntax"
+require "./index"
+require "./paths"
+require "./drop"
+require "./cache"
+require "./caps"
+require "./manifest"
+require "./check_cache"
+require "./check_cmd"
+
+# What a test reaches (Rust's `TestInputs`).
+@[Derive(Clone)]
+struct TestInputs
+  property hash : String = ""
+  # Each input (`drop|key`, `type drop|Name`, `drop drop`) and its hash,
+  # sorted by input.
+  property inputs : Array({String, String}) = [] of {String, String}
+  # The kinds of outside-world use reached, sorted.
+  property outside : Array(String) = [] of String
+  # For each kind, how the test reaches its first use (function keys).
+  property via : Hash(String, Array(String)) = {} of String => Array(String)
+  # Why it has the real files from its start (`exec`, `ffi`, `unix
+  # sockets`), if it does; `rain test` tells the test binary.
+  property real_files_from_start : String? = nil
+end
+
+# A test's result to save (Rust's `SavedResult`).
+@[Derive(Clone)]
+struct SavedResult
+  # The test's key, and the flags it ran with.
+  property test : String
+  property flags : String
+  property inputs : TestInputs
+  property passed : Bool
+  property output : String
+  # The real files it read (`CachedTests.file_inputs`).
+  property files : String = ""
+end
+
+# What one function reaches next (Rust's `Step`).
+@[Derive(Clone)]
+struct TestStep
+  property funcs : Array(Int64) = [] of Int64
+  # Calls that dispatch at run time: name and arity.
+  property dynamic : Array({String, Int64}) = [] of {String, Int64}
+  property made : Array(Int64) = [] of Int64
+  property types : Array(Int64) = [] of Int64
+  property consts : Array(Int64) = [] of Int64
+  property input : {String, String}? = nil
+  property outside : String? = nil
+  # `outside` counts only on the real files (`CachedTests.files_only`).
+  property files_only : Bool = false
+  # It asks for the real files (`Os.real_files`).
+  property real_files : Bool = false
+  # It gives a test the real files from its start
+  # (`CachedTests.needs_real_files`).
+  property needs_real : String? = nil
+end
+
+# Works out tests' inputs over one program (Rust's `Inputs`).
+struct TestInputsOf
+  property keys : Array(String) = [] of String
+  # Methods by name and arity.
+  property by_name : Hash(String, Array(Int64)) = {} of String => Array(Int64)
+  property std : Array(Bool) = [] of Bool
+  property whole : Array(Bool) = [] of Bool
+  property base : String = ""
+  property funcs : Hash(Int64, TestStep) = {} of Int64 => TestStep
+end
+
+# A test's stored results (Rust's `Results`).
+struct TestResults
+  property db : Sqlite::Db? = nil
+end
+
+# test_cache.rs's functions.
+module CachedTests
+  # Instance methods the compiler calls without their being written.
+  def self.implicit : Array(String) = ["to_s", "inspect", "clone", "hash", "==", "!=", "===", "<=>", "=~", "size", "[]", "[]?", "[]=", "each", "finalize", "to_json", "to_yaml", "next!"]
+
+  # How many results each test keeps per flags.
+  KEPT_RESULTS = 4
+
+  # A short hex hash of `text`.
+  def self.hash(text : String) : String = Digest::Sha256.hexdigest(text).byte_slice(0, 20)
+
+  # The kind of outside-world use of a standard primitive, `owner.name`;
+  # nil for one that only computes or writes the program's own output.
+  #
+  # ```rain
+  # CachedTests.outside_kind("Os", "read_file") # => "fs.read"
+  # CachedTests.outside_kind("Os", "write_out").nil? # => true
+  # ```
+  def self.outside_kind(owner : String, name : String) : String?
+    if owner == "Os"
+      return nil if ["write_out", "flush_out", "write_err", "embed_read", "test_choices", "exit", "error", "error_message", "error_kind", "stack_low"].includes?(name)
+      return nil if ["fd_read", "fd_write", "fd_seek", "fd_close", "fd_info", "fd_chmod", "fd_truncate", "fd_sync", "fd_flock", "fd_ready", "fd_room"].includes?(name)
+      return "fs.read" if ["read_file", "read_bytes", "file_info", "list_dir", "real_path", "read_link", "access", "open_read", "cwd"].includes?(name)
+      return "fs.write" if ["write_file", "write_bytes", "delete", "rmdir", "remove_tree", "mkdir", "rename", "symlink", "chmod", "set_mtime", "set_times", "link", "open_write", "chdir"].includes?(name)
+      # A test sees an environment, wall clock, random source and local zone
+      # of its own unless it asks for the real ones.
+      return nil if ["env_has", "env_get", "env_set", "env_unset", "env_keys", "clock_real", "random_bytes", "zone_data", "zone_name"].includes?(name)
+      return "env" if name == "real_env"
+      return "time" if name == "real_clock"
+      return "random" if name == "real_random"
+      # The real files count by what the test reaches of them
+      # (`files_only`).
+      return nil if name == "real_files"
+      # The monotonic clock and process id, only on real files.
+      return "time" if name == "temp_salt"
+      return nil if name == "clock_advance" || name == "is_windows"
+      return "exec" if name.starts_with?("process_") || name.starts_with?("pipe_")
+      return "time" if name == "clock_mono"
+      return "process"
+    end
+    if owner == "Net"
+      return "net" if ["connect", "connect_ip", "connect_result", "connect_unix", "listen", "listen_reuse_port", "listen_unix", "accept", "resolve", "remove_socket_file", "bind_udp", "bind_udp_reuse_port", "send_to"].includes?(name)
+      return "time" if name == "wait_until"
+      return nil
+    end
+    # Sleeping only waits: in a test it moves the test's own clock by its
+    # time.
+    nil
+  end
+
+  # Whether a standard primitive's outside-world use counts only for a test
+  # on the real files: on its in-memory ones (runtime/rain_rt.c, "the files
+  # a test sees"), the files' calls and `Os.temp_salt` reach nothing
+  # outside the test.
+  #
+  # ```rain
+  # CachedTests.files_only("Os", "read_file") # => true
+  # CachedTests.files_only("Os", "process_kill") # => false
+  # ```
+  def self.files_only(owner : String, name : String) : Bool
+    return false if owner != "Os"
+    return true if name == "temp_salt"
+    if k = CachedTests.outside_kind(owner, name)
+      return k == "fs.read" || k == "fs.write"
+    end
+    false
+  end
+
+  # Why a test has the real files from its start instead of in-memory ones:
+  # it can run programs (`exec`), call its project's C code (`ffi`) or use
+  # Unix sockets, none of which see the test's own files. `outside` is the
+  # primitive's or C function's outside-world use.
+  #
+  # ```rain
+  # CachedTests.needs_real_files("Net", "listen_unix", "net") # => "unix sockets"
+  # CachedTests.needs_real_files("Net", "listen", "net").nil? # => true
+  # ```
+  def self.needs_real_files(owner : String, name : String, outside : String?) : String?
+    if k = outside
+      return k.clone if k == "exec" || k == "ffi"
+    end
+    return "unix sockets" if owner == "Net" && ["connect_unix", "listen_unix", "remove_socket_file"].includes?(name)
+    nil
+  end
+
+  # What a standard primitive of type `owner` counts as, in its step.
+  private def self.note_primitive(owner : String, name : String, mut s : TestStep) : Nil
+    s.outside = CachedTests.outside_kind(owner, name)
+    s.files_only = CachedTests.files_only(owner, name)
+    s.real_files = owner == "Os" && name == "real_files"
+    s.needs_real = CachedTests.needs_real_files(owner, name, s.outside)
+    nil
+  end
+
+  # For the tests of `p` (loaded as `project`), run with `flags`.
+  def self.inputs(p : Hir::Program, project : Project, flags : String) : TestInputsOf
+    out = TestInputsOf.new
+    out.keys = p.func_keys
+    i = 0
+    while i < p.funcs.size
+      k = "#{p.funcs[i].name}\u{0}#{p.funcs[i].params.size}"
+      list = [] of Int64
+      if l = out.by_name[k]?
+        list = l.clone
+      end
+      list << i
+      out.by_name[k] = list
+      i += 1
+    end
+    p.drops.each do |n|
+      std = true
+      whole = false
+      found = false
+      project.drops.each do |d|
+        if !found && d.name == n
+          found = true
+          std = d.std
+          whole = !d.std && d.from_interface
+        end
+      end
+      if !found
+        if c = project.core
+          if c.name == n
+            found = true
+            std = c.std
+            whole = !c.std && c.from_interface
+          end
+        end
+      end
+      out.std << std
+      out.whole << whole
+    end
+    base = "compiler #{ProjectPrint.compiler_id}\nflags #{flags}\n"
+    project.drops.each do |d|
+      if !d.std
+        if m = d.manifest_file
+          base << "manifest #{d.name} #{CachedTests.hash(project.map.file(m).text)}\n"
+        end
+        d.files.each do |f|
+          f.templates.each { |t| base << "template #{t.lit} #{CachedTests.hash(project.map.file(t.file).text)}\n" }
+          f.embeds.each do |call|
+            call.files.each { |x| base << "embed #{x.id} #{Digest::Sha256.hexdigest_bytes(x.bytes).byte_slice(0, 20)}\n" }
+          end
+        end
+      end
+    end
+    out.base = base
+    out
+  end
+
+  # The variant name of a function's body (Rust's discriminant text, for
+  # a function with no definition span).
+  def self.body_word(b : Hir::FuncBody) : String
+    case b
+    in Hir::FuncBody::Code(_) then "Code"
+    in Hir::FuncBody::Intrinsic then "Intrinsic"
+    in Hir::FuncBody::Constructor(_) then "Constructor"
+    in Hir::FuncBody::Getter(_) then "Getter"
+    in Hir::FuncBody::Setter(_) then "Setter"
+    in Hir::FuncBody::Missing then "Missing"
+    in Hir::FuncBody::Extern(_) then "Extern"
+    in Hir::FuncBody::Abstract then "Abstract"
+    end
+  end
+
+  # A parameter mode as Rust's `{:?}` writes it.
+  def self.mode_word(m : Syntax::Mode) : String
+    case m
+    in Syntax::Mode::Borrow then "Borrow"
+    in Syntax::Mode::Mut then "Mut"
+    in Syntax::Mode::Own then "Own"
+    end
+  end
+
+  # What function `f` reaches next, its own input and its outside-world
+  # use.
+  def self.step(mut io : TestInputsOf, p : Hir::Program, project : Project, f : Int64) : TestStep
+    if have = io.funcs[f]?
+      return have.clone
+    end
+    fresh = CachedTests.step_of(io, p, project, f, p.funcs[f])
+    io.funcs[f] = fresh.clone
+    fresh
+  end
+
+  private def self.step_of(io : TestInputsOf, p : Hir::Program, project : Project, f : Int64, def0 : Hir::FuncDef) : TestStep
+    std = def0.drop < io.std.size ? io.std[def0.drop] : true
+    s = TestStep.new
+    calls = [] of Hir::FuncId
+    case def0.body
+    in Hir::FuncBody::Code(b)
+      if std
+        # The standard library counts by the compiler build: only its
+        # calls are followed.
+        b.expr.calls(mut calls)
+      else
+        refs = [Hir::Refs.of_body(p, b)]
+        def0.params.each do |prm|
+          if d = prm.default
+            refs << Hir::Refs.of_expr(p, d)
+          end
+        end
+        refs.each do |r|
+          r.funcs.each { |x| calls << x }
+          r.types.each { |x| s.types << x.index }
+          r.consts.each { |x| s.consts << x.index }
+        end
+      end
+    in Hir::FuncBody::Intrinsic
+      if std
+        case def0.owner
+        in Hir::Owner::Class(t) then CachedTests.note_primitive(p.types[t.index].name, def0.name, mut s)
+        in Hir::Owner::Instance(t) then CachedTests.note_primitive(p.types[t.index].name, def0.name, mut s)
+        else
+        end
+      end
+    in Hir::FuncBody::Extern(x)
+      if std
+        if c = Caps.std_c_drop(p.drops[def0.drop])
+          s.outside = c >= 0 ? Capability.all[c].name : nil
+        else
+          s.outside = "ffi"
+        end
+      elsif !p.externs[x].no_outside
+        # Unless its drop marks it `@[NoOutside]`.
+        s.outside = "ffi"
+      end
+      s.needs_real = CachedTests.needs_real_files("", "", s.outside)
+    in Hir::FuncBody::Abstract
+      s.dynamic << {def0.name, def0.params.size}
+    else
+    end
+    if !std
+      case def0.owner
+      in Hir::Owner::Instance(t) then s.types << t.index
+      in Hir::Owner::Class(t) then s.types << t.index
+      else
+      end
+    end
+    calls.each do |c|
+      CachedTests.note_call(p, p.funcs[c.index], mut s)
+      s.funcs << c.index
+    end
+    s.types.each { |t| s.made << t }
+    whole = def0.drop < io.whole.size ? io.whole[def0.drop] : false
+    if !std && !whole
+      text = CachedTests.body_word(def0.body)
+      if f < p.def_spans.size
+        if sp = p.def_spans[f]
+          text = ProjectPrint.text_hash(project.map, sp)
+        end
+      end
+      sig = [] of String
+      def0.params.each { |x| sig << "#{CachedTests.mode_word(x.mode)} #{x.name} #{p.ty_name(x.ty)}" }
+      s.input = {io.keys[f], CachedTests.hash("#{text} (#{sig.join(", ")}) #{p.ty_name(def0.ret)}")}
+    end
+    s
+  end
+
+  private def self.note_call(p : Hir::Program, cf : Hir::FuncDef, mut s : TestStep) : Nil
+    case cf.owner
+    in Hir::Owner::Instance(t)
+      # A method of an abstract class may be overridden.
+      s.dynamic << {cf.name, cf.params.size} if p.types[t.index].is_abstract
+    in Hir::Owner::Class(t)
+      # A class method (`new` included) can make a value of its type.
+      s.made << t.index
+    else
+    end
+    nil
+  end
+
+  # Test function `test`'s inputs.
+  def self.of(mut io : TestInputsOf, p : Hir::Program, project : Project, test : Int64) : TestInputs = CachedTests.walk(mut io, p, project, test, stop: false)
+
+  # Why test function `test` has the real files from its start, if it does:
+  # the same walk as `of`, which stops at the first reason, for a plain
+  # `rain test` that keeps no results.
+  def self.real_files_from_start(mut io : TestInputsOf, p : Hir::Program, project : Project, test : Int64) : String?
+    CachedTests.walk(mut io, p, project, test, stop: true).real_files_from_start.clone
+  end
+
+  # What `test` reaches; with `stop`, only until something gives it the
+  # real files from its start (the rest is then partial).
+  private def self.walk(mut io : TestInputsOf, p : Hir::Program, project : Project, test : Int64, stop : Bool) : TestInputs
+    seen = Set(Int64).new
+    types = Set(Int64).new
+    consts = Set(Int64).new
+    inputs = {} of String => String
+    outside = [] of String
+    via = {} of String => Array(String)
+    # Uses that count only on the real files, and how each is reached.
+    files_outside = [] of String
+    files_via = {} of String => Array(String)
+    real_files = false
+    from_start : String? = nil
+    from = {} of Int64 => Int64
+    made = Set(Int64).new
+    dynamic = Set(String).new
+    todo = [test]
+    while !todo.empty?
+      f = todo[todo.size - 1]
+      todo.pop!
+      next if seen.includes?(f)
+      seen << f
+      s = CachedTests.step(mut io, p, project, f)
+      s.dynamic.each do |dn|
+        dk = "#{dn[0]}\u{0}#{dn[1]}"
+        if !dynamic.includes?(dk)
+          dynamic << dk
+          # Only instance methods are dispatched to.
+          if l = io.by_name[dk]?
+            l.each do |g|
+              if CachedTests.instance_of_made(p.funcs[g], made)
+                from[g] = f if !from.has_key?(g)
+                todo << g
+              end
+            end
+          end
+        end
+      end
+      s.made.each do |t0|
+        at = t0
+        while at >= 0
+          break if made.includes?(at)
+          made << at
+          p.types[at].methods.keys.each do |name|
+            if l = p.types[at].methods[name]?
+              l.each do |g|
+                if dynamic.includes?("#{name}\u{0}#{p.funcs[g.index].params.size}")
+                  from[g.index] = f if !from.has_key?(g.index)
+                  todo << g.index
+                end
+              end
+            end
+          end
+          nxt = -1_i64
+          if pt = p.types[at].parent
+            nxt = pt.index
+          end
+          at = nxt
+        end
+      end
+      if inp = s.input
+        inputs[inp[0]] = inp[1]
+      end
+      if kind = s.outside
+        known = s.files_only ? files_via.has_key?(kind) : via.has_key?(kind)
+        if !known
+          at = f
+          path = [io.keys[at]]
+          while from.has_key?(at)
+            at = from[at]
+            path << io.keys[at]
+          end
+          path.reverse!
+          if s.files_only
+            files_via[kind] = path
+            files_outside << kind
+          else
+            via[kind] = path
+            outside << kind
+          end
+        end
+      end
+      real_files = true if s.real_files
+      if from_start.nil?
+        from_start = s.needs_real.clone
+        break if stop && !from_start.nil?
+      end
+      s.funcs.each do |g|
+        from[g] = f if !from.has_key?(g)
+      end
+      s.funcs.each { |g| todo << g }
+      s.consts.each do |k|
+        if !consts.includes?(k)
+          consts << k
+          CachedTests.reach_const(io, p, project, k, p.consts[k], mut todo, mut types, mut inputs)
+        end
+      end
+      s.types.each do |t|
+        if !types.includes?(t)
+          types << t
+          CachedTests.reach_type(io, p, project, t, p.types[t], mut todo, mut inputs)
+        end
+      end
+    end
+    # Drops read from their interface files count as a whole.
+    seen.each do |f|
+      d = p.funcs[f].drop
+      if d < io.whole.size && io.whole[d]
+        name = p.drops[d]
+        version = ""
+        project.drops.each do |x|
+          if x.name == name
+            if i = x.interface
+              version = i.header.source_hash
+            end
+          end
+        end
+        inputs["drop #{name}"] = version
+      end
+    end
+    keys = [] of String
+    inputs.each { |k, _| keys << k }
+    keys.sort!
+    list = [] of {String, String}
+    text = io.base
+    text << io.keys[test]
+    text << "\n"
+    keys.each do |k|
+      list << {k, inputs[k]}
+      text << "#{k} #{inputs[k]}\n"
+    end
+    # On its in-memory files a test reaches nothing outside through them;
+    # on the real ones it does.
+    if !from_start.nil? || real_files
+      files_outside.each do |k|
+        next if outside.includes?(k)
+        outside << k
+        if way = files_via[k]?
+          via[k] = way.clone
+        end
+      end
+    end
+    outside.sort!
+    TestInputs.new(hash: CachedTests.hash(text), inputs: list, outside: outside, via: via, real_files_from_start: from_start)
+  end
+
+  private def self.instance_of_made(g : Hir::FuncDef, made : Set(Int64)) : Bool
+    case g.owner
+    in Hir::Owner::Instance(t) then return made.includes?(t.index)
+    else
+    end
+    false
+  end
+
+  private def self.reach_const(io : TestInputsOf, p : Hir::Program, project : Project, k : Int64, c : Hir::ConstDef, mut todo : Array(Int64), mut types : Set(Int64), mut inputs : Hash(String, String)) : Nil
+    std = c.drop < io.std.size ? io.std[c.drop] : true
+    if !std
+      text = project.map.file(c.span.file).text
+      start = c.span.start
+      stop = text.bytesize
+      if nl = text.byte_index("\n", start)
+        stop = nl
+      end
+      inputs["const #{p.drops[c.drop]}|#{c.name}"] = CachedTests.hash("#{text.byte_slice(start, stop - start)} : #{p.ty_name(c.ty)}")
+    end
+    if v = c.value
+      r = Hir::Refs.of_expr(p, v)
+      r.funcs.each { |x| todo << x.index }
+      r.types.each do |t|
+        if !types.includes?(t.index)
+          types << t.index
+          CachedTests.reach_type(io, p, project, t.index, p.types[t.index], mut todo, mut inputs)
+        end
+      end
+    end
+    nil
+  end
+
+  # Type `t` reached: its declaration counts (for the project's own), and
+  # the methods the compiler calls on it are reached.
+  private def self.reach_type(io : TestInputsOf, p : Hir::Program, project : Project, t : Int64, td : Hir::TypeDef, mut todo : Array(Int64), mut inputs : Hash(String, String)) : Nil
+    std = td.drop < io.std.size ? io.std[td.drop] : true
+    return if std
+    CachedTests.implicit.each do |name|
+      if l = td.methods[name]?
+        l.each { |g| todo << g.index }
+      end
+    end
+    parent = "None"
+    if pt = td.parent
+      parent = "Some(#{Syntax::RustDebug.str(p.types[pt.index].name)})"
+    end
+    incl = [] of String
+    td.includes.each { |x| incl << Syntax::RustDebug.str(p.ty_name(x)) }
+    decl = "#{CachedTests.kind_word(td.kind)} copy=#{td.is_copy} class=#{td.is_class} abstract=#{td.is_abstract} parent=#{parent} includes=[#{incl.join(", ")}]\n"
+    td.fields.each do |f|
+      default = ""
+      if ds = f.default_span
+        default = DefIndex.slice(project.map.file(ds.file).text, ds.start, ds.finish)
+      end
+      decl << "#{f.name} : #{p.ty_name(f.ty)} = #{default}\n"
+      if e = f.default
+        Hir::Refs.of_expr(p, e).funcs.each { |x| todo << x.index }
+      end
+    end
+    td.variants.each do |v|
+      p.types[v.index].fields.each { |f| decl << "#{p.types[v.index].name} #{f.name} : #{p.ty_name(f.ty)}\n" }
+    end
+    inputs["type #{p.drops[td.drop]}|#{td.name}"] = CachedTests.hash(decl)
+    nil
+  end
+
+  # A type's kind as Rust's `{:?}` writes it (a primitive's by name only).
+  def self.kind_word(k : Hir::TypeKind) : String
+    case k
+    in Hir::TypeKind::Primitive(_) then "Primitive"
+    in Hir::TypeKind::Struct then "Struct"
+    in Hir::TypeKind::Module then "Module"
+    in Hir::TypeKind::Lib then "Lib"
+    in Hir::TypeKind::Enum then "Enum"
+    in Hir::TypeKind::Unsupported then "Unsupported"
+    end
+  end
+
+  # The test results in the definition index of the project at `path`.
+  def self.open(path : String) : TestResults
+    db = DefIndex.open_write(DefIndex.db_path(path))
+    return TestResults.new if db.is_a?(Sqlite::SqlError)
+    TestResults.new(db: db)
+  end
+
+  # The real files a test read through its in-memory ones, as the test
+  # binary reported them (`KIND PATH`; runtime/rain_rt.c, "the files a test
+  # sees"), sorted: one `KIND PATH\tHASH` line each, with
+  # `file_input_hash`'s hash now. nil if one can't be named (`u`): the
+  # result isn't kept.
+  #
+  # ```rain
+  # CachedTests.file_inputs(["f /nowhere/x"]) # => "f /nowhere/x\tnone\n"
+  # CachedTests.file_inputs(["u /x"]).nil? # => true
+  # ```
+  def self.file_inputs(seen : Array(String)) : String?
+    out = ""
+    seen.each do |line|
+      i = line.byte_index(" ")
+      return nil if i.nil?
+      kind = line.byte_slice(0, i)
+      return nil if kind == "u"
+      path = line.byte_slice(i + 1, line.bytesize - i - 1)
+      out << "#{line}\t#{CachedTests.file_input_hash(kind, path)}\n"
+    end
+    out
+  end
+
+  # What a test saw of a real path: `f` its kind and, for a file, its
+  # contents' hash (`none` when it's missing); `l` a folder's entries, with
+  # their kinds.
+  def self.file_input_hash(kind : String, path : String) : String
+    if kind == "l"
+      names = Dir.children(path)
+      return "none" if names.is_a?(IoError)
+      rows = [] of String
+      names.each do |n|
+        word = "other"
+        info = File.info(Paths.join(path, n), follow_symlinks: false)
+        if info.is_a?(File::Info)
+          word = info.symlink? ? "link" : (info.directory? ? "dir" : "file")
+        end
+        rows << "#{n} #{word}"
+      end
+      rows.sort!
+      return CachedTests.hash(rows.join("\n"))
+    end
+    info = File.info(path, follow_symlinks: false)
+    return "none" if info.is_a?(IoError)
+    if info.symlink?
+      to = File.readlink(path)
+      return "link #{CachedTests.hash(to.is_a?(String) ? to : "")}"
+    end
+    return "dir" if info.directory?
+    bytes = File.read_bytes(path)
+    return "unreadable" if bytes.is_a?(IoError)
+    Digest::Sha256.hexdigest_bytes(bytes).byte_slice(0, 20)
+  end
+
+  # Whether the real files a result's test read (as `file_inputs` wrote
+  # them) are still as they were.
+  #
+  # ```rain
+  # CachedTests.files_unchanged("f /nowhere/x\tnone\n") # => true
+  # CachedTests.files_unchanged("f /nowhere/x\tdir\n") # => false
+  # ```
+  def self.files_unchanged(files : String) : Bool
+    files.split("\n").each do |line|
+      next if line.empty?
+      tab = line.byte_rindex("\t")
+      return false if tab.nil?
+      sp = line.byte_index(" ")
+      return false if sp.nil?
+      return false if sp > tab
+      path = line.byte_slice(sp + 1, tab - sp - 1)
+      was = line.byte_slice(tab + 1, line.bytesize - tab - 1)
+      return false if CachedTests.file_input_hash(line.byte_slice(0, sp), path) != was
+    end
+    true
+  end
+
+  # The output to report for `test` instead of running it: it passed last
+  # time with these inputs, compiler and flags, and the real files it read
+  # through its in-memory ones are as they were.
+  def self.cached(r : TestResults, test : String, flags : String, inputs : TestInputs) : String?
+    if db = r.db
+      row = db.query_one("SELECT output, files FROM test_results WHERE test = ?1 AND flags = ?2 AND compiler = ?3 AND inputs_hash = ?4 AND passed = 1", [test.clone, flags.clone, ProjectPrint.compiler_id, inputs.hash] of Sqlite::SqlValue)
+      if row.is_a?(Sqlite::Row)
+        files = ""
+        if x = row.text_or_nil(1)
+          files = x
+        end
+        return row.text_or_nil(0) if CachedTests.files_unchanged(files)
+      end
+    end
+    nil
+  end
+
+  # Records the results of the tests that ran (one transaction).
+  def self.save(r : TestResults, results : Array(SavedResult)) : Nil
+    if db = r.db
+      CachedTests.save_in(db, results)
+    end
+    nil
+  end
+
+  private def self.save_in(db : Sqlite::Db, results : Array(SavedResult)) : Nil
+    began = db.exec_batch("BEGIN IMMEDIATE")
+    if began.is_a?(Sqlite::SqlError)
+      CheckCmd.timing_note("test results not saved: the index is busy")
+      return
+    end
+    compiler = ProjectPrint.compiler_id
+    results.each do |x|
+      _ = db.exec("INSERT OR REPLACE INTO test_results (test, flags, compiler, inputs_hash, passed, output, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [x.test, x.flags, compiler, x.inputs.hash, x.passed ? 1_i64 : 0_i64, x.output, x.files] of Sqlite::SqlValue)
+      _ = db.exec("DELETE FROM test_results WHERE test = ?1 AND flags = ?2 AND rowid NOT IN (SELECT rowid FROM test_results WHERE test = ?1 AND flags = ?2 ORDER BY rowid DESC LIMIT ?3)", [x.test, x.flags, CachedTests::KEPT_RESULTS.to_i64] of Sqlite::SqlValue)
+      _ = db.exec("DELETE FROM test_inputs WHERE test = ?1 AND flags = ?2", [x.test, x.flags] of Sqlite::SqlValue)
+      x.inputs.inputs.each do |kh|
+        _ = db.exec("INSERT OR REPLACE INTO test_inputs (test, flags, input, hash) VALUES (?1, ?2, ?3, ?4)", [x.test, x.flags, kh[0], kh[1]] of Sqlite::SqlValue)
+      end
+    end
+    done = db.exec_batch("COMMIT")
+    if done.is_a?(Sqlite::SqlError)
+      _ = db.exec_batch("ROLLBACK")
+      CheckCmd.timing_note("test results not saved")
+    end
+    nil
+  end
+end

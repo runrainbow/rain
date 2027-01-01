@@ -1,0 +1,439 @@
+# crates/driver/src/merge.rs's unit tests (its `tests` module; the
+# ignored `probe` module isn't ported).
+require "syntax"
+
+# Parts from a spec: `@N` is definition N, anything else text.
+private def merge_p(spec : Array(String)) : Array(Driver::MergePart)
+  out = [] of Driver::MergePart
+  spec.each do |s|
+    if s.starts_with?("@")
+      if n = s.byte_slice(1, s.bytesize - 1).to_i64
+        out << Driver::MergePart::Child(n)
+      end
+    else
+      out << Driver::MergePart::Lit(s)
+    end
+  end
+  out
+end
+
+# Parts as text, a definition as `<N>`.
+private def merge_text(parts : Array(Driver::MergePart)) : String
+  out = ""
+  parts.each do |x|
+    c = x.child
+    if c >= 0
+      out << "<#{c}>"
+    else
+      out << x.lit
+    end
+  end
+  out
+end
+
+private def merge_m3(base : Array(Driver::MergePart), ours : Array(Driver::MergePart), theirs : Array(Driver::MergePart)) : String?
+  if m = Driver::MergeSplit.merge3(base, ours, theirs)
+    return merge_text(m)
+  end
+  nil
+end
+
+private def merge_split(text : String) : Driver::MergeTree
+  r = Driver::MergeSplit.split(text)
+  case r
+  in Driver::MergeFail then panic(r.why)
+  in Driver::MergeTree then r
+  end
+end
+
+private def merge_layout(text : String) : Driver::MergeTree
+  r = Driver::MergeSplit.split_layout(text)
+  case r
+  in Driver::MergeFail then panic(r.why)
+  in Driver::MergeTree then r
+  end
+end
+
+private def merge_with(base : String, ours : String, theirs : String, opts : Driver::MergeOptions) : Driver::Merged
+  r = Driver::MergeFiles.merge(base, ours, theirs, opts)
+  case r
+  in Driver::MergeFail then panic(r.why)
+  in Driver::Merged then r.clone
+  end
+end
+
+private def merge_mf(base : String, ours : String, theirs : String) : Driver::Merged = merge_with(base, ours, theirs, Driver::MergeOptions.new)
+
+private def merge_park(text : String, reference : String?) : Driver::Parked
+  r = Driver::MergeFiles.park(text, reference)
+  case r
+  in Driver::MergeFail then panic(r.why)
+  in Driver::Parked then r
+  end
+end
+
+private def merge_nest(n : Int64, extra : String) : String
+  s = ""
+  n.times { |i| s << "#{"  " * i}module M#{i}\n" }
+  s << "#{"  " * n}#{extra}\n"
+  i = n - 1
+  while i >= 0
+    s << "#{"  " * i}end\n"
+    i -= 1
+  end
+  s
+end
+
+private def merge_base : String
+  "# Carts.\nstruct Cart\n  getter items : Int64\n\n  def total : Int64\n    items * 2\n  end\n\n  def size : Int64\n    items\n  end\nend\n\ndef tax_for(amount : Int64) : Int64\n  amount // 10\nend\n"
+end
+
+private def merge_app : String = "struct App\n  def a : Int64\n    1\n  end\n\n  def b : Int64\n    2\n  end\nend\n"
+
+private def merge_set(xs : Array(Int64)) : Set(Int64)
+  s = Set(Int64).new
+  xs.each { |x| s << x }
+  s
+end
+
+# Audit T-10: types nested past `MAX_NESTING` are merged whole.
+test "merge: deep nesting is merged whole past the limit" do
+  t = merge_split(merge_nest(40, "X = 1"))
+  assert_eq(t.nodes.size, Driver::MergeSplit::MAX_NESTING + 1)
+  m = merge_mf(merge_nest(40, "X = 1"), merge_nest(40, "X = 2"), merge_nest(40, "X = 1"))
+  assert_eq(m.text, merge_nest(40, "X = 2"))
+end
+
+# Audit T-5: the matching table is bounded.
+test "merge: huge differences are left to the line merge" do
+  base = [] of Driver::MergePart
+  ours = [] of Driver::MergePart
+  6000.times do |i|
+    base << Driver::MergePart::Lit("# base #{i}\n")
+    if i % 2 == 1
+      ours << Driver::MergePart::Lit("# ours #{i}\n")
+    else
+      ours << Driver::MergePart::Lit("# base #{i}\n")
+    end
+  end
+  assert Driver::MergeSplit.merge3(base, ours, base).nil?
+  b = base[0, 200]
+  o = ours[0, 200]
+  assert_eq(merge_m3(b, o, b), merge_text(o))
+end
+
+test "merge: two sides adding at the end of a type keep both" do
+  base = merge_p(["struct A\n  ", "@1", "\nend\n"])
+  ours = merge_p(["struct A\n  ", "@1", "\n\n  ", "@2", "\nend\n"])
+  theirs = merge_p(["struct A\n  ", "@1", "\n\n  ", "@3", "\nend\n"])
+  assert_eq(merge_m3(base, ours, theirs), "struct A\n  <1>\n\n  <2>\n\n  <3>\nend\n")
+end
+
+test "merge: one side removing and the other adding merge" do
+  base = merge_p(["struct A\n  ", "@1", "\n\n  ", "@2", "\nend\n"])
+  ours = merge_p(["struct A\n  ", "@1", "\nend\n"])
+  theirs = merge_p(["struct A\n  ", "@1", "\n\n  ", "@2", "\n\n  ", "@3", "\nend\n"])
+  assert_eq(merge_m3(base, ours, theirs), "struct A\n  <1>\n\n  <3>\nend\n")
+end
+
+test "merge: both changing one line of the holder is a conflict" do
+  base = merge_p(["struct A\n  getter x : Int64\n  ", "@1", "\nend\n"])
+  ours = merge_p(["struct A\n  getter x : Int32\n  ", "@1", "\nend\n"])
+  theirs = merge_p(["struct A\n  getter x : String\n  ", "@1", "\nend\n"])
+  assert merge_m3(base, ours, theirs).nil?
+end
+
+# One side deletes a definition and the blank lines around it while the
+# other moves it to the end: a conflict, left to the line merge.
+test "merge: a joined deletion over an insertion is a conflict" do
+  base = "def a\nend\n\ndef p\nend\n\n\nputs 1\n\n\n\n\n\n"
+  ours = "def a\nend\n\n\n\nputs 1\n\n\n\n\n\n\n\ndef p\nend"
+  theirs = "def a\nend\n\n\nputs 1\n\n\n\n\n\n"
+  m = merge_mf(base, ours, theirs)
+  assert !m.conflicts.empty?
+  assert m.text.includes?("puts 1") && m.text.includes?("def p")
+end
+
+test "merge: fields added at one place are a conflict" do
+  base = merge_p(["struct A\n  getter x : Int64\nend\n"])
+  ours = merge_p(["struct A\n  getter x : Int64\n  getter y : Int64\nend\n"])
+  theirs = merge_p(["struct A\n  getter x : Int64\n  getter z : Int64\nend\n"])
+  assert merge_m3(base, ours, theirs).nil?
+end
+
+test "merge: different lines of the holder merge" do
+  base = merge_p(["# a\nstruct A\n  getter x : Int64\n  ", "@1", "\nend\n"])
+  ours = merge_p(["# b\nstruct A\n  getter x : Int64\n  ", "@1", "\nend\n"])
+  theirs = merge_p(["# a\nstruct A\n  getter x : Int32\n  ", "@1", "\n\n  ", "@2", "\nend\n"])
+  assert_eq(merge_m3(base, ours, theirs), "# b\nstruct A\n  getter x : Int32\n  <1>\n\n  <2>\nend\n")
+end
+
+test "merge: definitions stay matched to themselves" do
+  base = merge_p(["h\n\n", "@10", "\n\n", "@14", "\n\n", "@16", "\n"])
+  ours = merge_p(["h\n\n", "@10", "\n\n", "@16", "\n\n", "@20", "\n"])
+  theirs = merge_p(["h\n\n", "@10", "\n\n", "@14", "\n\n", "@12", "\n\n", "@16", "\n"])
+  assert_eq(merge_m3(base, ours, theirs), "h\n\n<10>\n\n<12>\n\n<16>\n\n<20>\n")
+end
+
+test "merge: two definitions added at one place get the blank lines between" do
+  base = merge_p(["h\n\n", "@10", "\n\n\n"])
+  ours = merge_p(["h\n\n", "@10", "\n\n", "@20", "\n"])
+  theirs = merge_p(["h\n\n", "@10", "\n\n", "@16", "\n"])
+  assert_eq(merge_m3(base, ours, theirs), "h\n\n<10>\n\n<20>\n\n<16>\n")
+end
+
+test "merge: a merge never puts text on a definition's lines" do
+  base = merge_p(["struct A\n  ", "@1", "\nend\n"])
+  ours = merge_p(["struct A\n  ", "@1", "end\n"])
+  theirs = merge_p(["# A\nstruct A\n  ", "@1", "\nend\n"])
+  assert merge_m3(base, ours, theirs).nil?
+end
+
+test "merge: a merge never glues two definitions" do
+  base = merge_p(["h\n", "@1", "\n"])
+  ours = merge_p(["h\n", "@1", "@2", "\n"])
+  theirs = merge_p(["h\n", "@1", "\n\n", "@3", "\n"])
+  assert merge_m3(base, ours, theirs).nil?
+end
+
+test "merge: a definition one side never saw is kept" do
+  seen = merge_p(["struct A\n    ", "@1", "\n\n    ", "@2", "\n\n    \n  end"])
+  ours = merge_p(["struct A\n    ", "@1", "\n\n    ", "@5", "\n\n    ", "@2", "\n\n    \n  end"])
+  theirs = merge_p(["struct A\n    ", "@1", "\n\n    ", "@2", "\n\n    ", "@9", "\n  end"])
+  assert_eq(merge_m3(seen, ours, theirs), "struct A\n    <1>\n\n    <5>\n\n    <2>\n\n    <9>\n  end")
+end
+
+test "merge: an insertion slides out of the other side's deletion" do
+  h = "struct R\n  "
+  base = merge_p([h, "@6", "\n\n  ", "@7", "\nend"])
+  ours = merge_p([h, "@6", "\nend"])
+  theirs = merge_p([h, "@6", "\n\n  ", "@7", "\n\n  ", "@11", "\nend"])
+  assert_eq(merge_m3(base, ours, theirs), "struct R\n  <6>\n\n  <11>\nend")
+end
+
+test "merge: two methods added at the end of a type both stay, ours first" do
+  b = merge_base
+  ours = b.sub("    items\n  end\nend", "    items\n  end\n\n  def a : Int64\n    1\n  end\nend")
+  theirs = b.sub("    items\n  end\nend", "    items\n  end\n\n  def b : Int64\n    2\n  end\nend")
+  m = merge_mf(b, ours, theirs)
+  assert m.conflicts.empty?
+  assert m.split == Driver::MergeSplitKind::Syntax
+  assert m.text.includes?("    items\n  end\n\n  def a : Int64\n    1\n  end\n\n  def b : Int64\n    2\n  end\nend")
+end
+
+test "merge: functions added at the end of the file both stay" do
+  b = merge_base
+  m = merge_mf(b, "#{b}\ndef a : Int64\n  1\nend\n", "#{b}\ndef b : Int64\n  2\nend\n")
+  assert m.conflicts.empty?
+  assert m.text.ends_with?("end\n\ndef a : Int64\n  1\nend\n\ndef b : Int64\n  2\nend\n")
+end
+
+test "merge: different methods changed merge" do
+  b = merge_base
+  m = merge_mf(b, b.sub("items * 2", "items * 3"), b.sub("    items\n  end\nend", "    items + 0\n  end\nend"))
+  assert m.conflicts.empty?
+  assert m.text.includes?("items * 3") && m.text.includes?("items + 0")
+end
+
+test "merge: neighbouring lines in two methods merge" do
+  b = merge_base
+  m = merge_mf(b, b.sub("    items * 2\n  end", "    items * 2\n    # a\n  end"), b.sub("  def size : Int64\n", "  # b\n  def size : Int64\n"))
+  assert m.conflicts.empty?
+  assert m.text.includes?("    # a\n  end\n\n  # b\n  def size")
+end
+
+test "merge: one method changed by both is a conflict around it only" do
+  b = merge_base
+  ours = b.sub("items * 2", "items * 3")
+  theirs = b.sub("items * 2", "items * 4").sub("amount // 10", "amount // 5")
+  m = merge_mf(b, ours, theirs)
+  assert_eq(m.conflicts, ["Cart#total/0: both changed it"])
+  assert_eq(m.hunks, 1)
+  assert m.text.includes?("<<<<<<< ours\n  def total : Int64\n    items * 3\n  end\n=======\n  def total : Int64\n    items * 4\n  end\n>>>>>>> theirs\n")
+  assert m.text.includes?("amount // 5")
+end
+
+test "merge: the same change on both sides is one" do
+  b = merge_base
+  ours = b.sub("items * 2", "items * 3")
+  m = merge_mf(b, ours, ours.sub("amount // 10", "amount // 10 "))
+  assert m.conflicts.empty?
+end
+
+test "merge: a rename and a change to the body merge" do
+  b = merge_base
+  m = merge_mf(b, b.sub("def tax_for(", "def tax_of("), b.sub("amount // 10", "amount // 8"))
+  assert m.conflicts.empty?
+  assert m.text.includes?("def tax_of(amount : Int64) : Int64\n  amount // 8\nend")
+  assert_eq(m.renames, ["tax_for/1 -> tax_of/1"])
+end
+
+test "merge: deleting one method while the other side changes another merges" do
+  b = merge_base
+  m = merge_mf(b, b.sub("\n  def size : Int64\n    items\n  end\n", ""), b.sub("items * 2", "items * 5"))
+  assert m.conflicts.empty?
+  assert !m.text.includes?("def size") && m.text.includes?("items * 5")
+end
+
+test "merge: changed on one side and deleted on the other is a conflict" do
+  b = merge_base
+  m = merge_mf(b, b.sub("\n  def size : Int64\n    items\n  end\n", ""), b.sub("    items\n  end\nend", "    items + 1\n  end\nend"))
+  found = false
+  m.conflicts.each { |c| found = true if c.includes?("Cart#size/0: changed on one side") }
+  assert found
+  assert m.hunks >= 1
+  assert m.text.includes?("items + 1")
+end
+
+test "merge: fields added at one place conflict only there" do
+  b = merge_base
+  ours = b.sub("getter items : Int64\n", "getter items : Int64\n  getter a : Int64\n").sub("items * 2", "items * 7")
+  theirs = b.sub("getter items : Int64\n", "getter items : Int64\n  getter b : Int64\n")
+  m = merge_mf(b, ours, theirs)
+  assert_eq(m.line_merged, ["Cart"])
+  assert_eq(m.hunks, 1)
+  assert m.text.includes?("<<<<<<< ours\n  getter a : Int64\n=======\n  getter b : Int64\n>>>>>>> theirs\n")
+  assert m.text.includes?("items * 7")
+end
+
+test "merge: neighbouring definitions deleted by each side both go" do
+  base = "def a : Int64\n  1\nend\n\ndef b : Int64\n  2\nend\n\ndef c : Int64\n  3\nend\n"
+  ours = "def a : Int64\n  1\nend\n\ndef b : Int64\n  2\nend\n"
+  theirs = "def a : Int64\n  1\nend\n\ndef c : Int64\n  3\nend\n"
+  m = merge_mf(base, ours, theirs)
+  assert m.conflicts.empty?
+  assert_eq(m.text, "def a : Int64\n  1\nend\n")
+end
+
+test "merge: deleting the last method while the other side deletes its neighbour and adds one" do
+  base = "struct T\n  def a : Int64\n    1\n  end\n\n  def b : Int64\n    2\n  end\n\n  def c : Int64\n    3\n  end\nend\n"
+  ours = "struct T\n  def a : Int64\n    1\n  end\n\n  def b : Int64\n    2\n  end\nend\n"
+  theirs = "struct T\n  def a : Int64\n    1\n  end\n\n  def c : Int64\n    3\n  end\n\n  def d : Int64\n    4\n  end\nend\n"
+  m = merge_mf(base, ours, theirs)
+  assert m.conflicts.empty?
+  assert_eq(m.text, "struct T\n  def a : Int64\n    1\n  end\n\n  def d : Int64\n    4\n  end\nend\n")
+end
+
+test "merge: a doc comment goes with its definition" do
+  b = merge_base
+  m = merge_mf(b, b.sub("def tax_for", "# Tax.\ndef tax_for"), "#{b}\n# B.\ndef b : Int64\n  2\nend\n")
+  assert m.conflicts.empty?
+  assert m.text.includes?("# Tax.\ndef tax_for") && m.text.includes?("# B.\ndef b")
+end
+
+test "merge: a version that doesn't parse is merged line by line" do
+  b = merge_base
+  m = merge_mf(b, b.sub("items * 2", "items * 2\n    x = compute("), b.sub("amount // 10", "amount // 3"))
+  assert m.split == Driver::MergeSplitKind::Lines
+  assert_eq(m.unparsed.size, 1)
+  assert m.unparsed[0].starts_with?("ours:")
+  assert m.text.includes?("x = compute(") && m.text.includes?("amount // 3")
+end
+
+test "merge: by layout a half-typed method is a definition of its own" do
+  b = merge_base
+  opts = Driver::MergeOptions.new(layout: true)
+  ours = b.sub("items * 2", "items * 2\n    x = compute(").sub("    items\n  end\nend", "    items\n  end\n\n  ## d open\n  def d : Int64\nend")
+  theirs = b.sub("    items\n  end\nend", "    items\n  end\n\n  def b : Int64\n    2\n  end\nend")
+  m = merge_with(b, ours, theirs, opts)
+  assert m.split == Driver::MergeSplitKind::Layout
+  assert m.conflicts.empty?
+  assert m.text.includes?("    items\n  end\n\n  ## d open\n  def d : Int64\n\n  def b : Int64\n    2\n  end\nend")
+  assert m.text.includes?("x = compute(")
+end
+
+test "merge: replaced on one side and added beside it on the other is placed once" do
+  app = merge_app
+  ours = app.sub("def b", "def c")
+  theirs = app.sub("    2\n  end\nend", "    2\n  end\n\n  def c : Int64\n    2\n  end\nend")
+  want = "struct App\n  def a : Int64\n    1\n  end\n\n  def c : Int64\n    2\n  end\nend\n"
+  m = merge_mf(app, ours, theirs)
+  assert m.conflicts.empty?
+  assert_eq(m.text, want)
+  m2 = merge_mf(app, theirs, ours)
+  assert m2.conflicts.empty?
+  assert_eq(m2.text, want)
+end
+
+test "merge: replaced and added with another body is placed once too" do
+  app = merge_app
+  ours = app.sub("  def b : Int64\n    2", "  def c : Int64\n    3")
+  theirs = app.sub("    2\n  end\nend", "    2\n  end\n\n  def c : Int64\n    3\n  end\nend")
+  want = "struct App\n  def a : Int64\n    1\n  end\n\n  def c : Int64\n    3\n  end\nend\n"
+  m = merge_mf(app, ours, theirs)
+  assert m.conflicts.empty?
+  assert_eq(m.text, want)
+  m2 = merge_mf(app, theirs, ours)
+  assert m2.conflicts.empty?
+  assert_eq(m2.text, want)
+end
+
+test "merge: placed twice with different texts is a conflict" do
+  app = merge_app
+  ours = app.sub("def b", "def c")
+  theirs = app.sub("    2\n  end\nend", "    2\n  end\n\n  def c : Int64\n    9\n  end\nend")
+  m = merge_mf(app, ours, theirs)
+  assert_eq(m.conflicts, ["App#c/0: placed twice, with different texts"])
+  assert_eq(m.text.count("def c"), 2)
+  assert m.text.includes?("<<<<<<< ours\n  def c : Int64\n    2\n  end\n=======\n  def c : Int64\n    9\n  end\n>>>>>>> theirs\nend\n")
+end
+
+test "merge: a duplicate goes with its line and one blank line" do
+  ps = merge_p(["h\n\n  ", "@1", "\n\n  ", "@2", "\n\n  ", "@1", "\nend\n"])
+  assert_eq(merge_text(Driver::MergeSplit.without(ps, merge_set([5_i64]))), "h\n\n  <1>\n\n  <2>\nend\n")
+  assert_eq(merge_text(Driver::MergeSplit.without(ps, merge_set([3_i64]))), "h\n\n  <1>\n\n  <1>\nend\n")
+  first = merge_p(["struct A\n  ", "@1", "\n\n  ", "@2", "\nend\n"])
+  assert_eq(merge_text(Driver::MergeSplit.without(first, merge_set([1_i64]))), "struct A\n  <2>\nend\n")
+end
+
+test "merge: a file that parses has no drafts" do
+  b = merge_base
+  pk = merge_park(b, b)
+  assert pk.drafts.empty?
+  assert_eq(pk.text, b)
+end
+
+test "merge: drafts are put back as the reference has them and new ones left out" do
+  b = merge_base
+  reference = b.sub("items * 2", "items * 5")
+  typed = b.sub("items * 2", "items * 2\n    x = compute(").sub("    items\n  end\nend", "    items + 1\n  end\n\n  ## d open\n  def d : Int64\nend")
+  pk = merge_park(typed, reference)
+  assert_eq(pk.drafts.size, 2)
+  assert_eq(pk.drafts[0].key, "Cart#total/0")
+  assert_eq(pk.drafts[0].from, "Cart#total/0")
+  assert_eq(pk.drafts[1].key, "Cart#d/0")
+  assert pk.drafts[1].from.nil?
+  assert_eq(pk.drafts[0].first_line, 5)
+  assert_eq(pk.drafts[0].last_line, 8)
+  assert_eq(pk.text, b.sub("items * 2", "items * 5").sub("    items\n  end\nend", "    items + 1\n  end\nend"))
+  assert Syntax::Parser.parse(0, pk.text).complete
+  # Without a reference, every draft is left out.
+  alone = merge_park(typed, nil)
+  assert !alone.text.includes?("total") && !alone.text.includes?("def d")
+  assert alone.text.includes?("items + 1")
+end
+
+test "merge: a draft with a new arity comes back by name" do
+  b = merge_base
+  typed = b.sub("def tax_for(amount : Int64) : Int64\n  amount // 10", "def tax_for(amount : Int64, rate : Int64) : Int64\n  amount // (")
+  pk = merge_park(typed, b)
+  assert_eq(pk.drafts[0].key, "tax_for/2")
+  assert_eq(pk.drafts[0].from, "tax_for/1")
+  assert_eq(pk.text, b)
+end
+
+test "merge: layout and syntax give the same keys" do
+  b = merge_base
+  a = merge_split(b)
+  l = merge_layout(b)
+  ka = [] of String
+  a.nodes.each { |n| ka << n.key }
+  kb = [] of String
+  l.nodes.each { |n| kb << n.key }
+  ka.sort!
+  kb.sort!
+  assert_eq(ka, kb)
+  ta = [] of String
+  a.nodes.each { |n| ta << n.text }
+  l.nodes.each { |n| assert ta.includes?(n.text) }
+end

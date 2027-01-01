@@ -1,0 +1,60 @@
+# Typed cookies end to end:
+# the server reads a request's cookies with `Request#cookies` (two
+# `cookie` lines joined, a repeated name keeping its first, pairs that
+# aren't cookies left out, nothing decoded) and sends `Http::Cookie`s
+# in `Response#cookies`, one `set-cookie` line each; the client's
+# `Response#cookies` reads them back (`Http::Cookies.from_server_headers`).
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def requests(path : String) : Stop | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+  api = Http::Client.unix(path, timeout: 10.seconds)
+  sent = "session=first; theme=dark; bad=a\\b; %5F%5FHost-id=forged; session=tossed; =__Host-id=nameless"
+  resp = try api.get!("/", {"cookie" => sent})
+  puts resp.body
+  resp.cookies.each { |c| puts "set-cookie: #{c.to_set_cookie_header}" }
+  resp.cookies.each { |c| puts "#{c.name} secure=#{c.secure} path=#{c.path.inspect}" }
+  puts "back as: #{resp.cookies.to_cookie_header}"
+  Stop.new
+end
+
+server = Http::Server.new do |req|
+  seen = [] of String
+  req.cookies.each { |c| seen << "#{c.name}=#{c.value}" }
+  r = Http::Response.text(seen.join(" | "))
+  session = Http::Cookie.create("__Host-session", "s3cr3t", http_only: true, samesite: Http::Cookie::SameSite::Lax)
+  r.cookies << session if session.is_a?(Http::Cookie)
+  theme = Http::Cookie.create("theme", "light", path: "/", max_age: 30.days)
+  r.cookies << theme if theme.is_a?(Http::Cookie)
+  # Taken from the request: refused, so nothing is sent for it.
+  echo = Http::Cookie.create("echo", "x; Domain=evil.example")
+  r.cookies << echo if echo.is_a?(Http::Cookie)
+  r
+end
+
+path = File.tempname("rain-cookies", ".sock")
+listener = UnixListener.bind(path, mode: 0o600)
+case listener
+in IoError then puts listener.message
+in UnixListener
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve_unix(listener) }
+    s.spawn(path.clone) { |p| requests(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in Http::ClientError then puts r.message
+  in Tls::TlsError then puts r.message
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

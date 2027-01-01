@@ -1,0 +1,1316 @@
+# crates/driver/src/main.rs, the command line: clap's `Cli` and `Command`
+# (with `CacheCommand` and `QueryCommand`), `cli_main` and `query_cmd`.
+#
+# How the port differs: clap is written out by hand. `Cli.parse_args`
+# reads one command's arguments by its `CmdSpec` as clap does (`--x=v`,
+# `--x v`, `-o v`, `-ov`, `--` and arguments after it, `-h`/`--help`,
+# value lists, numbers, repeated options, conflicts and requirements);
+# `cache` and `query` read a subcommand first (`Cli.group`). Errors print
+# clap's text, with its "a similar argument exists" tips (clap's
+# `did_you_mean`, Jaro similarity above 0.7: `Cli.did_you_mean`) and a
+# usage line made from the arguments given, with status 2. The `Usage:`
+# line of a conflict is the command's general one where clap prints one
+# made for the arguments given. Help texts are clap's own, generated into
+# help.rn (`gen_help.py`). Rust's statics (`TARGET`, `FAST`, `PANIC_FLAG`,
+# `PROGRAM_ARGS`) are a `BuildSettings` value (main_build.rn) passed down;
+# `--offline` sets `RAIN_OFFLINE` (lock.rn, gap 45).
+require "diagnostics"
+require "./help"
+require "./lock"
+require "./dump"
+require "./main_build"
+require "./main_fmt"
+require "./main_cmds"
+require "./check_cmd"
+require "./main_test"
+require "./cache_cmd"
+require "./cache_trim"
+require "./main_info"
+require "./new"
+require "./interface_cmd"
+require "./query"
+require "./index_query"
+require "./ripple"
+require "./merge_files"
+require "./context"
+require "./fix"
+require "./mcp"
+require "./dev"
+
+# One option of a command (an `#[arg(long)]` or `#[arg(short)]`).
+@[Derive(Clone)]
+struct OptSpec
+  # Its long name, without `--`, or empty for a short-only one (`-L`).
+  property long : String = ""
+  # Its short name (`o` for `-o`), or empty.
+  property short : String = ""
+  # Its value's name (`FORMAT`), or empty for a flag.
+  property value : String = ""
+  # The values it takes, or empty for any.
+  property possible : Array(String) = [] of String
+  # How its value is read: "" as text, "u64" a number at least `min`,
+  # "range" an integer in `min..=max` (clap's ranged parser), "f64" a
+  # float, "size" a size (`10G`, cache_cmd.rs's `parse_size`).
+  property kind : String = ""
+  # The smallest number it takes.
+  property min : Int64 = 0
+  # The largest number it takes ("range").
+  property max : Int64 = 0
+  # The value when it's given without one (`--fuzz`), or empty when a
+  # value is required.
+  property missing : String = ""
+  # Left out of usage lines (`hide = true`).
+  property hidden : Bool = false
+  # It may be given more than once (a `Vec`).
+  property many : Bool = false
+
+  # The name it's kept under in `Parsed`: the long name, or the short one.
+  def key : String
+    return @short.clone if @long.empty?
+    @long.clone
+  end
+
+  # How clap names it in errors: `--format <FORMAT>`, `--check` or
+  # `-L <LABEL>`.
+  def shown : String
+    name = @long.empty? ? "-#{@short}" : "--#{@long}"
+    return name if @value.empty?
+    "#{name} <#{@value}>"
+  end
+end
+
+# A command's arguments (a variant of clap's `Command`).
+@[Derive(Clone)]
+struct CmdSpec
+  # Its name (`check`, or `query refs` for a subcommand).
+  property name : String
+  # Its options.
+  property opts : Array(OptSpec) = [] of OptSpec
+  # Its positional arguments' names (`PATH`), in order.
+  property positionals : Array(String) = [] of String
+  # How many of the first positionals are required (`<LAYER>`).
+  property required : Int64 = 0
+  # The last positional repeats (`[PATHS]...`).
+  property many : Bool = false
+  # Arguments after `--` go to the program (`rain run`'s `last = true`).
+  property last_args : Bool = false
+  # Pairs of options that can't be used together.
+  property conflicts : Array({String, String}) = [] of {String, String}
+  # Options that need another (`--sanitize` needs `--release`).
+  property requires : Array({String, String}) = [] of {String, String}
+  # Its subcommands, for `cache` and `query`.
+  property subs : Array(String) = [] of String
+  # Without a subcommand it runs its first (`cache` is `cache status`);
+  # otherwise it prints its help, status 2.
+  property sub_optional : Bool = false
+end
+
+# What `parse_args` read.
+struct Parsed
+  # Each option given, by key (`OptSpec#key`), with its value (empty for a
+  # flag); a repeated option's last.
+  property values : Hash(String, String) = {} of String => String
+  # Each value of an option that may be repeated, by key.
+  property lists : Hash(String, Array(String)) = {} of String => Array(String)
+  # Where each option was first given, by key.
+  property order : Array(String) = [] of String
+  # The positional arguments.
+  property positionals : Array(String) = [] of String
+  # The arguments after `--` for a command that passes them on.
+  property rest : Array(String) = [] of String
+
+  # Whether option `name` was given.
+  def has?(name : String) : Bool = @values.has_key?(name)
+
+  # Option `name`'s value, or nil.
+  def value(name : String) : String?
+    if v = @values[name]?
+      return v.clone
+    end
+    nil
+  end
+
+  # Every value given for option `name`, in order.
+  def list(name : String) : Array(String)
+    if l = @lists[name]?
+      return l.clone
+    end
+    [] of String
+  end
+end
+
+# The command line.
+module Cli
+  # The commit this port was built from and its date, as
+  # crates/driver/build.rs wrote them for the Rust compiler built from the
+  # same tree (`e7ad1e2 2026-11-23`, `-dirty` after the hash when tracked
+  # files had changed; empty outside a git checkout). Not committed: a
+  # commit can't name itself.
+  VERSION_FACTS = embed_text("../../embedded/version.txt")
+
+  # `rain -V`: `rain 0.1.33 (e7ad1e2 2026-11-23)`, as the Rust compiler
+  # prints it.
+  def self.version_line : String
+    facts = VERSION_FACTS.strip
+    return Help.version if facts.empty?
+    "#{Help.version.chomp} (#{facts})\n"
+  end
+
+  # The layers `rain dump` takes, in clap's order.
+  def self.layers : Array(String) = ["ast", "hir", "mir", "ir", "obj", "codec", "input", "diagnostics", "syntax"]
+
+  # The commands, in clap's order (`dump` is hidden), for "a similar
+  # subcommand exists".
+  def self.commands : Array(String) = ["check", "dump", "explain", "run", "build", "dev", "new", "setup", "cache", "update", "test", "fmt", "fix", "query", "ripple", "mcp", "doc", "context", "interface", "audit", "merge", "drafts", "help"]
+
+  # `--format`.
+  def self.format_opt : OptSpec = OptSpec.new(long: "format", value: "FORMAT", possible: ["human", "json"])
+
+  # `--panic`.
+  def self.panic_opt : OptSpec = OptSpec.new(long: "panic", value: "PANIC", possible: ["unwind", "abort"])
+
+  # `--sanitize`.
+  def self.sanitize_opt : OptSpec = OptSpec.new(long: "sanitize", value: "SANITIZE", possible: ["address"])
+
+  # `--target`.
+  def self.target_opt : OptSpec = OptSpec.new(long: "target", value: "TARGET", possible: ["wasm32-wasi"])
+
+  # `--path PATH`.
+  def self.path_opt : OptSpec = OptSpec.new(long: "path", value: "PATH")
+
+  # A flag.
+  def self.flag(name : String) : OptSpec = OptSpec.new(long: name.clone)
+
+  # A hidden flag.
+  def self.hidden(name : String) : OptSpec = OptSpec.new(long: name.clone, hidden: true)
+
+  # A command taking an optional `[name]` and `--format`.
+  def self.path_format(name : String, positional : String) : CmdSpec = CmdSpec.new(name: name.clone, opts: [Cli.format_opt], positionals: [positional.clone])
+
+  # The arguments of command `name` (`query refs` for a subcommand), or
+  # nil for one the port hasn't.
+  def self.spec(name : String) : CmdSpec?
+    if name == "check"
+      return Cli.path_format(name, "PATH")
+    end
+    if name == "explain"
+      return Cli.path_format(name, "CODE")
+    end
+    if name == "fmt"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("check"), Cli.flag("stdout"), Cli.format_opt], positionals: ["PATHS"], many: true)
+    end
+    if name == "build"
+      opts = [OptSpec.new(long: "output", short: "o", value: "OUTPUT"), Cli.format_opt, Cli.sanitize_opt, Cli.flag("lib"), Cli.target_opt, Cli.flag("fast"), Cli.panic_opt]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"], conflicts: [{"target", "lib"}, {"fast", "lib"}, {"fast", "target"}, {"fast", "sanitize"}])
+    end
+    if name == "run"
+      opts = [Cli.format_opt, Cli.hidden("dump-mir"), Cli.flag("release"), Cli.flag("fast"), Cli.sanitize_opt, Cli.target_opt, Cli.panic_opt]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"], last_args: true, conflicts: [{"fast", "release"}], requires: [{"sanitize", "release"}, {"target", "release"}])
+    end
+    if name == "dev"
+      opts = [Cli.flag("api"), OptSpec.new(long: "threads", value: "THREADS", kind: "range", min: 1, max: 64), Cli.panic_opt]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"])
+    end
+    if name == "new"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("lib")], positionals: ["PATH"], required: 1)
+    end
+    if name == "test"
+      opts = [OptSpec.new(long: "filter", value: "FILTER"), Cli.flag("affected"), Cli.flag("cached"), Cli.flag("no-cache"), Cli.format_opt, OptSpec.new(long: "std-docs", value: "STD_DOCS", hidden: true), OptSpec.new(long: "seed", value: "SEED", kind: "u64"), OptSpec.new(long: "fuzz", value: "FUZZ", kind: "u64", missing: "10"), Cli.flag("release"), Cli.sanitize_opt, OptSpec.new(long: "jobs", value: "JOBS", kind: "u64", min: 1), Cli.panic_opt]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"], conflicts: [{"cached", "no-cache"}], requires: [{"sanitize", "release"}])
+    end
+    if name == "setup"
+      return CmdSpec.new(name: name.clone, opts: [Cli.sanitize_opt])
+    end
+    if name == "update"
+      return CmdSpec.new(name: name.clone, opts: [Cli.path_opt], positionals: ["NAMES"], many: true)
+    end
+    if name == "cache"
+      return CmdSpec.new(name: name.clone, opts: [Cli.format_opt], subs: ["status", "trim"], sub_optional: true)
+    end
+    if name == "cache status"
+      return CmdSpec.new(name: name.clone, opts: [Cli.format_opt])
+    end
+    if name == "cache trim"
+      opts = [Cli.flag("dry-run"), OptSpec.new(long: "older-than", value: "DAYS", kind: "f64"), OptSpec.new(long: "max-size", value: "SIZE", kind: "size"), Cli.flag("git"), Cli.hidden("auto"), Cli.format_opt]
+      return CmdSpec.new(name: name.clone, opts: opts)
+    end
+    if name == "fix"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("dry-run"), Cli.flag("copies"), Cli.format_opt], positionals: ["PATH"])
+    end
+    if name == "query"
+      return CmdSpec.new(name: name.clone, subs: ["signatures", "type", "refs", "affected", "embeds", "definitions", "dependents", "callers", "changed", "snapshot", "expand"])
+    end
+    if name.starts_with?("query ")
+      return Cli.query_spec(name)
+    end
+    if name == "ripple"
+      opts = [OptSpec.new(long: "done", value: "NAME", many: true), Cli.flag("done-all"), OptSpec.new(long: "since", value: "SNAPSHOT"), Cli.flag("check"), Cli.flag("export"), OptSpec.new(long: "import", value: "FILE"), Cli.format_opt]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"])
+    end
+    if name == "mcp"
+      opts = [Cli.flag("allow-writes"), OptSpec.new(long: "timeout", value: "SECS", kind: "u64")]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["PATH"])
+    end
+    if name == "doc"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("brief"), Cli.format_opt], positionals: ["PATH"])
+    end
+    if name == "context"
+      opts = [Cli.format_opt, OptSpec.new(long: "budget", value: "BUDGET", kind: "u64"), Cli.flag("prelude")]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["FILE"])
+    end
+    if name == "interface"
+      return CmdSpec.new(name: name.clone, opts: [Cli.format_opt, Cli.path_opt], positionals: ["DROP"])
+    end
+    if name == "audit"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("panics"), Cli.flag("copies"), Cli.format_opt], positionals: ["PATH"], conflicts: [{"copies", "panics"}])
+    end
+    if name == "merge"
+      opts = [OptSpec.new(long: "output", short: "o", value: "OUTPUT"), OptSpec.new(short: "L", value: "LABEL", many: true), Cli.path_opt, OptSpec.new(long: "marker-size", value: "MARKER_SIZE", kind: "u64"), Cli.flag("layout"), OptSpec.new(long: "quiet", short: "q")]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["BASE", "OURS", "THEIRS"], required: 3)
+    end
+    if name == "drafts"
+      opts = [OptSpec.new(long: "from", value: "FROM"), OptSpec.new(long: "output", short: "o", value: "OUTPUT"), Cli.path_opt, OptSpec.new(long: "quiet", short: "q")]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["FILE"], required: 1)
+    end
+    if name == "dump"
+      # `--input` and `--timings` are the port's own (dump.rn).
+      opts = [Cli.flag("all-drops"), Cli.flag("release"), Cli.flag("no-bodies"), OptSpec.new(long: "input", value: "INPUT"), Cli.flag("timings")]
+      return CmdSpec.new(name: name.clone, opts: opts, positionals: ["LAYER", "PATH"], required: 1)
+    end
+    nil
+  end
+
+  # The arguments of `query`'s subcommand `name` (`query refs`), or nil.
+  def self.query_spec(name : String) : CmdSpec?
+    sub = name.byte_slice(6, name.bytesize - 6)
+    if sub == "signatures" || sub == "affected" || sub == "embeds"
+      return Cli.path_format(name, "PATH")
+    end
+    if sub == "type"
+      return CmdSpec.new(name: name.clone, opts: [Cli.format_opt], positionals: ["AT"], required: 1)
+    end
+    if sub == "refs" || sub == "expand"
+      return CmdSpec.new(name: name.clone, opts: [Cli.path_opt, Cli.format_opt], positionals: ["NAME"], required: 1)
+    end
+    if sub == "definitions"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("from-index"), Cli.format_opt], positionals: ["PATH"])
+    end
+    if sub == "dependents" || sub == "callers"
+      return CmdSpec.new(name: name.clone, opts: [Cli.flag("all"), Cli.path_opt, Cli.flag("from-index"), Cli.format_opt], positionals: ["NAME"], required: 1)
+    end
+    if sub == "changed"
+      return CmdSpec.new(name: name.clone, opts: [Cli.path_opt, Cli.format_opt], positionals: ["OLD", "NEW"], required: 1)
+    end
+    if sub == "snapshot"
+      return CmdSpec.new(name: name.clone, opts: [Cli.path_opt, Cli.format_opt], positionals: ["FILE"], required: 1)
+    end
+    nil
+  end
+
+  # Runs the command line (Rust's `cli_main`); its exit status.
+  def self.main(args : Array(String)) : Int64
+    # `--offline` is global: anywhere on the line before `--`.
+    rest = [] of String
+    offline = false
+    dashdash = false
+    args.each do |a|
+      if !dashdash && a == "--offline"
+        offline = true
+      else
+        dashdash = true if a == "--"
+        rest << a
+      end
+    end
+    LockFile.set_offline if offline
+    if rest.empty?
+      if h = Help.text("", long: false)
+        STDERR.print(h)
+      end
+      return 2
+    end
+    cmd = rest[0]
+    if cmd == "--help" || cmd == "-h"
+      if h = Help.text("", long: cmd == "--help")
+        print h
+      end
+      return 0
+    end
+    if cmd == "--version" || cmd == "-V"
+      print Cli.version_line
+      return 0
+    end
+    if cmd == "help"
+      return Cli.help_command(rest)
+    end
+    if cmd.starts_with?("-")
+      return Cli.top_unexpected(cmd)
+    end
+    spec = Cli.spec(cmd)
+    if spec.nil?
+      return Cli.fail("", "unrecognized subcommand '#{cmd}'", Cli.similar("subcommand", Cli.did_you_mean(cmd, Cli.commands)), usage: true)
+    end
+    sp = spec
+    tail = Cli.tail(rest, 1)
+    if !sp.subs.empty?
+      return Cli.group(sp, tail)
+    end
+    parsed = Parsed.new
+    status = Cli.parse_args(sp, tail, mut parsed)
+    return status if status >= 0
+    Cli.dispatch(cmd, parsed)
+  end
+
+  # An argument before the command that clap doesn't know (`--versin`).
+  def self.top_unexpected(a : String) : Int64
+    if a.starts_with?("--")
+      name = a.byte_slice(2, a.bytesize - 2)
+      if eq = name.byte_index("=")
+        name = name.byte_slice(0, eq)
+      end
+      found = Cli.did_you_mean(name, ["offline", "help", "version"])
+      if !found.empty?
+        best = found[found.size - 1]
+        return Cli.fail_with("unexpected argument '--#{name}' found", "\n  tip: a similar argument exists: '--#{best}'\n", "rain --#{best} <COMMAND>")
+      end
+      return Cli.fail("", "unexpected argument '--#{name}' found", "", usage: true)
+    end
+    Cli.fail("", "unexpected argument '#{a}' found", "", usage: true)
+  end
+
+  # `list` from index `from` on.
+  def self.tail(list : Array(String), from : Int64) : Array(String)
+    out = [] of String
+    k = from
+    while k < list.size
+      out << list[k]
+      k += 1
+    end
+    out
+  end
+
+  # A command with subcommands (`cache`, `query`): its own options, then
+  # a subcommand and its arguments.
+  def self.group(gs : CmdSpec, args : Array(String)) : Int64
+    pre = Parsed.new
+    i = 0
+    while i < args.size
+      a = args[i]
+      break if a == "-" || !a.starts_with?("-")
+      if a == "--help" || a == "-h"
+        if h = Help.text(gs.name, long: a == "--help")
+          print h
+        end
+        return 0
+      end
+      if a == "--"
+        i += 1
+        break
+      end
+      r = Cli.option(gs, a, args, mut i, mut pre)
+      return r if r >= 0
+      i += 1
+    end
+    sub = ""
+    if i < args.size
+      sub = args[i]
+      i += 1
+    elsif gs.sub_optional
+      sub = gs.subs[0]
+    else
+      if h = Help.text(gs.name, long: false)
+        STDERR.print(h)
+      end
+      return 2
+    end
+    if sub == "help"
+      return Cli.help_of(gs.name, Cli.tail(args, i))
+    end
+    if !gs.subs.includes?(sub)
+      names = gs.subs.clone
+      names << "help"
+      return Cli.fail(gs.name, "unrecognized subcommand '#{sub}'", Cli.similar("subcommand", Cli.did_you_mean(sub, names)), usage: true)
+    end
+    name = "#{gs.name} #{sub}"
+    spec = Cli.spec(name)
+    return 3 if spec.nil?
+    sp = spec
+    p = Parsed.new
+    status = Cli.parse_args(sp, Cli.tail(args, i), mut p)
+    return status if status >= 0
+    # A global option given before the subcommand (`cache --format json
+    # trim`) counts unless the subcommand gave it too.
+    pre.values.each do |k, v|
+      p.values[k] = v if !p.values.has_key?(k)
+    end
+    Cli.dispatch(name, p)
+  end
+
+  # Runs a parsed command.
+  def self.dispatch(cmd : String, p : Parsed) : Int64
+    json = p.value("format") == "json"
+    path = "."
+    if pp = p.positionals[0]?
+      path = pp
+    end
+    if cmd == "check"
+      return CheckCmd.check(path, json ? CheckFormat::Json : CheckFormat::Human)
+    end
+    if cmd == "fmt"
+      return MainFmt.fmt(p.positionals, check: p.has?("check"), stdout: p.has?("stdout"), json: json)
+    end
+    if cmd == "setup"
+      return MainCmds.setup(sanitize: p.has?("sanitize"))
+    end
+    if cmd == "update"
+      return MainCmds.update(p.value("path"), p.positionals)
+    end
+    if cmd == "test"
+      return Cli.test(path, p)
+    end
+    if cmd == "dump"
+      return Cli.dump(p)
+    end
+    if cmd == "build" || cmd == "run"
+      return Cli.build_run(cmd, path, p)
+    end
+    if cmd == "explain"
+      return MainInfo.explain(p.positionals[0]?, json)
+    end
+    if cmd == "doc"
+      return MainInfo.doc(path, p.has?("brief"), json)
+    end
+    if cmd == "audit"
+      return MainInfo.audit(path, json, panics: p.has?("panics"), copies: p.has?("copies"))
+    end
+    if cmd == "context"
+      return Cli.context(p)
+    end
+    if cmd == "fix"
+      return Fix.fix(path, dry_run: p.has?("dry-run"), json_out: json, copies: p.has?("copies"))
+    end
+    if cmd == "mcp"
+      timeout = 600_i64
+      if v = p.value("timeout")
+        timeout = Cli.budget_of(v)
+      end
+      return Mcp.serve(path, allow_writes: p.has?("allow-writes"), timeout: timeout)
+    end
+    if cmd == "cache status"
+      return CacheCmd.status(json)
+    end
+    if cmd == "cache trim"
+      return Cli.cache_trim(p, json)
+    end
+    if cmd.starts_with?("query ")
+      return Cli.query(cmd, p)
+    end
+    if cmd == "ripple"
+      return Cli.ripple(path, p)
+    end
+    if cmd == "merge"
+      return Cli.merge(p)
+    end
+    if cmd == "drafts"
+      return MergeFiles.drafts_command(p.positionals[0], p.value("from"), p.value("output"), p.value("path"), quiet: p.has?("quiet"))
+    end
+    if cmd == "new"
+      return NewDrop.run(path, want_lib: p.has?("lib"))
+    end
+    if cmd == "interface"
+      return InterfaceCmd.command(p.positionals[0]?, p.value("path"), json)
+    end
+    if cmd == "dev"
+      return Cli.dev(path, p)
+    end
+    Cli.later(cmd)
+  end
+
+  # `rain dev` (Rust's `Command::Dev`): `--threads` (default 1) and
+  # `--panic`.
+  def self.dev(path : String, p : Parsed) : Int64
+    threads = 1_i64
+    if v = p.value("threads")
+      if n = Cli.integer(v)
+        threads = n
+      end
+    end
+    flag : Bool? = nil
+    if panic = p.value("panic")
+      flag = panic == "abort"
+    end
+    DevCmd.dev(path, p.has?("api"), threads, flag, [] of String)
+  end
+
+  # `rain ripple` (Rust's `ripple_cmd`): exits 1 with `--check` while
+  # items are open.
+  def self.ripple(path : String, p : Parsed) : Int64
+    o = RippleOptions.new
+    o.done = p.list("done")
+    o.done_all = p.has?("done-all")
+    o.since = p.value("since")
+    o.json = p.value("format") == "json"
+    o.export = p.has?("export")
+    o.import = p.value("import")
+    got = Ripple.run(path, o)
+    return Cli.query_out(QueryError.new(got)) if got.is_a?(String)
+    print got.text
+    return 1 if p.has?("check") && got.open > 0
+    0
+  end
+
+  # `rain query SUBCOMMAND` (Rust's `query_cmd`).
+  def self.query(cmd : String, p : Parsed) : Int64
+    json = p.value("format") == "json"
+    sub = cmd.byte_slice(6, cmd.bytesize - 6)
+    first = "."
+    if f = p.positionals[0]?
+      first = f
+    end
+    at = "."
+    if v = p.value("path")
+      at = v
+    end
+    if sub == "signatures"
+      return Cli.query_out(Query.signatures(first, json))
+    end
+    if sub == "type"
+      return Cli.query_out(Query.type_at(first, json))
+    end
+    if sub == "refs"
+      return Cli.query_out(Query.refs(at, first, json))
+    end
+    if sub == "affected"
+      return Cli.query_out(Query.affected(first, json))
+    end
+    if sub == "expand"
+      return Cli.query_out(Query.expand(at, first, json))
+    end
+    if sub == "embeds"
+      return Cli.query_out(Query.embeds(first, json))
+    end
+    if sub == "definitions"
+      return Cli.query_out(IndexQuery.definitions(first, p.has?("from-index"), json))
+    end
+    if sub == "dependents" || sub == "callers"
+      return Cli.query_out(IndexQuery.dependents(at, first, sub == "callers", p.has?("all"), p.has?("from-index"), json))
+    end
+    if sub == "changed"
+      second : String? = nil
+      if s2 = p.positionals[1]?
+        second = s2
+      end
+      return Cli.query_out(IndexQuery.changed(first, second, at, json))
+    end
+    Cli.query_out(IndexQuery.snapshot(at, first, json))
+  end
+
+  # Prints a query's answer, or its error (Rust's `query_out`).
+  def self.query_out(r : String | QueryError) : Int64
+    if r.is_a?(QueryError)
+      if r.message.ends_with?("\n")
+        STDERR.print(r.message)
+      else
+        STDERR.puts("error: #{r.message}")
+      end
+      return 1
+    end
+    print r
+    0
+  end
+
+  # `rain merge` (Rust's `merge::command`).
+  def self.merge(p : Parsed) : Int64
+    marker = 7_i64
+    if v = p.value("marker-size")
+      if n = v.to_i64
+        marker = n
+      else
+        # Past `Int64` (clap took it as a `usize`): as long as can be.
+        marker = 9223372036854775807_i64
+      end
+    end
+    MergeFiles.command(p.positionals[0], p.positionals[1], p.positionals[2], p.value("output"), p.list("L"), p.value("path"), marker, layout: p.has?("layout"), quiet: p.has?("quiet"))
+  end
+
+  # `rain cache trim` (Rust's `CacheCommand::Trim` arm).
+  def self.cache_trim(p : Parsed, json : Bool) : Int64
+    rules = CacheRules.new
+    rules.git = p.has?("git")
+    if v = p.value("max-size")
+      if n = CacheCmd.parse_size(v)
+        rules.max_size = n > 9223372036854775807_u64 ? 9223372036854775807_i64 : n.to_i64
+      end
+    end
+    if v = p.value("older-than")
+      d = Cli.float_value(v)
+      if !(d >= 0.0 && d - d == 0.0)
+        STDERR.puts("error: --older-than takes a number of days, 0 or more")
+        return 2
+      end
+      rules.max_age = CacheTrim.days(d)
+      rules.max_age_days = CacheTrim.days_back(d)
+    end
+    CacheCmd.trim(rules, dry_run: p.has?("dry-run"), auto: p.has?("auto"), json: json)
+  end
+
+  # The value of `v`, which `float?` takes (infinity and NaN included).
+  #
+  # ```rain
+  # Cli.float_value("-inf") < 0.0 # => true
+  # Cli.float_value("2.5") # => 2.5
+  # ```
+  def self.float_value(v : String) : Float64
+    t = v.clone
+    negative = v.starts_with?("-")
+    t = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("+") || negative
+    low = t.downcase
+    x = 0.0
+    if low == "inf" || low == "infinity"
+      x = 1.0 / 0.0
+    elsif low == "nan"
+      x = 0.0 / 0.0
+    elsif f = t.to_f64
+      x = f
+    end
+    negative ? -x : x
+  end
+
+  # `rain context [FILE]` (Rust's `context_cmd`).
+  def self.context(p : Parsed) : Int64
+    o = ContextOptions.new
+    o.json = p.value("format") == "json"
+    o.prelude = p.has?("prelude")
+    if b = p.value("budget")
+      o.budget = Cli.budget_of(b)
+    end
+    file : String? = nil
+    if f = p.positionals[0]?
+      file = f
+    end
+    Context.command(file, o)
+  end
+
+  # `--budget`'s value (a `usize`; Cli checked its digits): past
+  # `Int64`, as many as can be.
+  def self.budget_of(v : String) : Int64
+    if n = Cli.integer(v)
+      return n
+    end
+    9223372036854775807_i64
+  end
+
+  # A command whose port is still to come: status 3.
+  def self.later(cmd : String) : Int64
+    STDERR.puts("error: `rain #{cmd}` isn't ported yet")
+    3
+  end
+
+  # `rain build` and `rain run`.
+  def self.build_run(cmd : String, path : String, p : Parsed) : Int64
+    json = p.value("format") == "json"
+    s = BuildSettings.new
+    s.wasm = p.value("target") == "wasm32-wasi"
+    s.sanitize = p.has?("sanitize")
+    if panic = p.value("panic")
+      s.panic_flag = panic == "abort"
+    end
+    if cmd == "build"
+      s.dev = p.has?("fast")
+      return MainCmds.build(path, p.value("output"), json, s, want_lib: p.has?("lib"))
+    end
+    # `rain run`: the dev flavor unless `--release`.
+    s.dev = p.has?("fast") || !p.has?("release")
+    p.rest.each { |a| s.args << a }
+    MainCmds.run(path, json, s, dump_mir: p.has?("dump-mir"))
+  end
+
+  # `rain test`: its options and settings (Rust's `Command::Test`).
+  def self.test(path : String, p : Parsed) : Int64
+    o = TestOptions.new
+    o.filter = p.value("filter")
+    o.affected = p.has?("affected")
+    if p.has?("cached")
+      o.cached = true
+    elsif p.has?("no-cache")
+      o.cached = false
+    end
+    o.json = p.value("format") == "json"
+    o.std_docs = p.value("std-docs")
+    if v = p.value("seed")
+      o.seed = v.to_u64
+    end
+    if v = p.value("fuzz")
+      o.fuzz = v.to_i64
+    end
+    if v = p.value("jobs")
+      o.jobs = v.to_i64
+    end
+    s = BuildSettings.new
+    # The dev flavor unless `--release`.
+    s.dev = !p.has?("release")
+    s.sanitize = p.has?("sanitize")
+    if panic = p.value("panic")
+      s.panic_flag = panic == "abort"
+    end
+    TestCmd.test(path, !p.positionals.empty?, o, s)
+  end
+
+  # `rain dump`, handed to dump.rn with its arguments in one form.
+  def self.dump(p : Parsed) : Int64
+    args = ["dump", p.positionals[0]]
+    ["all-drops", "release", "no-bodies", "timings"].each do |f|
+      args << "--#{f}" if p.has?(f)
+    end
+    if i = p.value("input")
+      args << "--input"
+      args << i
+    end
+    if pp = p.positionals[1]?
+      args << pp
+    else
+      args << "."
+    end
+    Driver.main(args)
+  end
+
+  # `rain help [COMMAND [SUBCOMMAND]]`: the long help of `rain` or of a
+  # command.
+  def self.help_command(args : Array(String)) : Int64
+    if args.size < 2
+      if h = Help.text("", long: true)
+        print h
+      end
+      return 0
+    end
+    if spec = Cli.spec(args[1])
+      if !spec.subs.empty? && args.size > 2
+        return Cli.help_of(args[1], Cli.tail(args, 2))
+      end
+    end
+    if h = Help.text(args[1], long: true)
+      print h
+      return 0
+    end
+    Cli.fail("", "unrecognized subcommand '#{args[1]}'", "", usage: true)
+  end
+
+  # `rain GROUP help [SUBCOMMAND]` (and `rain help GROUP SUBCOMMAND`).
+  def self.help_of(group : String, args : Array(String)) : Int64
+    name = group.clone
+    if sub = args[0]?
+      name = "#{group} #{sub}"
+    end
+    if h = Help.text(name, long: true)
+      print h
+      return 0
+    end
+    Cli.fail(group, "unrecognized subcommand '#{args[0]}'", "", usage: true)
+  end
+
+  # Prints a clap error: `error: MESSAGE`, more lines (`extra`, each
+  # ending in a newline), the usage line when `usage`, and where to find
+  # more; status 2.
+  def self.fail(cmd : String, message : String, extra : String, usage : Bool) : Int64
+    line = usage ? Help.usage(cmd) : ""
+    Cli.fail_with(message, extra, line)
+  end
+
+  # `fail` with the usage line given (none when empty).
+  def self.fail_with(message : String, extra : String, usage : String) : Int64
+    out = "error: #{message}\n#{extra}"
+    if !usage.empty?
+      out << "\nUsage: #{usage}\n"
+    end
+    out << "\nFor more information, try '--help'.\n"
+    STDERR.print(out)
+    2
+  end
+
+  # clap's tip for the similar names `found` (most similar last): empty,
+  # `a similar KIND exists: 'x'`, or `some similar KINDs exist: 'x', 'y'`.
+  def self.similar(kind : String, found : Array(String)) : String
+    return "" if found.empty?
+    out = "\n  tip: "
+    if found.size == 1
+      out << "a similar #{kind} exists: "
+    else
+      out << "some similar #{kind}s exist: "
+    end
+    out << found.map { |f| "'#{f}'" }.join(", ")
+    out << "\n"
+    out
+  end
+
+  # clap's `did_you_mean`: the candidates whose Jaro similarity to `v` is
+  # above 0.7, least similar first (ties keep their order).
+  #
+  # ```rain
+  # Cli.did_you_mean("tst", ["test", "possible", "values"]) # => ["test"]
+  # Cli.did_you_mean("te", ["test", "temp", "possible"]) # => ["test", "temp"]
+  # ```
+  def self.did_you_mean(v : String, candidates : Array(String)) : Array(String)
+    scores = [] of Float64
+    out = [] of String
+    candidates.each do |c|
+      j = Cli.jaro(v, c)
+      if j > 0.7
+        pos = 0
+        while pos < scores.size && scores[pos] <= j
+          pos += 1
+        end
+        scores.insert!(pos, j)
+        out.insert!(pos, c)
+      end
+    end
+    out
+  end
+
+  # Jaro similarity of two strings' characters (strsim's `jaro`).
+  #
+  # ```rain
+  # Cli.jaro("", "") # => 1.0
+  # Cli.jaro("martha", "marhta") > 0.94 # => true
+  # ```
+  def self.jaro(a : String, b : String) : Float64
+    x = a.chars
+    y = b.chars
+    return 1.0 if x.empty? && y.empty?
+    return 0.0 if x.empty? || y.empty?
+    range = (x.size > y.size ? x.size : y.size) // 2
+    range = range > 0 ? range - 1 : 0
+    xf = [] of Bool
+    x.size.times { xf << false }
+    yf = [] of Bool
+    y.size.times { yf << false }
+    matches = 0
+    i = 0
+    while i < x.size
+      lo = i > range ? i - range : 0
+      hi = i + range + 1
+      hi = y.size if hi > y.size
+      j = lo
+      while j < hi
+        if x[i] == y[j] && !yf[j]
+          xf[i] = true
+          yf[j] = true
+          matches += 1
+          break
+        end
+        j += 1
+      end
+      i += 1
+    end
+    return 0.0 if matches == 0
+    t = 0
+    k = 0
+    i = 0
+    while i < x.size
+      if xf[i]
+        while !yf[k]
+          k += 1
+        end
+        t += 1 if x[i] != y[k]
+        k += 1
+      end
+      i += 1
+    end
+    t = t // 2
+    m = matches.to_f64
+    (m / x.size.to_f64 + m / y.size.to_f64 + (matches - t).to_f64 / m) / 3.0
+  end
+
+  # Reads command `sp`'s arguments into `p` as clap does: -1 when they
+  # parse; otherwise the exit status after printing clap's error (or the
+  # help, for `-h` and `--help`, status 0).
+  def self.parse_args(sp : CmdSpec, args : Array(String), mut p : Parsed) : Int64
+    dashdash = false
+    i = 0
+    while i < args.size
+      a = args[i]
+      if dashdash
+        if sp.last_args
+          p.rest << a
+        else
+          r = Cli.positional(sp, a, mut p)
+          return r if r >= 0
+        end
+      elsif a == "--"
+        dashdash = true
+      elsif a == "--help" || a == "-h"
+        if h = Help.text(sp.name, long: a == "--help")
+          print h
+        end
+        return 0
+      elsif a.starts_with?("-") && a.bytesize > 1
+        r = Cli.option(sp, a, args, mut i, mut p)
+        return r if r >= 0
+      else
+        r = Cli.positional(sp, a, mut p)
+        return r if r >= 0
+      end
+      i += 1
+    end
+    if p.positionals.size < sp.required
+      missing = ""
+      k = p.positionals.size
+      while k < sp.required
+        missing << "  <#{sp.positionals[k]}>\n"
+        k += 1
+      end
+      return Cli.fail_with("the following required arguments were not provided:", missing, Cli.used_usage(sp, Cli.used(sp, p), p.positionals.size))
+    end
+    if sp.name == "dump" && !Cli.layers.includes?(p.positionals[0])
+      extra = "  [possible values: #{Cli.layers.join(", ")}]\n"
+      extra << Cli.similar("value", Cli.best(p.positionals[0], Cli.layers))
+      return Cli.fail(sp.name, "invalid value '#{p.positionals[0]}' for '<LAYER>'", extra, usage: false)
+    end
+    sp.requires.each do |r|
+      if p.has?(r[0]) && !p.has?(r[1])
+        return Cli.fail_with("the following required arguments were not provided:", "  --#{r[1]}\n", Cli.used_usage(sp, ["--#{r[1]}", Cli.shown(sp, r[0])], p.positionals.size))
+      end
+    end
+    # A conflict names the option given first first.
+    k = 0
+    while k < p.order.size
+      a = p.order[k]
+      j = k + 1
+      while j < p.order.size
+        b = p.order[j]
+        sp.conflicts.each do |c|
+          if (c[0] == a && c[1] == b) || (c[0] == b && c[1] == a)
+            return Cli.fail_with("the argument '#{Cli.shown(sp, a)}' cannot be used with '#{Cli.shown(sp, b)}'", "", Cli.used_usage(sp, [Cli.shown(sp, a)], p.positionals.size))
+          end
+        end
+        j += 1
+      end
+      k += 1
+    end
+    -1
+  end
+
+  # The most similar of `candidates` to `v`, as a list of none or one.
+  def self.best(v : String, candidates : Array(String)) : Array(String)
+    found = Cli.did_you_mean(v, candidates)
+    return [] of String if found.empty?
+    [found[found.size - 1]]
+  end
+
+  # How the options given so far are named in a usage line, in order,
+  # leaving out hidden ones.
+  def self.used(sp : CmdSpec, p : Parsed) : Array(String)
+    out = [] of String
+    p.order.each do |k|
+      if o = Cli.find_key(sp, k)
+        out << o.shown if !o.hidden
+      end
+    end
+    out
+  end
+
+  # The usage line clap prints for an error about the arguments `used`:
+  # them, then the positional arguments (`<X>` when required or given,
+  # `[X]` otherwise; `given` is how many were given).
+  #
+  # ```rain
+  # Cli.used_usage(CmdSpec.new(name: "fmt", positionals: ["PATHS"], many: true), ["--check"], 0) # => "rain fmt --check [PATHS]..."
+  # ```
+  def self.used_usage(sp : CmdSpec, used : Array(String), given : Int64) : String
+    out = "rain #{sp.name}"
+    used.each { |u| out << " #{u}" }
+    k = 0
+    while k < sp.positionals.size
+      name = sp.positionals[k]
+      shown = k < sp.required || k < given
+      if sp.many && k == sp.positionals.size - 1
+        out << (shown ? " <#{name}>..." : " [#{name}]...")
+      else
+        out << (shown ? " <#{name}>" : " [#{name}]")
+      end
+      k += 1
+    end
+    out << " [-- <ARGS>...]" if sp.last_args
+    out
+  end
+
+  # How clap names option `key` of `sp`.
+  private def self.shown(sp : CmdSpec, key : String) : String
+    if o = Cli.find_key(sp, key)
+      return o.shown
+    end
+    "--#{key}"
+  end
+
+  # The option of `sp` kept under `key`.
+  private def self.find_key(sp : CmdSpec, key : String) : OptSpec?
+    sp.opts.each do |o|
+      return o.clone if o.key == key
+    end
+    nil
+  end
+
+  # The option of `sp` named `name` (long, or short with `short`).
+  private def self.find(sp : CmdSpec, name : String, short : Bool) : OptSpec?
+    sp.opts.each do |o|
+      return o.clone if short && o.short == name && !name.empty?
+      return o.clone if !short && o.long == name && !name.empty?
+    end
+    nil
+  end
+
+  # The option at `args[i]` (`--x`, `--x=v`, `-o v`, `-ov`): -1, or an
+  # error's status.
+  private def self.option(sp : CmdSpec, a : String, args : Array(String), mut i : Int64, mut p : Parsed) : Int64
+    if a.starts_with?("--")
+      name = a.byte_slice(2, a.bytesize - 2)
+      inline : String? = nil
+      if eq = name.byte_index("=")
+        inline = name.byte_slice(eq + 1, name.bytesize - eq - 1)
+        name = name.byte_slice(0, eq)
+      end
+      o = Cli.find(sp, name, short: false)
+      if o.nil?
+        return Cli.unexpected(sp, a, name, p)
+      end
+      return Cli.take(sp, o, inline, args, mut i, mut p)
+    end
+    name = a.byte_slice(1, 1)
+    o = Cli.find(sp, name, short: true)
+    if o.nil?
+      return Cli.unexpected(sp, a, "", p)
+    end
+    sinline : String? = nil
+    if a.bytesize > 2
+      v = a.byte_slice(2, a.bytesize - 2)
+      v = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("=")
+      sinline = v
+    end
+    Cli.take(sp, o, sinline, args, mut i, mut p)
+  end
+
+  # An argument clap doesn't know (`long` is its name for a `--long` one,
+  # empty otherwise): with "a similar argument exists" when one is close
+  # enough, as clap's `did_you_mean_error`.
+  private def self.unexpected(sp : CmdSpec, a : String, long : String, p : Parsed) : Int64
+    # `--x=v` is named `--x`.
+    shown = long.empty? ? a.clone : "--#{long}"
+    suggestion = ""
+    if !long.empty?
+      longs = [] of String
+      sp.opts.each { |o| longs << o.long if !o.long.empty? }
+      longs << "offline"
+      longs << "help"
+      found = Cli.did_you_mean(long, longs)
+      suggestion = found[found.size - 1] if !found.empty?
+    end
+    has_positionals = !sp.positionals.empty? || sp.last_args
+    tip = ""
+    used = Cli.used(sp, p)
+    if !suggestion.empty?
+      tip << "\n  tip: a similar argument exists: '--#{suggestion}'\n"
+      if o = Cli.find(sp, suggestion, short: false)
+        used << o.shown if !o.hidden && !p.order.includes?(o.key)
+      elsif suggestion == "offline"
+        used << "--offline"
+      end
+    end
+    if (suggestion.empty? || sp.last_args) && has_positionals
+      tip << "  tip: to pass '#{shown}' as a value, use '-- #{shown}'\n"
+      tip = "\n" + tip if suggestion.empty?
+    end
+    # A short one's usage line is the command's general one; a long one's
+    # is made from what was given, when anything was.
+    if long.empty? || (used.empty? && p.positionals.empty?)
+      return Cli.fail(sp.name, "unexpected argument '#{shown}' found", tip, usage: true)
+    end
+    Cli.fail_with("unexpected argument '#{shown}' found", tip, Cli.used_usage(sp, used, p.positionals.size))
+  end
+
+  # A positional argument: -1, or the status of the error for one too
+  # many.
+  private def self.positional(sp : CmdSpec, a : String, mut p : Parsed) : Int64
+    if p.positionals.size >= sp.positionals.size && !sp.many
+      return Cli.fail(sp.name, "unexpected argument '#{a}' found", "", usage: true)
+    end
+    p.positionals << a.clone
+    -1
+  end
+
+  # Whether `a` (starting with `-`) names an option of `sp`, or help.
+  private def self.known?(sp : CmdSpec, a : String) : Bool
+    return true if a == "-h" || a == "--help"
+    if a.starts_with?("--")
+      name = a.byte_slice(2, a.bytesize - 2)
+      if eq = name.byte_index("=")
+        name = name.byte_slice(0, eq)
+      end
+      return !Cli.find(sp, name, short: false).nil?
+    end
+    !Cli.find(sp, a.byte_slice(1, 1), short: true).nil?
+  end
+
+  # Option `o` at `args[i]`, with the value written after `=` (`inline`)
+  # or taken from the next argument: -1, or an error's status.
+  private def self.take(sp : CmdSpec, o : OptSpec, inline : String?, args : Array(String), mut i : Int64, mut p : Parsed) : Int64
+    if p.has?(o.key) && !o.many
+      return Cli.fail(sp.name, "the argument '#{o.shown}' cannot be used multiple times", "", usage: true)
+    end
+    v = ""
+    if o.value.empty?
+      if iv = inline
+        return Cli.fail_with("unexpected value '#{iv}' for '#{o.shown}' found; no more were expected", "", Cli.used_usage(sp, [o.shown], p.positionals.size))
+      end
+    elsif iv = inline
+      v = iv.clone
+    elsif i + 1 < args.size && (!args[i + 1].starts_with?("-") || args[i + 1] == "-")
+      v = args[i + 1]
+      i += 1
+    elsif o.missing.empty? && i + 1 < args.size && args[i + 1] != "--" && !Cli.known?(sp, args[i + 1])
+      # clap reads the next argument as an option first: one it doesn't
+      # know is the error (`--older-than -1`).
+      i += 1
+      return Cli.option(sp, args[i], args, mut i, mut p)
+    elsif !o.missing.empty?
+      v = o.missing
+    else
+      extra = ""
+      extra = "  [possible values: #{o.possible.join(", ")}]\n" if !o.possible.empty?
+      return Cli.fail(sp.name, "a value is required for '#{o.shown}' but none was supplied", extra, usage: false)
+    end
+    if !o.possible.empty? && !o.possible.includes?(v)
+      extra = "  [possible values: #{o.possible.join(", ")}]\n"
+      extra << Cli.similar("value", Cli.best(v, o.possible))
+      return Cli.fail(sp.name, "invalid value '#{v}' for '#{o.shown}'", extra, usage: false)
+    end
+    why = Cli.value_error(o, v)
+    if w = why
+      return Cli.fail(sp.name, "invalid value '#{v}' for '#{o.shown}': #{w}", "", usage: false)
+    end
+    if !p.has?(o.key)
+      p.order << o.key
+    end
+    p.values[o.key] = v
+    if o.many
+      l = p.list(o.key)
+      l << v
+      p.lists[o.key] = l
+    end
+    -1
+  end
+
+  # Why `v` isn't a value option `o` takes (its `kind`), or nil.
+  def self.value_error(o : OptSpec, v : String) : String?
+    return Cli.number_error(v, o.min) if o.kind == "u64"
+    if o.kind == "range"
+      why = Cli.integer_error(v)
+      return why if !why.nil?
+      if n = Cli.integer(v)
+        return "#{n} is not in #{o.min}..=#{o.max}" if n < o.min || n > o.max
+      end
+      return nil
+    end
+    if o.kind == "f64"
+      return "invalid float literal" if !Cli.float?(v)
+      return nil
+    end
+    if o.kind == "size"
+      if e = CacheCmd.size_error(v)
+        return e
+      end
+    end
+    nil
+  end
+
+  # Why `v` isn't a `u64` at least `min` (Rust's `ParseIntError` and
+  # clap's range message), or nil.
+  #
+  # ```rain
+  # Cli.number_error("12", 1).nil? # => true
+  # Cli.number_error("x", 0) # => "invalid digit found in string"
+  # ```
+  def self.number_error(v : String, min : Int64) : String?
+    return "cannot parse integer from empty string" if v.empty?
+    digits = v.clone
+    digits = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("+")
+    return "invalid digit found in string" if digits.empty?
+    digits.each_char { |c| return "invalid digit found in string" if c < '0' || c > '9' }
+    trimmed = digits
+    while trimmed.bytesize > 1 && trimmed.starts_with?("0")
+      trimmed = trimmed.byte_slice(1, trimmed.bytesize - 1)
+    end
+    big = "18446744073709551615"
+    if trimmed.bytesize > big.bytesize || (trimmed.bytesize == big.bytesize && trimmed > big)
+      return "number too large to fit in target type"
+    end
+    if min > 0 && trimmed.bytesize < 19
+      if n = trimmed.to_i64
+        return "#{n} is not in #{min}..#{big}" if n < min
+      end
+    end
+    nil
+  end
+
+  # Why `v` isn't an `i64` (Rust's `ParseIntError`), or nil.
+  #
+  # ```rain
+  # Cli.integer_error("-3").nil? # => true
+  # Cli.integer_error("99999999999999999999") # => "number too large to fit in target type"
+  # ```
+  def self.integer_error(v : String) : String?
+    return "cannot parse integer from empty string" if v.empty?
+    negative = v.starts_with?("-")
+    digits = v.clone
+    digits = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("+") || negative
+    return "invalid digit found in string" if digits.empty?
+    digits.each_char { |c| return "invalid digit found in string" if c < '0' || c > '9' }
+    return nil if !Cli.integer(v).nil?
+    negative ? "number too small to fit in target type" : "number too large to fit in target type"
+  end
+
+  # The `i64` `v` holds (an optional sign and digits), or nil.
+  def self.integer(v : String) : Int64?
+    t = v.clone
+    t = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("+")
+    t.to_i64
+  end
+
+  # Whether Rust's `f64` parser takes `v`: a sign, then digits with an
+  # optional point and exponent, or `inf`, `infinity` or `nan` in any case.
+  #
+  # ```rain
+  # Cli.float?("1.5e3") # => true
+  # Cli.float?("-Inf") # => true
+  # Cli.float?(" 1") # => false
+  # ```
+  def self.float?(v : String) : Bool
+    t = v.clone
+    t = v.byte_slice(1, v.bytesize - 1) if v.starts_with?("+") || v.starts_with?("-")
+    low = t.downcase
+    return true if low == "inf" || low == "infinity" || low == "nan"
+    i = 0
+    n = t.bytesize
+    digits = 0
+    while i < n && t.byte_at(i) >= 48_u8 && t.byte_at(i) <= 57_u8
+      i += 1
+      digits += 1
+    end
+    if i < n && t.byte_at(i) == 46_u8
+      i += 1
+      while i < n && t.byte_at(i) >= 48_u8 && t.byte_at(i) <= 57_u8
+        i += 1
+        digits += 1
+      end
+    end
+    return false if digits == 0
+    if i < n && (t.byte_at(i) == 101_u8 || t.byte_at(i) == 69_u8)
+      i += 1
+      i += 1 if i < n && (t.byte_at(i) == 43_u8 || t.byte_at(i) == 45_u8)
+      e = 0
+      while i < n && t.byte_at(i) >= 48_u8 && t.byte_at(i) <= 57_u8
+        i += 1
+        e += 1
+      end
+      return false if e == 0
+    end
+    i == n
+  end
+end

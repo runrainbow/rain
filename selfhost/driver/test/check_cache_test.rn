@@ -1,0 +1,96 @@
+# Tests of check_cache.rn, iface.rn, unit_keys.rn and doclint.rn (stage
+# 5b): the Rust files' unit test (`header_follows_parentheses`) and the
+# port's own pieces.
+
+require "json"
+require "diagnostics"
+require "syntax"
+require "hir"
+
+test "check_cache: a definition's header follows parentheses" do
+  t = "def f(a : Int64,\n      b : Int64 = 2) : Int64\n  a + b\nend\n"
+  assert_eq(Driver::ProjectPrint.header(t, 0), "def f(a : Int64,\n      b : Int64 = 2) : Int64")
+  assert_eq(Driver::ProjectPrint.header("def g\n  1\nend\n", 0), "def g")
+end
+
+test "check_cache: a signature leaves out a one-line body" do
+  [
+    {"def f(n : Int64) : Int64 = n * 2\n", "def f(n : Int64) : Int64"},
+    {"def f(n : Int64 = 1) : Int64 =\n  n\n", "def f(n : Int64 = 1) : Int64"},
+    {"def ==(o : P) : Bool = @x == o.x\n", "def ==(o : P) : Bool"},
+    {"def []=(i : Int64, v : T) : Nil = @a[i] = v\n", "def []=(i : Int64, v : T) : Nil"},
+    {"def x=(v : Int64) : Nil\n  @x = v\nend\n", "def x=(v : Int64) : Nil"},
+    # Brackets and `=` in strings, char literals and comments don't count.
+    {"def f(a : String = \")\", b : Int64 = 1) : Nil\n  b\nend\n", "def f(a : String = \")\", b : Int64 = 1) : Nil"},
+    {"def f(c : Char = '(') : Bool = c == ' '\n", "def f(c : Char = '(') : Bool"},
+    {"def f(a : String = \"\#{g(\")\")} (\") : Nil # a = b\n  nil\nend\n", "def f(a : String = \"\#{g(\")\")} (\") : Nil # a = b"},
+  ].each { |x| assert_eq(Driver::ProjectPrint.signature(x[0], 0), x[1]) }
+end
+
+test "check_cache: records round-trip through the cache's JSON" do
+  r = Hir::Record.new(hash: "abc", deps: ["app|g/0"], insts: ["core|Array#map/1&"], caps: ["fs.read", "net"], uses: [{"net", 3_i64, 9_i64, "Net.listen"}], refs: ["f:app|g/0", "t:app|Point"])
+  index = {"core|Array#map/1&" => 0_i64}
+  ref_index = {"f:app|g/0" => 0_i64, "t:app|Point" => 1_i64}
+  v = Driver::CheckCache.record_to_json(r, index, ref_index)
+  text = v.to_s
+  assert_eq(text, "{\"caps\":[\"fs.read\",\"net\"],\"deps\":[\"app|g/0\"],\"hash\":\"abc\",\"insts\":[0],\"refs\":\"0 1\",\"uses\":[[\"net\",3,9,\"Net.listen\"]]}")
+  parsed = Json.parse(text)
+  if parsed.is_a?(Json::ParseError)
+    assert false
+  else
+    back = Driver::CheckCache.record_from_json(parsed, ["core|Array#map/1&"], ["f:app|g/0", "t:app|Point"])
+    if b = back
+      assert_eq(b.hash, "abc")
+      assert_eq(b.insts, ["core|Array#map/1&"])
+      assert_eq(b.refs, ["f:app|g/0", "t:app|Point"])
+      assert_eq(b.uses.size, 1)
+    else
+      assert false
+    end
+    # An index outside the table: no record.
+    assert Driver::CheckCache.record_from_json(parsed, [] of String, ["f:app|g/0", "t:app|Point"]).nil?
+  end
+end
+
+test "check_cache: indices" do
+  assert_eq(Driver::CheckCache.indices([3_i64, 17_i64, 42_i64]), "3 17 42")
+  if got = Driver::CheckCache.from_indices("1 0", ["a", "b"])
+    assert_eq(got, ["b", "a"])
+  else
+    assert false
+  end
+  assert Driver::CheckCache.from_indices("2", ["a", "b"]).nil?
+  assert Driver::CheckCache.from_indices("x", ["a"]).nil?
+end
+
+test "iface: JSON as serde_json prints it" do
+  v = Driver::JsonValue::Obj([{"b", Driver::JsonValue::Arr([Driver::JsonValue::Int(1), Driver::JsonValue::Null])}, {"a", Driver::JsonValue::Obj([] of {String, Driver::JsonValue})}, {"c", Driver::JsonValue::Arr([] of Driver::JsonValue)}])
+  assert_eq(v.to_s, "{\"a\":{},\"b\":[1,null],\"c\":[]}")
+  assert_eq(v.pretty, "{\n  \"a\": {},\n  \"b\": [\n    1,\n    null\n  ],\n  \"c\": []\n}")
+end
+
+test "iface: paths inside a drop" do
+  assert_eq(Driver::Iface.rel_path("app/src/a.rn", "app"), "src/a.rn")
+  assert_eq(Driver::Iface.rel_path("./src/a.rn", "."), "src/a.rn")
+  assert_eq(Driver::Iface.rel_path("other/a.rn", "app"), "other/a.rn")
+  assert_eq(Driver::Iface.debug_list(["a", "b\"c"]), "[\"a\", \"b\\\"c\"]")
+end
+
+test "unit_keys: numbers after a pattern" do
+  assert_eq(Driver::UnitKeyer.numbers_after("Call(FnId(12)), FnId(3), FnId(12) FileId(4)", "FnId("), [3_i64, 12_i64])
+  assert_eq(Driver::UnitKeyer.numbers_after("nothing", "FnId("), [] of Int64)
+  assert_eq(Driver::UnitKeys.internal_hash([] of String), "")
+  assert_eq(Driver::UnitKeys.internal_hash(["a"]).bytesize, 32)
+end
+
+test "doclint: public declarations without examples" do
+  text = "# A point.\n#\n# ```rain\n# Point.new\n# ```\nstruct Point\n  # No example.\n  def x : Int64 = 1\nend\n\ndef free : Int64 = 2\n"
+  map = Diagnostics::SourceMap.new
+  id = map.add!("p.rn", text)
+  tree = Syntax::Parser.parse(id, text).file.clone
+  f = Driver::DropFile.new(id: id, path: "p.rn", ast: tree)
+  ds = Driver::DocLint.missing_examples(map, [f])
+  assert_eq(ds.size, 2)
+  assert_eq(ds[0].message, "public method `x` has no doc example")
+  assert_eq(ds[1].message, "public method `free` has no doc example")
+end

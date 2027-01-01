@@ -1,0 +1,281 @@
+# What the tests share: certificates, a server that answers with what it
+# saw, and `openssl s_client` as somebody else's client.
+
+require "tls"
+require "file_utils"
+
+FIXTURES = "../tests/fixtures/tls/"
+# Two certificates without alternative names, beside their CA (`gen.sh` there).
+MYSQL_FIXTURES = "../tests/fixtures/mysql/"
+
+# OpenSSL 3's own program: Homebrew's where it is (macOS's `openssl` is
+# LibreSSL), or else the system's.
+def openssl : String
+  ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"].each do |path|
+    return path.clone if File.exists?(path)
+  end
+  "openssl"
+end
+
+# Unwraps what must work for the test to mean anything.
+def context_of(r : Tls::Context | Tls::TlsError | IoError) : Tls::Context
+  case r
+  in Tls::Context then r.share
+  in Tls::TlsError then panic(r.message)
+  in IoError then panic(r.message)
+  end
+end
+
+def ok(r : Nil | Tls::TlsError | IoError) : Nil
+  case r
+  in Nil then nil
+  in Tls::TlsError then panic(r.message)
+  in IoError then panic(r.message)
+  end
+end
+
+def text_in(path : String) : String
+  text = File.read(path)
+  text.is_a?(String) ? text : panic("can't read #{path}")
+end
+
+# A server's context with a pair of files from `dir`.
+def serving(name : String, dir : String = FIXTURES) : Tls::Context
+  context_of(Tls::Context.server(dir + name + ".pem", dir + name + ".key"))
+end
+
+# A client's context that trusts only the certificates in `path`.
+def trusting(path : String = FIXTURES + "ca.pem") : Tls::Context
+  ctx = context_of(Tls::Context.client)
+  ok(ctx.clear_ca_certificates!)
+  ok(ctx.ca_certificates!(path))
+  ctx
+end
+
+def listening : TcpListener
+  case l = TcpListener.bind("127.0.0.1", 0)
+  in TcpListener then l
+  in IoError then panic(l.message)
+  end
+end
+
+# A new connection to a listener.
+def connected(listener : TcpListener) : TcpStream
+  tcp = TcpStream.connect("127.0.0.1", listener.port)
+  tcp.is_a?(TcpStream) ? tcp : panic("no connection")
+end
+
+# A new folder among the system's temporary ones for what a test makes; the
+# process's id keeps tests that run at the same time apart.
+def scratch(name : String) : String
+  dir = File.join(Dir.tempdir, "rain-tls-#{Process.pid}-#{name}")
+  _ = Dir.mkdir_p(dir)
+  dir
+end
+
+# Removes what `scratch` made, at the end of a test that went well.
+def tidy(dir : String)
+  _ = FileUtils.rm_rf(dir)
+end
+
+# A second or so from now, for what should fail on its own long before.
+def soon : Duration = Time.monotonic + 10.seconds
+
+# Closes a connection, by taking it.
+def hang_up(own tcp : TcpStream)
+end
+
+# Accepts one client, answers its first line with what the server knows of
+# the connection, and closes. The text says how it went.
+def answer_one(listener : TcpListener, ctx : Tls::Context) : String
+  tcp = listener.accept
+  return "no client" unless tcp.is_a?(TcpStream)
+  tls = Tls::Socket.server(tcp, ctx, deadline: soon)
+  case tls
+  in Tls::Socket
+    line = tls.read!(1000, deadline: soon)
+    text = "name=#{tls.hostname || "-"} context=#{tls.context_handle} alpn=#{tls.alpn_protocol || "-"} version=#{tls.tls_version}"
+    return "read: #{line.message}" if line.is_a?(IoError)
+    sent = tls.write!(text + "\n", deadline: soon)
+    sent.is_a?(IoError) ? "write: #{sent.message}" : text
+  in Tls::TlsError then tls.message.clone
+  in Cancelled then "cancelled"
+  end
+end
+
+# Runs `openssl` with `input` and returns all it printed. (`Process.run`
+# would stop the whole thread meanwhile, and the server with it.)
+def run_openssl(args : Array(String), input : String) : String
+  into = File.tempname("openssl")
+  out = into + ".out"
+  _ = File.write(into, input)
+  from = File.open(into)
+  to = File.open(out, "w")
+  if from.is_a?(File) && to.is_a?(File)
+    child = Process.start(openssl, args, input: from, output: to, error: Process::Redirect::Close)
+    _ = child.wait if child.is_a?(Process)
+  end
+  text = File.read(out)
+  _ = File.delete(into)
+  _ = File.delete(out)
+  text.is_a?(String) ? text : "openssl didn't run"
+end
+
+# What one visit of `openssl s_client` to `ctx` printed (`client`) and what
+# the server had to say (`server`).
+struct Visit
+  getter server : String
+  getter client : String
+
+  def resumed? : Bool = @client.includes?("Reused, TLSv1")
+  def new? : Bool = @client.includes?("New, TLSv1")
+end
+
+def visit(listener : TcpListener, ctx : Tls::Context, args : Array(String)) : Visit
+  all = ["s_client", "-connect", "127.0.0.1:#{listener.port}", "-CAfile", FIXTURES + "ca.pem", "-ign_eof"]
+  all.concat!(args.clone)
+  r = scope(timeout: 30.seconds) do |s|
+    server = s.spawn { answer_one(listener, ctx) }
+    client = s.spawn { run_openssl(all, "hello\n") }
+    Visit.new(server: server.wait, client: client.wait)
+  end
+  case r
+  in Visit then r
+  in TimeoutError then panic("the visit took too long")
+  end
+end
+
+# How a handshake went, in words.
+def say(r : Tls::Socket | Tls::TlsError | Cancelled) : String
+  case r
+  in Tls::Socket then "connected"
+  in Tls::TlsError then r.message.clone
+  in Cancelled then "cancelled"
+  end
+end
+
+# What a scope with a limit came to.
+def text_of(own r : String | Cancelled | TimeoutError) : String
+  case r
+  in String then r
+  in Cancelled then "cancelled"
+  in TimeoutError then panic("it hangs")
+  end
+end
+
+# One handshake between this drop's server and its client, and a word each
+# way if it works: what each side made of it.
+struct Meeting
+  getter server : String
+  getter client : String
+end
+
+def meet(server : Tls::Context, client : Tls::Context, hostname : String?, verify_name : Bool = true) : Meeting
+  listener = listening
+  port = listener.port
+  r = scope(timeout: 30.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      tls = tcp.is_a?(TcpStream) ? Tls::Socket.server(tcp, server, deadline: soon) : Cancelled.new
+      text = say(tls)
+      if tls.is_a?(Tls::Socket)
+        got = tls.read!(100, deadline: soon)
+        text = got.message if got.is_a?(IoError)
+        _ = tls.write!("welcome", deadline: soon)
+      end
+      text
+    end
+    asked = s.spawn do
+      tcp = TcpStream.connect("127.0.0.1", port)
+      tls = tcp.is_a?(TcpStream) ? Tls::Socket.client(tcp, client, hostname, verify_name: verify_name) : Cancelled.new
+      text = say(tls)
+      if tls.is_a?(Tls::Socket)
+        _ = tls.write!("hello", deadline: soon)
+        got = tls.read!(100, deadline: soon)
+        text = got.message if got.is_a?(IoError)
+      end
+      text
+    end
+    Meeting.new(server: text_of(served.wait), client: text_of(asked.wait))
+  end
+  r.is_a?(Meeting) ? r : panic("the meeting took too long")
+end
+
+# Makes a certificate `dir/name.pem` and its key with `openssl req`,
+# signed by the test authority unless `args` say otherwise.
+def certify(dir : String, name : String, args : Array(String), by : String = FIXTURES + "ca")
+  all = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-out", "#{dir}/#{name}.pem", "-keyout", "#{dir}/#{name}.key"]
+  all.concat!(["-subj", "/CN=#{name}"]) unless args.includes?("-subj")
+  all.concat!(["-CA", by + ".pem", "-CAkey", by + ".key"]) unless by.empty?
+  all.concat!(args.clone)
+  _ = run_openssl(all, "")
+  assert File.exists?("#{dir}/#{name}.pem")
+end
+
+# What the server makes of a client that sends `bytes`, in `pieces`, and
+# then stops, closes (`finish`), or resets.
+enum Finish
+  Wait
+  Close
+  Reset
+end
+
+def server_meets(bytes : Array(UInt8), finish : Finish, ctx : Tls::Context, patience : Duration = 300.milliseconds) : String
+  listener = listening
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      if tcp.is_a?(TcpStream)
+        say(Tls::Socket.server(tcp, ctx, deadline: Time.monotonic + patience))
+      else
+        "no client"
+      end
+    end
+    client = TcpStream.connect("127.0.0.1", port)
+    if client.is_a?(TcpStream)
+      _ = client.write_bytes(bytes) unless bytes.empty?
+      if finish == Finish::Reset
+        # Closing with something unread resets: wait for the server's first bytes.
+        _ = Net.wait_for(client.fd, write: false, deadline: Time.monotonic + 100.milliseconds)
+      end
+      if finish == Finish::Wait
+        served.wait
+      else
+        hang_up(client)
+        served.wait
+      end
+    else
+      "no connection"
+    end
+  end
+  text_of(r)
+end
+
+# What a client makes of a server that answers its first message with
+# `bytes` and then closes or waits.
+def client_meets(bytes : Array(UInt8), close : Bool = true, timeout : Duration = 10.seconds) : String
+  listener = listening
+  port = listener.port
+  ctx = trusting
+  r = scope(timeout: timeout) do |s|
+    client = s.spawn do
+      tcp = TcpStream.connect("127.0.0.1", port)
+      tcp.is_a?(TcpStream) ? say(Tls::Socket.client(tcp, ctx, "localhost")) : "no connection"
+    end
+    tcp = listener.accept
+    if tcp.is_a?(TcpStream)
+      _ = tcp.read_bytes(16_384)
+      _ = tcp.write_bytes(bytes) unless bytes.empty?
+      if close
+        hang_up(tcp)
+        client.wait
+      else
+        client.wait
+      end
+    else
+      "no client"
+    end
+  end
+  r.is_a?(TimeoutError) ? "gave up waiting" : text_of(r)
+end

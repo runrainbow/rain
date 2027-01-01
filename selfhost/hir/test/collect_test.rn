@@ -1,0 +1,188 @@
+# Tests of collect.rn and the check's flow: collect.rs's unit test, and
+# crates/hir/tests/check.rs's tests where they don't need bodies (the
+# parts that do, field and parameter defaults and inferred return types,
+# are in body_test.rn), plus checks of the signature diagnostics on small
+# programs.
+
+require "diagnostics"
+require "syntax"
+
+# The core files crates/hir/tests/check.rs loads.
+private def ck_core_names : Array(String) = ["core/core", "core/comparable", "core/int", "core/float", "core/bool", "core/char", "core/nil", "core/hash", "core/atomic", "core/pointer", "core/libc", "core/replace", "core/range", "core/iterator", "core/tuple", "alloc/string", "alloc/to_s", "alloc/array", "alloc/shared", "alloc/arena", "alloc/hash", "alloc/set", "alloc/error", "alloc/range", "alloc/iterator", "alloc/regex"]
+
+# Checks `src` as drop `main` with the core files, every body left out
+# or not; the program and each diagnostic as `CODE message`.
+private def ck_program(src : String, skip_bodies : Bool) : {Hir::Program, Array(String)}
+  map = Diagnostics::SourceMap.new
+  core_files = [] of Hir::InputFile
+  all = [] of Int64
+  ck_core_names.each_with_index { |_, i| all << i.to_i64 + 1 }
+  id = map.add!("main.rn", src)
+  parsed = Syntax::Parser.parse(id, src)
+  assert parsed.errors.empty?
+  ck_core_names.each do |name|
+    text = File.read("#{__DIR__}/../../../std/#{name}.rn")
+    if text.is_a?(String)
+      fid = map.add!("std/#{name}.rn", text)
+      p = Syntax::Parser.parse(fid, text)
+      assert p.errors.empty?
+      core_files << Hir::InputFile.new(id: fid, ast: p.file.clone, requires: [] of Int64)
+    end
+  end
+  assert_eq(core_files.size, ck_core_names.size)
+  # Every core file may see every other one.
+  i = 0
+  while i < core_files.size
+    reqs = [] of Int64
+    j = 0
+    while j < core_files.size
+      reqs << j
+      j += 1
+    end
+    core_files[i].requires = reqs
+    i += 1
+  end
+  main_file = Hir::InputFile.new(id: id, ast: parsed.file.clone)
+  drops = [Hir::InputDrop.new(name: "main", namespace: "Main", core: false, files: [main_file]), Hir::InputDrop.new(name: "core", namespace: "Core", core: true, files: core_files)]
+  input = Hir::Input.new(map: map, drops: drops, main_drop: 0)
+  c = Hir::Check.check(input, skip_bodies: skip_bodies)
+  {c.program.clone, c.diagnostics.map { |d| "#{d.code} #{d.message}" }}
+end
+
+# The type named `name`.
+private def ck_type(p : Hir::Program, name : String) : Int64
+  i = 0
+  while i < p.types.size
+    return i if p.types[i].name == name
+    i += 1
+  end
+  panic("no type #{name}")
+end
+
+# Just the diagnostics of `src`, every body left out.
+private def ck_diags(src : String) : Array(String) = ck_program(src, skip_bodies: true)[1].clone
+
+test "relative require paths" do
+  assert_eq(Hir::Collect.relative_require("src/main.rn", "src/models/user.rn"), "./models/user")
+  assert_eq(Hir::Collect.relative_require("src/models/user.rn", "src/format.rn"), "../format")
+  assert_eq(Hir::Collect.relative_require("main.rn", "util.rn"), "./util")
+end
+
+test "implicit copy for primitive-only structs" do
+  r = ck_program("struct Point\n  @x : Int64\n  @y : Int64\nend\n\nstruct Line\n  @a : Point\n  @b : Point\nend\n\nstruct Doc\n  @title : String\nend\n\nstruct Holder\n  @doc : Doc\n  @n : Int64\nend\n", skip_bodies: true)
+  p = r[0].clone
+  assert_eq(r[1], [] of String)
+  assert p.types[ck_type(p, "Point")].is_copy
+  # Structs of copy structs copy too.
+  assert p.types[ck_type(p, "Line")].is_copy
+  # String moves.
+  assert !p.types[ck_type(p, "Doc")].is_copy
+  assert !p.types[ck_type(p, "Holder")].is_copy
+  assert p.types[ck_type(p, "Int64")].is_copy
+  assert !p.types[ck_type(p, "String")].is_copy
+end
+
+# check.rs's `generated_members`, but for `min_args` (1 once field
+# defaults are checked, in body.rs).
+test "generated members" do
+  r = ck_program("struct Account\n  getter owner : String\n  property nickname : String = \"\"\n  @balance : Int64 = 0\nend\n", skip_bodies: true)
+  p = r[0].clone
+  assert_eq(r[1], [] of String)
+  t = ck_type(p, "Account")
+  assert p.types[t].kind == Hir::TypeKind::Struct
+  news = p.types[t].class_methods["new"]?
+  assert !news.nil?
+  if ns = news
+    assert_eq(p.funcs[ns[0].index].params.map { |x| x.name }, ["owner", "nickname", "balance"])
+    assert_eq(p.funcs[ns[0].index].max_args, 3)
+  end
+  assert p.types[t].methods.has_key?("owner")
+  assert p.types[t].methods.has_key?("nickname")
+  assert p.types[t].methods.has_key?("nickname=")
+  # Private fields get no accessor.
+  assert !p.types[t].methods.has_key?("balance")
+end
+
+# check.rs's `main_and_inferred_returns`, but for the inferred return
+# type (body.rs).
+test "the entry file's statements become main" do
+  r = ck_program("private def twice(x : Int64) = x * 2\n\nputs twice(21)\n", skip_bodies: true)
+  p = r[0].clone
+  assert_eq(r[1], [] of String)
+  m = p.main
+  assert !m.nil?
+  if mm = m
+    assert_eq(p.funcs[mm.index].name, "main")
+    assert p.skipped.includes?(mm)
+  end
+  twice = p.free_funcs[0]["twice"]?
+  assert !twice.nil?
+end
+
+test "duplicate definitions and overloads" do
+  d = ck_diags("struct A\nend\nmodule A\nend\ndef f(x : Int64) : Nil\nend\ndef f(x : String) : Nil\nend\ndef g(x : Int64) : Nil\nend\ndef g(y : Int64) : Nil\nend\n")
+  assert_eq(d, ["E0410 `A` is already declared as a different kind of type", "E0407 `f` is overloaded by parameter types", "E0410 `g` is defined twice with the same parameters"])
+end
+
+test "unknown types suggest a close name" do
+  d = ck_program("def f(x : Strng) : Nil\nend\n", skip_bodies: true)
+  assert_eq(d[1], ["E0402 unknown type `Strng`"])
+end
+
+test "generic arguments are counted and constrained" do
+  d = ck_diags("struct Box(T)\n  getter v : T\nend\nstruct Sorted(T : Comparable(T))\n  getter v : T\nend\nstruct NoOrder\nend\ndef f(a : Box, b : Box(Int64, Int64), c : Sorted(NoOrder)) : Nil\nend\n")
+  assert_eq(d, ["E0504 `Box` is generic: write its type arguments, `Box(T)`", "E0504 `Box` takes 1 type argument, not 2", "E0506 NoOrder can't be used for `T` in `Sorted`: it doesn't include Comparable(NoOrder)"])
+end
+
+test "a predicate returns Bool" do
+  assert_eq(ck_diags("def ok? : Int64\n  1\nend\n"), ["E0601 `ok?` ends in `?`, so it must return Bool, not Int64"])
+end
+
+test "interfaces must be implemented with the same signature" do
+  d = ck_diags("module Shape\n  abstract def area : Float64\nend\nstruct Square\n  include Shape\nend\nstruct Circle\n  include Shape\n  def area : Int64\n    1\n  end\nend\n")
+  assert_eq(d, ["E0507 Square includes Shape but doesn't define `area`", "E0507 `area` in Circle doesn't match Shape: it's `area() : Int64`, but Shape needs `area() : Float64`"])
+end
+
+test "classes inherit only from abstract classes of their drop" do
+  d = ck_diags("class Base\nend\nclass Sub < Base\nend\nabstract class Shape\n  def name : String\n    \"s\"\n  end\nend\nclass Sq < Shape\n  def name : String\n    \"q\"\n  end\nend\n")
+  assert_eq(d, ["E0603 Sub can't inherit from Base", "E0605 `name` replaces Shape's method, so it's written `override def`"])
+end
+
+test "types that hold themselves" do
+  d = ck_diags("struct Node\n  getter link : Node?\nend\nenum Tree\n  Leaf\n  Pair(l : Tree, r : Tree)\nend\n")
+  assert_eq(d, ["E0422 `Node` holds itself, so its size would be infinite", "E0422 `Tree` holds itself, so its size would be infinite"])
+end
+
+test "derives write methods and includes" do
+  r = ck_program("@[Derive(Eq, Hash, Clone, Debug, Compare)]\nstruct P\n  getter a : Int64\n  getter b : String?\nend\n@[Derive(Eq, Clone, Debug)]\nenum E\n  A\n  B(x : Int64)\nend\n", skip_bodies: true)
+  p = r[0].clone
+  assert_eq(r[1], [] of String)
+  t = ck_type(p, "P")
+  ["==", "!=", "hash", "clone", "inspect", "<=>", "derive_eq_b", "derive_hash_b", "derive_clone_b", "derive_inspect_b"].each do |m|
+    assert p.types[t].methods.has_key?(m)
+  end
+  e = ck_type(p, "E")
+  ["==", "!=", "clone", "inspect"].each do |m|
+    assert p.types[e].methods.has_key?(m)
+  end
+  assert_eq(p.types[t].includes.map { |i| p.ty_name(i) }, ["Equatable", "Hashable", "Clone", "Inspectable", "Comparable(P)"])
+end
+
+test "a derive's field annotation needs the derive" do
+  assert_eq(ck_diags("struct P\n  @[Json::Field(key: \"x\")]\n  getter a : Int64\nend\n"), ["E0418 `@[Json::Field]` does nothing: P doesn't derive Json"])
+end
+
+test "exports and lib blocks" do
+  d = ck_diags("@[Link(\"-lto_library\")]\nlib LibX\n  fun f(x : String) : String\nend\n@[Export(\"bad-name\")]\ndef g(x : Int64) : Int64\n  x\nend\n")
+  assert_eq(d, ["E0905 `-lto_library` isn't a library name", "E0903 C functions can't return `String`", "E0909 `bad-name` isn't a C name"])
+end
+
+test "enum derive source" do
+  v = [Hir::EnumDeriveVariant.new(name: "A", fields: [] of Hir::EnumDeriveField), Hir::EnumDeriveVariant.new(name: "B", fields: [Hir::EnumDeriveField.new(name: "x", copy: true, ty: "Int64")])]
+  assert_eq(Hir::DeriveEnum.compare(v), "def <=>(other : Self) : Int32\n  di = case self\n  in A then 0\n  in B then 1\n  end\n  dj = case other\n  in A then 0\n  in B then 1\n  end\n  return di <=> dj if di != dj\n  case self\n  in A\n    0\n  in B(a0)\n    case other\n    in B(b0)\n      a0 <=> b0\n    else\n      0\n    end\n  end\nend\n")
+end
+
+test "sizes are shown with separators" do
+  assert_eq(Hir::Checker.show_bytes(4294967296_u64), "4,294,967,296 bytes")
+  assert_eq(Hir::Checker.show_bytes(18446744073709551615_u64), "more bytes than a 64-bit size can count")
+end

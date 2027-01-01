@@ -1,0 +1,116 @@
+require "./bytes"
+require "./lib"
+
+# The compression method of all these formats, and how much memory finding
+# matches may take (zlib's default).
+private DEFLATED = 8_i32
+private MEMORY_LEVEL = 8_i32
+
+# zlib's side of one stream being compressed. It owns C memory, 268 KB as a
+# rule, which goes with it.
+private struct Deflater
+  @strm : UInt64
+  # What the last `run!` took from the input and added to the output.
+  getter used : Int64 = 0
+  getter made : Int64 = 0
+
+  # `level` and `strategy` are zlib's numbers. A level zlib doesn't have is
+  # the program's mistake.
+  def self.open(level : Int32, strategy : Int32, window_bits : Int32, memory_level : Int32 = MEMORY_LEVEL) : Deflater
+    panic("compression level #{level} isn't between -1 and 9") if level < -1 || level > 9
+    strm = new_stream
+    code = OK
+    unsafe do
+      code = LibZ.deflate_init2(strm, level, DEFLATED, window_bits, memory_level, strategy, ZLIB_VERSION, sizeof(LibZ::ZStream).to_i32)
+      LibZ.free(strm) if code != OK
+    end
+    panic("zlib can't start deflating (#{code})") if code != OK
+    Deflater.new(strm)
+  end
+
+  def finalize
+    close!
+  end
+
+  # Gives its memory back. It can't be used after that.
+  def close! : Nil
+    return if closed?
+    unsafe do
+      _ = LibZ.deflate_end(@strm)
+      LibZ.free(@strm)
+    end
+    @strm = 0_u64
+  end
+
+  def closed? : Bool = @strm == 0_u64
+
+  # Makes it ready for another stream with the same settings.
+  def reset!
+    unsafe do
+      _ = LibZ.deflate_reset(@strm)
+    end
+  end
+
+  # The most bytes `size` bytes can become.
+  def bound(size : Int64) : Int64
+    unsafe do
+      LibZ.deflate_bound(@strm, size.to_u64).to_i64
+    end
+  end
+
+  # Compresses all of `data` onto the end of `out`, as one stream. Gives the
+  # CRC-32 of `data` if it's wanted, else 0.
+  def whole!(data : Array(UInt8), mut out : Array(UInt8), crc : Bool) : UInt64
+    at = out.size
+    # Most data shrinks a lot, so a large result is given room as it comes.
+    most = bound(data.size)
+    room = most <= PIECE ? most : most // 4
+    out.resize!(at + room, 0_u8)
+    sum = 0_u64
+    from = 0
+    ended = false
+    while !ended
+      piece = data[from, PIECE]
+      from += piece.size
+      sum = crc_of(sum, mut piece, 0, piece.size) if crc
+      last = from == data.size
+      taken = 0
+      while !ended && (last || taken < piece.size)
+        out.resize!(out.size + Math.max(out.size, PIECE), 0_u8) if at == out.size
+        ended = run!(mut piece, taken, mut out, at, last ? FINISH : NO_FLUSH)
+        taken += @used
+        at += @made
+      end
+    end
+    out.resize!(at, 0_u8)
+    sum
+  end
+
+  # Compresses from `input`, bytes `from` on, into `out` from `at` on: as
+  # much as either allows. `used` and `made` say how far it came. Whether
+  # the stream ended, which only `FINISH` asks for. Any `flush` is done once
+  # room is left in `out`. `input` is a `PIECE` at most.
+  def run!(mut input : Array(UInt8), from : Int64, mut out : Array(UInt8), at : Int64, flush : Int32) : Bool
+    panic("deflate out of range") if closed? || from < 0 || from > input.size || at < 0 || at >= out.size
+    take = input.size - from
+    give = Math.min(out.size - at, CALL_MAX)
+    z = empty_stream
+    code = OK
+    size = sizeof(LibZ::ZStream).to_u64
+    unsafe do
+      LibZ.load(pointerof(z), @strm, size)
+      z.next_in = address(mut input) + from.to_u64
+      z.avail_in = take.to_u32
+      z.next_out = address(mut out) + at.to_u64
+      z.avail_out = give.to_u32
+      LibZ.store(@strm, pointerof(z), size)
+      code = LibZ.deflate(@strm, flush)
+      LibZ.load(pointerof(z), @strm, size)
+    end
+    # What's left are mistakes in how it was called.
+    panic("zlib can't deflate (#{code})") if code != OK && code != STREAM_END && code != NO_PROGRESS
+    @used = take - z.avail_in.to_i64
+    @made = give - z.avail_out.to_i64
+    code == STREAM_END
+  end
+end

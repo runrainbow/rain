@@ -1,0 +1,228 @@
+# Walking through a text that's being read as a time.
+
+# Where reading has got to, and what the first thing that didn't fit should
+# have been. After that failure nothing matches any more and `at` stays
+# where it is, so code reads all it wants and checks `failed?` once. The text
+# itself is given to each call: a struct can't hold a borrowed one.
+private struct TimeReader
+  getter at : Int64 = 0
+  @wanted : String? = nil
+
+  def failed? : Bool = !@wanted.nil?
+
+  def fail!(own wanted : String)
+    @wanted = wanted if @wanted.nil?
+  end
+
+  # Fails at an earlier place, one already read past.
+  def fail_at!(place : Int64, own wanted : String)
+    return if failed?
+    @at = place
+    @wanted = wanted
+  end
+
+  # The byte here; -1 at the end, and after a failure.
+  def byte(text : String) : Int64
+    return -1 if failed?
+    b = text.byte_at_or_nil(@at)
+    b.nil? ? -1 : b.to_i64
+  end
+
+  # Whether `c`, an ASCII character, is here; read if so.
+  def accept!(text : String, c : Char) : Bool
+    return false if byte(text) != c.ord.to_i64
+    @at += 1
+    true
+  end
+
+  # Whether `word` is here, in any case; read if so.
+  def word!(text : String, word : String) : Bool
+    return false if failed? || !text.bytes_at?(@at, word, ignore_case: true)
+    @at += word.bytesize
+    true
+  end
+
+  # `accept!`, or a failure.
+  def expect!(text : String, c : Char)
+    fail!(c.inspect) if !accept!(text, c)
+  end
+
+  # Reads `wanted`, the byte `pattern` has at `index`, or fails at the start
+  # of the character it's in, whose other bytes were read before it.
+  def literal!(text : String, wanted : UInt8, pattern : String, index : Int64)
+    if byte(text) == wanted.to_i64
+      @at += 1
+      return
+    end
+    start = index
+    while pattern.byte_at(start) & 0xC0_u8 == 0x80_u8
+      start -= 1
+    end
+    fail_at!(@at - (index - start), (pattern.char_at_byte(start) || '%').inspect)
+  end
+
+  # A number of `least` to `most` digits. One too big for any field stops
+  # growing, still far too big.
+  def number!(text : String, least : Int64, most : Int64, what : String) : Int64
+    value = 0
+    count = 0
+    while count < most
+      digit = digit(text, 0)
+      break if digit < 0
+      value = value * 10 + digit if value < 100_000_000_000_000_000
+      @at += 1
+      count += 1
+    end
+    fail!(what.clone) if count < least
+    value
+  end
+
+  # The digits of a second's fraction (at least one, at most `most`) as
+  # nanoseconds. Those after the ninth don't count.
+  def fraction!(text : String, most : Int64) : Int64
+    value = 0
+    unit = 100_000_000
+    count = 0
+    while count < most
+      digit = digit(text, 0)
+      break if digit < 0
+      value += digit * unit
+      unit = unit // 10
+      @at += 1
+      count += 1
+    end
+    fail!("a digit of the second's fraction") if count == 0
+    value
+  end
+
+  # The digit `ahead` bytes from here, or -1.
+  def digit(text : String, ahead : Int64) : Int64
+    return -1 if failed?
+    b = text.byte_at_or_nil(@at + ahead)
+    return -1 if b.nil? || b < 48_u8 || b > 57_u8
+    b.to_i64 - 48
+  end
+
+  # Any run of ASCII white space, none too.
+  def spaces!(text : String)
+    while space?(byte(text))
+      @at += 1
+    end
+  end
+
+  # What RFC 5322 allows between the parts of a date: white space, folded
+  # lines and comments. Comments nest, and a backslash in one takes the
+  # next character as it is.
+  def folding!(text : String)
+    depth = 0
+    opened = 0
+    while true
+      b = byte(text)
+      if b == 40
+        opened = @at if depth == 0
+        depth += 1
+      elsif depth == 0
+        return if !space?(b)
+      elsif b < 0
+        fail_at!(opened, "a comment that ends")
+        return
+      elsif b == 41
+        depth -= 1
+      elsif b == 92
+        @at += 1
+      end
+      @at += 1
+    end
+  end
+
+  # One of `names`, in any case: its place among them. The first three
+  # letters are enough and tell them apart; with `long` the whole name is
+  # read when it's there.
+  def name!(text : String, names : Array(String), long : Bool, what : String) : Int64
+    return 0 if failed?
+    i = 0
+    while i < names.size
+      if starts?(text, names[i])
+        @at += long && text.bytes_at?(@at, names[i], ignore_case: true) ? names[i].bytesize : 3
+        return i
+      end
+      i += 1
+    end
+    fail!(what.clone)
+    0
+  end
+
+  private def starts?(text : String, name : String) : Bool
+    3.times do |i|
+      b = text.byte_at_or_nil(@at + i) || 0_u8
+      return false if b | 32_u8 != name.byte_at(i) | 32_u8
+    end
+    true
+  end
+
+  # An offset as `+hh`, `+hhmm`, `+hh:mm`, `+hhmmss` or `+hh:mm:ss`, in
+  # seconds east of UTC. The five are of different lengths, so a caller that
+  # takes only some of them can tell by how far `at` moved.
+  def offset!(text : String) : Int64
+    start = @at
+    west = accept!(text, '-')
+    fail!("an offset such as +01:00") if !west && !accept!(text, '+')
+    hours = number!(text, 2, 2, "the two digits of an offset's hours")
+    colon = byte(text) == 58
+    minutes = pair!(text, colon)
+    seconds = minutes < 0 ? -1 : pair!(text, colon)
+    fail_at!(start, "an offset of less than a day") if hours > 23 || minutes > 59 || seconds > 59
+    total = hours * 3600
+    total += minutes * 60 if minutes > 0
+    total += seconds if seconds > 0
+    west ? -total : total
+  end
+
+  # The next two digits, after a colon if `colon`; -1 with nothing read if
+  # they aren't there.
+  private def pair!(text : String, colon : Bool) : Int64
+    skip = colon ? 1 : 0
+    return -1 if colon && byte(text) != 58
+    tens = digit(text, skip)
+    ones = digit(text, skip + 1)
+    return -1 if tens < 0 || ones < 0
+    @at += skip + 2
+    tens * 10 + ones
+  end
+
+  # How many bytes from here could be a time zone's name: a letter, then
+  # letters, digits and `/_+-`. No dot, so no name reaches out of the folder
+  # of zone files.
+  def zone_name_size(text : String) : Int64
+    return 0 if !letter?(byte(text))
+    size = 1
+    while (b = text.byte_at_or_nil(@at + size)) && zone_name_byte?(b.to_i64)
+      size += 1
+    end
+    size
+  end
+
+  def skip!(count : Int64)
+    @at += count
+  end
+
+  # Fails unless everything has been read.
+  def finish!(text : String)
+    fail!("the end of the text") if byte(text) >= 0
+  end
+
+  # What went wrong, once `failed?`.
+  def error(text : String) : Time::ParseError
+    found = text.char_at_byte(@at)
+    Time::ParseError.new(message: "Expected #{@wanted || "nothing"} at character #{character(text, @at)}, not #{found.nil? ? "the end of the text" : found.inspect}")
+  end
+end
+
+# The number of the character at byte `at`, counted from 1 as editors do.
+private def character(text : String, at : Int64) : Int64 = text.byte_slice(0, at).size + 1
+
+private def space?(b : Int64) : Bool = b == 32 || (b >= 9 && b <= 13)
+
+private def letter?(b : Int64) : Bool = (b | 32) >= 97 && (b | 32) <= 122
+
+private def zone_name_byte?(b : Int64) : Bool = letter?(b) || (b >= 48 && b <= 57) || b == 47 || b == 95 || b == 43 || b == 45

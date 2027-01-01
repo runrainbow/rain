@@ -1,0 +1,189 @@
+# crates/mir/src/print.rs: a readable dump of MIR, for debugging and
+# tests, and what `rain dump mir` prints. Rust's `{:?}` of floats, chars
+# and strings is `Hir::Dump.float`, `Syntax::RustDebug.char` and `.str`;
+# of `is_member`'s list, `Print.ids` (`[1, 2]`).
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+
+# print.rs's functions.
+module Print
+  # A place: `_3`, `_3.1`, `_3[_4]`.
+  def self.place(p : Place) : String
+    s = "_#{p.local.index}"
+    idx = 0
+    p.fields.each do |f|
+      if f == INDEX
+        i = idx < p.indices.size ? p.indices[idx].index : 0_i64
+        idx += 1
+        s << "[_#{i}]"
+      else
+        s << ".#{f}"
+      end
+    end
+    s
+  end
+
+  # An operand.
+  def self.operand(o : Operand) : String
+    case o
+    in Operand::Copy(p) then Print.place(p)
+    in Operand::Move(p, _) then "move #{Print.place(p)}"
+    in Operand::Ref(p) then "&#{Print.place(p)}"
+    in Operand::RefMut(p) then "&mut #{Print.place(p)}"
+    in Operand::Const(c)
+      case c
+      in Const::Int(v, p) then "#{v.to_s}_#{p.name}"
+      in Const::Float(v, _) then Hir::Dump.float(v)
+      in Const::Bool(b) then b ? "true" : "false"
+      in Const::Char(ch) then Syntax::RustDebug.char(ch)
+      in Const::Nil then "nil"
+      in Const::Str(s) then Syntax::RustDebug.str(s)
+      in Const::DevBuild then "dev_build"
+      end
+    end
+  end
+
+  # Operands separated by `, `.
+  def self.ops(o : Array(Operand)) : String = o.map { |x| Print.operand(x) }.join(", ")
+
+  # Rust's `{:?}` of a `Vec<u32>`: `[1, 2]`.
+  def self.ids(ms : Array(Int64)) : String = "[#{ms.map { |m| m.to_s }.join(", ")}]"
+
+  # Prints one function (Rust's `print_fn`).
+  def self.print_fn(p : Program, f : Function) : String
+    s = "fn #{f.name}(#{f.params} params)\n"
+    i = 0
+    f.locals.each do |l|
+      ty = p.ty_name(l.ty)
+      s << "  let _#{i}: #{ty}"
+      if n = l.name
+        s << " // #{n}"
+      end
+      s << "\n"
+      i += 1
+    end
+    bi = 0
+    f.blocks.each do |b|
+      s << "  bb#{bi}:\n"
+      b.stmts.each do |st|
+        s << "    "
+        s << Print.statement(p, st.s)
+        s << "\n"
+      end
+      s << "    "
+      s << Print.terminator(b.term)
+      s << "\n"
+      bi += 1
+    end
+    s
+  end
+
+  # A terminator.
+  def self.terminator(t : Terminator) : String
+    case t
+    in Terminator::Goto(b) then "goto bb#{b.index}"
+    in Terminator::If(c, a, b) then "if #{Print.operand(c)} then bb#{a.index} else bb#{b.index}"
+    in Terminator::Return(o) then "return #{Print.operand(o)}"
+    in Terminator::Unreachable then "unreachable"
+    end
+  end
+
+  # A statement.
+  def self.statement(p : Program, st : Statement) : String
+    case st
+    in Statement::Assign(pl, rv) then "#{Print.place(pl)} = #{Print.rvalue(p, rv)}"
+    in Statement::Puts(o) then "puts #{Print.operand(o)}"
+    in Statement::Assert(o) then "assert #{Print.operand(o)}"
+    in Statement::Panic(o) then "panic #{Print.operand(o)}"
+    in Statement::Contract(c, m) then "contract #{Print.operand(c)} #{Print.operand(m)}"
+    in Statement::Drop(pl, _, _) then "drop #{Print.place(pl)}"
+    in Statement::CheckIndex(a, i) then "check_index #{Print.operand(a)}[#{Print.operand(i)}]"
+    in Statement::CheckKey(i) then "check_key #{Print.operand(i)}"
+    in Statement::ArenaEnter(a)
+      if x = a
+        return "arena_enter #{Print.operand(x)}"
+      end
+      "arena_enter"
+    in Statement::ArenaLeave then "arena_leave"
+    in Statement::AllocAt(d) then "alloc_at #{d}"
+    in Statement::ScopeEnter(pl, t, par)
+      ps = par ? " parallel" : ""
+      if x = t
+        return "#{Print.place(pl)} = scope_enter#{ps} timeout #{Print.operand(x)}"
+      end
+      "#{Print.place(pl)} = scope_enter#{ps}"
+    in Statement::ScopeCancel(o) then "scope_cancel #{Print.operand(o)}"
+    in Statement::ScopeLeave(scope, status, failed)
+      parts = [] of String
+      failed.each do |fp|
+        if x = fp
+          parts << Print.place(x)
+        else
+          parts << "_"
+        end
+      end
+      "#{Print.place(status)} = scope_leave #{Print.operand(scope)} (#{parts.join(", ")})"
+    in Statement::FiberFail then "fiber_fail"
+    in Statement::Detach(f, o) then "detach fn#{f.index} (#{Print.ops(o)})"
+    in Statement::Hold(o) then "hold (#{Print.ops(o)})"
+    in Statement::HandOut(id, _, _, o, lent)
+      "hand_out #{id} (#{Print.ops(o)}) lent (#{lent.map { |x| Print.place(x) }.join(", ")})"
+    in Statement::HandBack(id) then "hand_back #{id}"
+    in Statement::AssertEq(cond, actual, expected, _) then "assert_eq #{Print.operand(cond)} (#{Print.operand(actual)} vs #{Print.operand(expected)})"
+    end
+  end
+
+  # An rvalue.
+  def self.rvalue(p : Program, rv : Rvalue) : String
+    case rv
+    in Rvalue::Use(o) then Print.operand(o)
+    in Rvalue::Struct(i, o) then "#{p.structs[i].name} { #{Print.ops(o)} }"
+    in Rvalue::Concat(o) then "concat(#{Print.ops(o)})"
+    in Rvalue::Not(o) then "!#{Print.operand(o)}"
+    in Rvalue::Call(c, o) then Print.call(p, c, o)
+    in Rvalue::StaticArray(o) then "StaticArray[#{Print.ops(o)}]"
+    in Rvalue::Dyn(v, o) then "dyn #{p.ty_name(p.vtables[v].ty)} as #{p.dyns[p.vtables[v].iface].name}(#{Print.operand(o)})"
+    in Rvalue::Global(g) then "global #{p.globals[g][0]}"
+    in Rvalue::Variant(t, i, o) then "#{p.ty_name(t)} ##{i}(#{Print.operand(o)})"
+    in Rvalue::IsMember(o, ms) then "is_member(#{Print.operand(o)}, #{Print.ids(ms)})"
+    in Rvalue::Inner(o) then "inner(#{Print.operand(o)})"
+    in Rvalue::Guard(o, m) then "#{m ? "borrow_mut" : "borrow"}(#{Print.operand(o)})"
+    in Rvalue::Spawn(s, f, o, site) then "spawn #{Print.operand(s)} fn#{f.index} (#{Print.ops(o)}) site #{site}"
+    in Rvalue::Wait(o) then "wait #{Print.operand(o)}"
+    in Rvalue::ParMap(f, o, a) then "par_map fn#{f.index} (#{Print.ops(o)}) over #{Print.operand(a)}"
+    in Rvalue::Array(_, o) then "[#{Print.ops(o)}]"
+    in Rvalue::Index(a, i, n, f)
+      field = ""
+      if x = f
+        field = ".#{x}"
+      end
+      "#{Print.operand(a)}[#{Print.operand(i)}]#{field}#{n ? "?" : ""}"
+    end
+  end
+
+  # A call's rvalue.
+  def self.call(p : Program, c : Callee, o : Array(Operand)) : String
+    case c
+    in Callee::Fn(id) then "call #{p.funcs[id.index].name}(#{Print.ops(o)})"
+    in Callee::Intrinsic(t, n) then "intrinsic #{t.name}##{n}(#{Print.ops(o)})"
+    in Callee::Check then "check-call(#{Print.ops(o)})"
+    in Callee::Array(n) then "array #{n}(#{Print.ops(o)})"
+    in Callee::StaticArray(n) then "static_array #{n}(#{Print.ops(o)})"
+    in Callee::Extern(e) then "extern #{p.externs[e].c_name}(#{Print.ops(o)})"
+    in Callee::DynCatch(d, _) then "dyn #{p.dyns[d].name}#call_catching(#{Print.ops(o)})"
+    in Callee::Dyn(d, slot) then "dyn #{p.dyns[d].name}##{p.dyns[d].slots[slot].name}(#{Print.ops(o)})"
+    in Callee::Shared(op) then "shared #{op}(#{Print.ops(o)})"
+    in Callee::Atomic(op) then "atomic #{op}(#{Print.ops(o)})"
+    in Callee::ArenaNew then "arena_new"
+    in Callee::Replace then "replace(#{Print.ops(o)})"
+    in Callee::Sched(op) then "sched #{op}(#{Print.ops(o)})"
+    in Callee::Net(op) then "net #{op}(#{Print.ops(o)})"
+    in Callee::Os(op) then "os #{op}(#{Print.ops(o)})"
+    in Callee::Lock(op) then "lock #{op}(#{Print.ops(o)})"
+    in Callee::Ptr(op) then "ptr #{op}(#{Print.ops(o)})"
+    end
+  end
+end

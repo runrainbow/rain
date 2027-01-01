@@ -1,0 +1,316 @@
+require "./time/calendar"
+require "./time/errors"
+require "./time/location"
+require "./time/moving"
+require "./time/rounding"
+require "./time/wall"
+
+# A moment, to the nanosecond, and the location whose clocks show it. Times
+# are the same, earlier or later by their moment alone, wherever they are.
+#
+# A time can be any moment an `Int64` of seconds since 1970 can say, some 292
+# billion years either way, and all of its parts can be asked for. One can be
+# made from a date in the years 1 to 9999.
+#
+# ```rain
+# time = Time.utc(2026, 12, 27, 22, 17)
+# time.hour # => 22
+# time.to_unix # => 1798409820
+# ```
+struct Time
+  include Comparable(Time)
+  include Hashable
+  include Equatable
+  include Clone
+
+  private(drop) new
+
+  # Seconds from 0001-01-01 to 1970-01-01.
+  UNIX_EPOCH_SECONDS = 62_135_596_800_i64
+  # The last second of 9999-12-31, counted from 0001-01-01.
+  MAX_SECONDS = 315_537_897_599_i64
+
+  # The value of `@offset` for a time that was made without looking it up. No
+  # clock is that far off.
+  private UNKNOWN_OFFSET = Int64::MAX
+
+  # Seconds since 0001-01-01. They wrap around past an `Int64`, for the last
+  # 1969 years of `Time.unix`: `to_unix` wraps back, so nothing is lost, and
+  # nothing else may read them.
+  @seconds : Int64
+  # Nanoseconds after that, 0 to 999,999,999.
+  @nanosecond : Int64
+
+  # The location whose clocks show it.
+  #
+  # ```rain
+  # Time.unix(0).location.name # => "UTC"
+  # ```
+  getter location : Location
+  # What the location's clocks are off UTC then: every part needs it.
+  @offset : Int64 = UNKNOWN_OFFSET
+
+  # Now, in UTC.
+  #
+  # ```rain
+  # Time.utc > Time.unix(0) # => true
+  # ```
+  def self.utc : Time = Time.unix_ns(Os.clock_real)
+
+  # Now, on this computer's clock.
+  #
+  # ```rain
+  # Time.local > Time.unix(0) # => true
+  # ```
+  def self.local : Time = Time.utc.to_local
+
+  # Now, on `location`'s clocks.
+  #
+  # ```rain
+  # Time.local(Time::Location.fixed(3600)).offset # => 3600
+  # ```
+  def self.local(location : Location) : Time = Time.utc.in(location)
+
+  # The moment this many seconds and nanoseconds after 0001-01-01 00:00 UTC,
+  # in UTC; before it when negative. It's never earlier than
+  # `Time.unix(Int64::MIN)`, nor later than `Time.unix(Int64::MAX)`: what
+  # would be is that moment.
+  #
+  # ```rain
+  # Time.from_seconds(86400, 0).day # => 2
+  # ```
+  def self.from_seconds(seconds : Int64, nanoseconds : Int64) : Time
+    Time.at(seconds.saturating_add(nanoseconds // 1_000_000_000).saturating_sub(UNIX_EPOCH_SECONDS), nanoseconds % 1_000_000_000)
+  end
+
+  # The moment this many seconds after 1970-01-01 00:00 UTC, in UTC. Any
+  # number has one.
+  #
+  # ```rain
+  # Time.unix(1_000_000_000).year # => 2001
+  # ```
+  def self.unix(seconds : Int64) : Time = Time.at(seconds, 0)
+
+  # The same from milliseconds.
+  #
+  # ```rain
+  # Time.unix_ms(-1).millisecond # => 999
+  # ```
+  def self.unix_ms(milliseconds : Int64) : Time = Time.at(milliseconds // 1000, milliseconds % 1000 * 1_000_000)
+
+  # The same from nanoseconds.
+  #
+  # ```rain
+  # Time.unix_ns(1_500_000_000).nanosecond # => 500000000
+  # ```
+  def self.unix_ns(nanoseconds : Int64) : Time = Time.at(nanoseconds // 1_000_000_000, nanoseconds % 1_000_000_000)
+
+  # A moment in UTC.
+  private(drop) def self.at(unix : Int64, nanosecond : Int64) : Time = Time.new(unix &+ UNIX_EPOCH_SECONDS, nanosecond, Location.utc, 0)
+
+  # The same moment, nanoseconds and all, as `unix`, with a location whose
+  # offset then isn't known yet.
+  private(drop) def self.shown(unix : Int64, nanosecond : Int64, own location : Location) : Time
+    offset = location.offset_at(unix)
+    Time.new(unix &+ UNIX_EPOCH_SECONDS, nanosecond, location, offset)
+  end
+
+  # A reading of the clock that never goes back, to tell how long something
+  # took: only the difference between two means anything.
+  #
+  # ```rain
+  # start = Time.monotonic
+  # Time.monotonic >= start # => true
+  # ```
+  def self.monotonic : Duration = Duration.new(Os.clock_mono)
+
+  # How long the block took.
+  #
+  # ```rain
+  # Time.measure { 1 + 1 } >= 0.seconds # => true
+  # ```
+  def self.measure(& : () -> Nil) : Duration
+    start = Time.monotonic
+    yield
+    Time.monotonic - start
+  end
+
+  # In a test, the computer's clock and zone from here on instead of the
+  # test's own, which begins at 2027-01-01 in UTC and moves only when it's
+  # looked at or told to.
+  #
+  # ```rain
+  # Time.use_real_clock
+  # Time.utc.year >= 2026 # => true
+  # ```
+  def self.use_real_clock : Nil
+    Os.real_clock
+  end
+
+  # Moves a test's own clock forward. Panics for a negative length, and where
+  # there's no such clock: outside of tests, and after `use_real_clock`.
+  #
+  # ```rain
+  # before = Time.utc
+  # Time.advance_test_clock(3.hours)
+  # Time.utc.since(before) >= 3.hours # => true
+  # ```
+  def self.advance_test_clock(by : Duration) : Nil
+    panic("Time.advance_test_clock: the clock never goes back (#{by})") if by.negative?
+    return if Os.clock_advance(by.nanoseconds)
+    panic("Time.advance_test_clock moves only a test's own clock: it works in `rain test`, before any `Time.use_real_clock`")
+  end
+
+  # A copy, which shares what's known of the location.
+  #
+  # ```rain
+  # time = Time.unix(5)
+  # time.clone == time # => true
+  # ```
+  def clone : Time = Time.new(@seconds, @nanosecond, @location.clone, @offset)
+
+  # The same moment on another location's clocks.
+  #
+  # ```rain
+  # Time.unix(0).in(Time::Location.fixed(7200)).hour # => 2
+  # ```
+  def in(location : Location) : Time = Time.shown(to_unix, @nanosecond, location.clone)
+
+  # The same moment in UTC.
+  #
+  # ```rain
+  # east = Time::Location.fixed(7200)
+  # Time.local(2026, 1, 1, 12, location: east).to_utc.hour # => 10
+  # ```
+  def to_utc : Time = Time.at(to_unix, @nanosecond)
+
+  # The same moment on this computer's clock.
+  #
+  # ```rain
+  # Time.unix(0).to_local == Time.unix(0) # => true
+  # ```
+  def to_local : Time = Time.shown(to_unix, @nanosecond, Location.local)
+
+  # The location's zone at this moment.
+  #
+  # ```rain
+  # Time.unix(0).zone.name # => "UTC"
+  # ```
+  def zone : Location::Zone = @location.lookup(to_unix)
+
+  # How many seconds east of UTC the location's clocks are at this moment.
+  #
+  # ```rain
+  # Time.unix(0).in(Time::Location.fixed(-60)).offset # => -60
+  # ```
+  def offset : Int64 = @offset == UNKNOWN_OFFSET ? @location.offset_at(to_unix) : @offset
+
+  # Whether its location is UTC.
+  #
+  # ```rain
+  # Time.unix(0).utc? # => true
+  # ```
+  def utc? : Bool = @location.utc?
+
+  # Whether its location is this computer's own zone.
+  #
+  # ```rain
+  # Time.local.local? # => true
+  # ```
+  def local? : Bool = @location.local?
+
+  # -1, 0 or 1, as this moment is before, at or after the other.
+  #
+  # ```rain
+  # Time.unix(1) <=> Time.unix(2) # => -1
+  # ```
+  def <=>(other : Time) : Int32
+    seconds = to_unix <=> other.to_unix
+    seconds == 0 ? @nanosecond <=> other.@nanosecond : seconds
+  end
+
+  # Whether both are the same moment, wherever they are.
+  #
+  # ```rain
+  # Time.unix(0).in(Time::Location.fixed(60)) == Time.unix(0) # => true
+  # ```
+  def ==(other : Time) : Bool = @seconds == other.@seconds && @nanosecond == other.@nanosecond
+
+  # Whether they're different moments.
+  #
+  # ```rain
+  # Time.unix(0) != Time.unix(1) # => true
+  # ```
+  def !=(other : Time) : Bool = !(self == other)
+
+  # Adds the moment to a hasher.
+  #
+  # ```rain
+  # Time.unix(5).hash == Time.unix_ms(5000).hash # => true
+  # ```
+  def hash(mut h : Hasher)
+    h.write!(@seconds)
+    h.write!(@nanosecond)
+  end
+
+  # Whole seconds since 1970-01-01 00:00 UTC, rounded down.
+  #
+  # ```rain
+  # Time.unix_ms(-1500).to_unix # => -2
+  # ```
+  def to_unix : Int64 = @seconds &- UNIX_EPOCH_SECONDS
+
+  # Milliseconds since 1970, rounded down. What an `Int64` can't hold is its
+  # `MIN` or `MAX`.
+  #
+  # ```rain
+  # Time.unix(5).to_unix_ms # => 5000
+  # ```
+  def to_unix_ms : Int64 = Time.parts(to_unix, 1000, @nanosecond // 1_000_000)
+
+  # Nanoseconds since 1970. What a `Duration` can't hold, before 1677 and
+  # after 2262, is the closest it can: `Int64::MAX` or the same below zero.
+  #
+  # ```rain
+  # Time.unix(5).to_unix_ns # => 5000000000
+  # ```
+  def to_unix_ns : Int64 = Time.nanoseconds(to_unix, @nanosecond)
+
+  # Seconds since 1970 with a fraction, as near as a `Float64` comes.
+  #
+  # ```rain
+  # Time.unix_ms(-1500).to_unix_f # => -1.5
+  # ```
+  def to_unix_f : Float64 = to_unix.to_f64 + @nanosecond.to_f64 / 1_000_000_000.0
+
+  # How long after `earlier` this is, negative when it's before it. A
+  # `Duration` holds about 292 years: times further apart are
+  # `Duration::MAX` apart, or `Duration::MIN`.
+  #
+  # ```rain
+  # Time.unix(90).since(Time.unix(30)) == 1.minutes # => true
+  # Time.unix(Int64::MAX).since(Time.unix(0)) == Duration::MAX # => true
+  # ```
+  def since(earlier : Time) : Duration = Duration.new(Time.nanoseconds(to_unix.saturating_sub(earlier.to_unix), @nanosecond - earlier.@nanosecond))
+
+  # Seconds and nanoseconds (less than a second of them, of either sign) in
+  # nanoseconds, no further from 0 than a `Duration` goes.
+  private def self.nanoseconds(seconds : Int64, nanoseconds : Int64) : Int64
+    total = Time.parts(seconds, 1_000_000_000, nanoseconds)
+    total < Duration::MIN.nanoseconds ? Duration::MIN.nanoseconds : total
+  end
+
+  # `seconds * per_second + extra`, stopping at the ends of an `Int64`.
+  # `extra` is worth less than a second.
+  private def self.parts(seconds : Int64, per_second : Int64, extra : Int64) : Int64
+    # With both of one sign, nothing on the way is further from 0 than the
+    # result, so it stops only if that has to.
+    if seconds < 0 && extra > 0
+      (seconds + 1).saturating_mul(per_second).saturating_add(extra - per_second)
+    elsif seconds > 0 && extra < 0
+      (seconds - 1).saturating_mul(per_second).saturating_add(extra + per_second)
+    else
+      seconds.saturating_mul(per_second).saturating_add(extra)
+    end
+  end
+end

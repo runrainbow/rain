@@ -1,0 +1,1464 @@
+require "./fiber"
+require "./io"
+require "./ip_address"
+require "../alloc/string"
+
+# Network I/O (SPEC §9, §12): TCP, UDP and Unix domain sockets whose blocking
+# calls switch to other fibers while they wait. Every call can fail with an `IoError`, and
+# returns `Cancelled` in a cancelled fiber.
+
+# The operating system's socket calls, without waiting: what
+# `TcpListener` and `TcpStream` are built on. Results that are descriptors
+# or counts are negative on failure: -1 means the call would have to wait,
+# and other codes have a message (`error_message`).
+#
+# Descriptors are plain numbers (SPEC §12, "Descriptors"): these calls take
+# any `Int64` and need no `unsafe`, and nothing tracks who owns one. Memory
+# stays safe, since the runtime keeps a generation per descriptor, but a
+# number used after it was closed, or closed by two owners, reaches
+# whatever socket or file has the number now. Code above this level uses
+# `TcpStream`, `UnixStream` and `TcpListener`, which own theirs. *Planned:*
+# requiring `unsafe` for these calls.
+#
+#
+# ```rain
+# fd = Net.listen("127.0.0.1", 0)
+# fd >= 0 # => true
+# Net.close(fd)
+# ```
+@[Primitive]
+struct Net
+  # A socket listening on `host:port` (port 0 picks a free one). A host
+  # name is looked up on a helper thread while the fiber waits (see
+  # `resolve`); -3 if its scope was cancelled meanwhile.
+  #
+  # ```rain
+  # fd = Net.listen("127.0.0.1", 0)
+  # Net.local_port(fd) > 0 # => true
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.listen(host : String, port : Int64) : Int64
+  end
+
+  # `listen` with SO_REUSEPORT set before the bind: other sockets that set
+  # it too (in this process or another one of the same user) can listen on
+  # the same port, and the system shares the connections among them (Linux
+  # spreads them evenly). What `TcpListener.bind(reuse_port: true)` uses.
+  #
+  # ```rain
+  # a = Net.listen_reuse_port("127.0.0.1", 0)
+  # b = Net.listen_reuse_port("127.0.0.1", Net.local_port(a))
+  # b >= 0 # => true
+  # Net.listen("127.0.0.1", Net.local_port(a)) < 0 # => true
+  # Net.close(b)
+  # Net.close(a)
+  # ```
+  @[Intrinsic]
+  def self.listen_reuse_port(host : String, port : Int64) : Int64
+  end
+
+  # The port a socket is bound to.
+  #
+  # ```rain
+  # fd = Net.listen("127.0.0.1", 0)
+  # Net.local_port(fd) > 0 # => true
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.local_port(fd : Int64) : Int64
+  end
+
+  # The address of a connected socket's peer (`getpeername`): its 4
+  # (IPv4) or 16 (IPv6) bytes as the system gives them, so an IPv4 client
+  # of a listener on `::` comes IPv4-mapped (`::ffff:a.b.c.d`). Empty if
+  # the socket isn't connected, isn't an IP socket, or isn't a socket.
+  # What `TcpStream#remote_address` uses.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_writable(c)
+  # Net.peer_address(c) # => [127, 0, 0, 1]
+  # Net.peer_address(l) # => []
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.peer_address(fd : Int64) : Array(UInt8)
+  end
+
+  # What a connected socket has waiting, asked without reading and without
+  # waiting (`recv` with `MSG_PEEK | MSG_DONTWAIT`): 0 when nothing is
+  # waiting and the peer hasn't closed, 1 when bytes are waiting, 2 when
+  # the peer has closed its side, or a negative code (a reset connection,
+  # a bad descriptor). It asks the socket itself, not the runtime's guess
+  # after a short read that the next would wait. What `TcpStream#idle?`
+  # uses.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.peek_state(a) # => 0
+  # Net.write(c, "x", 0)
+  # Net.wait_readable(a)
+  # Net.peek_state(a) # => 1
+  # Net.close(c)
+  # Net.read(a, 10) # => "x"
+  # Net.wait_readable(a)
+  # Net.peek_state(a) # => 2
+  # Net.close(a)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.peek_state(fd : Int64) : Int64
+  end
+
+  # A connection waiting on a listening socket.
+  #
+  # ```rain
+  # fd = Net.listen("127.0.0.1", 0)
+  # Net.accept(fd) # => -1
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.accept(fd : Int64) : Int64
+  end
+
+  # A socket starting to connect to `host:port`; once it's writable,
+  # `connect_result` says how that went. A host name is looked up on a
+  # helper thread while the fiber waits (see `resolve`); -3 if its scope
+  # was cancelled meanwhile.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # a >= 0 # => true
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.connect(host : String, port : Int64) : Int64
+  end
+
+  # A socket starting to connect to an address given as its 4 (IPv4) or
+  # 16 (IPv6) bytes, without asking the resolver; once it's writable,
+  # `connect_result` says how that went. What `TcpStream.connect_ip` uses.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect_ip([127_u8, 0_u8, 0_u8, 1_u8], Net.local_port(l))
+  # Net.wait_writable(c)
+  # Net.connect_result(c) # => 0
+  # Net.connect_ip([1_u8, 2_u8], 80) < 0 # => true
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.connect_ip(address : Array(UInt8), port : Int64) : Int64
+  end
+
+  # Every address `host` resolves to, asking the system's resolver
+  # (`getaddrinfo`) once, each once and in its order: records of a length
+  # (4 or 16) and that many bytes. `status` is 0, -2 when it doesn't
+  # resolve, or -3 when the fiber's scope was cancelled while it waited.
+  # What `Dns.resolve` uses. A name is looked up on a helper thread while
+  # the fiber waits, so other fibers run meanwhile and a scope's timeout
+  # covers the wait (an address written as one is read at once).
+  #
+  # ```rain
+  # Net.resolve("127.0.0.1") # => [4, 127, 0, 0, 1]
+  # Net.status # => 0
+  # ```
+  @[Intrinsic]
+  def self.resolve(host : String) : Array(UInt8)
+  end
+
+  # 0 if the connection was made, else an error code.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.connect_result(c) # => 0
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.connect_result(fd : Int64) : Int64
+  end
+
+  # Up to `max` bytes as text; "" when nothing came, see `status`. A
+  # character split between reads arrives whole with the second. `fd` is
+  # any number (see `Net`): reading one the program doesn't own takes
+  # another reader's data.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.write(c, "hi", 0)
+  # Net.wait_readable(a)
+  # Net.read(a, 10) # => "hi"
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.read(fd : Int64, max : Int64) : String
+  end
+
+  # What the last `read` did: the bytes it read, 0 at the end of the
+  # stream, -1 if it would have had to wait, or an error code.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.read(a, 10) # => ""
+  # Net.status # => -1
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.status : Int64
+  end
+
+  # Reads up to `max` bytes (`status` says what happened, as for `read`).
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.write_bytes(c, [255_u8, 0_u8], 0)
+  # Net.wait_readable(a)
+  # Net.read_bytes(a, 10) # => [255, 0]
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.read_bytes(fd : Int64, max : Int64) : Array(UInt8)
+  end
+
+  # Writes `data` from byte `offset`: how many bytes it wrote.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.write(c, "hello", 2) # => 3
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.write(fd : Int64, data : String, offset : Int64) : Int64
+  end
+
+  # Writes bytes from `offset`: how many it wrote.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.write_bytes(c, [0_u8, 255_u8, 104_u8], 1) # => 2
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.write_bytes(fd : Int64, data : Array(UInt8), offset : Int64) : Int64
+  end
+
+  # Closes a socket. Any number is accepted: closing one a stream, a
+  # listener or the runtime still owns breaks it, and closing a number
+  # twice may close a socket opened since under the same number (see
+  # `Net`).
+  #
+  # ```rain
+  # fd = Net.listen("127.0.0.1", 0)
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.close(fd : Int64)
+  end
+
+  # Pauses this fiber until the socket can be read; whether it was
+  # cancelled.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.write(c, "x", 0)
+  # Net.wait_readable(a) # => false
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.wait_readable(fd : Int64) : Bool
+  end
+
+  # Pauses this fiber until the socket can be written; whether it was
+  # cancelled.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_writable(c)
+  # Net.wait_writable(c) # => false
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.wait_writable(fd : Int64) : Bool
+  end
+
+  # Pauses this fiber until the socket can be read (or written, if
+  # `write`), or until `deadline`, in `Os.clock_mono`'s nanoseconds: 0 when
+  # it's ready, 1 when the fiber was cancelled, 2 when the deadline passed
+  # first.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # Net.wait_until(a, write: false, deadline: Os.clock_mono + 1_000_000) # => 2
+  # Net.write(c, "x", 0)
+  # Net.wait_until(a, write: false, deadline: Os.clock_mono + 1_000_000_000) # => 0
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  @[Intrinsic]
+  def self.wait_until(fd : Int64, write : Bool, deadline : Int64) : Int64
+  end
+
+  # Waits for the socket as `wait_readable` (or `wait_writable`) does,
+  # until `deadline` on `Time.monotonic`'s clock if one is given: nil when
+  # the socket is ready, an `IoError` of kind `TimedOut` when the deadline
+  # passed first. What streams' `deadline:` arguments use.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_readable(l)
+  # a = Net.accept(l)
+  # r = Net.wait_for(a, write: false, deadline: Time.monotonic + 1.milliseconds)
+  # r.is_a?(IoError) && r.kind == IoError::Kind::TimedOut # => true
+  # Net.close(a)
+  # Net.close(c)
+  # Net.close(l)
+  # ```
+  def self.wait_for(fd : Int64, write : Bool, deadline : Duration?) : Nil | IoError | Cancelled
+    if d = deadline
+      w = Net.wait_until(fd, write, d.nanoseconds)
+      return Cancelled.new if w == 1
+      return IoError.timed_out if w == 2
+    elsif write
+      return Cancelled.new if Net.wait_writable(fd)
+    else
+      return Cancelled.new if Net.wait_readable(fd)
+    end
+    nil
+  end
+
+  # The message for an error code.
+  #
+  # ```rain
+  # code = Net.listen("not a host", 0)
+  # code < 0 # => true
+  # Net.error_message(code).empty? # => false
+  # ```
+  @[Intrinsic]
+  def self.error_message(code : Int64) : String
+  end
+
+  # A Unix socket listening on `path`, its file given permissions `mode`
+  # unless that's negative. A socket file left by a server that's gone is
+  # replaced; one a server listens on, or a file of another kind, is
+  # "Address already in use".
+  #
+  # ```rain
+  # path = File.tempname(".sock")
+  # fd = Net.listen_unix(path, 0o600)
+  # fd >= 0 # => true
+  # info = File.info(path)
+  # info.is_a?(File::Info) && info.permissions == 0o600 # => true
+  # Net.close(fd)
+  # Net.remove_socket_file(path, Net.socket_file_id(path)) # => 0
+  # ```
+  @[Intrinsic]
+  def self.listen_unix(path : String, mode : Int64) : Int64
+  end
+
+  # A socket connected to the Unix socket at `path`. Connecting to a local
+  # socket doesn't wait for a network, so this doesn't park the fiber.
+  #
+  # ```rain
+  # path = File.tempname(".sock")
+  # Net.connect_unix(path) < 0 # => true
+  # l = Net.listen_unix(path, -1)
+  # c = Net.connect_unix(path)
+  # c >= 0 # => true
+  # Net.close(c)
+  # Net.close(l)
+  # Net.remove_socket_file(path, Net.socket_file_id(path)) # => 0
+  # ```
+  @[Intrinsic]
+  def self.connect_unix(path : String) : Int64
+  end
+
+  # Two connected Unix sockets: the first's descriptor, with the second's
+  # in `status`.
+  #
+  # ```rain
+  # a = Net.unix_pair
+  # b = Net.status
+  # Net.write(a, "hi", 0) # => 2
+  # Net.wait_readable(b)
+  # Net.read(b, 10) # => "hi"
+  # Net.close(a)
+  # Net.close(b)
+  # ```
+  @[Intrinsic]
+  def self.unix_pair : Int64
+  end
+
+  # Which socket file is at `path` (its inode), or a negative code if
+  # there's none.
+  #
+  # ```rain
+  # Net.socket_file_id("/nonexistent/rain.sock") < 0 # => true
+  # ```
+  @[Intrinsic]
+  def self.socket_file_id(path : String) : Int64
+  end
+
+  # Deletes the socket file at `path` if it's still the one `id` names
+  # (`socket_file_id`): 0, or a negative code.
+  #
+  # ```rain
+  # Net.remove_socket_file("/nonexistent/rain.sock", 1) < 0 # => true
+  # ```
+  @[Intrinsic]
+  def self.remove_socket_file(path : String, id : Int64) : Int64
+  end
+
+  # A UDP socket bound to `host:port` (port 0 picks a free one), IPv4 or
+  # IPv6 by the address `host` is or resolves to (`::` takes IPv4 senders
+  # too, as IPv4-mapped addresses). A host name is looked up as `listen`
+  # does; -3 if its scope was cancelled meanwhile. A port another socket
+  # is bound to is "Address already in use". What `UdpSocket.bind` uses.
+  #
+  # ```rain
+  # fd = Net.bind_udp("127.0.0.1", 0)
+  # Net.local_port(fd) > 0 # => true
+  # Net.bind_udp("127.0.0.1", Net.local_port(fd)) < 0 # => true
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.bind_udp(host : String, port : Int64) : Int64
+  end
+
+  # `bind_udp` with SO_REUSEPORT set before the bind: other sockets that
+  # set it too (in this process or another one of the same user) can bind
+  # the same port. Linux spreads the datagrams over them (by the sender's
+  # address and port), so a server can receive on one socket per thread;
+  # macOS gives each datagram to one of them. What
+  # `UdpSocket.bind(reuse_port: true)` uses.
+  #
+  # ```rain
+  # a = Net.bind_udp_reuse_port("127.0.0.1", 0)
+  # b = Net.bind_udp_reuse_port("127.0.0.1", Net.local_port(a))
+  # b >= 0 # => true
+  # Net.close(b)
+  # Net.close(a)
+  # ```
+  @[Intrinsic]
+  def self.bind_udp_reuse_port(host : String, port : Int64) : Int64
+  end
+
+  # Takes the next datagram waiting on a UDP socket, without waiting:
+  # its bytes go into `buffer`, as many as its room holds (the most
+  # elements it has held without growing; nothing is allocated, so size
+  # it once with `resize!`), and its size becomes the bytes received; the
+  # sender goes into `from`. Returns the bytes received, -1 when none is
+  # waiting, or another negative code (the buffer is then empty). `status`
+  # after it is 1 when the datagram didn't fit and was cut short (the
+  # rest is gone), else 0.
+  #
+  # ```rain
+  # a = Net.bind_udp("127.0.0.1", 0)
+  # b = Net.bind_udp("127.0.0.1", 0)
+  # buffer = [] of UInt8
+  # buffer.resize!(4, 0_u8)
+  # from = SocketAddress.new
+  # Net.receive_from(a, mut buffer, mut from) # => -1
+  # if ip = IpAddress.parse("127.0.0.1")
+  #   Net.send_to(b, [104_u8, 105_u8], 2, SocketAddress.of(ip, Net.local_port(a))) # => 2
+  #   Net.wait_readable(a)
+  #   Net.receive_from(a, mut buffer, mut from) # => 2
+  #   Net.status # => 0
+  #   buffer # => [104, 105]
+  #   from.port == Net.local_port(b) # => true
+  #   Net.send_to(b, [1_u8, 2_u8, 3_u8, 4_u8, 5_u8], 5, SocketAddress.of(ip, Net.local_port(a))) # => 5
+  #   Net.wait_readable(a)
+  #   Net.receive_from(a, mut buffer, mut from) # => 4
+  #   Net.status # => 1
+  # end
+  # Net.close(b)
+  # Net.close(a)
+  # ```
+  @[Intrinsic]
+  def self.receive_from(fd : Int64, mut buffer : Array(UInt8), mut from : SocketAddress) : Int64
+  end
+
+  # Sends the first `count` bytes of `data` as one datagram to `to`,
+  # without waiting: the bytes sent (all of them), -1 when the socket
+  # can't take it yet, or a negative code ("Message too long" for one
+  # larger than the system sends; "Invalid argument" for a `count` below
+  # 0 or past `data`'s size, or a port outside 0 to 65535). An IPv4
+  # address goes to an IPv6 socket bound to `::` IPv4-mapped, and an
+  # IPv4-mapped one to an IPv4 socket as IPv4.
+  #
+  # ```rain
+  # fd = Net.bind_udp("127.0.0.1", 0)
+  # if ip = IpAddress.parse("127.0.0.1")
+  #   Net.send_to(fd, [1_u8, 2_u8], 1, SocketAddress.of(ip, Net.local_port(fd))) # => 1
+  #   Net.send_to(fd, [1_u8], 2, SocketAddress.of(ip, Net.local_port(fd))) < 0 # => true
+  #   Net.send_to(fd, [1_u8], 1, SocketAddress.of(ip, 70000)) < 0 # => true
+  # end
+  # Net.close(fd)
+  # ```
+  @[Intrinsic]
+  def self.send_to(fd : Int64, data : Array(UInt8), count : Int64, to : SocketAddress) : Int64
+  end
+
+  # Another descriptor for the socket `fd` names (`dup`): closing one
+  # leaves the socket open until both are closed. A fiber can wait on its
+  # own descriptor while another fiber waits on the first, which a single
+  # descriptor doesn't allow (R0109, SPEC §9). What `UdpSocket#share` uses.
+  #
+  # ```rain
+  # a = Net.bind_udp("127.0.0.1", 0)
+  # b = Net.duplicate(a)
+  # Net.local_port(b) == Net.local_port(a) # => true
+  # Net.close(a)
+  # Net.local_port(b) > 0 # => true
+  # Net.close(b)
+  # Net.duplicate(-1) < 0 # => true
+  # ```
+  @[Intrinsic]
+  def self.duplicate(fd : Int64) : Int64
+  end
+end
+
+# Host names to addresses, through the system's resolver (`getaddrinfo`,
+# which reads /etc/hosts and the system's DNS settings). With
+# `TcpStream.connect_ip`, what a client uses to connect only to an address
+# it checked: resolving once and connecting to that address means a name
+# can't answer one address to the check and another to the connect (DNS
+# rebinding; SPEC §14, "IP addresses and the SSRF guard").
+#
+# ```rain
+# r = Dns.resolve("localhost")
+# r.is_a?(Array(IpAddress)) # => true
+# ```
+struct Dns
+  # Every address `host` has, each once, in the resolver's order: an IPv4
+  # or IPv6 address written strictly (`IpAddress.parse`) as it is, without
+  # asking; anything else as a name. The resolver also reads forms
+  # `IpAddress.parse` refuses, such as `0x7f.1` or `2130706433`, as
+  # addresses (glibc reads `0177.0.0.1` as octal, macOS as decimal), and
+  # what it makes of them is what's returned, so a check of the result
+  # sees the address a connect would reach. An empty host, one with a NUL
+  # byte, or one that doesn't resolve is an `IoError` ("unknown host").
+  # The lookup runs on a helper thread while the fiber waits, letting the
+  # thread's other fibers run; `Cancelled` if its scope is cancelled
+  # meanwhile (a `scope(timeout:)` running out), without waiting for the
+  # resolver, which finishes on its own.
+  #
+  # ```rain
+  # r = Dns.resolve("::1")
+  # if r.is_a?(Array(IpAddress))
+  #   r.map { |a| a.to_s } # => ["::1"]
+  # end
+  # Dns.resolve("").is_a?(IoError) # => true
+  # ```
+  def self.resolve(host : String) : Array(IpAddress) | IoError | Cancelled
+    if a = IpAddress.parse(host)
+      return [a]
+    end
+    return IoError.net(-2) if host.empty? || host.includes?("\u0000")
+    raw = Net.resolve(host)
+    st = Net.status
+    return Cancelled.new if st == -3
+    return IoError.net(st) if st < 0
+    out = [] of IpAddress
+    i = 0
+    while i < raw.size
+      n = raw[i].to_i64
+      if a = IpAddress.from_bytes(raw[i + 1, n])
+        out << a
+      end
+      i += 1 + n
+    end
+    return IoError.net(-2) if out.empty?
+    out
+  end
+end
+
+# A TCP socket accepting connections. Dropping it closes it.
+#
+#     server = try TcpListener.bind("0.0.0.0", 8080)
+#     conn = try server.accept
+#
+# ```rain
+# server = TcpListener.bind("127.0.0.1", 0)
+# server.is_a?(TcpListener) # => true
+# ```
+struct TcpListener
+  @fd : Int64 = -1
+
+  # Listens on `host:port`; port 0 picks a free port (see `port`). A host
+  # name is looked up as `Dns.resolve` does, letting other fibers run;
+  # cancelled meanwhile, it's an `IoError` ("host name lookup cancelled"),
+  # since binding has no `Cancelled`.
+  #
+  # With `reuse_port: true` the socket gets SO_REUSEPORT before it's
+  # bound, so several listeners that all ask for it, in one process or in
+  # several of the same user, can listen on one port, and the system
+  # shares the connections among them (Linux spreads them evenly): a
+  # server can run a process per core, or start its next version beside
+  # the running one. Without it a port another socket listens on is an
+  # `IoError` ("Address already in use").
+  #
+  # ```rain
+  # TcpListener.bind("not a host", 0).is_a?(IoError) # => true
+  # a = TcpListener.bind("127.0.0.1", 0, reuse_port: true)
+  # if a.is_a?(TcpListener)
+  #   TcpListener.bind("127.0.0.1", a.port, reuse_port: true).is_a?(TcpListener) # => true
+  #   TcpListener.bind("127.0.0.1", a.port).is_a?(IoError) # => true
+  # end
+  # ```
+  def self.bind(host : String, port : Int64, reuse_port : Bool = false) : TcpListener | IoError
+    fd = reuse_port ? Net.listen_reuse_port(host, port) : Net.listen(host, port)
+    return IoError.net(fd) if fd < 0
+    TcpListener.new(fd)
+  end
+
+  # The port it listens on.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   server.port > 0 # => true
+  # end
+  # ```
+  def port : Int64 = Net.local_port(@fd)
+
+  # The next connection, waiting for one if needed.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   server.accept.is_a?(TcpStream) # => true
+  # end
+  # ```
+  def accept : TcpStream | IoError | Cancelled
+    while true
+      fd = Net.accept(@fd)
+      return TcpStream.from_descriptor(fd) if fd >= 0
+      return IoError.net(fd) if fd != -1
+      return Cancelled.new if Net.wait_readable(@fd)
+    end
+    Cancelled.new
+  end
+
+  def finalize
+    Net.close(@fd) if @fd >= 0
+  end
+end
+
+# A TCP connection. Dropping it closes it. One fiber may read it while
+# another writes it, but a second fiber waiting to read while one is, or
+# writing while another fiber's write is unfinished, panics (R0109, SPEC
+# §9): hand the data between fibers over a `Channel` instead.
+#
+# ```rain
+# server = TcpListener.bind("127.0.0.1", 0)
+# if server.is_a?(TcpListener)
+#   client = TcpStream.connect("127.0.0.1", server.port)
+#   client.is_a?(TcpStream) # => true
+# end
+# ```
+struct TcpStream
+  @fd : Int64 = -1
+
+  # Connects to `host:port`, trying each address `host` resolves to
+  # (`Dns.resolve`) in turn until one
+  # answers: `localhost` is `::1` first on macOS, and a server may listen on
+  # 127.0.0.1 only. The error is the last address's. A host with a zone
+  # (`fe80::1%en0`) goes to the resolver whole, and only its first address
+  # is tried. The lookup lets other fibers run, and a cancelled scope
+  # (a timeout) stops it at once with `Cancelled`.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   TcpStream.connect("127.0.0.1", server.port).is_a?(TcpStream) # => true
+  #   TcpStream.connect("localhost", server.port).is_a?(TcpStream) # => true
+  # end
+  # ```
+  def self.connect(host : String, port : Int64) : TcpStream | IoError | Cancelled
+    if host.includes?("%")
+      fd = Net.connect(host, port)
+      return Cancelled.new if fd == -3
+      return IoError.net(fd) if fd < 0
+      s = TcpStream.new(fd)
+      return Cancelled.new if Net.wait_writable(fd)
+      r = Net.connect_result(fd)
+      return IoError.net(r) if r < 0
+      return s
+    end
+    addresses = try Dns.resolve(host)
+    failed = IoError.net(-2)
+    i = 0
+    while i < addresses.size
+      c = TcpStream.connect_ip(addresses[i], port)
+      case c
+      in TcpStream then return c
+      in Cancelled then return c
+      in IoError then failed = c
+      end
+      i += 1
+    end
+    failed
+  end
+
+  # Connects to `address` without asking the resolver: the address a
+  # caller checked (`IpAddress#global?`) is the one it reaches.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   if a = IpAddress.parse("127.0.0.1")
+  #     TcpStream.connect_ip(a, server.port).is_a?(TcpStream) # => true
+  #   end
+  # end
+  # ```
+  def self.connect_ip(address : IpAddress, port : Int64) : TcpStream | IoError | Cancelled
+    fd = Net.connect_ip(address.bytes, port)
+    return IoError.net(fd) if fd < 0
+    s = TcpStream.new(fd)
+    return Cancelled.new if Net.wait_writable(fd)
+    r = Net.connect_result(fd)
+    return IoError.net(r) if r < 0
+    # Where nobody listens on this machine, the system may give this end the
+    # very port it connects to, and then it's connected to itself. The other
+    # end is asked, not `address`: `::` leads to this machine too.
+    if Net.local_port(fd) == port
+      there = s.remote_address
+      return IoError.other("Connection refused") if there && there.loopback?
+    end
+    s
+  end
+
+  # For `TcpListener#accept`: a stream that owns `fd` and closes it when
+  # dropped. Nothing checks that `fd` is a connected socket nobody else
+  # owns (SPEC §12, "Descriptors"): two streams on one number close it
+  # twice, and `TcpStream.from_descriptor(1)` closes stdout when dropped.
+  # *Planned:* requiring `unsafe` here.
+  #
+  # ```rain
+  # l = Net.listen("127.0.0.1", 0)
+  # c = Net.connect("127.0.0.1", Net.local_port(l))
+  # Net.wait_writable(c)
+  # s = TcpStream.from_descriptor(c)
+  # s.write("x").nil? # => true
+  # Net.close(l)
+  # ```
+  def self.from_descriptor(fd : Int64) : TcpStream = TcpStream.new(fd)
+
+  # Its descriptor, for code that works on the socket itself (TLS); it
+  # stays owned by the stream, so don't close it or give it to another
+  # stream (SPEC §12, "Descriptors").
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   if client.is_a?(TcpStream)
+  #     client.fd >= 0 # => true
+  #   end
+  # end
+  # ```
+  def fd : Int64 = @fd
+
+  # The address of the other end (`getpeername`), or nil if the system
+  # can't say (the connection was reset). It's the address as the system
+  # gives it: an IPv4 client of a listener bound to `::` is IPv4-mapped
+  # (`::ffff:192.0.2.1`), which `IpAddress#unmap` turns into IPv4.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   conn = server.accept
+  #   if conn.is_a?(TcpStream)
+  #     if a = conn.remote_address
+  #       a.to_s # => "127.0.0.1"
+  #     end
+  #   end
+  # end
+  # ```
+  def remote_address : IpAddress?
+    IpAddress.from_bytes(Net.peer_address(@fd))
+  end
+
+  # Whether nothing is waiting to be read and the other end hasn't closed
+  # the connection, checked without reading and without waiting: false
+  # when bytes are waiting, when the peer has closed (or reset) it, or on
+  # an error. A pool of keep-alive connections asks it before reusing one,
+  # since the server may have closed it meanwhile. The peer may still
+  # close it just after; this only says it hadn't yet.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   conn = server.accept
+  #   if client.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  #     client.idle? # => true
+  # _ =     conn.write("x")
+  #     Net.wait_readable(client.fd)
+  #     client.idle? # => false
+  #   end
+  # end
+  # ```
+  def idle? : Bool = Net.peek_state(@fd) == 0
+
+  # Up to `max` bytes as text, waiting for some if none have come; "" at
+  # the end of the stream. With `deadline:` (a `Time.monotonic` value),
+  # waiting stops when it passes, with an `IoError` of kind `TimedOut`.
+  # Every read and write here takes one.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   conn = server.accept
+  #   if client.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  # _ =     client.write("hi")
+  #     conn.read(10) # => "hi"
+  #   end
+  # end
+  # ```
+  def read(max : Int64, deadline : Duration? = nil) : String | IoError | Cancelled = stream_read(@fd, max, deadline)
+
+  # Reads up to `max` bytes, waiting until some come; empty at the end of
+  # the stream.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   conn = server.accept
+  #   if client.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  # _ =     client.write_bytes([200_u8, 1_u8])
+  #     conn.read_bytes(10) # => [200, 1]
+  #   end
+  # end
+  # ```
+  def read_bytes(max : Int64, deadline : Duration? = nil) : Array(UInt8) | IoError | Cancelled = stream_read_bytes(@fd, max, deadline)
+
+  # Writes all of `data`, waiting while the connection is backed up.
+  #
+  # ```rain
+  # server = TcpListener.bind("127.0.0.1", 0)
+  # if server.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", server.port)
+  #   conn = server.accept
+  #   if client.is_a?(TcpStream) && conn.is_a?(TcpStream)
+  #     client.write("hello").nil? # => true
+  #   end
+  # end
+  # ```
+  def write(data : String, deadline : Duration? = nil) : Nil | IoError | Cancelled = stream_write(@fd, data, deadline)
+
+  # Writes bytes, waiting while the connection can't take more.
+  #
+  # ```rain
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if listener.is_a?(TcpListener)
+  #   client = TcpStream.connect("127.0.0.1", listener.port)
+  #   if client.is_a?(TcpStream)
+  #     client.write_bytes([104_u8, 105_u8]).nil? # => true
+  #   end
+  # end
+  # ```
+  def write_bytes(data : Array(UInt8), deadline : Duration? = nil) : Nil | IoError | Cancelled = stream_write_bytes(@fd, data, deadline)
+
+  def finalize
+    Net.close(@fd) if @fd >= 0
+  end
+end
+
+# A Unix domain socket accepting connections on a path, for local daemons
+# and APIs (Docker's, Firecracker's). Dropping it closes it and deletes its
+# socket file, unless another server has replaced the file since.
+#
+#     server = try UnixListener.bind("/run/app.sock", mode: 0o600)
+#     conn = try server.accept
+#
+# ```rain
+# path = File.tempname(".sock")
+# server = UnixListener.bind(path)
+# server.is_a?(UnixListener) # => true
+# ```
+struct UnixListener
+  @fd : Int64 = -1
+  # The socket file's path.
+  getter path : String
+  # Which file it made (`Net.socket_file_id`), so it deletes only that.
+  @file_id : Int64 = -1
+
+  # Listens on `path`. With `mode` the socket file gets those permissions
+  # (`0o600`: only this user can connect) from the moment it appears: it's
+  # bound in a private folder beside `path` (made and removed again; the
+  # folder that holds `path` must be writable) and linked into place.
+  # Otherwise the umask decides. A
+  # socket file left by a server that's gone is replaced; if a server is
+  # still listening there, or the path is a file of another kind, it's an
+  # `IoError` ("Address already in use").
+  #
+  # ```rain
+  # path = File.tempname(".sock")
+  # a = UnixListener.bind(path)
+  # UnixListener.bind(path).is_a?(IoError) # => true
+  # ```
+  def self.bind(path : String, mode : Int64? = nil) : UnixListener | IoError
+    m = -1_i64
+    if given = mode
+      m = given
+    end
+    fd = Net.listen_unix(path, m)
+    return IoError.net(fd) if fd < 0
+    UnixListener.new(fd, path.clone, Net.socket_file_id(path))
+  end
+
+  # The next connection, waiting for one if needed.
+  #
+  # ```rain
+  # path = File.tempname(".sock")
+  # server = UnixListener.bind(path)
+  # if server.is_a?(UnixListener)
+  #   client = UnixStream.connect(path)
+  #   server.accept.is_a?(UnixStream) # => true
+  # end
+  # ```
+  def accept : UnixStream | IoError | Cancelled
+    while true
+      fd = Net.accept(@fd)
+      return UnixStream.from_descriptor(fd) if fd >= 0
+      return IoError.net(fd) if fd != -1
+      return Cancelled.new if Net.wait_readable(@fd)
+    end
+    Cancelled.new
+  end
+
+  def finalize
+    Net.close(@fd) if @fd >= 0
+    Net.remove_socket_file(@path, @file_id) if @file_id >= 0
+  end
+end
+
+# A connection over a Unix domain socket: one to a `UnixListener`'s path,
+# one it accepted, or one of a `pair`. It reads and writes like a
+# `TcpStream`, one fiber each way at a time (R0109). Dropping it closes it.
+#
+# ```rain
+# pair = UnixStream.pair
+# if pair.is_a?(Tuple2(UnixStream, UnixStream))
+#   a, b = pair
+#   _ = a.write("ping")
+#   b.read(10) # => "ping"
+# end
+# ```
+struct UnixStream
+  @fd : Int64 = -1
+
+  # Connects to the server listening on `path`; an `IoError` if there's
+  # none ("Connection refused", or "No such file or directory").
+  #
+  # ```rain
+  # UnixStream.connect("/nonexistent/rain.sock").is_a?(IoError) # => true
+  # ```
+  def self.connect(path : String) : UnixStream | IoError
+    fd = Net.connect_unix(path)
+    return IoError.net(fd) if fd < 0
+    UnixStream.new(fd)
+  end
+
+  # Two sockets connected to each other:
+  # what one writes, the other reads.
+  #
+  # ```rain
+  # UnixStream.pair.is_a?(IoError) # => false
+  # ```
+  def self.pair : {UnixStream, UnixStream} | IoError
+    a = Net.unix_pair
+    return IoError.net(a) if a < 0
+    b = Net.status
+    {UnixStream.new(a), UnixStream.new(b)}
+  end
+
+  # For `UnixListener#accept`: a stream that owns `fd` and closes it when
+  # dropped, as `TcpStream.from_descriptor` (nothing checks the number;
+  # SPEC §12, "Descriptors"; *planned:* requiring `unsafe` here).
+  #
+  # ```rain
+  # a = Net.unix_pair
+  # b = UnixStream.from_descriptor(Net.status)
+  # b.write("x").nil? # => true
+  # Net.close(a)
+  # ```
+  def self.from_descriptor(fd : Int64) : UnixStream = UnixStream.new(fd)
+
+  # Its descriptor; it stays owned by the stream, so don't close it or
+  # give it to another stream (SPEC §12, "Descriptors").
+  #
+  # ```rain
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   pair[0].fd >= 0 # => true
+  # end
+  # ```
+  def fd : Int64 = @fd
+
+  # Up to `max` bytes as text, waiting for some if none have come; "" at
+  # the end of the stream.
+  #
+  # ```rain
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   _ = pair[0].write("héllo")
+  #   pair[1].read(100) # => "héllo"
+  # end
+  # ```
+  def read(max : Int64, deadline : Duration? = nil) : String | IoError | Cancelled = stream_read(@fd, max, deadline)
+
+  # Up to `max` bytes, waiting until some come; empty at the end.
+  #
+  # ```rain
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   _ = pair[0].write_bytes([0_u8, 255_u8])
+  #   pair[1].read_bytes(10) # => [0, 255]
+  # end
+  # ```
+  def read_bytes(max : Int64, deadline : Duration? = nil) : Array(UInt8) | IoError | Cancelled = stream_read_bytes(@fd, max, deadline)
+
+  # Writes all of `data`, waiting while the other side can't take more.
+  #
+  # ```rain
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   pair[0].write("hello").nil? # => true
+  # end
+  # ```
+  def write(data : String, deadline : Duration? = nil) : Nil | IoError | Cancelled = stream_write(@fd, data, deadline)
+
+  # Writes all of the bytes.
+  #
+  # ```rain
+  # pair = UnixStream.pair
+  # if pair.is_a?(Tuple2(UnixStream, UnixStream))
+  #   pair[0].write_bytes([104_u8, 105_u8]).nil? # => true
+  # end
+  # ```
+  def write_bytes(data : Array(UInt8), deadline : Duration? = nil) : Nil | IoError | Cancelled = stream_write_bytes(@fd, data, deadline)
+
+  def finalize
+    Net.close(@fd) if @fd >= 0
+  end
+end
+
+# An IP address and a port: where a UDP datagram came from or goes to
+# (like Rust's `SocketAddr`). It copies like a
+# number and holds no heap memory, so `UdpSocket#receive` fills one in
+# place for every datagram without allocating, and it can be passed
+# straight back to `UdpSocket#send`, kept, compared and hashed (a rate
+# limiter's key). `SocketAddress.new` is `0.0.0.0` port 0, the address
+# before anything is received into it.
+#
+# ```rain
+# if ip = IpAddress.parse("192.0.2.1")
+#   a = SocketAddress.of(ip, 53)
+#   a.to_s # => "192.0.2.1:53"
+#   a.address.ipv4? # => true
+#   a == SocketAddress.of(ip, 53) # => true
+# end
+# SocketAddress.new.to_s # => "0.0.0.0:0"
+# ```
+@[Derive(Eq, Hash, Clone)]
+struct SocketAddress
+  include Inspectable
+
+  # The runtime writes these in this order (runtime/rain_rt.c,
+  # `RainSockAddr`; SPEC §3 keeps the declared order): the address as
+  # `IpAddress` keeps it (an IPv4 one in its mapped form), the port, the
+  # IPv6 scope (the interface of a link-local address; 0 for none) and the
+  # family (4 or 6).
+  @high : UInt64 = 0_u64
+  @low : UInt64 = 0xffff00000000_u64
+  @port : Int64 = 0_i64
+  @scope : Int64 = 0_i64
+  @family : Int64 = 4_i64
+
+  # The address `address` with port `port`, for sending to. A port
+  # outside 0 to 65535 is kept, and refused by `UdpSocket#send` ("Invalid
+  # argument").
+  #
+  # ```rain
+  # if ip = IpAddress.parse("::1")
+  #   SocketAddress.of(ip, 5353).to_s # => "[::1]:5353"
+  # end
+  # ```
+  def self.of(address : IpAddress, port : Int64) : SocketAddress
+    SocketAddress.new(high: address.high_bits, low: address.low_bits, port: port, scope: 0_i64, family: address.ipv4? ? 4_i64 : 6_i64)
+  end
+
+  # The IP address. An IPv4 sender of a socket bound to `::` comes
+  # IPv4-mapped (`::ffff:192.0.2.1`), as the system gives it;
+  # `IpAddress#unmap` turns it into IPv4.
+  #
+  # ```rain
+  # if ip = IpAddress.parse("10.0.0.1")
+  #   SocketAddress.of(ip, 53).address.to_s # => "10.0.0.1"
+  # end
+  # ```
+  def address : IpAddress = IpAddress.from_bits(@high, @low, @family == 4)
+
+  # The port.
+  #
+  # ```rain
+  # if ip = IpAddress.parse("10.0.0.1")
+  #   SocketAddress.of(ip, 53).port # => 53
+  # end
+  # ```
+  def port : Int64 = @port
+
+  # A number naming the sender's network, for counting requests per client
+  # (a rate limiter's key) without allocating: an IPv4 address (an
+  # IPv4-mapped one included) as its 32-bit value, from 0 to 4294967295,
+  # and an IPv6 address as its first 64 bits (its /64 network, which one
+  # client usually holds whole), as a signed number. The port isn't in
+  # it. IPv6 networks whose first 32 bits are 0 (`::/32`, reserved) can
+  # give the same number as an IPv4 address.
+  #
+  # ```rain
+  # if ip = IpAddress.parse("192.0.2.1")
+  #   SocketAddress.of(ip, 53).network_key # => 3221225985
+  # end
+  # if ip = IpAddress.parse("::ffff:192.0.2.1")
+  #   SocketAddress.of(ip, 53).network_key # => 3221225985
+  # end
+  # a = IpAddress.parse("2001:db8:1:2::1")
+  # b = IpAddress.parse("2001:db8:1:2::9")
+  # if a && b
+  #   SocketAddress.of(a, 53).network_key == SocketAddress.of(b, 1).network_key # => true
+  # end
+  # ```
+  def network_key : Int64
+    if @high == 0_u64 && (@low >> 32_u64) == 0xffff_u64
+      return (@low & 0xffffffff_u64).to_i64
+    end
+    @high.bits
+  end
+
+  # The address and port as text: `192.0.2.1:53`, and an
+  # IPv6 address in brackets (`[2001:db8::1]:53`), with its scope's
+  # interface number when it has one (`[fe80::1%4]:53`).
+  #
+  # ```rain
+  # if ip = IpAddress.parse("2001:db8::1")
+  #   SocketAddress.of(ip, 53).to_s # => "[2001:db8::1]:53"
+  # end
+  # ```
+  def to_s : String
+    return "#{address}:#{@port}" if @family == 4
+    return "[#{address}%#{@scope}]:#{@port}" if @scope != 0
+    "[#{address}]:#{@port}"
+  end
+
+  # How `p` and doc examples show it: `SocketAddress(...)`.
+  #
+  # ```rain
+  # SocketAddress.new.inspect # => "SocketAddress(0.0.0.0:0)"
+  # ```
+  def inspect : String = "SocketAddress(#{to_s})"
+end
+
+# A UDP socket: datagrams to and from any address, each whole or not at
+# all. Dropping it closes it. Receiving and sending allocate nothing: a
+# receive fills a buffer and a `SocketAddress` the caller keeps and
+# reuses, and a reply goes back to that address.
+#
+#     socket = try UdpSocket.bind("0.0.0.0", 5353)
+#     buffer = [] of UInt8
+#     buffer.resize!(4096, 0_u8)
+#     from = SocketAddress.new
+#     while true
+#       whole = try socket.receive(mut buffer, mut from)
+#       next unless whole
+#       try socket.send(answer(buffer), to: from)
+#     end
+#
+# One fiber may wait to receive on it while another waits to send, as
+# on a stream (SPEC §9), but a second fiber waiting to receive while one
+# is (or to send while one is) panics (R0109). Several fibers, on any
+# threads, can receive from one bound socket when each has its own
+# descriptor for it (`share`): the system gives each datagram to one of
+# them. On Linux, `reuse_port: true` and a socket per thread spreads
+# datagrams over the threads instead.
+#
+# ```rain
+# socket = UdpSocket.bind("127.0.0.1", 0)
+# socket.is_a?(UdpSocket) # => true
+# ```
+struct UdpSocket
+  @fd : Int64 = -1
+
+  # A socket bound to `host:port`; port 0 picks a free one (see `port`).
+  # The address (`0.0.0.0`, `::`, `127.0.0.1`, a host name looked up as
+  # `Dns.resolve` does) says IPv4 or IPv6; one bound to `::` also gets
+  # IPv4 datagrams, from IPv4-mapped addresses. A port in use is an
+  # `IoError` ("Address already in use"), and so is a lookup cancelled
+  # meanwhile ("host name lookup cancelled"), since binding has no
+  # `Cancelled`.
+  #
+  # With `reuse_port: true` the socket gets SO_REUSEPORT before it's
+  # bound, so several sockets that all ask for it, in one process or in
+  # several of the same user, can bind one port. Linux spreads datagrams
+  # over them by sender (each sender's go to one socket), so a server can
+  # receive on a socket per thread; macOS gives them all to one socket,
+  # where `share` spreads them instead.
+  #
+  # ```rain
+  # UdpSocket.bind("not a host", 0).is_a?(IoError) # => true
+  # UdpSocket.bind("::1", 0).is_a?(UdpSocket) # => true
+  # a = UdpSocket.bind("127.0.0.1", 0, reuse_port: true)
+  # if a.is_a?(UdpSocket)
+  #   UdpSocket.bind("127.0.0.1", a.port, reuse_port: true).is_a?(UdpSocket) # => true
+  #   UdpSocket.bind("127.0.0.1", a.port).is_a?(IoError) # => true
+  # end
+  # ```
+  def self.bind(host : String, port : Int64, reuse_port : Bool = false) : UdpSocket | IoError
+    fd = reuse_port ? Net.bind_udp_reuse_port(host, port) : Net.bind_udp(host, port)
+    return IoError.net(fd) if fd < 0
+    UdpSocket.new(fd)
+  end
+
+  # The port it's bound to.
+  #
+  # ```rain
+  # socket = UdpSocket.bind("127.0.0.1", 0)
+  # if socket.is_a?(UdpSocket)
+  #   socket.port > 0 # => true
+  # end
+  # ```
+  def port : Int64 = Net.local_port(@fd)
+
+  # Another handle to the same socket, with a descriptor of its own
+  # (`dup`), for another fiber to receive and send with: each fiber waits
+  # on its own handle, so several can wait at once, on one thread or
+  # several (pass it to `spawn`), and the system gives each datagram to
+  # one of them. The socket stays open until every handle is dropped.
+  #
+  # ```rain
+  # a = UdpSocket.bind("127.0.0.1", 0)
+  # if a.is_a?(UdpSocket)
+  #   b = a.share
+  #   if b.is_a?(UdpSocket)
+  #     b.port == a.port # => true
+  #   end
+  # end
+  # ```
+  def share : UdpSocket | IoError
+    fd = Net.duplicate(@fd)
+    return IoError.net(fd) if fd < 0
+    UdpSocket.new(fd)
+  end
+
+  # Waits for the next datagram and puts its bytes in `buffer` and its
+  # sender in `from`, both reused from call to call, so nothing is
+  # allocated. The buffer takes as many bytes as its room holds: the most
+  # elements it has held (`buffer.resize!(4096, 0_u8)` once gives room for
+  # 4096), whatever its size now; its size becomes the datagram's. Returns
+  # whether the whole datagram fit: false when it was cut to the room (the
+  # rest is gone). With `deadline:` (a `Time.monotonic` value) waiting
+  # stops when it passes, with an `IoError` of kind `TimedOut`.
+  #
+  # ```rain
+  # a = UdpSocket.bind("127.0.0.1", 0)
+  # b = UdpSocket.bind("127.0.0.1", 0)
+  # ip = IpAddress.parse("127.0.0.1")
+  # if a.is_a?(UdpSocket) && b.is_a?(UdpSocket) && ip
+  #   buffer = [] of UInt8
+  #   buffer.resize!(512, 0_u8)
+  #   from = SocketAddress.new
+  # _ =   b.send([104_u8, 105_u8], to: SocketAddress.of(ip, a.port))
+  #   a.receive(mut buffer, mut from) # => true
+  #   buffer # => [104, 105]
+  #   from.port == b.port # => true
+  #   r = a.receive(mut buffer, mut from, deadline: Time.monotonic + 1.milliseconds)
+  #   r.is_a?(IoError) && r.kind == IoError::Kind::TimedOut # => true
+  # end
+  # ```
+  def receive(mut buffer : Array(UInt8), mut from : SocketAddress, deadline : Duration? = nil) : Bool | IoError | Cancelled
+    while true
+      n = Net.receive_from(@fd, mut buffer, mut from)
+      return Net.status == 0 if n >= 0
+      return IoError.net(n) if n != -1
+      try Net.wait_for(@fd, write: false, deadline: deadline)
+    end
+    false
+  end
+
+  # Sends `data` as one datagram to `to`, or only its first `count` bytes
+  # if given (a reply built in a large buffer that's reused, without
+  # copying it into one of the right size), waiting while the socket
+  # can't take it (until `deadline`, if given). A datagram larger than
+  # the system sends is an `IoError` ("Message too long"), and so is a
+  # `count` below 0 or past `data`'s size ("Invalid argument"); one sent
+  # may still be lost on the way, as UDP's are.
+  #
+  # ```rain
+  # a = UdpSocket.bind("127.0.0.1", 0)
+  # ip = IpAddress.parse("127.0.0.1")
+  # if a.is_a?(UdpSocket) && ip
+  #   to = SocketAddress.of(ip, a.port)
+  #   a.send([1_u8, 2_u8], to: to).nil? # => true
+  #   a.send([1_u8, 2_u8, 3_u8], to: to, count: 2).nil? # => true
+  #   a.send([1_u8], to: to, count: 2).is_a?(IoError) # => true
+  # end
+  # ```
+  def send(data : Array(UInt8), to : SocketAddress, count : Int64? = nil, deadline : Duration? = nil) : Nil | IoError | Cancelled
+    size = data.size
+    if c = count
+      size = c
+    end
+    while true
+      n = Net.send_to(@fd, data, size, to)
+      return nil if n >= 0
+      return IoError.net(n) if n != -1
+      try Net.wait_for(@fd, write: true, deadline: deadline)
+    end
+    nil
+  end
+
+  def finalize
+    Net.close(@fd) if @fd >= 0
+  end
+end
+
+# Up to `max` bytes of a stream socket as text, parking the fiber until
+# some come (or `deadline` passes: an `IoError` of kind `TimedOut`); "" at
+# the end. What `TcpStream` and `UnixStream` read with.
+private def stream_read(fd : Int64, max : Int64, deadline : Duration?) : String | IoError | Cancelled
+  while true
+    data = Net.read(fd, max)
+    return data if !data.empty?
+    st = Net.status
+    return "" if st == 0
+    if st == -1
+      try Net.wait_for(fd, write: false, deadline: deadline)
+    elsif st < 0
+      return IoError.net(st)
+    end
+  end
+  ""
+end
+
+# Up to `max` bytes of a stream socket, parking until some come.
+private def stream_read_bytes(fd : Int64, max : Int64, deadline : Duration?) : Array(UInt8) | IoError | Cancelled
+  while true
+    data = Net.read_bytes(fd, max)
+    return data if !data.empty?
+    st = Net.status
+    return data if st == 0
+    if st == -1
+      try Net.wait_for(fd, write: false, deadline: deadline)
+    elsif st < 0
+      return IoError.net(st)
+    end
+  end
+  [] of UInt8
+end
+
+# Writes all of `data` to a stream socket, parking while it's backed up
+# (until `deadline`, if given).
+private def stream_write(fd : Int64, data : String, deadline : Duration?) : Nil | IoError | Cancelled
+  offset = 0
+  total = data.bytesize
+  while offset < total
+    n = Net.write(fd, data, offset)
+    if n >= 0
+      offset += n
+    elsif n == -1
+      try Net.wait_for(fd, write: true, deadline: deadline)
+    else
+      return IoError.net(n)
+    end
+  end
+  nil
+end
+
+# Writes all of the bytes to a stream socket.
+private def stream_write_bytes(fd : Int64, data : Array(UInt8), deadline : Duration?) : Nil | IoError | Cancelled
+  offset = 0
+  total = data.size
+  while offset < total
+    n = Net.write_bytes(fd, data, offset)
+    if n >= 0
+      offset += n
+    elsif n == -1
+      try Net.wait_for(fd, write: true, deadline: deadline)
+    else
+      return IoError.net(n)
+    end
+  end
+  nil
+end

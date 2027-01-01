@@ -1,0 +1,262 @@
+# What a pipe's descriptor is being used for, as bits of one number: a
+# fiber is reading, a fiber is writing, the pipe is closed. The descriptor
+# goes back to the system when the pipe is closed and nobody uses it any
+# more, whichever comes last, so nobody ever holds a number that already
+# belongs to another file.
+private READING = 1_i64
+private WRITING = 2_i64
+private CLOSED = 4_i64
+
+# The most bytes one read asks for: what a pipe holds on macOS and Linux.
+private READ_SIZE = 65_536_i64
+
+# The longest a waiting fiber goes without looking whether its pipe was
+# closed meanwhile, in milliseconds. The system doesn't wake one waiting on
+# a descriptor that's closed.
+private LONGEST_WAIT = 256_i64
+
+private struct ProcessPipeEnd
+  getter fd : Int64
+  getter uses : Atomic(Int64)
+  # What the system gave last, kept for `unread`; `start` is where the last
+  # read began in it and `stop` where it ended. What's after `stop` was
+  # given back and is read next.
+  property bytes : Array(UInt8) = [] of UInt8
+  property start : Int64 = 0
+  property stop : Int64 = 0
+end
+
+struct Process
+  # This program's end of a pipe to a child's standard input, output or
+  # error. It includes `Io`, so `gets`, `read`, `puts` and the rest work on
+  # it. Reading and writing wait without holding up other fibers. One fiber
+  # may read while another writes, but two reading (or two writing) at once
+  # would each get parts: the second gets an error of kind `Busy`.
+  #
+  # A stream that isn't a pipe (`Close`, `Inherit`, a `File`) has a pipe
+  # that's closed from the start.
+  #
+  # ```rain
+  # p = Process.start("cat", input: :pipe, output: :pipe)
+  # if p.is_a?(Process)
+  #   _ = p.input.puts("hello")
+  #   p.input.close
+  #   p.output.read # => "hello\n"
+  # end
+  # ```
+  struct Pipe
+    include Io
+
+    @shared : Shared(ProcessPipeEnd)
+
+    private new
+
+    # A pipe over an open descriptor, which it owns from now on and closes
+    # when it's dropped. A number that can't be a descriptor makes a closed
+    # pipe. Descriptors 0 to 2 may make the thread wait, not only the
+    # fiber, when written to and nothing takes the bytes.
+    #
+    # ```rain
+    # Process::Pipe.from_descriptor(-1).closed? # => true
+    # ```
+    def self.from_descriptor(fd : Int64) : Pipe
+      # The system reads only 32 bits: 4294967296 would be descriptor 0.
+      usable = fd >= 0 && fd <= Int32::MAX.to_i64
+      Pipe.new(Shared.new(ProcessPipeEnd.new(fd: fd, uses: Atomic(Int64).new(usable ? 0 : CLOSED))))
+    end
+
+    # The next bytes, as soon as there are any: at most `max`, and at most
+    # 65536 at once. None means the end, unless `max` is 0 or less, which
+    # reads nothing. A closed pipe is the error `Closed stream`, also for a
+    # fiber that was waiting here while another one closed the pipe: it
+    # hears of it within about a quarter of a second, and never reads what
+    # belongs to another file. A cancelled fiber gets the error
+    # `Cancelled`, and no bytes are lost.
+    #
+    # ```rain
+    # p = Process.start("printf", ["hello"], output: :pipe)
+    # if p.is_a?(Process)
+    #   p.output.read_bytes(4) # => [104, 101, 108, 108]
+    # end
+    # ```
+    def read_bytes(max : Int64) : Array(UInt8) | IoError
+      try take(READING)
+      bytes = max > 0 ? next_bytes(max) : [] of UInt8
+      give_back(READING)
+      bytes
+    end
+
+    # Writes all the bytes, waiting while the pipe is full. If the child
+    # doesn't read any more, it's an error. A pipe that's closed meanwhile
+    # is the error `Closed stream`, a cancelled fiber's `Cancelled`; some of
+    # the bytes may be written then.
+    #
+    # ```rain
+    # p = Process.start("cat", input: :pipe, output: :pipe)
+    # if p.is_a?(Process)
+    #   p.input.write([104_u8, 105_u8]) # => nil
+    #   p.input.close
+    #   p.output.read # => "hi"
+    # end
+    # ```
+    def write(bytes : Array(UInt8)) : Nil | IoError
+      try take(WRITING)
+      result = write_all(bytes)
+      give_back(WRITING)
+      result
+    end
+
+    # Gives back the last `count` bytes of the last read, which the next
+    # read returns again.
+    #
+    # ```rain
+    # p = Process.start("printf", ["hello"], output: :pipe)
+    # if p.is_a?(Process)
+    #   _ = p.output.read_bytes(4)
+    #   _ = p.output.unread(3)
+    #   p.output.read # => "ello"
+    #   e = p.output.unread(9)
+    #   e.is_a?(IoError) # => true
+    # end
+    # ```
+    def unread(count : Int64) : Nil | IoError
+      try take(READING)
+      stop = @shared.borrow.stop
+      read = stop - @shared.borrow.start
+      fits = count >= 0 && count <= read
+      @shared.borrow_mut.stop = stop - count if fits
+      give_back(READING)
+      fits ? nil : IoError.other("Can't unread #{count} bytes after reading #{read}")
+    end
+
+    # Closes it: a child reading from it sees the end, one writing to it
+    # gets SIGPIPE. Closing it again does nothing. While another fiber is
+    # reading or writing here, the descriptor itself stays open until that
+    # fiber has noticed (see `read_bytes`).
+    #
+    # ```rain
+    # p = Process.start("cat", input: :pipe)
+    # if p.is_a?(Process)
+    #   p.input.close
+    #   p.input.closed? # => true
+    # end
+    # ```
+    def close : Nil
+      while true
+        uses = @shared.borrow.uses.get
+        return if uses & CLOSED != 0
+        if @shared.borrow.uses.compare_and_set(uses, uses | CLOSED)
+          release if uses == 0
+          return
+        end
+      end
+    end
+
+    # Whether it's closed.
+    #
+    # ```rain
+    # p = Process.start("true")
+    # p.is_a?(Process) && p.output.closed? # => true
+    # ```
+    def closed? : Bool = @shared.borrow.uses.get & CLOSED != 0
+
+    # The descriptor, lent: don't close it or read from it. -1 once the
+    # pipe is closed, when the number may be another file's.
+    #
+    # ```rain
+    # Process::Pipe.from_descriptor(-1).fd # => -1
+    # ```
+    def fd : Int64 = closed? ? -1 : @shared.borrow.fd
+
+    # Closes it.
+    def finalize
+      close
+    end
+
+    # Takes the descriptor for reading or writing: it stays open until
+    # `give_back`.
+    private def take(use : Int64) : Nil | IoError
+      while true
+        uses = @shared.borrow.uses.get
+        return closed_stream if uses & CLOSED != 0
+        if uses & use != 0
+          return IoError.new(IoError::Kind::Busy, "Another fiber is #{use == READING ? "reading from" : "writing to"} this pipe", "")
+        end
+        return nil if @shared.borrow.uses.compare_and_set(uses, uses | use)
+      end
+      nil
+    end
+
+    private def give_back(use : Int64) : Nil
+      release if @shared.borrow.uses.sub(use) == use | CLOSED
+    end
+
+    private def release
+      _ = Os.pipe_close(@shared.borrow.fd)
+    end
+
+    private def closed_stream : IoError = IoError.other("Closed stream")
+
+    # What was given back first, else what the system has.
+    private def next_bytes(max : Int64) : Array(UInt8) | IoError
+      if @shared.borrow.stop == @shared.borrow.bytes.size
+        fresh = try receive(max < READ_SIZE ? max : READ_SIZE)
+        # At the end, what was read last can still be given back.
+        return fresh if fresh.empty?
+        @shared.borrow_mut.bytes = fresh.clone
+        @shared.borrow_mut.start = 0
+        @shared.borrow_mut.stop = fresh.size
+        return fresh
+      end
+      from = @shared.borrow.stop
+      left = @shared.borrow.bytes.size - from
+      count = max < left ? max : left
+      @shared.borrow_mut.start = from
+      @shared.borrow_mut.stop = from + count
+      @shared.borrow.bytes[from, count]
+    end
+
+    private def receive(max : Int64) : Array(UInt8) | IoError
+      return IoError.other("Cancelled") if Scheduler.cancelled?
+      fd = @shared.borrow.fd
+      patience = 1
+      while true
+        # The standard streams aren't set to answer at once, so they're
+        # read only when they won't keep the thread.
+        if fd > 2 || Os.fd_ready(fd)
+          bytes = Os.pipe_read(fd, max)
+          code = Os.error
+          return bytes if code == 0
+          return IoError.from_errno(code, "Error reading from pipe", "") if code != -2
+        end
+        patience = try pause(patience, write: false)
+      end
+      closed_stream
+    end
+
+    private def write_all(bytes : Array(UInt8)) : Nil | IoError
+      return IoError.other("Cancelled") if Scheduler.cancelled?
+      fd = @shared.borrow.fd
+      written = 0
+      patience = 1
+      while written < bytes.size
+        count = Os.pipe_write(fd, bytes, written)
+        return IoError.from_errno(-count, "Error writing to pipe", "") if count < 0
+        written += count
+        patience = count > 0 ? 1 : try pause(patience, write: true)
+        return closed_stream if closed?
+      end
+      nil
+    end
+
+    # Waits until the pipe can be read or written, or `patience`
+    # milliseconds have passed. Returns the patience for the next time,
+    # twice as long up to `LONGEST_WAIT`, or why there's no next time.
+    private def pause(patience : Int64, write : Bool) : Int64 | IoError
+      until_then = Os.clock_mono + patience * 1_000_000
+      return IoError.other("Cancelled") if Net.wait_until(@shared.borrow.fd, write, until_then) == 1
+      return closed_stream if closed?
+      patience < LONGEST_WAIT ? patience * 2 : LONGEST_WAIT
+    end
+  end
+end

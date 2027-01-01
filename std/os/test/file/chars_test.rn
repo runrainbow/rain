@@ -1,0 +1,125 @@
+require "./support"
+
+# Each character's bytes, and every beginning of them.
+private struct Table
+  property whole : Set(Int64)
+  property part : Set(Int64)
+end
+
+# Up to four bytes as one number, the count included.
+private def packed(bytes : Array(UInt8)) : Int64
+  bytes.reduce(1) { |n, b| n << 8 | b.to_i64 }
+end
+
+private def table : Table
+  whole = Set(Int64).new
+  part = Set(Int64).new
+  code = 128
+  while code <= 0x10FFFF
+    code = 0xE000 if code == 0xD800
+    b = code.chr.to_s.bytes
+    whole << packed(b) if b.size < 4
+    n = 1
+    while n < b.size
+      part << packed(b[0, n])
+      n += 1
+    end
+    code += 1
+  end
+  Table.new(whole: whole, part: part)
+end
+
+test "every beginning of a character is one, and nothing else is" do
+  t = table
+  a = 0
+  while a < 256
+    one = [a.to_u8]
+    assert_eq(Io.inside_char?(one), t.part.includes?(packed(one)))
+    b = 0
+    while b < 256
+      two = [a.to_u8, b.to_u8]
+      want = t.part.includes?(packed(two)) || t.part.includes?(packed([b.to_u8]))
+      assert_eq(Io.inside_char?(two), want)
+      if a >= 0xC0
+        c = 0
+        while c < 256
+          three = [a.to_u8, b.to_u8, c.to_u8]
+          want = t.part.includes?(packed(three)) || t.part.includes?(packed([b.to_u8, c.to_u8])) || t.part.includes?(packed([c.to_u8]))
+          assert_eq(Io.inside_char?(three), want)
+          c += 1
+        end
+      end
+      b += 1
+    end
+    a += 1
+  end
+  assert(!Io.inside_char?([] of UInt8))
+end
+
+test "every character comes back" do
+  text = ""
+  code = 0
+  while code <= 0x10FFFF
+    code = 0xE000 if code >= 0xD800 && code < 0xE000
+    text << code.chr.to_s
+    code += code < 0x3000 ? 1 : 37
+  end
+  back = ""
+  done(Io::Memory.from(text).each_char { |c| back << c.to_s })
+  assert(back == text)
+  back = ""
+  done(File.write("/tmp/chars", text))
+  done(opened("/tmp/chars").each_char { |c| back << c.to_s })
+  assert(back == text)
+end
+
+# The characters and errors `io` gives, each error as '!'.
+private def spelled(io : I) : String forall I : Io
+  out = ""
+  while true
+    c = io.read_char
+    if c.is_a?(IoError)
+      assert_eq(c.message, "Invalid byte sequence in UTF-8 string")
+      assert(c.kind == IoError::Kind::InvalidInput)
+      out << "!"
+    else
+      return out if c.nil?
+      out << c.to_s
+    end
+  end
+  out
+end
+
+test "bytes that aren't UTF-8" do
+  cases = {
+    # A lone continuation, then a letter.
+    "!a" => [0x80, 97],
+    # Overlong forms.
+    "!!" => [0xC0, 0x80],
+    "!!!" => [0xE0, 0x80, 0x80],
+    "!!!!" => [0xF0, 0x80, 0x80, 0x80],
+    # A surrogate, and past the last character.
+    "!!!x" => [0xED, 0xA0, 0x80, 120],
+    "!!!!x" => [0xF4, 0x90, 0x80, 0x80, 120],
+    "!!" => [0xF5, 0xFF],
+    # Cut short by a letter, by another character, by the end.
+    "!b" => [0xE2, 0x82, 98],
+    "!é" => [0xF0, 0x9F, 0x98, 0xC3, 0xA9],
+    "!" => [0xF0, 0x9F, 0x98],
+    # U+FFFD as it's written is a character.
+    "\u{FFFD}." => [0xEF, 0xBF, 0xBD, 46],
+  }
+  cases.each do |want, numbers|
+    data = numbers.map { |n| n.to_u8 }
+    assert_eq(spelled(Io::Memory.from_bytes(data)), want)
+    assert_eq(spelled(Drip.of(data, 1)), want)
+    done(File.write_bytes("/tmp/bad", data))
+    assert_eq(spelled(opened("/tmp/bad")), want)
+  end
+end
+
+property "characters from bytes, all three ways alike" do |picks : Array(UInt8)|
+  data = picks.map { |n| [0xE2_u8, 0x82_u8, 0xAC_u8, 0xF0_u8, 0x9F_u8, 0x80_u8, 97_u8, 0xC3_u8, 0xED_u8][n.to_i64 % 9] }
+  done(File.write_bytes("/tmp/some", data))
+  spelled(Io::Memory.from_bytes(data)) == spelled(Drip.of(data, 3)) && spelled(Drip.of(data, 1)) == spelled(opened("/tmp/some"))
+end

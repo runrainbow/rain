@@ -1,0 +1,93 @@
+# Fuzz targets for decompression and the zip reader:
+# compressing gives the input back, decompressing arbitrary
+# bytes gives bytes or an IoError, and `Zip::File` and `Zip::Reader` on
+# arbitrary bytes never panic. Seeds in test/corpus/ are valid streams,
+# so mutations stay near valid headers.
+
+require "compress"
+
+fuzz "compress round-trips gzip zlib and deflate" do |data : Array(UInt8)|
+  level = data.empty? ? 6_i32 : (data[0] % 10).to_i32
+  g = Compress::Gzip.decompress(Compress::Gzip.compress(data, level))
+  panic("gzip: #{g.message}") if g.is_a?(IoError)
+  assert_eq(g, data)
+  z = Compress::Zlib.decompress(Compress::Zlib.compress(data, level))
+  panic("zlib: #{z.message}") if z.is_a?(IoError)
+  assert_eq(z, data)
+  d = Compress::Deflate.decompress(Compress::Deflate.compress(data, level))
+  panic("deflate: #{d.message}") if d.is_a?(IoError)
+  assert_eq(d, data)
+  nil
+end
+
+fuzz "decompress takes any bytes" do |data : Array(UInt8)|
+  _ = Compress::Gzip.decompress(data)
+  _ = Compress::Zlib.decompress(data)
+  _ = Compress::Deflate.decompress(data)
+  _ = Compress::Gzip.decompress_string(data)
+  r = Compress::Gzip::Reader.from(Io::Memory.from_bytes(data))
+  if r.is_a?(Compress::Gzip::Reader)
+    _ = r.header
+    while true
+      chunk = r.read_bytes(97)
+      break if chunk.is_a?(IoError) || chunk.empty?
+    end
+  end
+  nil
+end
+
+fuzz "zip reads any bytes" do |data : Array(UInt8)|
+  z = Compress::Zip::File.from_bytes(data.clone)
+  if z.is_a?(Compress::Zip::File)
+    _ = z.comment
+    z.entries.each do |e|
+      _ = e.filename
+      _ = z.read(e.filename)
+    end
+  end
+  r = Compress::Zip::Reader.from(Io::Memory.from_bytes(data))
+  n = 0
+  while n < 64
+    e = r.next_entry!
+    break if e.nil? || e.is_a?(IoError)
+    _ = r.read!
+    n += 1
+  end
+  nil
+end
+
+# An archive that both readers read whole, with as many entries, is the
+# same one to both.
+fuzz "both zip readers see the same" do |data : Array(UInt8)|
+  zip = Compress::Zip::File.from_bytes(data.clone)
+  return if zip.is_a?(IoError)
+  reader = Compress::Zip::Reader.from(Io::Memory.from_bytes(data))
+  seen = {} of String => Array(UInt8)
+  count = 0
+  while true
+    entry = reader.next_entry!
+    return if entry.is_a?(IoError)
+    break if entry.nil?
+    found = reader.read!
+    return if !found.is_a?(Array(UInt8))
+    count += 1
+    seen[entry.filename] = found if !seen.has_key?(entry.filename)
+  end
+  return if count != zip.entries.size
+  zip.entries.each do |entry|
+    found = zip.read(entry.filename)
+    assert(seen[entry.filename]? == found) if found.is_a?(Array(UInt8))
+  end
+  nil
+end
+
+fuzz "a gzip header reads from any bytes" do |data : Array(UInt8)|
+  return if data.empty?
+  header = Compress::Gzip::Header.read(data[0], Io::Memory.from_bytes(data[1, data.size]))
+  return if header.is_a?(IoError)
+  bytes = header.to_bytes
+  again = Compress::Gzip::Header.read(bytes[0], Io::Memory.from_bytes(bytes[1, bytes.size]))
+  # Names that aren't UTF-8 read as U+FFFD, which is written as itself.
+  assert(again.is_a?(Compress::Gzip::Header) && again == header)
+  nil
+end

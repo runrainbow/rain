@@ -1,0 +1,220 @@
+# crates/driver/src/wasm.rs: `rain build --target wasm32-wasi` (SPEC §13):
+# what the program can reach that a one-thread WASI module can't run, as
+# E0910 errors. The standard drops that bind a C library (`tls` over
+# OpenSSL, `compress`, `zstd`, `crypto`) are reported once, where a
+# program calls into one of their functions that reaches C; their
+# functions written only in Rain (`crypto`'s bcrypt) run on WASM.
+
+require "diagnostics"
+require "mir"
+
+# wasm.rs's functions.
+#
+# ```rain
+# Wasm.c_drop_what("tls") # => "TLS (`require \"tls\"`, OpenSSL)"
+# ```
+module Wasm
+  # A standard drop over a C library, and what E0910 calls it (Rust's
+  # `C_DROPS`); nil for other drops.
+  def self.c_drop_what(name : String) : String?
+    return "TLS (`require \"tls\"`, OpenSSL)" if name == "tls"
+    return "compression (`require \"compress\"`, zlib)" if name == "compress"
+    return "Zstandard (`require \"zstd\"`, libzstd)" if name == "zstd"
+    return "encryption (`require \"crypto\"`'s AES-GCM and PBKDF2, OpenSSL)" if name == "crypto"
+    nil
+  end
+
+  # Which functions call C, directly or through the functions they call.
+  def self.reaching_c(p : Mir::Program) : Array(Bool)
+    reach = [] of Bool
+    p.funcs.each { |_| reach << false }
+    changed = true
+    while changed
+      changed = false
+      i = 0
+      while i < p.funcs.size
+        if !reach[i] && Wasm.calls_c(p, p.funcs[i], reach)
+          reach[i] = true
+          changed = true
+        end
+        i += 1
+      end
+    end
+    reach
+  end
+
+  # Whether a C function is in Rain's own runtime, which every target has:
+  # `base64`'s loops.
+  private def self.in_runtime?(p : Mir::Program, id : Int64) : Bool
+    id < p.externs.size && p.externs[id].c_name.starts_with?("rain_base64_")
+  end
+
+  # Whether `f` calls C, or a function `reach` says does.
+  private def self.calls_c(p : Mir::Program, f : Mir::Function, reach : Array(Bool)) : Bool
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Mir::Statement::Assign(_, rv)
+          case rv
+          in Mir::Rvalue::Call(c, _)
+            case c
+            in Mir::Callee::Extern(e)
+              return true unless Wasm.in_runtime?(p, e)
+            in Mir::Callee::Fn(g)
+              return true if g.index < reach.size && reach[g.index]
+            else
+              nil
+            end
+          in Mir::Rvalue::Spawn(_, g, _, _)
+            return true if g.index < reach.size && reach[g.index]
+          in Mir::Rvalue::ParMap(g, _, _)
+            return true if g.index < reach.size && reach[g.index]
+          else
+            nil
+          end
+        else
+          nil
+        end
+      end
+    end
+    false
+  end
+
+  # What E0910 calls a call to `g` when `g` reaches C inside a standard
+  # drop over a C library, else nil.
+  private def self.c_drop(p : Mir::Program, reach : Array(Bool), g : Int64) : String?
+    return nil if g >= reach.size || !reach[g]
+    return nil if g >= p.funcs.size
+    d = p.funcs[g].drop
+    return nil if d >= p.drops.size || p.drops[d].core
+    Wasm.c_drop_what(p.drops[d].name)
+  end
+
+  # Every use of fibers, scopes, channels' waiting, sockets or C functions
+  # in code reachable from `main`, an export or a constant.
+  def self.unsupported(p : Mir::Program) : Array(Diagnostics::Diagnostic)
+    seen = Set(Int64).new
+    queue = [] of Int64
+    if m = p.main
+      queue << m.index
+    end
+    p.exports.each { |e| queue << e[0].index }
+    p.globals.each { |g| queue << g[1].index }
+    p.vtables.each { |v| v.methods.each { |f| queue << f.index } }
+    found = [] of {Diagnostics::Span, String}
+    reach = Wasm.reaching_c(p)
+    while f = queue.pop!
+      next if seen.includes?(f)
+      seen << f
+      next if f >= p.funcs.size
+      inside = Wasm.c_drop(p, reach, f)
+      p.funcs[f].blocks.each do |b|
+        b.stmts.each do |st|
+          span = st.span
+          case st.s
+          in Mir::Statement::ScopeEnter then found << {span, "`scope`"}
+          in Mir::Statement::Detach then found << {span, "`spawn_detached`"}
+          in Mir::Statement::Assign(_, rv)
+            case rv
+            in Mir::Rvalue::Spawn then found << {span, "spawning a fiber"}
+            in Mir::Rvalue::Wait then found << {span, "waiting for a fiber"}
+            in Mir::Rvalue::ParMap(g, _, _) then queue << g.index
+            in Mir::Rvalue::Call(c, _)
+              Wasm.call(p, reach, inside, c, span, mut queue, mut found)
+            else
+              nil
+            end
+          else
+            nil
+          end
+        end
+      end
+    end
+    # Rust's stable sort by (file, start), then dedup by the same key.
+    sorted = Wasm.sort(found)
+    out = [] of Diagnostics::Diagnostic
+    last : {Int64, Int64}? = nil
+    sorted.each do |x|
+      k = {x[0].file, x[0].start}
+      if last != k
+        last = k
+        d = Diagnostics::Diagnostic.at("E0910", "#{x[1]} isn't available on WASM", x[0])
+        d.help = "the wasm32-wasi target runs one thread: no fibers, channels, sockets, TLS or C calls (SPEC §13)"
+        out << d
+      end
+    end
+    out
+  end
+
+  # One call's E0910, or its callee to visit.
+  private def self.call(p : Mir::Program, reach : Array(Bool), inside : String?, c : Mir::Callee, span : Diagnostics::Span, mut queue : Array(Int64), mut found : Array({Diagnostics::Span, String})) : Nil
+    case c
+    in Mir::Callee::Fn(g)
+      what = Wasm.c_drop(p, reach, g.index)
+      if inside.nil? && !what.nil?
+        found << {span, what}
+      else
+        queue << g.index
+      end
+    in Mir::Callee::Net(op)
+      if op != "wait_readable" && op != "wait_writable" && op != "wait_until"
+        found << {span, "sockets"}
+      end
+    in Mir::Callee::Os(op)
+      if op == "hostname"
+        found << {span, "the host name"}
+      elsif op == "signal_watch"
+        found << {span, "catching signals"}
+      elsif o = Mir.os_op(op)
+        found << {span, "running another program"} if o.cap == Mir::OsCap::Exec
+      end
+    in Mir::Callee::Extern(e)
+      found << {span, "calling C"} unless Wasm.in_runtime?(p, e)
+    in Mir::Callee::Sched(op)
+      if op != "sleep" && op != "current" && op != "cancelled?"
+        found << {span, "waiting on another fiber (a channel, a lock)"}
+      end
+    else
+      nil
+    end
+    nil
+  end
+
+  # A stable merge sort by (file, start).
+  private def self.sort(own xs : Array({Diagnostics::Span, String})) : Array({Diagnostics::Span, String})
+    return xs if xs.size < 2
+    mid = xs.size // 2
+    left = [] of {Diagnostics::Span, String}
+    right = [] of {Diagnostics::Span, String}
+    i = 0
+    xs.each do |x|
+      if i < mid
+        left << x.clone
+      else
+        right << x.clone
+      end
+      i += 1
+    end
+    left = Wasm.sort(left)
+    right = Wasm.sort(right)
+    out = [] of {Diagnostics::Span, String}
+    a = 0
+    b = 0
+    while a < left.size || b < right.size
+      take_left = b >= right.size
+      if !take_left && a < left.size
+        l = left[a][0]
+        r = right[b][0]
+        take_left = l.file < r.file || (l.file == r.file && l.start <= r.start)
+      end
+      if take_left
+        out << left[a].clone
+        a += 1
+      else
+        out << right[b].clone
+        b += 1
+      end
+    end
+    out
+  end
+end

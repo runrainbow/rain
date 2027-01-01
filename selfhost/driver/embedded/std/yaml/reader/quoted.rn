@@ -1,0 +1,215 @@
+require "../bytes"
+require "../reader"
+require "./places"
+require "./scalars"
+
+private struct Reader
+  # Reads the scalar in the double quotes that begin at `@at`.
+  private(drop) def double_quoted!(parent : Int64) : Scalar
+    start = @at
+    from = start &+ 1
+    to = quoted_end(from, QUOTE)
+    if byte_of(@text, to) == QUOTE
+      return quoted!(start, to, nil)
+    end
+    text = ""
+    while true
+      b = byte_of(@text, to)
+      # White space before a line break isn't part of it.
+      stop = break?(b) ? white_start(from, to) : to
+      text << @text.byte_slice(from, stop - from) if stop > from
+      if b == QUOTE
+        return quoted!(start, to, text)
+      elsif b == BACKSLASH && break?(byte_of(@text, to &+ 1))
+        # A backslash at a line's end joins it to the next as it is.
+        breaks = 0
+        from = next_line!(to &+ 1, start, parent, mut breaks)
+        text << "\n" * (breaks - 1)
+      elsif b == BACKSLASH
+        from = escape!(mut text, to)
+      elsif break?(b)
+        breaks = 0
+        from = next_line!(to, start, parent, mut breaks)
+        fold!(mut text, breaks)
+      else
+        unfinished!(start)
+      end
+      break if failed?
+      to = quoted_end(from, QUOTE)
+    end
+    Scalar.new(at: start, from: start, to: start)
+  end
+
+  # Reads the scalar in the single quotes that begin at `@at`. Two of them
+  # stand for one in it.
+  private(drop) def single_quoted!(parent : Int64) : Scalar
+    start = @at
+    from = start &+ 1
+    to = quoted_end(from, APOSTROPHE)
+    if byte_of(@text, to) == APOSTROPHE && byte_of(@text, to &+ 1) != APOSTROPHE
+      return quoted!(start, to, nil)
+    end
+    text = ""
+    while true
+      b = byte_of(@text, to)
+      # White space before a line break isn't part of it.
+      stop = break?(b) ? white_start(from, to) : to
+      text << @text.byte_slice(from, stop - from) if stop > from
+      if b == APOSTROPHE
+        return quoted!(start, to, text) if byte_of(@text, to &+ 1) != APOSTROPHE
+        text << "'"
+        from = to &+ 2
+      elsif break?(b)
+        breaks = 0
+        from = next_line!(to, start, parent, mut breaks)
+        fold!(mut text, breaks)
+      else
+        unfinished!(start)
+      end
+      break if failed?
+      to = quoted_end(from, APOSTROPHE)
+    end
+    Scalar.new(at: start, from: start, to: start)
+  end
+
+  # The scalar in quotes from `start` to `stop`, which it goes past. What's
+  # in it may have characters that are odd elsewhere.
+  private def quoted!(start : Int64, stop : Int64, own made : String?) : Scalar
+    took!(stop &+ 1)
+    @odd = odd_from(@text, stop) if @odd > start && @odd < stop
+    Scalar.new(at: start, from: start &+ 1, to: stop, made: made)
+  end
+
+  private def unfinished!(start : Int64) : Nil
+    stop!("found unexpected end of stream while scanning a quoted scalar", start)
+  end
+
+  # Where the first byte from `from` on is that ends a quoted scalar or its
+  # line, or stands for something else: `quote`, a line break, or in double
+  # quotes a backslash.
+  private def quoted_end(from : Int64, quote : UInt8) : Int64
+    at = from
+    if quote == QUOTE
+      while b = @text.byte_at_or_nil(at)
+        break if b == QUOTE || b == BACKSLASH || break?(b)
+        at = at &+ 1
+      end
+    else
+      while b = @text.byte_at_or_nil(at)
+        break if b == APOSTROPHE || break?(b)
+        at = at &+ 1
+      end
+    end
+    at
+  end
+
+  # Where the white space begins that ends at `to`, but at least `from`.
+  private def white_start(from : Int64, to : Int64) : Int64
+    at = to
+    while at > from && (byte_of(@text, at &- 1) == SPACE || byte_of(@text, at &- 1) == TAB)
+      at = at &- 1
+    end
+    at
+  end
+
+  # Goes on in the quoted scalar that began at `start` after the line break
+  # at `at`, and adds to `breaks` how many there are. Where its next text
+  # is.
+  private def next_line!(at : Int64, start : Int64, parent : Int64, mut breaks : Int64) : Int64
+    @at = at
+    while break?(byte_of(@text, @at))
+      new_line!(@at)
+      breaks += 1
+      if marker?(@at)
+        stop!("found unexpected document indicator while scanning a quoted scalar", @at)
+        return 0
+      end
+      spaces = spaces_end(@at) - @at
+      @at = white_end(@at)
+      least = @in_flow ? @flow_indent : parent + 1
+      if spaces < least && !break?(byte_of(@text, @at)) && @at < @text.bytesize
+        stop!("bad indentation of a quoted scalar", @at)
+        return 0
+      end
+    end
+    @at
+  end
+
+  # Adds what the escape at byte `at` stands for. Where the text goes on.
+  private def escape!(mut text : String, at : Int64) : Int64
+    digits = 0
+    case byte_of(@text, at &+ 1)
+    when 120_u8 then digits = 2
+    when 117_u8 then digits = 4
+    when 85_u8 then digits = 8
+    when 0_u8
+      # The text ends here, which is what's wrong.
+      return at &+ 1
+    else
+      known = escaped(byte_of(@text, at &+ 1))
+      if known.nil?
+        stop!("found unknown escape character while parsing a quoted scalar", at)
+        return 0
+      end
+      text << known
+      return at &+ 2
+    end
+
+    after = at &+ 2 &+ digits
+    code = hex_at(at &+ 2, digits)
+    if code >= 0xD800 && code <= 0xDBFF && digits == 4 && byte_of(@text, after) == BACKSLASH && byte_of(@text, after &+ 1) == 117_u8
+      # JSON writes a character past U+FFFF as two halves with ten bits
+      # each.
+      low = hex_at(after &+ 2, 4)
+      if low >= 0xDC00 && low <= 0xDFFF
+        code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+        after = after &+ 6
+      end
+    end
+    if code < 0 || code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF
+      stop!("found an escape that isn't a character while parsing a quoted scalar", at)
+      return 0
+    end
+    text << code.chr.to_s
+    after
+  end
+
+  # The number the `count` hexadecimal digits at `at` are, or -1 if they
+  # aren't there.
+  private def hex_at(at : Int64, count : Int64) : Int64
+    value = 0
+    i = at
+    while i < at + count
+      digit = hex_value(byte_of(@text, i))
+      return -1 if digit > 15
+      value = value * 16 + digit
+      i += 1
+    end
+    value
+  end
+end
+
+# What a backslash and `letter` stand for, or nil.
+private def escaped(letter : UInt8) : String?
+  case letter
+  when QUOTE then "\""
+  when SLASH then "/"
+  when BACKSLASH then "\\"
+  when SPACE then " "
+  when TAB, 116_u8 then "\t"
+  when ZERO then "\u{0}"
+  when 97_u8 then "\u{7}"
+  when 98_u8 then "\u{8}"
+  when 101_u8 then "\u{1b}"
+  when 102_u8 then "\u{c}"
+  when 110_u8 then "\n"
+  when 114_u8 then "\r"
+  when 118_u8 then "\u{b}"
+  when 78_u8 then "\u{85}"
+  when UNDERSCORE then "\u{a0}"
+  when 76_u8 then "\u{2028}"
+  when 80_u8 then "\u{2029}"
+  else
+    nil
+  end
+end

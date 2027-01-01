@@ -1,0 +1,256 @@
+require "./file"
+require "./file/paths"
+require "./file/open_file"
+
+# Folders.
+#
+# ```rain
+# path = File.join(Dir.tempdir, "dir-example")
+# Dir.mkdir_p(File.join(path, "a", "b")) # => nil
+# Dir.children(path) # => ["a"]
+# _ = Dir.delete(File.join(path, "a", "b"))
+# _ = Dir.delete(File.join(path, "a"))
+# Dir.delete(path) # => nil
+# ```
+struct Dir
+  # The working directory.
+  #
+  # ```rain
+  # here = Dir.current
+  # here.is_a?(String) && File.directory?(here) # => true
+  # ```
+  def self.current : String | IoError
+    path = Os.cwd
+    Os.error > 0 ? IoError.from_errno(Os.error, "Error getting current directory", "") : path
+  end
+
+  # Changes the working directory, for the whole program.
+  #
+  # ```rain
+  # Dir.cd("/") # => nil
+  # Dir.current # => "/"
+  # ```
+  def self.cd(path : String) : Nil | IoError
+    outcome(Os.chdir(path), "Error while changing directory", path)
+  end
+
+  # Changes the working directory while the block runs, and returns the
+  # block's value. It goes back also when the block returns early or panics.
+  # Going back is by path, and an error if nothing's there any more. Other
+  # fibers see the change too.
+  #
+  # ```rain
+  # _ = Dir.cd(Dir.tempdir)
+  # before = Os.cwd
+  # Dir.cd("/") { Dir.current } # => "/"
+  # Os.cwd == before # => true
+  # ```
+  def self.cd(path : String, & : () -> T) : T | IoError forall T
+    back = DirWayBack.new(path: try current)
+    try cd(path)
+    value = yield
+    try back.go!
+    value
+  end
+
+  # The folder for temporary files, without a separator at its end: `TMPDIR`
+  # or `/tmp`; on Windows the first of `TMP`, `TEMP` and `USERPROFILE` that's
+  # set, or `C:\Windows\Temp`.
+  #
+  # ```rain
+  # File.directory?(Dir.tempdir) # => true
+  # ```
+  def self.tempdir : String
+    names = Os.windows? ? ["TMP", "TEMP", "USERPROFILE"] : ["TMPDIR"]
+    names.each do |name|
+      path = Os.env_get(name)
+      return without_last_separator(path) if !path.empty?
+    end
+    Os.windows? ? "C:\\Windows\\Temp" : "/tmp"
+  end
+
+  # `path` without separators at its end, unless they're the root's.
+  private def self.without_last_separator(path : String) : String
+    size = path.bytesize
+    while size > 1 && separator?(path.byte_at(size - 1)) && path.byte_at(size - 2) != 58_u8
+      size -= 1
+    end
+    path.byte_slice(0, size)
+  end
+
+  private def self.separator?(byte : UInt8) : Bool = byte == 47_u8 || (Os.windows? && byte == 92_u8)
+
+  # The names of what's in a folder, sorted by bytes, without `.` and `..`.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "children-example")
+  # _ = Dir.mkdir(path)
+  # Dir.children(path) # => []
+  # _ = Dir.delete(path)
+  # ```
+  def self.children(path : String) : Array(String) | IoError
+    names = Os.list_dir(path)
+    Os.error > 0 ? IoError.from_errno(Os.error, "Error opening directory", path) : names
+  end
+
+  # `children`, after `.` and `..`.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "entries-example")
+  # _ = Dir.mkdir(path)
+  # Dir.entries(path) # => [".", ".."]
+  # _ = Dir.delete(path)
+  # ```
+  def self.entries(path : String) : Array(String) | IoError
+    names = [".", ".."]
+    names.concat!(try children(path))
+    names
+  end
+
+  # Runs the block with each of the `children`.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "each-child-example")
+  # _ = Dir.mkdir_p(File.join(path, "a"))
+  # seen = [] of String
+  # Dir.each_child(path) { |name| seen << name } # => nil
+  # seen # => ["a"]
+  # _ = Dir.delete(File.join(path, "a"))
+  # _ = Dir.delete(path)
+  # ```
+  def self.each_child(path : String, & : String -> Nil) : Nil | IoError
+    names = try children(path)
+    names.each { |name| yield name }
+    nil
+  end
+
+  # Whether `path` leads to a folder.
+  #
+  # ```rain
+  # Dir.exists?(Dir.tempdir) # => true
+  # ```
+  def self.exists?(path : String) : Bool = File.directory?(path)
+
+  # Whether `path` leads to a folder with nothing in it.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "empty-dir-example")
+  # Dir.empty?(path) # => false
+  # _ = Dir.mkdir(path)
+  # Dir.empty?(path) # => true
+  # _ = Dir.delete(path)
+  # ```
+  def self.empty?(path : String) : Bool
+    names = children(path)
+    names.is_a?(Array(String)) && names.empty?
+  end
+
+  # Makes a folder, with these permissions less the umask. It's an error if
+  # anything has the path already, a symlink too.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "mkdir-example")
+  # Dir.mkdir(path, 0o700) # => nil
+  # Dir.mkdir(path).is_a?(IoError) # => true
+  # _ = Dir.delete(path)
+  # ```
+  def self.mkdir(path : String, mode : Int64 = 0o777) : Nil | IoError
+    outcome(make(path, mode), "Unable to create directory", path)
+  end
+
+  private def self.make(path : String, mode : Int64) : Int64
+    permissions?(mode) ? Os.mkdir(path, mode) : -INVALID
+  end
+
+  # Makes a folder and those above it that are missing. One that's there, or
+  # that somebody else makes at the same moment, is fine; a file in the way
+  # is an error. Those above get the owner's right to write and enter beside
+  # `mode`, or nothing could be made in them.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "mkdir-p-example")
+  # Dir.mkdir_p(File.join(path, "a")) # => nil
+  # Dir.mkdir_p(File.join(path, "a")) # => nil
+  # _ = Dir.delete(File.join(path, "a"))
+  # _ = Dir.delete(path)
+  # ```
+  def self.mkdir_p(path : String, mode : Int64 = 0o777) : Nil | IoError
+    result = make_or_find(path, mode)
+    return outcome(result, "Unable to create directory", path) if !missing?(result)
+    # Up to the first folder that can be made, then down again. The system
+    # has refused by now any path so long that this would take a while.
+    above = ends_of_parents(path)
+    i = above.size
+    while missing?(result) && i > 0
+      i -= 1
+      result = make_or_find(path.byte_slice(0, above[i]), mode | 0o300)
+    end
+    while result >= 0 && i + 1 < above.size
+      i += 1
+      result = make_or_find(path.byte_slice(0, above[i]), mode | 0o300)
+    end
+    result = make_or_find(path, mode) if result >= 0
+    outcome(result, "Unable to create directory", path)
+  end
+
+  # `make`, where a folder that's there already will do. Asking comes
+  # after trying, whatever the system had against it: some give another
+  # error than "exists" for a root or on a disk that can't be written.
+  private def self.make_or_find(path : String, mode : Int64) : Int64
+    result = make(path, mode)
+    result < 0 && !missing?(result) && permissions?(mode) && exists?(path) ? 0 : result
+  end
+
+  private def self.missing?(result : Int64) : Bool
+    result < 0 && IoError.kind_of(-result) == IoError::Kind::NotFound
+  end
+
+  # Where in `path` the paths of the folders above it end, the outermost
+  # first.
+  private def self.ends_of_parents(path : String) : Array(Int64)
+    ends = [] of Int64
+    i = 1
+    while i < path.bytesize
+      ends << i if separator?(path.byte_at(i)) && !separator?(path.byte_at(i - 1))
+      i += 1
+    end
+    ends
+  end
+
+  # Deletes an empty folder.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "rmdir-example")
+  # _ = Dir.mkdir(path)
+  # Dir.delete(path) # => nil
+  # Dir.delete(path).is_a?(IoError) # => true
+  # ```
+  def self.delete(path : String) : Nil | IoError
+    outcome(Os.rmdir(path), "Unable to remove directory", path)
+  end
+
+  # Deletes an empty folder and returns whether that worked.
+  #
+  # ```rain
+  # path = File.join(Dir.tempdir, "rmdir-if-example")
+  # _ = Dir.mkdir(path)
+  # Dir.delete?(path) # => true
+  # Dir.delete?(path) # => false
+  # ```
+  def self.delete?(path : String) : Bool = Os.rmdir(path) >= 0
+end
+
+# Goes back to a folder when it's dropped, unless `go!` did.
+private struct DirWayBack
+  @path : String
+  @gone : Bool = false
+
+  def go! : Nil | IoError
+    @gone = true
+    Dir.cd(@path)
+  end
+
+  def finalize
+    _ = go! if !@gone
+  end
+end

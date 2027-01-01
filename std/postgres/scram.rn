@@ -1,0 +1,128 @@
+require "base64"
+require "crypto"
+require "digest"
+require "./errors"
+require "./saslprep"
+require "./bytes"
+
+# The fewest times a server may have the password hashed: what RFC 7677
+# asks for, and PostgreSQL's own number. Fewer would make the proof, which
+# whoever poses as the server gets to keep, that much quicker to guess
+# passwords against.
+private MIN_ITERATIONS = 4_096
+# The most. The count comes from a server that hasn't proved who it is, and
+# hashing holds this thread, where no timeout reaches it. This many take
+# about 0.15 s, and it's three times what OWASP asks for in 2026 (600,000).
+private MAX_ITERATIONS = 2_000_000
+
+private SCRAM = "SCRAM-SHA-256"
+private SCRAM_PLUS = "SCRAM-SHA-256-PLUS"
+
+# What says how the login is tied to the TLS connection (RFC 5802, "gs2").
+@[Derive(Clone)]
+private enum Binding
+  # There's nothing to tie it to, or no way.
+  Unable
+  # The client could, but the server didn't offer it. A server that did
+  # then knows someone took its offer away, and refuses.
+  NotOffered
+  # Tied to the server's certificate, of which this is the hash.
+  Certificate(hash : Array(UInt8))
+end
+
+# The client's side of SCRAM-SHA-256: it proves to the server that it knows
+# the password without showing it, and has the server prove that it knows
+# it too.
+private struct Scram
+  @password : Array(UInt8)
+  # The header, and the bytes that go back to the server with the proof.
+  @header : String
+  # The user's name, "" but for the RFC's example: the server takes it from
+  # the start of the login and passes over one here.
+  @user : String
+  @bound : Array(UInt8)
+  @nonce : String
+  # What the server must send to prove that it knows the password.
+  @expected : Array(UInt8) = [] of UInt8
+
+  def self.begin(password : String, binding : Binding, nonce : String, user : String = "") : Scram
+    header = case binding
+             in Unable then "n,,"
+             in NotOffered then "y,,"
+             in Certificate(hash) then "p=tls-server-end-point,,"
+             end
+    bound = header.bytes
+    case binding
+    in Certificate(hash) then append_run(hash, 0, hash.size, mut bound)
+    in Unable, NotOffered then nil
+    end
+    Scram.new(password: prepared_password(password), header: header, user: user.clone, bound: bound, nonce: nonce.clone)
+  end
+
+  # The part of the first message that the proof covers.
+  private def opening : String = "n=#{@user},r=#{@nonce}"
+
+  def first_message : String = @header + opening
+
+  # The answer to the server's first message, with the proof.
+  def answer!(challenge : String) : String | PostgresError
+    parts = challenge.split(",")
+    if parts.size < 3 || !parts[0].starts_with?("r=") || !parts[1].starts_with?("s=") || !parts[2].starts_with?("i=")
+      return PostgresError.protocol("the server's login challenge can't be read")
+    end
+    nonce = parts[0].byte_slice(2)
+    # One that's someone else's, or only ours, is from another login.
+    if !nonce.starts_with?(@nonce) || nonce.bytesize == @nonce.bytesize
+      return PostgresError.of(PostgresError::Kind::Auth, "the server's login challenge doesn't go on from this login's own")
+    end
+    if nonce.bytes.any? { |b| b <= 32_u8 || b >= 127_u8 }
+      return PostgresError.protocol("the server's login challenge can't be read")
+    end
+    salt = Base64.decode(parts[1].byte_slice(2))
+    if !salt.is_a?(Array(UInt8)) || salt.empty? || Base64.strict_encode_bytes(salt) != parts[1].byte_slice(2)
+      return PostgresError.protocol("the server's login challenge can't be read")
+    end
+    iterations = small_number(parts[2].byte_slice(2)) || return PostgresError.protocol("the server's login challenge can't be read")
+    if iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS
+      return PostgresError.of(PostgresError::Kind::Auth, "the server wants the password hashed #{iterations} times, and only #{MIN_ITERATIONS} to #{MAX_ITERATIONS} are taken (the setting scram_iterations, when the password was set)")
+    end
+    salted = Crypto::Pkcs5.pbkdf2_hmac_bytes(@password, salt, iterations, Digest::Algorithm::Sha256, key_size: 32)
+    @password.wipe!
+    return PostgresError.of(PostgresError::Kind::Auth, "the password can't be hashed here: #{printable(salted.message, 200)}") if salted.is_a?(Crypto::CryptoError)
+    unproved = "c=#{Base64.strict_encode_bytes(@bound)},r=#{nonce}"
+    covered = "#{opening},#{challenge},#{unproved}".bytes
+    client_key = Digest::Hmac.digest_bytes(salted, "Client Key".bytes)
+    proof = Digest::Hmac.digest_bytes(Digest::Sha256.digest_bytes(client_key), covered)
+    i = 0
+    while i < proof.size
+      proof[i] = proof[i] ^ client_key[i]
+      i += 1
+    end
+    server_key = Digest::Hmac.digest_bytes(salted, "Server Key".bytes)
+    @expected = Digest::Hmac.digest_bytes(server_key, covered)
+    salted.wipe!
+    client_key.wipe!
+    server_key.wipe!
+    "#{unproved},p=#{Base64.strict_encode_bytes(proof)}"
+  end
+
+  # Checks the server's last message: nil when it holds the server's proof.
+  def check(ending : String) : Nil | PostgresError
+    first = ending.split(",")[0]
+    if first.starts_with?("v=")
+      proof = Base64.decode(first.byte_slice(2))
+      if proof.is_a?(Array(UInt8)) && !@expected.empty? && Crypto::Subtle.constant_time_compare_bytes(proof, @expected)
+        return nil
+      end
+    elsif first.starts_with?("e=")
+      return PostgresError.of(PostgresError::Kind::Auth, "the server refused the login: #{printable(first.byte_slice(2), 100)}")
+    end
+    PostgresError.of(PostgresError::Kind::Auth, "the server didn't prove that it knows the password: it may not be the server it says it is")
+  end
+end
+
+# A count written in digits, without a sign or a zero in front.
+private def small_number(text : String) : Int64?
+  return nil if text.empty? || text.bytesize > 10 || text.byte_at(0) == 48_u8 || text.bytes.any? { |b| b < 48_u8 || b > 57_u8 }
+  text.to_i64
+end

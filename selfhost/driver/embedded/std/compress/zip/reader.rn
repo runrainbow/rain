@@ -1,0 +1,169 @@
+require "../bytes"
+require "../defaults"
+require "../errors"
+require "../intake"
+require "../unpacker"
+require "../wrapping"
+require "./contents"
+require "./entry"
+require "./label"
+require "./record"
+
+# Where a zip reader is in its archive.
+private struct Stream
+  @io : Io
+  @limit : Int64
+  @unpacker : Unpacker
+  # The entry `next!` came to, until its data is behind.
+  @record : Record? = nil
+  @name : String = ""
+  # Whether there were any entries.
+  @any : Bool = false
+  @ended : Bool = false
+  # What went wrong. Nothing says where to go on after that.
+  @failure : IoError? = nil
+
+  def next! : Zip::Entry | IoError | Nil
+    found = advance!
+    @failure = copy_of(found) if found.is_a?(IoError)
+    found
+  end
+
+  private def advance! : Zip::Entry | IoError | Nil
+    if failure = @failure
+      return copy_of(failure)
+    end
+    try pass_over!
+    return nil if @ended
+    offset = @unpacker.intake.passed
+    try @unpacker.intake.need!(@io, 4)
+    signature = little(@unpacker.intake.data, @unpacker.intake.at, 4)
+    if signature == (@any ? CENTRAL_SIGNATURE : END_SIGNATURE)
+      @ended = true
+      return nil
+    end
+    record = try read_local!(mut @unpacker.intake, @io)
+    record.offset = offset
+    if record.two_names?(@unpacker.intake.data)
+      return bad_entry(record.name(@unpacker.intake.data), TWO_NAMES)
+    end
+    entry = record.entry(@unpacker.intake.data)
+    @unpacker.intake.use!(record.stop - @unpacker.intake.at)
+    @record = record
+    @name = entry.filename
+    @any = true
+    entry
+  end
+
+  # Moves past the data of the entry it's at, if it wasn't read.
+  private def pass_over! : IoError?
+    record = @record || return nil
+    if record.descriptor?
+      try unstreamable(record)
+      _ = try stream_contents!(mut @unpacker, @io, @name, record, Int64::MAX, keep: false)
+    else
+      try @unpacker.intake.skip!(@io, record.compressed)
+    end
+    @record = nil
+    nil
+  end
+
+  def read! : Array(UInt8) | IoError | Nil
+    if failure = @failure
+      return copy_of(failure)
+    end
+    record = @record || return nil
+    # `next!` can still go past the entry after these.
+    if record.descriptor?
+      try unstreamable(record)
+    else
+      try refusal(@name, record, @limit)
+    end
+    data = record.descriptor? ? stream_contents!(mut @unpacker, @io, @name, record, @limit, keep: true) : read_contents!(mut @unpacker, @io, @name, record)
+    @failure = copy_of(data) if data.is_a?(IoError)
+    @record = nil
+    data
+  end
+
+  # An error if nothing shows where the data of an entry ends, whose sizes
+  # follow it.
+  private def unstreamable(record : Record) : IoError?
+    try unreadable(@name, record)
+    return nil if !record.stored?
+    IoError.invalid_data("Can't stream a stored entry whose size follows its data (#{label(@name)}); read it with Zip::File")
+  end
+end
+
+module Zip
+  # An archive read from front to back, from an `Io` that needn't be able to
+  # go back, such as a connection. It sees each entry's own header and not
+  # the directory, which comes last, so entries have no comments. When all
+  # of the archive is there, `File` is the better choice, and the only one
+  # for checking an archive that others will open: they go by the directory,
+  # which may leave out an entry this shows, or have one this doesn't.
+  #
+  # After an error in an entry's data, or between entries, every call is
+  # that error: nothing says where the next entry begins.
+  #
+  # ```rain
+  # require "compress"
+  #
+  # io = Io::Memory.from_bytes(Compress::Zip.build([{"a.txt", "rain".bytes}, {"b.txt", "snow".bytes}]))
+  # reader = Compress::Zip::Reader.from(io)
+  # entry = reader.next_entry!
+  # entry.is_a?(Compress::Zip::Entry) && entry.filename == "a.txt" # => true
+  # entry = reader.next_entry!
+  # entry.is_a?(Compress::Zip::Entry) && entry.filename == "b.txt" # => true
+  # reader.read! == "snow".bytes # => true
+  # reader.next_entry!.nil? # => true
+  # ```
+  struct Reader
+    private new
+
+    @stream : Stream
+
+    # A reader of the archive that `io` holds from here on. Reading an entry
+    # of more than `max_size` bytes is an error. It reads ahead, and stops
+    # somewhere in the directory or after it.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # reader = Compress::Zip::Reader.from(Io::Memory.from_bytes(Compress::Zip.build([{"a", [1_u8, 2_u8]}])), max_size: 1)
+    # reader.next_entry!.is_a?(Compress::Zip::Entry) # => true
+    # reader.read!.is_a?(IoError) # => true
+    # ```
+    def self.from(own io : Io, max_size : Int64 = MAX_SIZE) : Reader
+      Reader.new(Stream.new(io: io, limit: Math.max(max_size, 0), unpacker: Unpacker.of(Wrapping::Bare, Intake.new)))
+    end
+
+    # The next entry, or nil after the last. It moves past the current one's
+    # data if that wasn't read.
+    #
+    # An entry may not say how large it is until after its data; its sizes
+    # and CRC are 0 here then.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # reader = Compress::Zip::Reader.from(Io::Memory.from_bytes(Compress::Zip.build([{"a", [1_u8]}])))
+    # reader.next_entry!.nil? # => false
+    # reader.next_entry!.nil? # => true
+    # ```
+    def next_entry! : IoError | Entry | Nil = @stream.next!
+
+    # What the current entry holds. Nil before the first and after the last,
+    # and if it was read already.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # reader = Compress::Zip::Reader.from(Io::Memory.from_bytes(Compress::Zip.build([{"a", [1_u8]}])))
+    # reader.read!.nil? # => true
+    # reader.next_entry!.nil? # => false
+    # reader.read! == [1_u8] # => true
+    # reader.read!.nil? # => true
+    # ```
+    def read! : IoError | Array(UInt8) | Nil = @stream.read!
+  end
+end

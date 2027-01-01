@@ -1,0 +1,113 @@
+# A WebSocket proc's panic ends only its socket (SPEC §7): the connection
+# closes, its report goes to stderr, and another socket opened before it
+# keeps echoing.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# A client frame: final, masked with a fixed key.
+def client_frame(opcode : UInt8, payload : Array(UInt8)) : Array(UInt8)
+  key = [1_u8, 2_u8, 3_u8, 4_u8]
+  out = [0x80_u8 | opcode]
+  n = payload.size
+  if n < 126
+    out << (0x80 | n).to_u8
+  else
+    out << 254_u8
+    out << (n // 256).to_u8
+    out << (n % 256).to_u8
+  end
+  key.each { |b| out << b }
+  i = 0
+  while i < n
+    out << (payload[i] ^ key[i % 4])
+    i += 1
+  end
+  out
+end
+
+def read_exact(conn : TcpStream, n : Int64) : Array(UInt8) | IoError | Cancelled
+  out = [] of UInt8
+  while out.size < n
+    chunk = try conn.read_bytes(n - out.size)
+    return out if chunk.empty?
+    chunk.each { |b| out << b }
+  end
+  out
+end
+
+# A server frame, as "opcode: text".
+def server_frame(conn : TcpStream) : String | IoError | Cancelled
+  head = try read_exact(conn, 2)
+  return "closed" if head.size < 2
+  size = (head[1] & 0x7f_u8).to_i64
+  if size == 126
+    b = try read_exact(conn, 2)
+    size = b[0].to_i64 * 256 + b[1].to_i64
+  end
+  payload = try read_exact(conn, size)
+  text = if (head[0] & 0x0f_u8) == 0x8_u8 && payload.size >= 2
+           "code #{payload[0].to_i64 * 256 + payload[1].to_i64}"
+         else
+           String.from_bytes(payload)
+         end
+  "#{head[0] & 0x0f_u8} (#{text.size} chars): #{text.size > 40 ? text[0, 40] + "..." : text}"
+end
+
+def open_socket(port : Int64, key : String) : TcpStream | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    reply << try conn.read(1)
+  end
+  puts reply.split("\r\n")[0]
+  conn
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  calm = try open_socket(port, "dGhlIHNhbXBsZSBub25jZQ==")
+  puts try server_frame(calm)
+  bad = try open_socket(port, "x3JJHMbDL1EzLkh9GBhXDw==")
+  puts try server_frame(bad)
+  # Its proc indexes past the end of the message's words.
+  try bad.write_bytes(client_frame(0x1_u8, "boom".bytes))
+  puts try server_frame(bad)
+  try calm.write_bytes(client_frame(0x1_u8, "still there?".bytes))
+  puts try server_frame(calm)
+  Stop.new
+end
+
+sockets = ->(req : Http::Request, ws : Http::WebSocket) {
+  sent = ws.send("welcome")
+  while sent.nil?
+    m = ws.receive
+    break unless m.is_a?(String)
+    words = m.split(" ")
+    sent = ws.send(m == "boom" ? words[3].clone : "echo " + m)
+  end
+  nil
+}
+server = Http::Server.new(websocket: sockets) { |req| Http::Response.text("plain #{req.path}") }
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

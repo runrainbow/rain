@@ -1,0 +1,615 @@
+require "./process/launch"
+require "./process/pipe"
+require "./signal"
+
+# What `Os.process_wait` answers for a child that hasn't ended.
+private RUNNING = -1_i64
+
+# What the fibers sharing a `Process` know about its child. Once the
+# system has been asked for a child's end, its number is free for another
+# process, so `ended` changes, and signals are sent, only by who holds the
+# lock.
+private struct ProcessChild
+  getter lock : Lock
+  # `RUNNING`, or what `Os.process_wait` answered at the end.
+  getter ended : Atomic(Int64)
+end
+
+# What `Process.run` returns: how the program ended and what it wrote.
+#
+# ```rain
+# r = Process.run("echo", ["hello"])
+# if r.is_a?(ProcessResult)
+#   r.output # => "hello\n"
+#   r.success? # => true
+# end
+# ```
+struct ProcessResult
+  # The exit code: 128 plus the signal's number if a signal ended it.
+  #
+  # ```rain
+  # r = Process.run("sh", ["-c", "exit 3"])
+  # r.is_a?(ProcessResult) && r.status == 3 # => true
+  # ```
+  getter status : Int64
+  # What it wrote to standard output; bytes that aren't UTF-8 are U+FFFD.
+  #
+  # ```rain
+  # r = Process.run("echo", ["hello"])
+  # r.is_a?(ProcessResult) && r.output == "hello\n" # => true
+  # ```
+  getter output : String
+  # What it wrote to standard error.
+  #
+  # ```rain
+  # r = Process.run("sh", ["-c", "echo oops >&2"])
+  # r.is_a?(ProcessResult) && r.error == "oops\n" # => true
+  # ```
+  getter error : String
+
+  # Whether it ended by itself with status 0.
+  #
+  # ```rain
+  # r = Process.run("false")
+  # r.is_a?(ProcessResult) && r.success? # => false
+  # ```
+  def success? : Bool = @status == 0
+end
+
+# A program this one started. `run` waits for a program and returns what
+# it wrote; `start` returns at once, to talk to the program while it runs;
+# `exec` replaces this program.
+#
+# There's no shell anywhere: `args` arrive as they are, whatever they hold.
+# (That a program doesn't take an argument from outside for one of its
+# options is for the caller to see to, with `--` before it for instance.)
+# A command without a `/` is looked for in the folders of `PATH`, only the
+# absolute ones.
+#
+# A `Process` is a handle that several fibers, on several threads, may use
+# at once. Dropping it closes its pipes. It doesn't end the program.
+#
+# ```rain
+# p = Process.start("sort", input: :pipe, output: :pipe)
+# if p.is_a?(Process)
+#   _ = p.input.print("b\na\n")
+#   p.input.close
+#   p.output.read # => "a\nb\n"
+#   s = p.wait
+#   s.is_a?(Process::Status) && s.success? # => true
+# end
+# ```
+struct Process
+  # Where a started program's standard stream goes.
+  #
+  # ```rain
+  # p = Process.start("echo", ["hi"], output: :pipe)
+  # p.is_a?(Process) && p.output.gets == "hi" # => true
+  # ```
+  enum Redirect
+    # A pipe to this program: `input`, `output` or `error`.
+    Pipe
+    # The null device: nothing to read, and what's written is dropped.
+    Close
+    # The stream this program has itself.
+    Inherit
+  end
+
+  # How a program ended.
+  #
+  # ```rain
+  # p = Process.start("sh", ["-c", "exit 7"])
+  # s = p.is_a?(Process) ? p.wait : Cancelled.new
+  # s.is_a?(Process::Status) && s.exit_code == 7 # => true
+  # ```
+  struct Status
+    # What it exited with, or 128 plus the number of the signal that ended
+    # it, as a shell gives it.
+    #
+    # ```rain
+    # Process::Status.from_wait(256 + 15).exit_code # => 143
+    # ```
+    getter exit_code : Int64
+    # The signal that ended it, or 0.
+    #
+    # ```rain
+    # Process::Status.from_wait(256 + 15).exit_signal # => 15
+    # ```
+    getter exit_signal : Int64
+
+    # The status for a number from `Os.process_wait`: an exit code, or 256
+    # plus a signal's number.
+    #
+    # ```rain
+    # Process::Status.from_wait(3).exit_code # => 3
+    # ```
+    def self.from_wait(raw : Int64) : Status
+      return Status.new(raw, 0) if raw <= 256
+      signal = raw - 256
+      Status.new(128 + signal, signal)
+    end
+
+    # Whether it ended by itself with code 0.
+    #
+    # ```rain
+    # Process::Status.from_wait(0).success? # => true
+    # ```
+    def success? : Bool = @exit_code == 0
+
+    # Whether it ended by itself, with any code.
+    #
+    # ```rain
+    # Process::Status.from_wait(1).normal_exit? # => true
+    # ```
+    def normal_exit? : Bool = @exit_signal == 0
+
+    # Whether a signal ended it.
+    #
+    # ```rain
+    # Process::Status.from_wait(256 + 9).signal_exit? # => true
+    # ```
+    def signal_exit? : Bool = !normal_exit?
+
+    # `Process::Status[7]`, or `Process::Status[signal 15]`.
+    #
+    # ```rain
+    # Process::Status.from_wait(7).inspect # => "Process::Status[7]"
+    # ```
+    def inspect : String = signal_exit? ? "Process::Status[signal #{@exit_signal}]" : "Process::Status[#{@exit_code}]"
+  end
+
+  # The program's process id. Once the program has been waited for, the
+  # number may belong to another: use `signal` and `exists?` here rather
+  # than `Process.signal` with it.
+  #
+  # ```rain
+  # p = Process.start("true")
+  # p.is_a?(Process) && p.pid > 0 # => true
+  # ```
+  getter pid : Int64
+  # Writes to its standard input, if that's a pipe.
+  #
+  # ```rain
+  # p = Process.start("cat", input: :pipe, output: :pipe)
+  # if p.is_a?(Process)
+  #   _ = p.input.puts("hi")
+  #   p.output.gets # => "hi"
+  # end
+  # ```
+  getter input : Pipe
+  # Reads its standard output, if that's a pipe.
+  #
+  # ```rain
+  # p = Process.start("echo", ["hi"], output: :pipe)
+  # if p.is_a?(Process)
+  #   p.output.gets # => "hi"
+  # end
+  # ```
+  getter output : Pipe
+  # Reads its standard error, if that's a pipe.
+  #
+  # ```rain
+  # p = Process.start("sh", ["-c", "echo oops >&2"], error: :pipe)
+  # if p.is_a?(Process)
+  #   p.error.gets # => "oops"
+  # end
+  # ```
+  getter error : Pipe
+  @child : Shared(ProcessChild)
+
+  private new
+
+  # This program's process id.
+  #
+  # ```rain
+  # Process.pid > 0 # => true
+  # ```
+  def self.pid : Int64 = Os.pid
+
+  # The process id of the program that started this one.
+  #
+  # ```rain
+  # Process.ppid > 0 # => true
+  # ```
+  def self.ppid : Int64 = Os.ppid
+
+  # This program's absolute path, or nil if the system can't say.
+  #
+  # ```rain
+  # path = Process.executable_path || ""
+  # path.starts_with?("/") # => true
+  # ```
+  def self.executable_path : String?
+    path = Os.executable_path
+    Os.error != 0 || path.empty? ? nil : path
+  end
+
+  # Whether there's a process with this id, whoever it belongs to. By the
+  # time this returns it may have ended, and its number may be another's.
+  # False for a number no process can have, such as 0 or -1.
+  #
+  # ```rain
+  # Process.exists?(Process.pid) # => true
+  # Process.exists?(0) # => false
+  # Process.exists?(4294967295) # => false
+  # ```
+  def self.exists?(pid : Int64) : Bool
+    return false if !process_id?(pid)
+    answer = Os.process_kill(pid, 0)
+    # Error 1 (EPERM): it's there, but not ours to signal.
+    answer == 0 || answer == -1
+  end
+
+  # Sends a signal to the process with this id; signal 0 only asks whether
+  # it could. A number that's no process's own is an error: 0, -1 and
+  # other negative numbers mean groups of processes, or every one the user
+  # has, to the system, which would also read 4294967295 as -1.
+  #
+  # ```rain
+  # Process.signal(0, Process.pid) # => nil
+  # e = Process.signal(0, -1)
+  # message = e.is_a?(IoError) ? e.message : ""
+  # message # => "Error sending signal 0 to process -1: Invalid argument"
+  # ```
+  def self.signal(signal : Int64, pid : Int64) : Nil | IoError
+    sendable = process_id?(pid) && signal >= 0 && signal <= 64
+    # 22 is EINVAL, as the system says for a signal it doesn't have.
+    code = sendable ? -Os.process_kill(pid, signal) : 22_i64
+    code > 0 ? not_sent(code, signal, pid) : nil
+  end
+
+  # Starts a program and returns at once.
+  #
+  # `env` adds to or replaces this program's variables; with `clear_env`
+  # the program gets only `env`. It runs in the folder `chdir`, or in this
+  # program's if that's empty. Each stream is a `Redirect`, or an open
+  # `File`, which is only lent: it stays open here. With `detach` the
+  # program is in a session of its own, so signals from this program's
+  # terminal don't reach it.
+  #
+  # `wait` for every program that's started, at some point: until then the
+  # system keeps an ended one as a zombie, and one that's dropped while it
+  # still runs is kept until this program ends.
+  #
+  # An error if it can't start. It names the command, never the arguments
+  # or variables.
+  #
+  # ```rain
+  # p = Process.start("sh", ["-c", "echo $NAME"], env: {"NAME" => "rain"}, output: :pipe)
+  # if p.is_a?(Process)
+  #   p.output.gets # => "rain"
+  # end
+  # Process.start("rain-no-such-program").is_a?(IoError) # => true
+  # ```
+  def self.start(command : String, args : Array(String) = [] of String, env : Hash(String, String) = {} of String => String, clear_env : Bool = false, chdir : String = "", input : Redirect | File = Redirect::Close, output : Redirect | File = Redirect::Close, error : Redirect | File = Redirect::Close, detach : Bool = false) : Process | IoError
+    entries = try child_environment(command, args, env, chdir)
+    stdio = [
+      try descriptor_for(command, input, "input"),
+      try descriptor_for(command, output, "output"),
+      try descriptor_for(command, error, "error"),
+    ]
+    flags = (detach ? 1 : 0) | (clear_env ? 2 : 0)
+    made = Os.process_spawn(command, args, entries, chdir, stdio, flags)
+    return not_started(Os.error, command) if made.size < 4
+    child = ProcessChild.new(lock: Lock.new, ended: Atomic(Int64).new(RUNNING))
+    Process.new(made[0], Pipe.from_descriptor(made[1]), Pipe.from_descriptor(made[2]), Pipe.from_descriptor(made[3]), Shared.new(child))
+  end
+
+  # Replaces this program with another, which keeps its process id,
+  # terminal and open streams. Arguments mean what they do for `start`.
+  # What this program wrote is flushed first. It returns only if the other
+  # program can't run, and then this one goes on as before.
+  #
+  # ```rain
+  # e = Process.exec("rain-no-such-program")
+  # e.not_found? # => true
+  # ```
+  def self.exec(command : String, args : Array(String) = [] of String, env : Hash(String, String) = {} of String => String, clear_env : Bool = false, chdir : String = "") : IoError
+    entries = child_environment(command, args, env, chdir)
+    return entries if entries.is_a?(IoError)
+    code = Os.process_exec(command, args, entries, chdir, clear_env ? 2 : 0)
+    not_started(-code, command)
+  end
+
+  # Runs a program to its end and returns its status and what it wrote.
+  # `input` is all it gets on standard input; it needn't read it. `env` and
+  # `chdir` are as for `start`.
+  #
+  # With `capture: false` the program writes to this program's own streams,
+  # and the result holds no text. With `tee: true` it's both: what it
+  # writes shows here as it comes, and is in the result too (`capture`
+  # doesn't matter then).
+  #
+  # Without `tee` it blocks the thread, so this thread's other fibers wait
+  # too; to let them run, use `start`. What the program writes is kept in
+  # memory, however much it is. It's over when the program has ended and
+  # nothing it left running still holds its output open.
+  #
+  # ```rain
+  # r = Process.run("cat", input: "hello")
+  # r.is_a?(ProcessResult) && r.output == "hello" # => true
+  # Process.run("rain-no-such-program").is_a?(IoError) # => true
+  # ```
+  def self.run(command : String, args : Array(String) = [] of String, input : String = "", env : Hash(String, String) = {} of String => String, chdir : String = "", capture : Bool = true, tee : Bool = false) : ProcessResult | IoError
+    return run_shown(command, args, input, env, chdir) if tee
+    entries = try child_environment(command, args, env, chdir)
+    status = Os.process_run(command, args, entries, chdir, input.bytes, capture ? 3 : 0)
+    return not_started(-status, command) if status < 0
+    return ProcessResult.new(status, "", "") if !capture
+    ProcessResult.new(status, String.from_bytes(Os.process_output(0)), String.from_bytes(Os.process_output(1)))
+  end
+
+  # How many bytes at the end of `b` are the start of a character whose
+  # other bytes haven't come yet: 0 to 3. For text that arrives in pieces:
+  # hold those bytes back until the next piece. Bytes that no character
+  # begins with aren't waited for.
+  #
+  # ```rain
+  # Process.partial_char([104_u8, 195_u8]) # => 1
+  # Process.partial_char([195_u8, 169_u8]) # => 0
+  # Process.partial_char([255_u8]) # => 0
+  # ```
+  def self.partial_char(b : Array(UInt8)) : Int64
+    back = 1
+    while back <= 3 && back <= b.size
+      lead = b[b.size - back]
+      if lead < 0x80 || lead >= 0xc0
+        begun = back < char_length(lead) && (back == 1 || second_byte?(lead, b[b.size - back + 1]))
+        return begun ? back : 0
+      end
+      back += 1
+    end
+    0
+  end
+
+  # How many bytes a character that begins with `lead` has (RFC 3629); 0
+  # if none begins with it.
+  private def self.char_length(lead : UInt8) : Int64
+    return 1 if lead < 0x80
+    return 0 if lead < 0xc2 || lead > 0xf4
+    lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4
+  end
+
+  # Whether `byte`, one of 0x80 to 0xbf, can follow `lead`: some can't,
+  # which rules out surrogates, numbers past U+10FFFF and the long forms
+  # of characters that have a shorter one.
+  private def self.second_byte?(lead : UInt8, byte : UInt8) : Bool
+    case lead
+    when 0xe0 then byte >= 0xa0
+    when 0xed then byte < 0xa0
+    when 0xf0 then byte >= 0x90
+    when 0xf4 then byte < 0x90
+    else
+      true
+    end
+  end
+
+  # Closes `input` and waits for the program to end, while other fibers
+  # run. Waiting again, or from several fibers at once, gives each the same
+  # status. A cancelled fiber stops waiting; the program goes on.
+  #
+  # Read `output` and `error` to their end first if they're pipes, or the
+  # program may wait forever for someone to take what it writes.
+  #
+  # ```rain
+  # p = Process.start("sh", ["-c", "exit 3"])
+  # if p.is_a?(Process)
+  #   s = p.wait
+  #   s.is_a?(Process::Status) && s.exit_code == 3 # => true
+  # end
+  # ```
+  def wait : Status | IoError | Cancelled
+    @input.close
+    wait_for_end
+  end
+
+  # Whether the program is still running.
+  #
+  # ```rain
+  # p = Process.start("true")
+  # if p.is_a?(Process)
+  #   _ = p.wait
+  #   p.exists? # => false
+  # end
+  # ```
+  def exists? : Bool = look == RUNNING
+
+  # Whether the program has ended.
+  #
+  # ```rain
+  # p = Process.start("true")
+  # if p.is_a?(Process)
+  #   _ = p.wait
+  #   p.terminated? # => true
+  # end
+  # ```
+  def terminated? : Bool = !exists?
+
+  # Sends the program a signal (0 to 64). An error if it has ended: the
+  # signal then never reaches another process that got its number.
+  #
+  # ```rain
+  # p = Process.start("sleep", ["10"])
+  # if p.is_a?(Process)
+  #   p.signal(Signal::KILL) # => nil
+  #   s = p.wait
+  #   s.is_a?(Process::Status) && s.exit_signal == Signal::KILL # => true
+  #   p.signal(Signal::KILL).is_a?(IoError) # => true
+  # end
+  # ```
+  def signal(signal : Int64) : Nil | IoError
+    @child.borrow.lock.acquire
+    # 3 is ESRCH, "No such process".
+    result = reap == RUNNING ? Process.signal(signal, @pid) : Process.not_sent(3, signal, @pid)
+    @child.borrow.lock.release
+    result
+  end
+
+  # Asks the program to end (`TERM`), or with `graceful: false` ends it at
+  # once (`KILL`). `wait` afterwards, since a program may take its time or
+  # ignore `TERM`. An error if it has already ended.
+  #
+  # ```rain
+  # p = Process.start("sleep", ["10"])
+  # if p.is_a?(Process)
+  #   p.terminate # => nil
+  #   s = p.wait
+  #   s.is_a?(Process::Status) && s.signal_exit? # => true
+  # end
+  # ```
+  def terminate(graceful : Bool = true) : Nil | IoError = signal(graceful ? Signal::TERM : Signal::KILL)
+
+  # Closes its pipes.
+  #
+  # ```rain
+  # p = Process.start("cat", input: :pipe)
+  # if p.is_a?(Process)
+  #   p.close
+  #   p.input.closed? # => true
+  # end
+  # ```
+  def close : Nil
+    @input.close
+    @output.close
+    @error.close
+  end
+
+  # `#<Process 123>`, with its process id.
+  #
+  # ```rain
+  # p = Process.start("true")
+  # p.is_a?(Process) && p.inspect == "#<Process #{p.pid}>" # => true
+  # ```
+  def inspect : String = "#<Process #{@pid}>"
+
+  # Closes its pipes and, if the program has ended, takes its status from
+  # the system, which would keep a zombie until this program ends.
+  def finalize
+    close
+    _ = look
+  end
+
+  # Whether a process can have this id. The system takes 32 bits, and
+  # numbers below 1 mean something else to it than one process.
+  private def self.process_id?(pid : Int64) : Bool = pid >= 1 && pid <= Int32::MAX.to_i64
+
+  private def self.not_sent(code : Int64, signal : Int64, pid : Int64) : IoError = IoError.from_errno(code, "Error sending signal #{signal} to process #{pid}", "")
+
+  # What the system takes for a child's stream. `name` is the argument it
+  # came as.
+  private def self.descriptor_for(command : String, stream : Redirect | File, name : String) : Int64 | IoError
+    case stream
+    in Redirect
+      case stream
+      in Pipe then -1_i64
+      in Inherit then -2_i64
+      in Close then -3_i64
+      end
+    in File
+      stream.closed? ? refused(command, "the File given as #{name} is closed") : stream.lend_to_child
+    end
+  end
+
+  # `run` with `tee`: a fiber for each stream, since a program that waits
+  # for one of them to be read or written would keep the others waiting.
+  private def self.run_shown(command : String, args : Array(String), input : String, env : Hash(String, String), chdir : String) : ProcessResult | IoError
+    child = try start(command, args, env: env, chdir: chdir, input: :pipe, output: :pipe, error: :pipe)
+    written = scope do |s|
+      s.spawn do
+        # A program needn't read its input: failing to write it is fine.
+        _ = child.input.write(input.bytes)
+        child.input.close
+      end
+      output = s.spawn { relay(child.output, to_error: false) }
+      error = s.spawn { relay(child.error, to_error: true) }
+      texts = {String.from_bytes(output.wait), String.from_bytes(error.wait)}
+      # It may go on reading after it closed the other two. Once it has
+      # ended, a program it left behind may still hold the pipe, and then
+      # the fiber above writes until the pipe closes here.
+      _ = child.wait_for_end
+      child.input.close
+      texts
+    end
+    ended = child.wait
+    case ended
+    in Status then ProcessResult.new(ended.exit_code, written[0], written[1])
+    in IoError then ended
+    in Cancelled then IoError.other(ended.message)
+    end
+  end
+
+  # Reads a pipe to its end, showing here what comes. Returns all of it.
+  private def self.relay(pipe : Pipe, to_error : Bool) : Array(UInt8)
+    kept = [] of UInt8
+    shown = 0
+    while true
+      piece = pipe.read_bytes(65_536)
+      break if piece.is_a?(IoError) || piece.empty?
+      kept.concat!(piece)
+      whole = kept.size - partial_char(kept)
+      show(kept, shown, whole, to_error)
+      shown = whole
+    end
+    show(kept, shown, kept.size, to_error)
+    kept
+  end
+
+  # Writes the bytes from `from` up to `to` to this program's own stream.
+  private def self.show(bytes : Array(UInt8), from : Int64, to : Int64, to_error : Bool)
+    return if from == to
+    text = String.from_bytes(bytes, from, to - from)
+    if to_error
+      Os.write_err(text)
+    else
+      Os.write_out(text)
+      Os.flush_out
+    end
+  end
+
+  # The program's end as the system gives it, or `RUNNING`.
+  private def look : Int64
+    @child.borrow.lock.acquire
+    ended = reap
+    @child.borrow.lock.release
+    ended
+  end
+
+  # `look`, for who holds the lock. It asks the system until the program
+  # has ended, and never after: the number isn't this child's any more.
+  private def reap : Int64
+    known = @child.borrow.ended.get
+    return known if known != RUNNING
+    now = Os.process_wait(@pid, block: false)
+    @child.borrow.ended.set(now)
+    now
+  end
+
+  private def wait_for_end : Status | IoError | Cancelled
+    ended = look
+    if ended == RUNNING
+      try sleep_until_end
+      ended = look
+    end
+    # The system is a moment late sometimes, and can't always tell.
+    nap = 1
+    while ended == RUNNING
+      try sleep(nap.milliseconds)
+      nap *= 2 if nap < 32
+      ended = look
+    end
+    return IoError.from_errno(-ended, "Error waiting for process #{@pid}", "") if ended < 0
+    Status.from_wait(ended)
+  end
+
+  # Waits until the system says the program has ended, if it can.
+  private def sleep_until_end : Nil | Cancelled
+    @child.borrow.lock.acquire
+    # A descriptor for each who waits: a fiber can't wait for another's.
+    exits = reap == RUNNING ? Os.process_exit_fd(@pid) : -1_i64
+    @child.borrow.lock.release
+    return nil if exits < 0
+    cancelled = Net.wait_readable(exits)
+    _ = Os.pipe_close(exits)
+    cancelled ? Cancelled.new : nil
+  end
+end

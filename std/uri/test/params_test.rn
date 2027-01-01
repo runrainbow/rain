@@ -1,0 +1,180 @@
+# Query parameters: order, repeated names, and queries made to hurt.
+
+require "uri"
+
+private def fields(query : String) : Uri::Params
+  p = Uri::Params.parse(query)
+  p.is_a?(Uri::Params) ? p : panic(p.message)
+end
+
+test "parse" do
+  p = fields("b=1&a=x+y%26&b=2&&c&=d&e==f=&%62=3")
+  assert_eq(p.inspect, "Uri::Params{\"b\" => [\"1\", \"2\", \"3\"], \"a\" => [\"x y&\"], \"c\" => [\"\"], \"\" => [\"d\"], \"e\" => [\"=f=\"]}")
+  assert_eq(p.to_s, "b=1&b=2&b=3&a=x+y%26&c=&=d&e=%3Df%3D")
+  assert_eq(p.size, 7)
+  assert(fields("").empty? && fields("&&").empty?)
+  assert_eq(fields("a=&a=1").fetch_all("a"), ["", "1"])
+  # A `+` and a `%` in what was encoded don't decode twice.
+  assert_eq(fields("a=%252B%2B")["a"], "%2B+")
+  # A NUL or a line break is data, not an end.
+  assert_eq(fields("a=1%00&b=%0D%0A")["b"], "\r\n")
+end
+
+test "parse with a block keeps nothing and has no limit" do
+  seen = [] of String
+  Uri::Params.parse("a=1&&b&=c") { |name, value| seen << name + ":" + value }
+  assert_eq(seen, ["a:1", "b:", ":c"])
+  n = 0
+  Uri::Params.parse("a&" * 20_000) { |_, _| n += 1 }
+  assert_eq(n, 20_000)
+end
+
+test "limits" do
+  assert_eq(Uri::Params.field_count(""), 0)
+  assert_eq(Uri::Params.field_count("&&"), 0)
+  assert_eq(Uri::Params.field_count("a&&b=1&"), 2)
+  assert(Uri::Params.parse("a", max_fields: 0).is_a?(Uri::TooManyFields))
+  assert(Uri::Params.parse("a", max_fields: 1).is_a?(Uri::Params))
+  assert(Uri::Params.parse("a&b", max_fields: 2).is_a?(Uri::Params))
+  assert(Uri::Params.parse("a&b", max_fields: 1).is_a?(Uri::TooManyFields))
+  assert(Uri::Params.parse("&&&&", max_fields: 0).is_a?(Uri::Params))
+  assert(Uri::Params.parse("a", max_fields: -1).is_a?(Uri::TooManyFields))
+end
+
+test "reading and changing" do
+  p = fields("a=1&a=2&b=3")
+  assert_eq(p["a"], "1")
+  assert_eq(p["x"]?, nil)
+  assert(p.has_key?("b") && !p.has_key?("x"))
+  assert_eq(p.fetch_all("x"), [] of String)
+  assert_eq(p.fetch("b", "d"), "3")
+  assert_eq(p.fetch("x", "d"), "d")
+  assert_eq(p.fetch("x") { |name| name * 2 }, "xx")
+  p["c"] = "4"
+  p["a"] = "5"
+  assert_eq(p.to_s, "a=5&b=3&c=4")
+  p.add!("a", "6")
+  p.add!("d", "")
+  assert_eq(p.to_s, "a=5&a=6&b=3&c=4&d=")
+  p.add!("d", "7")
+  assert_eq(p.fetch_all("d"), ["7"])
+  assert_eq(p.delete!("a"), "5")
+  # What's left keeps its place.
+  assert_eq(p.to_s, "a=6&b=3&c=4&d=7")
+  assert_eq(p.delete!("a"), "6")
+  assert_eq(p.delete!("a"), nil)
+  assert(!p.has_key?("a"))
+  p.set_all!("b", ["8", "9"])
+  assert_eq(p.delete_all!("b"), ["8", "9"])
+  assert_eq(p.delete_all!("b"), nil)
+  assert_eq(p.to_s, "c=4&d=7")
+  p.set_all!("c", [] of String)
+  assert(!p.has_key?("c"))
+  assert_eq(Uri::Params.from({"a" => [] of String}).empty?, true)
+end
+
+test "each, merge and ==" do
+  p = fields("a=1&b=2&a=3")
+  text = ""
+  p.each { |name, value| text << name + value }
+  assert_eq(text, "a1a3b2")
+  q = fields("b=4&c=5")
+  assert_eq(p.merge(q).to_s, "a=1&a=3&b=4&c=5")
+  assert_eq(p.merge(q, replace: false).to_s, "a=1&a=3&b=2&b=4&c=5")
+  assert_eq(p.to_s, "a=1&a=3&b=2")
+  p.merge!(q)
+  assert_eq(p.size, 4)
+  assert_eq(fields("a=1&b=2"), fields("b=2&a=1"))
+  assert(!(fields("a=1&a=2") == fields("a=2&a=1")))
+  assert(!(fields("a") == fields("b")))
+end
+
+test "a missing name panics by name only in []" do
+  assert_eq(Uri::Params.new["a"]? || "none", "none")
+end
+
+test "writing" do
+  assert_eq(Uri::Params.encode({"a b" => ["1", "é&"], "c" => [""]}), "a+b=1&a+b=%C3%A9%26&c=")
+  assert_eq(Uri::Params.encode({"a b" => ["c d"]}, space_to_plus: false), "a%20b=c%20d")
+  b = Uri::Params::Builder.new
+  assert_eq(b.to_s, "")
+  b.add!("", "")
+  b.add!("a=", "&")
+  b.add!("n", nil)
+  b.add_all!("l", ["1", "2"])
+  b.add_all!("none", [] of String)
+  assert_eq(b.to_s, "=&a%3D=%26&n=&l=1&l=2")
+  assert(b.space_to_plus)
+end
+
+test "get decodes only what it's asked for" do
+  assert_eq(Uri::Params.get("a%62=1", "ab"), "1")
+  assert_eq(Uri::Params.get("abc=1&ab=2", "ab"), "2")
+  # `a%62` in a query is `ab`, not the name `a%62`, which is `a%2562`.
+  assert_eq(Uri::Params.get("a%62=1&a%2562=2", "a%62"), "2")
+  assert_eq(Uri::Params.get("/a?b=c?d=e", "b"), "c?d=e")
+  assert_eq(Uri::Params.get("/a=1?b", "/a"), nil)
+  assert_eq(Uri::Params.get("=x", ""), "x")
+  assert_eq(Uri::Params.get("", ""), nil)
+  assert_eq(Uri::Params.get("&", ""), nil)
+  assert_eq(Uri::Params.get("%FF=1", "\u{fffd}"), "1")
+end
+
+test "get and int skip to a ? in URLs only" do
+  # A check with one and a use with the other see the same value.
+  body = "amount=5&note=a?amount=900"
+  assert_eq(Uri::Params.get(body, "amount"), "5")
+  assert_eq(fields(body)["amount"], "5")
+  assert_eq(Uri::Params.int(body, "amount", 1..1000), 5)
+  assert_eq(Uri::Params.get(body, "note"), "a?amount=900")
+  ["a", "a:b", "a:/b", "://b", "1a://b", "search", "é://b", "=/", "&/"].each do |start|
+    text = start + "?amount=900&amount=5"
+    assert_eq(Uri::Params.get(text, "amount"), "5")
+    assert_eq(fields(text)["amount"], "5")
+  end
+  ["", "/", "/a", "//h", "?", "http://h/a", "HTTP://h", "x+y://"].each do |start|
+    mark = start == "?" ? "" : "?"
+    assert_eq(Uri::Params.get(start + mark + "amount=900&b=?amount=5", "amount"), "900")
+  end
+  # A URL without a query has no parameters.
+  assert_eq(Uri::Params.get("/x&admin=1", "admin"), nil)
+  assert_eq(Uri::Params.get("http://h/&admin=1", "admin"), nil)
+  # A body is safe to read with a `?` before it, however it starts.
+  ["/a?amount=900&amount=5", "?amount=900&amount=5", "http://h?amount=900&amount=5"].each do |hostile|
+    assert_eq(Uri::Params.get("?" + hostile, "amount"), fields(hostile)["amount"]?)
+  end
+end
+
+property "get finds what parse finds" do |picks : Array(UInt8), name : UInt8|
+  pieces = ["a", "b", "=", "&", "&", "%61", "+", "%2", "%26", "?", "é", "=1&", "/", ":"]
+  query = picks.map { |n| pieces[n.to_i64 % pieces.size] }.join
+  p = fields(query)
+  ["a", "b", "ab", " ", "", "é", pieces[name.to_i64 % pieces.size]].each do |n|
+    assert_eq(Uri::Params.get("?" + query, n), p[n]?)
+    assert_eq(Uri::Params.get("a" + query, "a"), fields("a" + query)["a"]?)
+  end
+  assert_eq(p.size, Uri::Params.field_count(query))
+  assert_eq(fields(p.to_s), p)
+  true
+end
+
+test "int at the ends of its range" do
+  assert_eq(Uri::Params.int_value("9223372036854775807", "n", 0..Int64::MAX), Int64::MAX)
+  assert_eq(Uri::Params.int_value("-9223372036854775808", "n", Int64::MIN..0), Int64::MIN)
+  assert_eq(Uri::Params.int_value("007", "n", 0..10), 7)
+  ["1 ", " 1", "1_0", "0x1", "1.0", "--1", "１", "1e3", "1\n"].each do |text|
+    assert(Uri::Params.int_value(text, "n", 0..10).is_a?(Uri::ParamError))
+  end
+  # A long one is an error like any other, soon.
+  assert(Uri::Params.int_value("9" * 1_000_000, "n", 0..10).is_a?(Uri::ParamError))
+end
+
+test "queries take linear time" do
+  ["&", "=", "a&", "a=b&", "%", "%41", "+", "a", "=&", "?"].each do |piece|
+    text = piece * 500_000
+    _ = Uri::Params.parse(text)
+    _ = Uri::Params.get(text, "b")
+    n = 0
+    Uri::Params.parse(text) { |name, value| n += name.bytesize + value.bytesize }
+  end
+end

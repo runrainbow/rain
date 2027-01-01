@@ -1,0 +1,386 @@
+# Keeping a connection, sending a request again, running out of time, and
+# where a client connects to.
+require "http"
+require "tls"
+require "./helper"
+
+# What `client` gets for GET / asked `times` times, with a pause before
+# each but the first so that what a server does after its answer has come.
+def ask!(mut client : Http::Client, times : Int64) : Array(String)
+  got = [] of String
+  times.times do |i|
+    rest(30) if i > 0
+    got << show(client.get!("/"))
+  end
+  got
+end
+
+# Checks what a client gets for `times` requests from a server that
+# answers every request with `raw` and the connection's number (two
+# digits), and leaves the connection open.
+def kept_after(raw : String, want : Array(String), method : String = "GET")
+  text = raw.clone
+  wanted = want.clone
+  asked = method.clone
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      # Each connection in a fiber of its own would be a real server; here
+      # one is served until it's quiet for a while.
+      while true
+        r = take_request(conn, 200)
+        break if r.nil?
+        _ = conn.write(text.gsub("NN", "0#{n}"))
+      end
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      got = [] of String
+      wanted.size.times do |i|
+        rest(30) if i > 0
+        got << show(client.exec!(asked, asked == "CONNECT" ? "a.example:443" : "/", NO_HEADERS))
+      end
+      assert_eq(got, wanted)
+      nil
+    },
+  )
+end
+
+test "one connection for many requests" do
+  kept_after(YES + "NN", ["200 \"00\"", "200 \"00\"", "200 \"00\""])
+  kept_after("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nNN\r\n0\r\nx: 1\r\n\r\n", ["200 \"00\"", "200 \"00\""])
+  kept_after("HTTP/1.1 100 Continue\r\n\r\n" + YES + "NN", ["200 \"00\"", "200 \"00\""])
+  kept_after("HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"00\""])
+end
+
+test "connections that aren't kept" do
+  kept_after("HTTP/1.1 200 OK\r\nConnection: x, Close\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"01\""])
+  kept_after("HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"01\""])
+  kept_after("HTTP/1.1 407 No\r\ncontent-length: 2\r\n\r\nNN", ["407 \"00\"", "407 \"01\""], method: "CONNECT")
+end
+
+test "`close` and `keep-alive` are ASCII words" do
+  # The long s, the Kelvin sign and a no-break space make other words.
+  ["clo\u{17f}e", "\u{a0}close"].each do |word|
+    kept_after("HTTP/1.1 200 OK\r\nconnection: #{word}\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"00\""])
+  end
+  kept_after("HTTP/1.0 200 OK\r\nconnection: \u{212a}eep-alive\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"01\""])
+  kept_after("HTTP/1.1 200 OK\r\nconnection:\tCLOSE , x\r\ncontent-length: 2\r\n\r\nNN", ["200 \"00\"", "200 \"01\""])
+end
+
+test "bytes left on a connection aren't the next answer" do
+  # Right behind the answer, which the client may read with it.
+  smuggled = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil"
+  kept_after(YES + "NN" + smuggled, ["200 \"00\"", "200 \"01\""])
+  kept_after("HTTP/1.1 304 Not Modified\r\ncontent-length: 2\r\n\r\nNN", ["304 \"\"", "304 \"\""])
+  kept_after("HTTP/1.1 200 OK\r\ncontent-length: 57\r\n\r\n" + smuggled, ["200 \"\"", "200 \"\""], method: "HEAD")
+  # And a while after it.
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(YES + "0#{n}")
+      rest(10)
+      _ = conn.write(smuggled)
+      rest(60)
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      assert_eq(ask!(mut client, 3), ["200 \"00\"", "200 \"01\"", "200 \"02\""])
+      nil
+    },
+  )
+end
+
+test "after an error the next request has a new connection" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(n == 0 ? "HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n" : YES + "ok")
+      rest(20)
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      assert_eq(ask!(mut client, 2), ["error: The response's content-length isn't a number: \"x\"", "200 \"ok\""])
+      nil
+    },
+  )
+end
+
+# A server that answers the first request of its first connection, and ends
+# that at the second one without a word. Says how often it was asked.
+def dropped(method : String, body : String) : String
+  asked = method.clone
+  sent = body.clone
+  results = Channel(String).new(capacity: 1)
+  out = results.share
+  count = Shared.new(Atomic(Int64).new(0))
+  seen = count.share
+  asked_times = count.share
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      if !take_request(conn).nil?
+        _ = conn.write(YES + "0#{n}")
+        seen.borrow.add(1) if n > 0
+        seen.borrow.add(1) if n == 0 && !take_request(conn).nil?
+      end
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      _ = client.get!("/")
+      r = show(client.exec!(asked, "/", NO_HEADERS, sent))
+      _ = out.send("#{r}, asked #{asked_times.borrow.get} times")
+      nil
+    },
+  )
+  r = results.receive
+  r.is_a?(String) ? r : "?"
+end
+
+test "a request that's lost with its connection" do
+  assert_eq(dropped("GET", ""), "200 \"01\", asked 2 times")
+  assert_eq(dropped("PUT", "a"), "200 \"01\", asked 2 times")
+  assert_eq(dropped("DELETE", ""), "200 \"01\", asked 2 times")
+  assert_eq(dropped("POST", "a"), "error: The connection ended before the response's head did, asked 1 times")
+  assert_eq(dropped("PATCH", "a"), "error: The connection ended before the response's head did, asked 1 times")
+  # A method this doesn't know could do anything.
+  assert_eq(dropped("CHARGE", "a"), "error: The connection ended before the response's head did, asked 1 times")
+  assert_eq(dropped("get", ""), "error: The connection ended before the response's head did, asked 1 times")
+end
+
+test "it's sent again once, and not when an answer began" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      if n == 0
+        _ = conn.write(YES + "ok")
+        _ = take_request(conn)
+      end
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      assert_eq(ask!(mut client, 2)[1], "error: The connection ended before the response's head did")
+      nil
+    },
+  )
+  ["H", "HTTP/1.1 100 Continue\r\n\r\n"].each do |start|
+    begun = start
+    with_server(
+      ->(conn : TcpStream, n : Int64) : Nil {
+        _ = take_request(conn)
+        _ = conn.write(YES + "0#{n}")
+        _ = take_request(conn)
+        _ = conn.write(begun)
+        nil
+      },
+      ->(port : Int64) : Nil {
+        client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+        assert_eq(ask!(mut client, 2)[1], "error: The connection ended before the response's head did")
+        nil
+      },
+    )
+  end
+end
+
+test "a connection that ended while it was kept is no error, for a POST too" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(YES + "0#{n}")
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      assert_eq(show(client.post!("/", "a")), "200 \"00\"")
+      rest(30)
+      assert_eq(show(client.post!("/", "a")), "200 \"01\"")
+      client.close!
+      assert_eq(show(client.post!("/", "a")), "200 \"02\"")
+      nil
+    },
+  )
+end
+
+test "a server that refuses a large body without reading it" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = conn.read(100)
+      _ = conn.write("HTTP/1.1 413 Too Large\r\nconnection: close\r\ncontent-length: 2\r\n\r\nno")
+      rest(100)
+      nil
+    },
+    ->(port : Int64) : Nil {
+      client = Http::Client.new("127.0.0.1", port, timeout: 3.seconds)
+      r = client.post!("/", "a" * 20_000_000)
+      # Either is right: which one depends on what the system kept.
+      assert(show(r) == "413 \"no\"" || r.is_a?(IoError))
+      nil
+    },
+  )
+end
+
+# Runs a server that never ends its answer, and checks the client gives up
+# on time.
+def gives_up(serve : (TcpStream, Int64) -> Nil, method : String = "GET", body : String = "")
+  asked = method.clone
+  sent = body.clone
+  with_server(serve, ->(port : Int64) : Nil {
+    client = Http::Client.new("127.0.0.1", port, timeout: 200.milliseconds, max_body: nil)
+    start = Time.monotonic
+    assert_eq(show(client.exec!(asked, "/", NO_HEADERS, sent)), "timed out")
+    took = Time.monotonic - start
+    assert(took >= 190.milliseconds)
+    assert(took < 2.seconds)
+    nil
+  })
+end
+
+# Writes `piece` every few milliseconds for as long as it's read.
+def drip(conn : TcpStream, first : String, piece : String)
+  _ = take_request(conn)
+  _ = conn.write(first)
+  sent : Nil | IoError | Cancelled = nil
+  while sent.nil?
+    sent = conn.write(piece)
+    rest(5)
+  end
+end
+
+test "a server that says nothing, or a little at a time, runs out of time" do
+  gives_up(->(conn : TcpStream, n : Int64) : Nil {
+    _ = take_request(conn)
+    rest(400)
+    nil
+  })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\nx: ", "a") })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\n", "x: a\r\n") })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\n", "a") })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\n\r\n", "a") })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n", "1\r\na\r\n") })
+  gives_up(->(conn : TcpStream, n : Int64) : Nil { drip(conn, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx: ", "a") })
+end
+
+test "a server that floods runs out of time too" do
+  flood = "a" * 100_000
+  gives_up(->(conn : TcpStream, n : Int64) : Nil {
+    _ = take_request(conn)
+    _ = conn.write("HTTP/1.1 200 OK\r\n\r\n")
+    sent : Nil | IoError | Cancelled = nil
+    while sent.nil?
+      sent = conn.write(flood)
+      rest(1)
+    end
+    nil
+  })
+end
+
+test "a server that doesn't read a large request" do
+  gives_up(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      rest(500)
+      nil
+    },
+    method: "POST",
+    body: "a" * 20_000_000,
+  )
+end
+
+test "a TLS handshake that doesn't end" do
+  context = Tls::Context.client
+  if context.is_a?(Tls::Context)
+    kept = context.share
+    with_server(
+      ->(conn : TcpStream, n : Int64) : Nil {
+        rest(500)
+        nil
+      },
+      ->(port : Int64) : Nil {
+        start = Time.monotonic
+        assert_eq(show(Http::Client.new("127.0.0.1", port, tls: kept.share, timeout: 200.milliseconds).get!("/")), "timed out")
+        assert(Time.monotonic - start < 2.seconds)
+        nil
+      },
+    )
+  else
+    panic(context.message)
+  end
+end
+
+test "timeouts that are over at once, and that can't be reached" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(YES + "ok")
+      nil
+    },
+    ->(port : Int64) : Nil {
+      [0.seconds, -5.seconds, Duration.new(Int64::MIN), Duration.new(Int64::MIN + 1)].each do |t|
+        assert_eq(show(Http::Client.new("127.0.0.1", port, timeout: t).get!("/")), "timed out")
+      end
+      endless : Array(Duration?) = [Duration.new(9_223_372_036_854_775_807), nil]
+      endless.each do |t|
+        assert_eq(show(Http::Client.new("127.0.0.1", port, timeout: t).get!("/")), "200 \"ok\"")
+      end
+      nil
+    },
+  )
+end
+
+test "a length that's only said takes no memory" do
+  # Would be 4 exabytes set aside, and a crash.
+  got = answer_to("HTTP/1.1 200 OK\r\ncontent-length: 999999999999999999\r\n\r\nabc", max_body: nil)
+  assert_eq(got, "error: The connection ended before the response's body did: 3 of its 999999999999999999 bytes came")
+  got = answer_to("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nfffffffffffffff\r\nabc", max_body: nil)
+  assert(got.starts_with?("error: "))
+end
+
+test "a body in many small pieces" do
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      text = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" + "1\r\na\r\n" * 200_000 + "0\r\n\r\n"
+      _ = conn.write(text)
+      nil
+    },
+    ->(port : Int64) : Nil {
+      r = Http::Client.new("127.0.0.1", port).get!("/")
+      r.is_a?(Http::Response) ? assert_eq(r.body, "a" * 200_000) : panic(show(r))
+      nil
+    },
+  )
+end
+
+test "deny_private refuses every way to write a private address" do
+  ["127.0.0.1", "127.1", "2130706433", "0x7f000001", "0x7f.0.0.1", "0", "0.0.0.0", "localhost", "::1", "::", "::ffff:127.0.0.1", "::ffff:7f00:1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "fe80::1", "fc00::1", "64:ff9b::7f00:1", "2002:7f00:1::", "224.0.0.1", "255.255.255.255", "ff02::1"].each do |host|
+    # Looked at first, so that this test never reaches out to a system that
+    # reads one of them as a public address. (macOS reads 0177.0.0.1 as
+    # 177.0.0.1, which is why that one isn't in the list.)
+    addresses = Dns.resolve(host)
+    panic("#{host} isn't an address here") if !addresses.is_a?(Array(IpAddress))
+    panic("#{host} is public here") if addresses.any? { |a| a.global? }
+    r = Http::Client.new(host, 1, timeout: 5.seconds, deny_private: true).get!("/")
+    panic("#{host} gave #{show(r)}") if !show(r).starts_with?("error: Refused to connect to ")
+  end
+  ["http://127.0.0.1:1/", "http://a@127.0.0.1:1/", "http://[::1]:1/", "http://[::ffff:127.0.0.1]:1/"].each do |url|
+    assert(show(Http::Client.get(url, deny_private: true)).starts_with?("error: Refused to connect to "))
+    assert(show(Http::Client.post(url, deny_private: true)).starts_with?("error: Refused to connect to "))
+    assert(show(Http::Client.exec("PUT", url, NO_HEADERS, deny_private: true)).starts_with?("error: Refused to connect to "))
+  end
+end
+
+test "a Unix socket has no public address and no TLS" do
+  client = Http::Client.new("localhost", 80, socket_path: "/nonexistent/s", deny_private: true)
+  assert_eq(show(client.get!("/")), "error: A Unix socket isn't a public address (deny_private)")
+  context = Tls::Context.client
+  if context.is_a?(Tls::Context)
+    client = Http::Client.new("localhost", 80, tls: context, socket_path: "/nonexistent/s")
+    assert_eq(show(client.get!("/")), "error: A client can't use TLS over a Unix socket")
+  end
+end
+
+test "a redirect isn't followed" do
+  assert_eq(answer_to("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n"), "302 \"\"")
+end

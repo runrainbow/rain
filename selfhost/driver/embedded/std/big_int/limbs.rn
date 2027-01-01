@@ -1,0 +1,319 @@
+# The loops everything else is made of. A magnitude (a whole number without
+# its sign) is an array of 64-bit limbs, the least significant first, with
+# no zero limb at the top; zero has none. Functions ending in `!` work on
+# `count` limbs from an index, so the recursive algorithms can use parts of
+# arrays without copying them.
+
+private module Limbs
+  # Gives the block `x * y + a + b` as its low and high limb. It always fits:
+  # the largest is (B - 1)² + 2(B - 1) = B² - 1, where B is 2^64.
+  #
+  # Rain has no 128-bit integers, so the product is put together from four
+  # of 32-bit halves. LLVM knows the pattern and makes it one or two
+  # instructions where the processor has them. A method with a block is
+  # compiled into its caller, which the loops here need.
+  def self.wide(x : UInt64, y : UInt64, a : UInt64, b : UInt64, & : (UInt64, UInt64) -> T) : T forall T
+    x_low = x & 0xFFFFFFFF_u64
+    x_high = x >> 32
+    y_low = y & 0xFFFFFFFF_u64
+    y_high = y >> 32
+    middle = x_low &* y_high &+ ((x_low &* y_low) >> 32)
+    cross = (middle & 0xFFFFFFFF_u64) &+ x_high &* y_low
+    high = x_high &* y_high &+ (middle >> 32) &+ (cross >> 32)
+    low = x &* y &+ a
+    high = high &+ 1 if low < a
+    low = low &+ b
+    high = high &+ 1 if low < b
+    yield(low, high)
+  end
+
+  # Gives the block `x + y + carry` as a limb and the new carry. A carry may
+  # be 2 where three numbers are added at once, and gives no more than 2.
+  def self.sum(x : UInt64, y : UInt64, carry : UInt64, & : (UInt64, UInt64) -> T) : T forall T
+    part = x &+ y
+    more = part < x ? 1_u64 : 0_u64
+    total = part &+ carry
+    more = more &+ 1 if total < part
+    yield(total, more)
+  end
+
+  # `count` zero limbs.
+  def self.zeros(count : Int64) : Array(UInt64)
+    out = [] of UInt64
+    out.resize!(count, 0)
+    out
+  end
+
+  # One limb, or none for zero.
+  def self.of(word : UInt64) : Array(UInt64) = word == 0 ? [] of UInt64 : [word]
+
+  # Makes `count` limbs zero.
+  def self.clear!(mut a : Array(UInt64), at : Int64, count : Int64)
+    i = at
+    while i < at + count
+      a[i] = 0
+      i += 1
+    end
+  end
+
+  # Drops zero limbs from the top.
+  def self.trim!(mut a : Array(UInt64))
+    size = a.size
+    while size > 0 && a[size - 1] == 0
+      size -= 1
+    end
+    a.resize!(size, 0) if size < a.size
+  end
+
+  # How many bits a limb needs: 0 for 0.
+  def self.width(word : UInt64) : Int64
+    x = word | (word >> 1)
+    x = x | (x >> 2)
+    x = x | (x >> 4)
+    x = x | (x >> 8)
+    x = x | (x >> 16)
+    ones(x | (x >> 32))
+  end
+
+  # How many bits of a limb are set: sums of neighbours in 2, 4 and then 8
+  # bits, and the multiplication adds up the bytes.
+  def self.ones(word : UInt64) : Int64
+    x = word &- ((word >> 1) & 0x5555555555555555_u64)
+    x = (x & 0x3333333333333333_u64) &+ ((x >> 2) & 0x3333333333333333_u64)
+    x = (x &+ (x >> 4)) & 0x0F0F0F0F0F0F0F0F_u64
+    ((x &* 0x0101010101010101_u64) >> 56).bits
+  end
+
+  # How many zero bits a limb ends in: 64 for 0.
+  def self.low_zeros(word : UInt64) : Int64 = ones((word &- 1) & ~word)
+
+  def self.bit_length(a : Array(UInt64)) : Int64 = a.empty? ? 0 : a.size * 64 - 64 + width(a[a.size - 1])
+
+  # How many zero bits a magnitude that isn't zero ends in.
+  def self.trailing_zeros(a : Array(UInt64)) : Int64
+    i = 0
+    while a[i] == 0
+      i += 1
+    end
+    i * 64 + low_zeros(a[i])
+  end
+
+  # The logarithm to base 2 of a magnitude that isn't zero.
+  def self.log2(a : Array(UInt64)) : Float64
+    down = bit_length(a) - 64
+    down > 0 ? down.to_f64 + shift_right(a, down)[0].to_f64.log2 : a[0].to_f64.log2
+  end
+
+  # The nearest `Float64` to a magnitude that isn't zero, or to one a bit
+  # more than it (less than 1) with `more`. That needs a limb of 64 bits.
+  def self.rounded(a : Array(UInt64), more : Bool) : Float64
+    down = Math.max(bit_length(a) - 64, 0)
+    top = shift_right(a, down)[0]
+    # A float has 53 bits, so any of the lowest 10 can say that there's more.
+    top = top | 1 if more || trailing_zeros(a) < down
+    top.to_f64.ldexp(down)
+  end
+
+  # -1, 0 or 1 as `count` limbs of `a` are less than, equal to or more than
+  # those of `b`.
+  def self.compare_range(a : Array(UInt64), a_at : Int64, b : Array(UInt64), b_at : Int64, count : Int64) : Int32
+    i = count - 1
+    while i >= 0
+      x = a[a_at + i]
+      y = b[b_at + i]
+      return x < y ? -1_i32 : 1_i32 if x != y
+      i -= 1
+    end
+    0_i32
+  end
+
+  def self.compare(a : Array(UInt64), b : Array(UInt64)) : Int32
+    return a.size < b.size ? -1_i32 : 1_i32 if a.size != b.size
+    compare_range(a, 0, b, 0, a.size)
+  end
+
+  # Adds a limb to `count` limbs, carrying on for as long as it must. The
+  # carry out of them.
+  def self.carry!(mut r : Array(UInt64), at : Int64, count : Int64, word : UInt64) : UInt64
+    carry = word
+    i = at
+    while i < at + count
+      total = r[i] &+ carry
+      carry = total < carry ? 1_u64 : 0_u64
+      r[i] = total
+      break if carry == 0
+      i += 1
+    end
+    carry
+  end
+
+  # Takes a limb away from `count` limbs, borrowing for as long as it must.
+  # The borrow out of them.
+  def self.borrow!(mut r : Array(UInt64), at : Int64, count : Int64, word : UInt64) : UInt64
+    borrow = word
+    i = at
+    while i < at + count
+      x = r[i]
+      r[i] = x &- borrow
+      borrow = x < borrow ? 1_u64 : 0_u64
+      break if borrow == 0
+      i += 1
+    end
+    borrow
+  end
+
+  # Goes through `count` limbs of `r`. The block gets the index, the limb and
+  # the carry so far, and gives the new limb and the next carry. The two
+  # results are the carry of the first `count // 2` limbs, which the caller
+  # must still take on to the others, and that of the others.
+  #
+  # Each step has to wait for the carry of the one before, and the processor
+  # could do more meanwhile: so both halves go on at once.
+  private def self.in_halves!(mut r : Array(UInt64), at : Int64, count : Int64, word : UInt64, & : (Int64, UInt64, UInt64) -> {UInt64, UInt64}) : {UInt64, UInt64}
+    half = count // 2
+    low_carry = word
+    high_carry = 0_u64
+    low_at = at
+    high_at = at + half
+    stop = high_at
+    while low_at < stop
+      low, low_next = yield(low_at &- at, r[low_at], low_carry)
+      high, high_next = yield(high_at &- at, r[high_at], high_carry)
+      r[low_at] = low
+      r[high_at] = high
+      low_carry = low_next
+      high_carry = high_next
+      low_at += 1
+      high_at += 1
+    end
+    if count % 2 == 1
+      last, high_next = yield(count - 1, r[high_at], high_carry)
+      r[high_at] = last
+      high_carry = high_next
+    end
+    {low_carry, high_carry}
+  end
+
+  # Adds `count` limbs of `a` to those of `r`. The carry.
+  def self.add!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, count : Int64) : UInt64
+    middle, top = in_halves!(mut r, at, count, 0) do |i, x, carry|
+      sum(x, a[a_at &+ i], carry) { |total, more| {total, more} }
+    end
+    half = count // 2
+    top &+ carry!(mut r, at + half, count - half, middle)
+  end
+
+  # Takes `count` limbs of `a` from those of `r`. The borrow.
+  #
+  # With all its bits turned, a number is what it was missing to the largest
+  # of its size: so ~(~x + y) = x - y, and the carry is the borrow.
+  def self.sub!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, count : Int64) : UInt64
+    middle, top = in_halves!(mut r, at, count, 0) do |i, x, borrow|
+      sum(~x, a[a_at &+ i], borrow) { |total, more| {~total, more} }
+    end
+    half = count // 2
+    top &+ borrow!(mut r, at + half, count - half, middle)
+  end
+
+  # The sum of two magnitudes.
+  def self.add(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64)
+    return add(b, a) if a.size < b.size
+    r = a.clone
+    carry = carry!(mut r, b.size, a.size - b.size, add!(mut r, 0, b, 0, b.size))
+    r << carry if carry != 0
+    r
+  end
+
+  # The difference of two magnitudes, `a` no less than `b`.
+  def self.sub(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64)
+    r = a.clone
+    borrow!(mut r, b.size, a.size - b.size, sub!(mut r, 0, b, 0, b.size))
+    trim!(mut r)
+    r
+  end
+
+  # `a = a * factor + word`.
+  def self.scale!(mut a : Array(UInt64), factor : UInt64, word : UInt64 = 0)
+    middle, top = in_halves!(mut a, 0, a.size, word) do |_i, x, carry|
+      wide(x, factor, carry, 0) { |low, high| {low, high} }
+    end
+    half = a.size // 2
+    carry = top &+ carry!(mut a, half, a.size - half, middle)
+    a << carry if carry != 0
+  end
+
+  # Takes `count` limbs of `a` times `factor` from those of `r`, by adding to
+  # `r` with its bits turned, as `sub!` does. The borrow.
+  def self.sub_row!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, count : Int64, factor : UInt64) : UInt64
+    middle, top = in_halves!(mut r, at, count, 0) do |i, x, borrow|
+      wide(a[a_at &+ i], factor, ~x, borrow) { |low, high| {~low, high} }
+    end
+    half = count // 2
+    top &+ borrow!(mut r, at + half, count - half, middle)
+  end
+
+  # `a` times 2 ** `count`.
+  def self.shift_left(a : Array(UInt64), count : Int64) : Array(UInt64)
+    return [] of UInt64 if a.empty?
+    skip = count // 64
+    up = (count % 64).to_u64
+    r = zeros(skip + a.size + 1)
+    # Moving by 64 bits or more gives 0, so `up` may be 0.
+    carry = 0_u64
+    i = 0
+    while i < a.size
+      x = a[i]
+      r[skip + i] = (x << up) | carry
+      carry = x >> (64_u64 - up)
+      i += 1
+    end
+    if carry == 0
+      r.pop!
+    else
+      r[skip + i] = carry
+    end
+    r
+  end
+
+  # `a` divided by 2 ** `count`, rounded down.
+  def self.shift_right(a : Array(UInt64), count : Int64) : Array(UInt64)
+    skip = count // 64
+    return [] of UInt64 if skip >= a.size
+    down = (count % 64).to_u64
+    r = a[skip, a.size - skip]
+    return r if down == 0
+    i = 0
+    while i + 1 < r.size
+      r[i] = (r[i] >> down) | (r[i + 1] << (64_u64 - down))
+      i += 1
+    end
+    r[i] = r[i] >> down
+    trim!(mut r)
+    r
+  end
+
+  # Turns `count` limbs round and adds 1: what they lack of zero.
+  def self.negate!(mut a : Array(UInt64), at : Int64, count : Int64)
+    carry = 1_u64
+    i = at
+    while i < at + count
+      x = ~a[i] &+ carry
+      carry = 0 if x != 0
+      a[i] = x
+      i += 1
+    end
+  end
+
+  # Bitwise operations on arrays of the same size.
+  def self.both(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64) = each_pair(a, b) { |x, y| x & y }
+
+  def self.either(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64) = each_pair(a, b) { |x, y| x | y }
+
+  def self.one(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64) = each_pair(a, b) { |x, y| x ^ y }
+
+  private def self.each_pair(a : Array(UInt64), b : Array(UInt64), & : (UInt64, UInt64) -> UInt64) : Array(UInt64)
+    out = a.clone
+    b.each_with_index { |y, i| out[i] = yield(out[i], y) }
+    out
+  end
+end

@@ -1,0 +1,506 @@
+# crates/driver/src/native_inspect.rs: `GET /inspect` on a native dev
+# build (docs/dev.md): the program is stopped at its safe points, and its
+# fibers, frames and locals are read from its memory and written like
+# `@[Derive(Debug)]`'s `inspect`.
+#
+# How the port differs: Rust's `read` closure is the connection itself
+# (`DevAgent#read`, passed `mut`); its `Result<_, String>` is `_ |
+# DevFail`. A fiber's `state` is a `String`.
+require "mir"
+require "codegen"
+require "diagnostics"
+require "./native_dev"
+require "./float"
+
+# A fiber and its frames (Rust's `FiberInfo`).
+struct FiberInfo
+  # Its index; 0 is `main`'s.
+  property id : Int64
+  # `running`, `ready`, `waiting` or `stopped`.
+  property state : String
+  # Its frames, outermost first.
+  property frames : Array(FrameInfo) = [] of FrameInfo
+end
+
+# A frame of a stopped program (Rust's `FrameInfo`).
+struct FrameInfo
+  # The frame's id, for an eval.
+  property id : Int64
+  # The function it runs.
+  property function : String
+  # The statement it's at.
+  property span : Diagnostics::Span
+  # Its named locals that hold a value.
+  property locals : Array(LocalInfo) = [] of LocalInfo
+end
+
+# A local and its value (Rust's `LocalInfo`).
+@[Derive(Clone)]
+struct LocalInfo
+  property name : String
+  # Its type as Rain code, if it can be written.
+  property ty : String? = nil
+  # The value, written like `inspect`.
+  property value : String
+end
+
+# A fiber as the runtime lists it (`fibers`).
+struct RawFiber
+  property id : Int64
+  property state : String
+  property depth : Int64
+  property stack : Int64
+end
+
+# A frame found by `inspect`: its table's address and function (Rust's
+# `Frame`).
+@[Derive(Clone)]
+struct InspectFrame
+  property table : Int64
+  property func : Mir::FnId
+end
+
+# native_inspect.rs's functions.
+module NativeInspect
+  # A type as Rain code: `Array(String)`, `Int64?`; nil for types a
+  # program can't name (a proc's captures, a scope).
+  def self.type_syntax(p : Mir::Program, t : Mir::Ty) : String?
+    case t
+    in Mir::Ty::Prim(pr) then return pr.name
+    in Mir::Ty::Struct(s)
+      return nil if p.structs[s].name.ends_with?(" env")
+      return p.structs[s].name.clone
+    in Mir::Ty::Union(ms)
+      parts = [] of String
+      ms.each do |m|
+        x = NativeInspect.type_syntax(p, m)
+        return nil if x.nil?
+        parts << x
+      end
+      return "#{parts[0]}?" if parts.size == 2 && parts[1] == "Nil"
+      return parts.join(" | ")
+    in Mir::Ty::Array(e) then return NativeInspect.wrapped("Array", p, e.value)
+    in Mir::Ty::Shared(e) then return NativeInspect.wrapped("Shared", p, e.value)
+    in Mir::Ty::Weak(e) then return NativeInspect.wrapped("Weak", p, e.value)
+    in Mir::Ty::Atomic(e) then return NativeInspect.wrapped("Atomic", p, e.value)
+    in Mir::Ty::Fiber(e) then return NativeInspect.wrapped("Fiber", p, e.value)
+    in Mir::Ty::Ptr(e)
+      if x = NativeInspect.type_syntax(p, e.value)
+        return "#{x}*"
+      end
+      return nil
+    in Mir::Ty::StaticArray(e, n)
+      if k = n
+        if x = NativeInspect.type_syntax(p, e.value)
+          return "StaticArray(#{x}, #{k})"
+        end
+      end
+      return nil
+    in Mir::Ty::Dyn(d)
+      return nil if p.dyns[d].name.includes?("->")
+      return p.dyns[d].name.clone
+    in Mir::Ty::Arena then return "Arena"
+    in Mir::Ty::Lock then return "Lock"
+    else
+    end
+    nil
+  end
+
+  private def self.wrapped(name : String, p : Mir::Program, e : Mir::Ty) : String?
+    if x = NativeInspect.type_syntax(p, e)
+      return "#{name}(#{x})"
+    end
+    nil
+  end
+
+  # A string as `String#inspect` writes it: quoted, with escapes.
+  #
+  # ```rain
+  # NativeInspect.quote("a\"b\#{") # => "\"a\\\"b\\\#{\""
+  # ```
+  def self.quote(s : String) : String
+    out = "\""
+    cs = s.chars
+    i = 0
+    while i < cs.size
+      if cs[i] == '#' && i + 1 < cs.size && cs[i + 1] == '{'
+        out << "\\#"
+      else
+        out << NativeInspect.escape_char(cs[i], '"')
+      end
+      i += 1
+    end
+    out << "\""
+    out
+  end
+
+  # One character as `inspect` escapes it inside `quote` quotes.
+  def self.escape_char(c : Char, quote : Char) : String
+    return "\\\\" if c == '\\'
+    return "\\n" if c == '\n'
+    return "\\t" if c == '\t'
+    return "\\r" if c == '\r'
+    return "\\e" if c.ord == 0x1b
+    return "\\f" if c.ord == 0x0c
+    return "\\v" if c.ord == 0x0b
+    return "\\b" if c.ord == 0x08
+    return "\\a" if c.ord == 0x07
+    return "\\#{c}" if c == quote
+    if c.ord < 0x20 || c.ord == 0x7f
+      return "\\u#{c.ord.to_i64.to_s(16, precision: 4, upcase: true)}"
+    end
+    c.to_s
+  end
+
+  # Parses the runtime's `fibers` answer: `ID:STATE:DEPTH:STACK ...`.
+  def self.parse_fibers(answer : String) : Array(RawFiber)
+    out = [] of RawFiber
+    answer.split(" ").each do |w|
+      parts = w.split(":")
+      if parts.size >= 4
+        if id = parts[0].to_i64
+          if depth = parts[2].to_u64
+            if stack = parts[3].to_u64
+              out << RawFiber.new(id: id, state: parts[1], depth: depth.to_i64, stack: stack.to_i64)
+            end
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # The little-endian word at `at` in `b` (0 past its end), as Rust's
+  # `u64` bits in an `Int64`.
+  def self.word(b : Array(UInt8), at : Int64) : Int64
+    return 0 if at + 8 > b.size
+    NativeInspect.signed(NativeInspect.word_u(b, at, 8))
+  end
+
+  # The little-endian unsigned number of `size` bytes at `at` in `b`.
+  def self.word_u(b : Array(UInt8), at : Int64, size : Int64) : UInt64
+    v = 0_u64
+    k = size - 1
+    while k >= 0
+      v = v.wrapping_mul(256_u64).wrapping_add(b[at + k].to_u64)
+      k -= 1
+    end
+    v
+  end
+
+  # A `u64`'s bits as an `Int64`.
+  #
+  # ```rain
+  # NativeInspect.signed(18446744073709551615_u64) # => -1
+  # ```
+  def self.signed(u : UInt64) : Int64
+    return u.to_i64 if u <= 9223372036854775807_u64
+    (u - 9223372036854775808_u64).to_i64 + (-9223372036854775807_i64 - 1)
+  end
+
+  # An `Int64`'s bits as a `u64`.
+  def self.unsigned(i : Int64) : UInt64
+    return i.to_u64 if i >= 0
+    (i - (-9223372036854775807_i64 - 1)).to_u64 + 9223372036854775808_u64
+  end
+
+  # A NUL-terminated string at `addr`.
+  def self.c_string(mut read : DevAgent, addr : Int64) : String | DevFail
+    return "" if addr == 0
+    out = [] of UInt8
+    at = addr
+    while true
+      # Short reads, so one never runs past the end of a mapping.
+      chunk = try read.read(at, 64 - at % 64)
+      i = 0
+      while i < chunk.size
+        return String.from_bytes(out) if chunk[i] == 0_u8
+        out << chunk[i]
+        i += 1
+      end
+      at += chunk.size
+      return DevFail.new(message: "an unterminated string") if out.size > 65536
+      return DevFail.new(message: "an empty read") if chunk.empty?
+    end
+    ""
+  end
+
+  # The fibers, frames and locals of a stopped program; `frames` gets
+  # each frame's table, at its id.
+  def self.inspect(p : Mir::Program, map : Diagnostics::SourceMap, fibers : Array(RawFiber), mut read : DevAgent, mut frames : Array(InspectFrame)) : Array(FiberInfo) | DevFail
+    out = [] of FiberInfo
+    fibers.each do |fib|
+      state = "running"
+      state = fib.state if fib.state == "stopped" || fib.state == "ready" || fib.state == "waiting"
+      id = fib.id > 0 ? fib.id : 0
+      info = FiberInfo.new(id: id, state: state)
+      depth = fib.depth < Codegen::FRAME_TABLES - 1 ? fib.depth : Codegen::FRAME_TABLES - 1
+      if depth > 0 && fib.stack != 0
+        sites = try read.read(fib.stack, depth * 8)
+        tables = try read.read(fib.stack + Codegen::FRAME_TABLES * 8, depth * 8)
+        k = 0
+        while k < depth
+          site = NativeInspect.word(sites, k * 8)
+          table = NativeInspect.word(tables, k * 8)
+          if table != 0
+            idw = try read.read(table, 8)
+            fid = NativeInspect.word(idw, 0)
+            if fid >= 0 && fid < p.funcs.size
+              fr = try NativeInspect.frame_info(p, map, mut read, site, table, fid, p.funcs[fid], frames.size)
+              info.frames << fr
+              frames << InspectFrame.new(table: table, func: Mir::FnId.new(fid))
+            end
+          end
+          k += 1
+        end
+      end
+      out << info if !info.frames.empty?
+    end
+    out
+  end
+
+  private def self.frame_info(p : Mir::Program, map : Diagnostics::SourceMap, mut read : DevAgent, site : Int64, table : Int64, fid : Int64, f : Mir::Function, number : Int64) : FrameInfo | DevFail
+    span = f.span
+    if s = try NativeInspect.site_span(map, mut read, site, f.span)
+      span = s
+    end
+    names = Codegen::Codegen.inspect_locals(f)
+    # The addresses, then where the bytes saying which are assigned are.
+    addrs = try read.read(table + 8, (names.size + 1) * 8)
+    set = [] of UInt8
+    if !names.empty?
+      at = NativeInspect.word(addrs, names.size * 8)
+      if at == 0
+        names.size.times { set << 1_u8 }
+      else
+        set = try read.read(at, names.size)
+      end
+    end
+    locals = [] of LocalInfo
+    j = 0
+    while j < names.size
+      l = names[j]
+      # Not assigned yet: left out.
+      if !(j < set.size && set[j] == 0_u8)
+        at = NativeInspect.word(addrs, j * 8)
+        if value = try NativeInspect.shown(p, mut read, at, f.locals[l].ty)
+          name = ""
+          if n = f.locals[l].name
+            name = n
+          end
+          # A later local with the same name (a new binding) wins.
+          kept = [] of LocalInfo
+          locals.each { |x| kept << x.clone if x.name != name }
+          kept << LocalInfo.new(name: name, ty: NativeInspect.type_syntax(p, f.locals[l].ty), value: value)
+          locals = kept
+        end
+      end
+      j += 1
+    end
+    FrameInfo.new(id: number, function: Mir::Hotswap.describe(p, fid), span: span, locals: locals)
+  end
+
+  # Whether a frame with this table is still on some fiber's call stack.
+  def self.frame_alive(fibers : Array(RawFiber), mut read : DevAgent, table : Int64) : Bool | DevFail
+    fibers.each do |fib|
+      depth = fib.depth < Codegen::FRAME_TABLES - 1 ? fib.depth : Codegen::FRAME_TABLES - 1
+      if depth > 0 && fib.stack != 0
+        tables = try read.read(fib.stack + Codegen::FRAME_TABLES * 8, depth * 8)
+        k = 0
+        while k < depth
+          return true if NativeInspect.word(tables, k * 8) == table
+          k += 1
+        end
+      end
+    end
+    false
+  end
+
+  # Where a site record (runtime/rain_rt.c, `RainSite`) points, in the
+  # function `owner` is the span of.
+  private def self.site_span(map : Diagnostics::SourceMap, mut read : DevAgent, site : Int64, owner : Diagnostics::Span) : Diagnostics::Span? | DevFail
+    return nil if site == 0
+    rec = try read.read(site, 104)
+    file = try NativeInspect.c_string(mut read, NativeInspect.word(rec, 8))
+    start = NativeInspect.word(rec, 16)
+    fin = NativeInspect.word(rec, 24)
+    id = map.find(file)
+    return nil if id.nil?
+    shift = 0_i64
+    shift = owner.start if NativeInspect.word(rec, 96) != 0 && id == owner.file
+    Diagnostics::Span.new(file: id, start: shift + start, finish: shift + fin)
+  end
+
+  # A local's value as text, or nil for one that holds nothing.
+  private def self.shown(p : Mir::Program, mut read : DevAgent, at : Int64, ty : Mir::Ty) : String? | DevFail
+    return nil if at == 0
+    empty = false
+    case ty
+    in Mir::Ty::Struct(s)
+      if p.structs[s].heap
+        w = try read.read(at, 8)
+        empty = NativeInspect.word(w, 0) == 0
+      end
+    in Mir::Ty::Dyn(_)
+      w = try read.read(at, 16)
+      empty = NativeInspect.word(w, 0) == 0
+    else
+    end
+    return nil if empty
+    NativeInspect.render(p, mut read, at, ty, 0)
+  end
+
+  # An integer of `size` bytes at `at`, as text.
+  private def self.int(mut read : DevAgent, at : Int64, size : Int64, signed : Bool) : String | DevFail
+    b = try read.read(at, size)
+    u = NativeInspect.word_u(b, 0, size)
+    if signed
+      return NativeInspect.signed(u).to_s if size == 8
+      i = u.to_i64
+      top = 1_i64 << (8 * size - 1)
+      i -= 2 * top if i >= top
+      return i.to_s
+    end
+    u.to_s
+  end
+
+  # The value of type `ty` at `at`, written like `@[Derive(Debug)]`'s
+  # `inspect`.
+  def self.render(p : Mir::Program, mut read : DevAgent, at : Int64, ty : Mir::Ty, depth : Int64) : String | DevFail
+    return "..." if depth > 8
+    case ty
+    in Mir::Ty::Prim(pr)
+      case pr
+      in Mir::Prim::Int8 then return NativeInspect.int(mut read, at, 1, signed: true)
+      in Mir::Prim::Int16 then return NativeInspect.int(mut read, at, 2, signed: true)
+      in Mir::Prim::Int32 then return NativeInspect.int(mut read, at, 4, signed: true)
+      in Mir::Prim::Int64 then return NativeInspect.int(mut read, at, 8, signed: true)
+      in Mir::Prim::UInt8 then return NativeInspect.int(mut read, at, 1, signed: false)
+      in Mir::Prim::UInt16 then return NativeInspect.int(mut read, at, 2, signed: false)
+      in Mir::Prim::UInt32 then return NativeInspect.int(mut read, at, 4, signed: false)
+      in Mir::Prim::UInt64 then return NativeInspect.int(mut read, at, 8, signed: false)
+      in Mir::Prim::Bool
+        b = try read.read(at, 1)
+        return (b[0] & 1_u8) == 1_u8 ? "true" : "false"
+      in Mir::Prim::Char
+        b = try read.read(at, 4)
+        v = b[0].to_i64 | (b[1].to_i64 << 8) | (b[2].to_i64 << 16) | (b[3].to_i64 << 24)
+        c = '\u{fffd}'
+        c = v.chr if v >= 0 && v <= 0x10FFFF && !(v >= 0xD800 && v <= 0xDFFF)
+        return "'#{NativeInspect.escape_char(c, '\'')}'"
+      in Mir::Prim::Float64
+        b = try read.read(at, 8)
+        return FloatText.to_s(Float64.from_bits(NativeInspect.word_u(b, 0, 8)))
+      in Mir::Prim::Float32
+        b = try read.read(at, 4)
+        return FloatText.to_s32(Float32.from_bits(NativeInspect.word_u(b, 0, 4).to_u32))
+      in Mir::Prim::Nil then return "nil"
+      in Mir::Prim::String
+        h = try read.read(at, 24)
+        ptr = NativeInspect.word(h, 0)
+        len = NativeInspect.word(h, 8)
+        text = ""
+        if len != 0 && ptr != 0
+          bytes = try read.read(ptr, len < 1048576 ? len : 1048576)
+          text = String.from_bytes(bytes)
+        end
+        return NativeInspect.quote(text)
+      end
+    in Mir::Ty::Struct(s)
+      body = at
+      if p.structs[s].heap
+        w = try read.read(at, 8)
+        body = NativeInspect.word(w, 0)
+        return "(no value)" if body == 0
+      end
+      offsets = Mir::Layout.field_offsets(p, s, 8_u64)
+      parts = [] of String
+      k = 0
+      while k < p.structs[s].fields.size
+        v = try NativeInspect.render(p, mut read, body + offsets[k].to_i64, p.structs[s].fields[k][1], depth + 1)
+        parts << "#{p.structs[s].fields[k][0]}: #{v}"
+        k += 1
+      end
+      return "#{p.structs[s].name}(#{parts.join(", ")})"
+    in Mir::Ty::Union(ms)
+      b = try read.read(at, 4)
+      tag = b[0].to_i64 | (b[1].to_i64 << 8) | (b[2].to_i64 << 16) | (b[3].to_i64 << 24)
+      return "?" if tag >= ms.size
+      return NativeInspect.render(p, mut read, at + 8, ms[tag], depth)
+    in Mir::Ty::Array(e)
+      h = try read.read(at, 24)
+      ptr = NativeInspect.word(h, 0)
+      len = NativeInspect.word(h, 8)
+      size = Mir::Layout.size_align(p, e.value, 8_u64)[0].to_i64
+      parts = [] of String
+      i = 0
+      while i < len && i < 50
+        parts << try NativeInspect.render(p, mut read, ptr + i * size, e.value, depth + 1)
+        i += 1
+      end
+      parts << "... #{len - 50} more" if len > 50
+      return "[#{parts.join(", ")}]"
+    in Mir::Ty::Shared(t)
+      w = try read.read(at, 8)
+      h = NativeInspect.word(w, 0) & ~1_i64
+      return "Shared(freed)" if h == 0
+      v = h + Mir::Layout.shared_value_offset(p, t.value, 8_u64).to_i64
+      inner = try NativeInspect.render(p, mut read, v, t.value, depth + 1)
+      return "Shared(#{inner})"
+    in Mir::Ty::Weak(_) then return "Weak(...)"
+    in Mir::Ty::Dyn(d)
+      h = try read.read(at, 16)
+      value = NativeInspect.word(h, 0)
+      vt = NativeInspect.word(h, 8)
+      return "(no value)" if value == 0 || vt == 0
+      iw = try read.read(vt + Codegen::Codegen.vtable_index_offset(p, d), 8)
+      idx = NativeInspect.word(iw, 0)
+      return "?" if idx < 0 || idx >= p.vtables.size
+      return NativeInspect.render(p, mut read, value, p.vtables[idx].ty, depth)
+    in Mir::Ty::Fiber(_)
+      w = try read.read(at, 8)
+      f = NativeInspect.word(w, 0)
+      return "Fiber(none)" if f == 0
+      # `RainFiber`'s id, after its stack pointer and mapping.
+      fw = try read.read(f + 16, 8)
+      return "Fiber(\##{NativeInspect.word(fw, 0)})"
+    in Mir::Ty::StaticArray(e, n)
+      count = 0_i64
+      if k = n
+        count = k
+      end
+      size = Mir::Layout.size_align(p, e.value, 8_u64)[0].to_i64
+      parts = [] of String
+      i = 0
+      while i < count && i < 50
+        parts << try NativeInspect.render(p, mut read, at + i * size, e.value, depth + 1)
+        i += 1
+      end
+      parts << "... #{count - 50} more" if count > 50
+      return "StaticArray[#{parts.join(", ")}]"
+    in Mir::Ty::Scope then return "Scope"
+    in Mir::Ty::Guard then return "Guard"
+    in Mir::Ty::Lock then return "Lock"
+    in Mir::Ty::Arena then return "Arena"
+    in Mir::Ty::Atomic(t)
+      if NativeInspect.bool?(t.value)
+        b = try read.read(at, 1)
+        return b[0] != 0_u8 ? "true" : "false"
+      end
+      return NativeInspect.render(p, mut read, at, t.value, depth)
+    in Mir::Ty::Ptr(_)
+      w = try read.read(at, 8)
+      return "0x#{NativeInspect.word_u(w, 0, 8).to_s(16)}"
+    in Mir::Ty::Param(_) then return "?"
+    end
+    "?"
+  end
+
+  private def self.bool?(t : Mir::Ty) : Bool
+    case t
+    in Mir::Ty::Prim(pr) then return pr == Mir::Prim::Bool
+    else
+    end
+    false
+  end
+end

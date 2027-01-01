@@ -1,0 +1,73 @@
+# What goes wrong with TLS before a connection is up, and OpenSSL's own
+# account of it.
+
+require "./lib"
+
+# A failed handshake, or a certificate, key or setting OpenSSL doesn't
+# take. (Once a connection is up, what fails is an `IoError`.) The message
+# never holds a key, and of what the other side sent only OpenSSL's name
+# for what was wrong with it.
+#
+# ```rain
+# require "tls"
+#
+# ctx = Tls::Context.server("missing.pem", "missing.key")
+# ctx.is_a?(IoError) # => true
+# text = Tls.certificate_names("no certificate here")
+# text.is_a?(Tls::TlsError) && text.message.starts_with?("Reading the certificate failed") # => true
+# ```
+struct TlsError
+  include Error
+
+  # What failed, and why if OpenSSL said.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   r = ctx.ca_certificates_pem!("")
+  #   r.is_a?(Tls::TlsError) && r.message == "Loading trusted certificates failed: no certificate found" # => true
+  # end
+  # ```
+  getter message : String
+
+  # The longest text ERR_error_string_n writes here, its final NUL included.
+  private MAX_REASON = 256_i64
+
+  # The code of the first error in this thread's queue, 0 for none. The
+  # first is the cause; those after it say which calls it passed through.
+  # Empties the queue: other fibers of this thread read it too.
+  private(drop) def self.queue_code : LibC::ULong
+    code : LibC::ULong = 0
+    unsafe do
+      code = LibCrypto.err_get_error
+      LibCrypto.err_clear_error
+    end
+    code
+  end
+
+  # OpenSSL's words for an error code, without the code, library and
+  # function in front of them (`error:0A000086:SSL routines::`).
+  private(drop) def self.reason_for(code : LibC::ULong) : String
+    return "" if code == 0
+    buffer = [] of UInt8
+    buffer.resize!(MAX_REASON, 0_u8)
+    unsafe do
+      LibCrypto.err_error_string_n(code, buffer.to_unsafe, MAX_REASON.to_u64)
+    end
+    length = buffer.index(0_u8) || 0
+    text = String.from_bytes(buffer, 0, length)
+    at = text.byte_index("::")
+    at ? text.byte_slice(at + 2) : text
+  end
+
+  # The first error in OpenSSL's queue in words, "" for none. Empties it.
+  private(drop) def self.queue_reason : String = TlsError.reason_for(TlsError.queue_code)
+
+  # "`what` failed", with the first error in OpenSSL's queue. Empties it.
+  private(drop) def self.from_queue(what : String) : TlsError
+    reason = TlsError.queue_reason
+    TlsError.new(reason.empty? ? "#{what} failed" : "#{what} failed: #{reason}")
+  end
+end

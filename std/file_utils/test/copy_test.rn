@@ -1,0 +1,272 @@
+require "file_utils"
+require "./tree"
+
+test "cp to a name and into a folder" do
+  write("/tmp/a", "text")
+  done(File.chmod("/tmp/a", 0o751))
+  done(FileUtils.cp("/tmp/a", "/tmp/b"))
+  assert_eq(text_of("/tmp/b"), "text")
+  assert_eq(permissions("/tmp/b"), 0o751)
+  done(Dir.mkdir("/tmp/folder"))
+  done(FileUtils.cp("/tmp/a", "/tmp/folder"))
+  assert_eq(text_of("/tmp/folder/a"), "text")
+  # Through a link to a folder too.
+  done(File.symlink("folder", "/tmp/link"))
+  done(FileUtils.cp("/tmp/b", "/tmp/link/"))
+  assert_eq(text_of("/tmp/folder/b"), "text")
+end
+
+test "cp keeps permissions whatever the umask or the old file had" do
+  write("/tmp/open", "x")
+  done(File.chmod("/tmp/open", 0o666))
+  done(FileUtils.cp("/tmp/open", "/tmp/copy"))
+  assert_eq(permissions("/tmp/copy"), 0o666)
+  write("/tmp/secret", "s")
+  done(File.chmod("/tmp/secret", 0o400))
+  done(FileUtils.cp("/tmp/secret", "/tmp/copy"))
+  assert_eq(permissions("/tmp/copy"), 0o400)
+  assert_eq(text_of("/tmp/copy"), "s")
+end
+
+test "cp drops the set-user-ID bit" do
+  write("/tmp/tool", "x")
+  done(File.chmod("/tmp/tool", 0o4755))
+  done(FileUtils.cp("/tmp/tool", "/tmp/copy"))
+  assert_eq(permissions("/tmp/copy"), 0o755)
+end
+
+test "cp replaces longer, shorter and empty files, of many sizes" do
+  [0, 1, 262_143, 262_144, 262_145, 600_000].each do |size|
+    bytes = [] of UInt8
+    size.times { |i| bytes << (i * 7 % 251).to_u8 }
+    done(File.write_bytes("/tmp/from", bytes))
+    ["", "x" * 300_000].each do |old|
+      write("/tmp/to", old)
+      done(FileUtils.cp("/tmp/from", "/tmp/to"))
+      assert(File.read_bytes("/tmp/to") == bytes)
+    end
+    _ = File.delete("/tmp/to")
+    done(FileUtils.cp("/tmp/from", "/tmp/to"))
+    assert(File.read_bytes("/tmp/to") == bytes)
+  end
+end
+
+test "cp of a file onto itself, by any of its names" do
+  write("/tmp/folder/a", "precious")
+  done(File.link("/tmp/folder/a", "/tmp/hard"))
+  done(File.symlink("/tmp/folder/a", "/tmp/soft"))
+  before = snapshot("/tmp")
+  ["/tmp/folder/a", "/tmp/folder/../folder/./a", "/tmp/folder", "/tmp/hard", "/tmp/soft"].each do |dest|
+    assert(error_of(FileUtils.cp("/tmp/folder/a", dest)).includes?("the same file"))
+  end
+  assert(error_of(FileUtils.cp("/tmp/soft", "/tmp/hard")).includes?("the same file"))
+  assert_eq(snapshot("/tmp"), before)
+end
+
+test "cp follows the links it's given, but not a dangling one" do
+  write("/tmp/a", "new")
+  write("/tmp/b", "old")
+  done(File.symlink("a", "/tmp/to_a"))
+  done(File.symlink("b", "/tmp/to_b"))
+  done(FileUtils.cp("/tmp/to_a", "/tmp/to_b"))
+  assert_eq(text_of("/tmp/b"), "new")
+  assert(File.symlink?("/tmp/to_b"))
+  done(File.symlink("/tmp/planted", "/tmp/dangling"))
+  assert(error_of(FileUtils.cp("/tmp/a", "/tmp/dangling")).includes?("exists"))
+  assert(!File.exists?("/tmp/planted"))
+end
+
+test "cp refuses folders, devices and what isn't there" do
+  write("/tmp/a", "x")
+  done(Dir.mkdir("/tmp/folder"))
+  before = snapshot("/tmp")
+  assert(error_of(FileUtils.cp("/tmp/folder", "/tmp/b")).includes?("a folder"))
+  assert(error_of(FileUtils.cp("/dev/null", "/tmp/b")).includes?("neither a file"))
+  assert(error_of(FileUtils.cp("/tmp/a", "/dev/null")).includes?("not a file"))
+  assert(error_of(FileUtils.cp("/tmp/missing", "/tmp/b")).includes?("No such file"))
+  assert(error_of(FileUtils.cp("/tmp/a", "/tmp/none/b")).includes?("No such file"))
+  assert(error_of(FileUtils.cp("", "/tmp/b")).includes?("No such file"))
+  assert(error_of(FileUtils.cp("/tmp/a", "")).includes?("No such file"))
+  assert(error_of(FileUtils.cp("/tmp/a\0b", "/tmp/b")).includes?("Invalid"))
+  assert(error_of(FileUtils.cp("/tmp/a", "/tmp/b\0c")).includes?("Invalid"))
+  assert_eq(snapshot("/tmp"), before)
+end
+
+test "cp says when it can't read or write" do
+  write("/tmp/a", "x")
+  write("/tmp/b", "old")
+  done(File.chmod("/tmp/a", 0o000))
+  assert(error_of(FileUtils.cp("/tmp/a", "/tmp/b")).includes?("denied"))
+  done(File.chmod("/tmp/a", 0o644))
+  done(File.chmod("/tmp/b", 0o444))
+  assert(error_of(FileUtils.cp("/tmp/a", "/tmp/b")).includes?("denied"))
+  assert_eq(text_of("/tmp/b"), "old")
+end
+
+# A tree with something of every kind.
+def make_tree
+  write("/tmp/src/a", "a")
+  write("/tmp/src/deep/er/b", "b" * 1000)
+  done(Dir.mkdir("/tmp/src/empty"))
+  done(File.symlink("a", "/tmp/src/link"))
+  done(File.symlink("deep", "/tmp/src/folder link"))
+  done(File.symlink("/nowhere", "/tmp/src/deep/dangling"))
+  done(File.symlink("..", "/tmp/src/deep/up"))
+  write("/tmp/src/.hidden", "h")
+  done(File.chmod("/tmp/src/a", 0o600))
+  done(File.chmod("/tmp/src/deep/er", 0o555))
+  done(File.chmod("/tmp/src/empty", 0o777))
+end
+
+test "cp_r copies a tree as it is" do
+  make_tree
+  before = snapshot("/tmp/src")
+  done(FileUtils.cp_r("/tmp/src", "/tmp/copy"))
+  assert_eq(snapshot("/tmp/copy"), before)
+  # Now that it's there, into it.
+  done(FileUtils.cp_r("/tmp/src", "/tmp/copy"))
+  assert_eq(snapshot("/tmp/copy/src"), before)
+  # `x/.` is what's in `x`, as in a shell, and copying again changes nothing.
+  done(File.chmod("/tmp/copy/src/deep/er", 0o755))
+  done(FileUtils.cp_r("/tmp/src/.", "/tmp/copy/src"))
+  done(File.chmod("/tmp/copy/src/deep/er", 0o555))
+  assert_eq(snapshot("/tmp/copy/src"), before)
+  assert_eq(snapshot("/tmp/src"), before)
+end
+
+test "cp_r of a file and of a link" do
+  write("/tmp/a", "x")
+  done(File.symlink("a", "/tmp/link"))
+  done(Dir.mkdir("/tmp/folder"))
+  done(FileUtils.cp_r("/tmp/a", "/tmp/folder"))
+  done(FileUtils.cp_r("/tmp/link", "/tmp/folder"))
+  done(FileUtils.cp_r("/tmp/link", "/tmp/link2"))
+  assert_eq(text_of("/tmp/folder/a"), "x")
+  assert(!File.symlink?("/tmp/folder/link"))
+  assert_eq(text_of("/tmp/link2"), "x")
+  assert(!File.symlink?("/tmp/link2"))
+end
+
+test "cp_r adds to a folder that's there" do
+  write("/tmp/src/a", "new")
+  write("/tmp/src/sub/b", "new")
+  write("/tmp/to/src/a", "old and longer")
+  write("/tmp/to/src/sub/c", "kept")
+  done(File.chmod("/tmp/to/src/sub", 0o700))
+  done(FileUtils.cp_r("/tmp/src", "/tmp/to"))
+  assert_eq(text_of("/tmp/to/src/a"), "new")
+  assert_eq(text_of("/tmp/to/src/sub/b"), "new")
+  assert_eq(text_of("/tmp/to/src/sub/c"), "kept")
+  assert_eq(permissions("/tmp/to/src/sub"), 0o700)
+end
+
+test "cp_r doesn't write through links in the destination" do
+  write("/tmp/outside/file", "safe")
+  write("/tmp/src/file", "new")
+  write("/tmp/src/sub/planted", "new")
+  done(Dir.mkdir_p("/tmp/to/src"))
+  done(File.symlink("/tmp/outside/file", "/tmp/to/src/file"))
+  done(File.symlink("/tmp/outside", "/tmp/to/src/sub"))
+  before = snapshot("/tmp/outside")
+  assert(error_of(FileUtils.cp_r("/tmp/src", "/tmp/to")).includes?("in the way"))
+  assert_eq(snapshot("/tmp/outside"), before)
+  assert_eq(text_of("/tmp/to/src/file"), "new")
+  assert(!File.symlink?("/tmp/to/src/file"))
+end
+
+test "cp_r of a tree into itself" do
+  make_tree
+  done(File.symlink("/tmp/src/deep", "/tmp/way in"))
+  done(File.symlink("/tmp/src", "/tmp/again"))
+  before = snapshot("/tmp")
+  [
+    "/tmp/src",
+    "/tmp/src/",
+    "/tmp/src/new",
+    "/tmp/src/empty",
+    "/tmp/src/empty/new",
+    "/tmp/src/deep/../new",
+    "/tmp/other/../src/new",
+    "/tmp/way in",
+    "/tmp/way in/new",
+    "/tmp/again",
+    "/tmp/again/new",
+    "/tmp/src/deep/up/new",
+  ].each { |dest| assert(FileUtils.cp_r("/tmp/src", dest).is_a?(IoError)) }
+  assert(error_of(FileUtils.cp_r("/tmp/src", "/tmp/src/new")).includes?("into itself"))
+  # Its own folder: the copy would be the tree itself.
+  assert(error_of(FileUtils.cp_r("/tmp/src", "/tmp")).includes?("the same file"))
+  assert(error_of(FileUtils.cp_r("/tmp/src/.", "/tmp/src")).includes?("the same file"))
+  done(Dir.cd("/tmp/src"))
+  assert(error_of(FileUtils.cp_r(".", "deep")).includes?("into itself"))
+  assert(error_of(FileUtils.cp_r("..", "deep")).includes?("into itself"))
+  assert(error_of(FileUtils.cp_r("/", "deep")).includes?("into itself"))
+  assert_eq(snapshot("/tmp"), before)
+end
+
+test "cp_r beside itself under a longer name" do
+  write("/tmp/src/a", "x")
+  done(FileUtils.cp_r("/tmp/src", "/tmp/src2"))
+  assert_eq(text_of("/tmp/src2/a"), "x")
+end
+
+test "cp_r of a file or link onto itself" do
+  write("/tmp/a", "precious")
+  done(File.symlink("a", "/tmp/link"))
+  done(File.link("/tmp/a", "/tmp/hard"))
+  before = snapshot("/tmp")
+  # The third would leave a link to itself where the file was.
+  [["/tmp/a", "/tmp/a"], ["/tmp/a", "/tmp/link"], ["/tmp/link", "/tmp/a"], ["/tmp/link", "/tmp/link"], ["/tmp/a", "/tmp/hard"], ["/tmp/a", "/tmp"]].each do |pair|
+    assert(error_of(FileUtils.cp_r(pair[0], pair[1])).includes?("the same file"))
+  end
+  assert_eq(snapshot("/tmp"), before)
+end
+
+test "cp_r never puts a source without a name above the destination" do
+  write("/tmp/src/sub/a", "x")
+  done(Dir.mkdir_p("/tmp/to/in"))
+  done(FileUtils.cp_r("/tmp/src/sub/..", "/tmp/to/in"))
+  assert_eq(text_of("/tmp/to/in/sub/a"), "x")
+  assert(!File.exists?("/tmp/to/sub"))
+end
+
+test "cp_r of a very deep tree" do
+  done(Dir.mkdir("/tmp/d"))
+  path = "/tmp/d"
+  400.times do
+    path << "/d"
+    done(Dir.mkdir(path))
+  end
+  done(FileUtils.cp_r("/tmp/d", "/tmp/e"))
+  assert_eq(snapshot("/tmp/e"), snapshot("/tmp/d"))
+end
+
+test "a failed copy leaves no temporary file" do
+  write("/tmp/src/a", "x")
+  done(File.chmod("/tmp/src/a", 0o000))
+  assert(error_of(FileUtils.cp_r("/tmp/src", "/tmp/to")).includes?("denied"))
+  assert_eq(Dir.children("/tmp/to"), [] of String)
+end
+
+test "a folder's sticky bit is kept, a set-user-ID bit isn't" do
+  _ = Dir.mkdir_p("/tmp/s/shared")
+  _ = File.write("/tmp/s/tool", "x")
+  _ = File.chmod("/tmp/s/shared", 0o1777)
+  _ = File.chmod("/tmp/s/tool", 0o4755)
+  assert(FileUtils.cp_r("/tmp/s", "/tmp/t").nil?)
+  assert_eq(Os.file_info("/tmp/t/shared", follow: false)[4] & 0o7777, 0o1777)
+  assert_eq(Os.file_info("/tmp/t/tool", follow: false)[4] & 0o7777, 0o755)
+end
+
+test "moving a link with a / after it moves the link" do
+  _ = Dir.mkdir_p("/tmp/private")
+  _ = File.symlink("/tmp/private", "/tmp/x")
+  assert(FileUtils.mv("/tmp/x/", "/tmp/public").nil?)
+  assert_eq(File.readlink("/tmp/public"), "/tmp/private")
+  assert(File.directory?("/tmp/private"))
+end
+
+test "messages escape names" do
+  failed = FileUtils.cp("/tmp/a\n\e[2J", "/tmp/b")
+  assert(failed.is_a?(IoError) && !failed.message.includes?("\n") && !failed.message.includes?("\e"))
+end

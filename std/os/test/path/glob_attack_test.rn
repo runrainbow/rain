@@ -1,0 +1,232 @@
+# Patterns made to take long or to find what they shouldn't, and folders made
+# to be walked for ever. A test that took time or memory out of proportion
+# would run for hours.
+
+private def fits?(pattern : String, path : String) : Bool = File.match?(pattern, path)
+
+private def find(pattern : String) : Array(String) = Dir.glob(pattern)
+
+# Files and folders (which end in `/`) in a folder of the test's own.
+private def tree(names : Array(String)) : String
+  root = "#{Dir.tempdir}/paths-attack-#{Os.pid}"
+  assert_eq(Os.mkdir(root, 0o755), 0)
+  names.each do |name|
+    path = "#{root}/#{name}"
+    assert_eq(name.ends_with?("/") ? Os.mkdir(path, 0o755) : Os.write_file(path, "", append: false), 0)
+  end
+  assert_eq(Os.chdir(root), 0)
+  root
+end
+
+private def cleared(root : String)
+  assert_eq(Os.chdir("/"), 0)
+  assert_eq(Os.remove_tree(root), 0)
+end
+
+test "stars and folders don't explode" do
+  long = "a" * 20_000
+  assert(!fits?("*a*a*a*b", long))
+  assert(!fits?("*a" * 200 + "*b", "a" * 2_000))
+  assert(!fits?("**/" * 200 + "x", "a/" * 2_000))
+  assert(!fits?("**/*a*/" * 50 + "x", "aaaa/" * 500))
+  assert(fits?("**/a/b/" * 50 + "**/c", "a/a/b/" * 500 + "c"))
+  assert(!fits?("**/" + "a/" * 200 + "b", "a/" * 5_000))
+  assert(!fits?("*" * 50_000 + "b", "a" * 1_000))
+end
+
+test "a [ without its ] is looked for once" do
+  assert(!fits?("*" + "[" * 3_000 + "a", "[" * 3_500))
+  assert(fits?("*" + "[" * 3_000, "[" * 3_500))
+  assert(!fits?("**/*" + "[/" * 1_000 + "x", "[/" * 3_000))
+  assert(fits?("[!" + "ab" * 10_000 + "]" + "*c", "c" * 1_000))
+end
+
+test "braces are never spelled out for match?" do
+  assert(!fits?("{a,b}" * 60, "a" * 60))
+  assert(!fits?("{a,b}" * 12 + "*a" * 200, "a" * 500 + "b"))
+  assert(!fits?("*[" + "{a,b}" * 12 + "]" + "*a" * 200, "a" * 500 + "b"))
+  # 65 bytes that stand for 4,096 patterns, with 10,000 more behind them.
+  assert(fits?("{a,b}" * 12 + "c" * 10_000, "ab" * 6 + "c" * 10_000))
+  assert(fits?("{" * 100_000, "{" * 100_000))
+  assert(!fits?("{" * 100_000, "a"))
+  assert(fits?("{" * 50_000 + "a" + "}" * 50_000, "a"))
+  assert(!fits?("{" * 50_000 + "a,b" + "}" * 50_000, "c"))
+  assert(fits?("{a,b" * 1_000 + "}" * 1_000, "bbba"))
+  assert(!fits?("{,a}" * 1_000, ""))
+  assert(!fits?("{a,b}" * 1_000 + "{" * 50_000, "a"))
+end
+
+test "the most alternatives, and one more" do
+  names = [] of String
+  4_096.times { |i| names << "n#{i}" }
+  all = "{" + names.join(",") + "}"
+  assert(fits?(all, "n4095"))
+  assert(!fits?(all, "n4096"))
+  names << "n4096"
+  assert(!fits?("{" + names.join(",") + "}", "n1"))
+  # Two that are the same count twice.
+  assert(!fits?("{a,a}" * 13, "a" * 13))
+end
+
+test "find with too many alternatives, and with too much text" do
+  assert(find("{a,b}" * 60).empty?)
+  assert(find("/{" * 50_000).empty?)
+  # Within the number, but 400 MB when spelled out.
+  assert(find("{a,b}" * 12 + "c" * 100_000).empty?)
+  assert(find("{" * 50_000 + "tm" + "}" * 50_000 + "p").size <= 1)
+end
+
+test "text that isn't meant for people" do
+  assert(fits?("a*b", "a\0\nb"))
+  assert(fits?("\0", "\0"))
+  assert(!fits?("a", "a\0"))
+  assert(!fits?("a\0", "a"))
+  assert(fits?("a?c", "a\0c"))
+  assert(fits?("[\0-\u{1f}]", "\u{7}"))
+  assert(!fits?("??", "é"))
+  assert(fits?("[à-ü]*", "éa"))
+  assert(!fits?("[!é]", "é"))
+  assert(fits?("*\u{1f600}", "é\u{1f600}\u{1f600}"))
+end
+
+test "a set never takes a separator, however it's written" do
+  assert(!fits?("a[/]b", "a/b"))
+  assert(!fits?("a[!x]b", "a/b"))
+  assert(!fits?("a[.-0]b", "a/b"))
+  # The separator comes first (POSIX 2.13.3), so these aren't sets.
+  assert(fits?("a[b/c]d", "a[b/c]d"))
+  assert(!fits?("a[b/c]d", "abd"))
+  assert(fits?("a\\/b", "a/b"))
+  assert(!fits?("{a[,x}/]b", "a/b"))
+end
+
+test "a name is one part" do
+  assert(File.match_name("*.{rn,md}", "a.md"))
+  assert(!File.match_name("*", "a/b"))
+  assert(!File.match_name("a/b", "a/b"))
+  assert(!File.match_name("**/b", "a/b"))
+  assert(File.match_name("*", ""))
+end
+
+test "a NUL doesn't cut a path short" do
+  root = tree(["a/", "a/x"])
+  assert(find("a\0").empty?)
+  assert(find("a/x\0.rn").empty?)
+  assert(find("a\0/*").empty?)
+  assert(find("a/x*\0").empty?)
+  cleared(root)
+end
+
+test "a folder that can only be passed through" do
+  File.use_real
+  root = tree(["a/", "a/b/", "a/b/x.rn", "a/c.rn"])
+  assert_eq(Os.chmod("a", 0o100), 0)
+  assert_eq(find("a/b/*.rn"), ["a/b/x.rn"])
+  assert_eq(find("a/{b,no}/*.rn"), ["a/b/x.rn"])
+  # What's in `a` can't be listed, unless one may read everything.
+  assert_eq(find("a/*.rn").size, Os.access("a", 1) ? 1 : 0)
+  assert_eq(find("**/b/*.rn"), ["a/b/x.rn"])
+  assert_eq(Os.chmod("a", 0o700), 0)
+  cleared(root)
+end
+
+test "links in circles, on real files" do
+  File.use_real
+  root = tree(["a/", "a/b/", "a/b/f.rn", "c/"])
+  [["..", "a/b/up"], [".", "a/b/here"], ["#{root}/a", "a/b/top"], ["../a", "c/a"], ["d2", "d1"], ["d1", "d2"], ["a", "0"]].each do |pair|
+    assert_eq(Os.symlink(pair[0], pair[1]), 0)
+  end
+  assert_eq(find("**/*.rn"), ["a/b/f.rn"])
+  # `0` comes before `a`, but `a` is the folder's own name.
+  assert_eq(Dir.glob("**/*.rn", follow_symlinks: true), ["a/b/f.rn"])
+  assert_eq(find("*/**/f.rn"), ["a/b/f.rn"])
+  assert_eq(find("0/b/*.rn"), ["0/b/f.rn"])
+  assert_eq(find("0/**/*.rn"), ["0/b/f.rn"])
+  # Four of them could be entered in thousands of ways.
+  assert_eq(Dir.glob("**/" * 4 + "*.rn", follow_symlinks: true), ["a/b/f.rn"])
+  assert_eq(find("**/"), ["a/", "a/b/", "c/"])
+  assert(find("*/").includes?("0/"))
+  assert(!find("*/").includes?("d1/"))
+  assert(find("*").includes?("d1"))
+  cleared(root)
+end
+
+test ".. after ** stays affordable" do
+  # In memory, and starting deeper than the pattern climbs: on real files, one
+  # `..` too many would search the whole disk.
+  root = tree(["1/", "1/2/", "1/2/3/", "1/2/3/4/", "1/2/3/4/a/", "1/2/3/4/b/", "1/2/3/4/b/f.rn"])
+  assert_eq(Os.symlink("..", "1/2/3/4/a/up"), 0)
+  assert_eq(Os.chdir("1/2/3/4"), 0)
+  found = Dir.glob("**/../" * 3 + "**/*.rn", follow_symlinks: true)
+  assert(!found.empty?)
+  found.each { |path| assert(path.ends_with?("f.rn")) }
+  # Not one for each way to write the climb.
+  assert(found.size < 20)
+  cleared(root)
+end
+
+test "** in a deep tree, once for each folder" do
+  root = tree(["x"])
+  path = ""
+  100.times do |_i|
+    path << "a/"
+    assert_eq(Os.mkdir(path, 0o755), 0)
+  end
+  assert_eq(Os.write_file(path + "x", "", append: false), 0)
+  # Each `a` could be any of 100, eight times over.
+  assert_eq(find("**/a/" * 8 + "**/x"), [path + "x"])
+  assert_eq(find("**/{a,*}/" * 6 + "x"), [path + "x"])
+  assert_eq(find("**/a/").size, 100)
+  cleared(root)
+end
+
+test "the pattern's own form" do
+  root = tree(["a/", "a/b.rn", ".h/", ".h/c.rn", "a/.d.rn"])
+  assert_eq(find("./a/*.rn"), ["./a/b.rn"])
+  assert_eq(find("a/../a/b.rn"), ["a/../a/b.rn"])
+  assert_eq(find("a//*.rn"), ["a//b.rn"])
+  assert_eq(find("**//b.rn"), ["a//b.rn"])
+  assert_eq(find("**//tmp").size, 0)
+  assert_eq(find("{a,./a}/b.rn"), ["./a/b.rn", "a/b.rn"])
+  assert_eq(find("{a,a,*}/b.rn"), ["a/b.rn"])
+  assert_eq(find("a/b.rn/"), [] of String)
+  assert_eq(find(""), [] of String)
+  assert_eq(find("{,a}"), ["a"])
+  assert_eq(find("/"), ["/"])
+  assert_eq(find("a/"), ["a/"])
+  assert_eq(find("*/*.rn"), ["a/b.rn"])
+  assert_eq(find("**/.*.rn"), ["a/.d.rn"])
+  assert_eq(find("**/\\.*.rn"), ["a/.d.rn"])
+  # What isn't a dot itself doesn't find a name that starts with one.
+  assert_eq(find("a/[.]*"), [] of String)
+  assert_eq(find("a/?d.rn"), [] of String)
+  assert_eq(Dir.glob("**/*.rn", hidden: true), [".h/c.rn", "a/.d.rn", "a/b.rn"])
+  assert_eq(find(root + "/a/*"), [root + "/a/b.rn"])
+  cleared(root)
+end
+
+test "wildcards in names are names" do
+  root = tree(["[a]", "*", "{x,y}", "a", "x\ny", "-rf"])
+  assert_eq(find("\\[a\\]"), ["[a]"])
+  assert_eq(find("[[]a]"), ["[a]"])
+  assert_eq(find("\\*"), ["*"])
+  assert_eq(find("\\{x,y\\}"), ["{x,y}"])
+  assert_eq(find("x?y"), ["x\ny"])
+  assert_eq(find("[!a-z]*"), ["*", "-rf", "[a]", "{x,y}"])
+  cleared(root)
+end
+
+fuzz "any text is a pattern" do |data : Array(UInt8)|
+  half = data.size // 2
+  pattern = String.from_bytes(data.first(half))
+  path = String.from_bytes(data.skip(half))
+  fitted = fits?(pattern, path)
+  # A group with one alternative changes nothing.
+  alone = pattern.gsub("\\", "")
+  if !alone.includes?("{") && !alone.includes?("}") && !alone.includes?(",")
+    assert_eq(fits?("{" + alone + "}", path), fits?(alone, path))
+  end
+  assert(!fitted || !path.empty? || !pattern.includes?("?"))
+  find(pattern).each { |found| assert(!Os.file_info(found, follow: false).empty?) }
+  nil
+end

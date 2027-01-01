@@ -1,0 +1,89 @@
+# crates/driver/src/cache.rs's and cache_cmd.rs's unit tests, and a trim of
+# a scratch cache made here.
+
+test "cache: names match their patterns" do
+  assert Driver::Cache.matches("{hex}.o", "00ab12.o")
+  assert !Driver::Cache.matches("{hex}.o", "00AB12.o")
+  assert !Driver::Cache.matches("{hex}.o", "x.o")
+  assert Driver::Cache.matches("rt-{hex}.o", "rt-0a.o")
+  assert Driver::Cache.matches("{name}-{hex}.json", "option_parser-00ff.json")
+  assert !Driver::Cache.matches("{name}-{hex}.json", "-00ff.json")
+  assert Driver::Cache.matches(".{any}.tmp", ".abc.o.123.4.tmp")
+  assert Driver::Cache.matches("{any}.{n}.tmp", "0a.json.77.tmp")
+  assert Driver::Cache.matches("{hex}.tmp{n}", "0a.tmp77")
+  assert Driver::Cache.matches("setup-{n}", "setup-123")
+  assert !Driver::Cache.matches("setup-{n}", "setup-")
+  assert Driver::Cache.matches_any(["{hex}/"], "0a", dir: true)
+  assert !Driver::Cache.matches_any(["{hex}/"], "0a", dir: false)
+  assert !Driver::Cache.matches_any(["{hex}"], "0a", dir: true)
+end
+
+test "cache: every kind is registered once" do
+  seen = Set(String).new
+  Driver::Cache.kinds.each do |k|
+    assert !seen.includes?(k.folder)
+    seen << k.folder
+    assert !k.names.empty?
+  end
+end
+
+test "cache: sizes parse and print" do
+  assert_eq(Driver::CacheCmd.parse_size("100"), 100_u64)
+  assert_eq(Driver::CacheCmd.parse_size("2K"), 2048_u64)
+  assert_eq(Driver::CacheCmd.parse_size("1.5G"), 1610612736_u64)
+  assert_eq(Driver::CacheCmd.parse_size("10GiB"), 10737418240_u64)
+  assert_eq(Driver::CacheCmd.parse_size("500 MB"), 524288000_u64)
+  assert Driver::CacheCmd.parse_size("ten").nil?
+  assert Driver::CacheCmd.parse_size("5X").nil?
+  assert_eq(Driver::CacheCmd.size_text(512), "512 B")
+  assert_eq(Driver::CacheCmd.size_text(5368709120), "5.0 GiB")
+end
+
+test "cache: a trim follows its rules" do
+  dir = "#{Dir.tempdir}/rain-cache-test-#{Os.pid}"
+  Driver::CacheTrim.delete(dir)
+  now = Os.clock_real
+  hour = 3600000000000_i64
+  day = 24 * hour
+  files = [
+    {"objects/#{"01" * 16}.o", 6 * day},
+    {"objects/#{"02" * 16}.o", 3 * hour},
+    {"objects/#{"03" * 16}.o", hour // 6},
+    {"objects/notes.txt", 30 * day},
+    {"objects/.half.o.1.0.tmp", 3 * hour},
+    {"libs/0123456789abcdef/core-11.json", 3 * hour},
+    {"ids/0123456789abcdef", 2 * day},
+    {"dev/99999999/app", 3 * hour},
+    {"git/repos/dep-abc/HEAD", 30 * day},
+    {"mine.txt", 30 * day},
+  ]
+  files.each do |f|
+    path = "#{dir}/#{f[0]}"
+    _ = Dir.mkdir_p(Driver::Cache.parent(path))
+    _ = File.write(path, "x" * 5000)
+    # A folder entry's time is its folder's.
+    p = path
+    while p != dir
+      _ = Os.set_mtime(p, now - f[1])
+      p = Driver::Cache.parent(p)
+    end
+  end
+  scan = Driver::CacheTrim.scan(dir, Driver::Native.macos?)
+  Driver::CacheTrim.decide(mut scan, Driver::CacheRules.new, now)
+  t = Driver::CacheTrim.tally(scan)
+  assert_eq(t[Driver::CacheRule::AGE].entries, 1)
+  assert_eq(t[Driver::CacheRule::COMPILER].entries, 1)
+  assert_eq(t[Driver::CacheRule::LEFTOVER].entries, 2)
+  assert_eq(scan.other.size, 2)
+  assert_eq(scan.other[0][0], "mine.txt")
+  lock = Driver::CacheTrim.take_lock(dir, wait: true)
+  assert !lock.nil?
+  removed = Driver::CacheTrim.remove(dir, mut scan)
+  assert_eq(removed[Driver::CacheRule::AGE].entries, 1)
+  assert !File.exists?("#{dir}/objects/#{"01" * 16}.o")
+  assert File.exists?("#{dir}/objects/#{"02" * 16}.o")
+  assert !File.exists?("#{dir}/libs/0123456789abcdef")
+  assert File.exists?("#{dir}/git/repos/dep-abc/HEAD")
+  assert !File.exists?("#{dir}/trash")
+  Driver::CacheTrim.delete(dir)
+end

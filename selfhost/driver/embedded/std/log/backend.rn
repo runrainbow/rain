@@ -1,0 +1,386 @@
+require "./entry"
+require "./severity"
+require "./log"
+
+# A backend a broadcast sends to, and the level an entry must reach.
+#
+# ```rain
+# t = Log::Target.new(Log::Backend.memory, Log::Severity::Warn)
+# t.level # => Warn
+# ```
+struct Target
+  # Where the entries go.
+  #
+  # ```rain
+  # Log::Target.new(Log::Backend.memory, Log::Severity::Warn).backend.entries.size # => 0
+  # ```
+  getter backend : Backend
+
+  # The least severity it takes.
+  #
+  # ```rain
+  # t = Log::Target.new(Log::Backend.memory, Log::Severity::Warn)
+  # t.level = Log::Severity::Info
+  # t.level # => Info
+  # ```
+  property level : Severity
+end
+
+# Where entries go: memory, a stream, a file, or several other backends at
+# once. It's a handle, whose methods work through a read-only borrow:
+# `share` gives another handle to the same backend.
+#
+# ```rain
+# backend = Log::Backend.memory
+# log = Log.new("app", backend.share, Log::Severity::Info)
+# log.info("started")
+# backend.entries.size # => 1
+# ```
+enum Backend
+  Memory(entries : Shared(Array(Entry)))
+  Stream(fd : Int64, format : Shared(Entry -> String))
+  File(file : Shared(File), format : Shared(Entry -> String))
+  Broadcast(targets : Shared(Array(Target)))
+
+  # Keeps a copy of each entry, for tests.
+  #
+  # ```rain
+  # Log::Backend.memory.inspect # => "#<Log::Backend memory>"
+  # ```
+  def self.memory : Backend = Backend::Memory(Shared.new([] of Entry))
+
+  # Writes each entry to standard output with `short_format`. It's buffered:
+  # entries below `Warn` may wait there, and are lost if the program is
+  # killed.
+  #
+  # ```rain
+  # Log::Backend.stdout.inspect # => "#<Log::Backend stdout>"
+  # ```
+  def self.stdout : Backend = Backend::Stream(1, SHORT.share)
+
+  # Writes to standard output what the block makes of each entry. What an
+  # entry holds may come from outside and isn't escaped, so a block that
+  # writes lines has to see to it itself.
+  #
+  # ```rain
+  # Log::Backend.stdout { |e| e.severity.label }.inspect # => "#<Log::Backend stdout>"
+  # ```
+  def self.stdout(own format : Entry -> String) : Backend = Backend::Stream(1, Shared.new(format))
+
+  # Writes each entry to standard error with `short_format`.
+  #
+  # ```rain
+  # Log::Backend.stderr.inspect # => "#<Log::Backend stderr>"
+  # ```
+  def self.stderr : Backend = Backend::Stream(2, SHORT.share)
+
+  # Writes to standard error what the block makes of each entry, which it
+  # has to escape itself (see `stdout`).
+  #
+  # ```rain
+  # Log::Backend.stderr { |e| e.severity.label }.inspect # => "#<Log::Backend stderr>"
+  # ```
+  def self.stderr(own format : Entry -> String) : Backend = Backend::Stream(2, Shared.new(format))
+
+  # Writes each entry to `file` with `short_format`. Open the file with mode
+  # `"a"` when other programs write to it too. It's closed with the last
+  # handle to the backend.
+  #
+  # ```rain
+  # file = File.open("/dev/null", "a")
+  # if file.is_a?(File)
+  #   Log::Backend.file(file).inspect # => "#<Log::Backend file>"
+  # end
+  # ```
+  def self.file(own file : ::File) : Backend = Backend::File(Shared.new(file), SHORT.share)
+
+  # Writes to `file` what the block makes of each entry, which it has to
+  # escape itself (see `stdout`).
+  #
+  # ```rain
+  # file = File.open("/dev/null", "a")
+  # if file.is_a?(File)
+  #   Log::Backend.file(file) { |e| e.severity.label }.inspect # => "#<Log::Backend file>"
+  # end
+  # ```
+  def self.file(own file : ::File, own format : Entry -> String) : Backend = Backend::File(Shared.new(file), Shared.new(format))
+
+  # Sends each entry to its targets, none at first (see `append`).
+  #
+  # ```rain
+  # Log::Backend.broadcast.broadcast? # => true
+  # ```
+  def self.broadcast : Backend = Backend::Broadcast(Shared.new([] of Target))
+
+  # Another handle to the same backend.
+  #
+  # ```rain
+  # backend = Log::Backend.memory
+  # backend.share.same?(backend) # => true
+  # ```
+  def share : Backend
+    case self
+    in Memory(entries) then Backend::Memory(entries.share)
+    in Stream(fd, format) then Backend::Stream(fd, format.share)
+    in File(file, format) then Backend::File(file.share, format.share)
+    in Broadcast(targets) then Backend::Broadcast(targets.share)
+    end
+  end
+
+  # Whether both are handles to the same backend. Streams are the same when
+  # they write to the same place with the same format, so two
+  # `Backend.stdout` are.
+  #
+  # ```rain
+  # Log::Backend.memory.same?(Log::Backend.memory) # => false
+  # Log::Backend.stdout.same?(Log::Backend.stdout) # => true
+  # ```
+  def same?(other : Backend) : Bool
+    case {self, other}
+    in {Memory(a), Memory(b)} then a.same?(b)
+    in {Stream(fd, a), Stream(other_fd, b)} then fd == other_fd && a.same?(b)
+    in {File(a, _), File(b, _)} then a.same?(b)
+    in {Broadcast(a), Broadcast(b)} then a.same?(b)
+    in _ then false
+    end
+  end
+
+  # Writes an entry, whatever its severity; a broadcast's targets take what
+  # reaches their levels.
+  #
+  # ```rain
+  # backend = Log::Backend.memory
+  # backend.write(Log::Entry.new("db", Log::Severity::Info, "up"))
+  # backend.entries[0].message # => "up"
+  # ```
+  def write(e : Entry)
+    write(e, nil)
+  end
+
+  # Writes an entry. With a `level`, a broadcast uses it in place of every
+  # target's own, those of a broadcast it sends to included; other kinds
+  # take no notice of it. A line that can't be written is dropped, since a
+  # program shouldn't stop because its log can't be kept.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # both = Log::Backend.broadcast
+  # both.append(memory.share, Log::Severity::Error)
+  # e = Log::Entry.new("db", Log::Severity::Info, "up")
+  # both.write(e, nil)
+  # memory.entries.size # => 0
+  # both.write(e, Log::Severity::Info)
+  # memory.entries.size # => 1
+  # ```
+  def write(e : Entry, level : Severity?)
+    case self
+    in Memory(entries) then entries.borrow_mut << e.clone
+    in Stream(_, format) then write_line(format.borrow.call(e), e.severity)
+    in File(_, format) then write_line(format.borrow.call(e), e.severity)
+    in Broadcast
+      # `targets` is a copy, so a format may take its time, or change them.
+      targets.each do |target|
+        target.backend.write(e, level) if e.severity.reaches?(level || target.level)
+      end
+    end
+  end
+
+  # Copies of the entries a memory backend keeps, oldest first; none for the
+  # other kinds.
+  #
+  # ```rain
+  # Log::Backend.memory.entries.empty? # => true
+  # ```
+  def entries : Array(Entry)
+    case self
+    in Memory(entries) then entries.borrow.clone
+    in _ then [] of Entry
+    end
+  end
+
+  # Drops the entries a memory backend keeps; nothing to do for the others.
+  #
+  # ```rain
+  # backend = Log::Backend.memory
+  # backend.write(Log::Entry.new("db", Log::Severity::Info, "up"))
+  # backend.clear
+  # backend.entries.size # => 0
+  # ```
+  def clear
+    case self
+    in Memory(entries) then entries.borrow_mut.clear!
+    in _ then nil
+    end
+  end
+
+  # Makes a broadcast send to `backend` what reaches `level`; if it does
+  # already, changes the level. Panics for other kinds, and when `backend`
+  # is this broadcast or sends to it: an entry would go round for ever.
+  #
+  # ```rain
+  # both = Log::Backend.broadcast
+  # both.append(Log::Backend.memory, Log::Severity::Info)
+  # both.targets.size # => 1
+  # ```
+  def append(own backend : Backend, level : Severity)
+    case self
+    in Broadcast(targets)
+      # One at a time in the whole program: of two threads that append two
+      # broadcasts to each other, the later one sees the circle, and no
+      # entry can meet one.
+      APPENDING.acquire
+      circle = backend.sends_to?(self)
+      set_target!(mut targets.borrow_mut, backend, level) unless circle
+      APPENDING.release
+      panic("a broadcast backend can't be appended to itself") if circle
+    in _ then panic("append works on a broadcast backend")
+    end
+  end
+
+  # Stops a broadcast sending to `backend`, if it does. Panics for other
+  # kinds.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # both = Log::Backend.broadcast
+  # both.append(memory.share, Log::Severity::Info)
+  # both.remove(memory)
+  # both.targets.size # => 0
+  # ```
+  def remove(backend : Backend)
+    case self
+    in Broadcast(targets)
+      drop_target!(mut targets.borrow_mut, backend)
+    in _ then panic("remove works on a broadcast backend")
+    end
+  end
+
+  # A broadcast's targets, in the order they were appended, with handles to
+  # their backends; none for the other kinds.
+  #
+  # ```rain
+  # Log::Backend.memory.targets.size # => 0
+  # ```
+  def targets : Array(Target)
+    case self
+    in Broadcast(targets) then targets.borrow.map { |t| Target.new(t.backend.share, t.level) }
+    in _ then [] of Target
+    end
+  end
+
+  # The lowest level of a broadcast's targets, `None` when there are none,
+  # as for the other kinds.
+  #
+  # ```rain
+  # both = Log::Backend.broadcast
+  # both.append(Log::Backend.memory, Log::Severity::Warn)
+  # both.append(Log::Backend.memory, Log::Severity::Info)
+  # both.min_level # => Info
+  # ```
+  def min_level : Severity
+    lowest = Severity::None
+    targets.each { |t| lowest = t.level if t.level < lowest }
+    lowest
+  end
+
+  # Whether it's a broadcast.
+  #
+  # ```rain
+  # Log::Backend.memory.broadcast? # => false
+  # ```
+  def broadcast? : Bool
+    case self
+    in Broadcast then true
+    in _ then false
+    end
+  end
+
+  # Which kind it is.
+  #
+  # ```rain
+  # Log::Backend.memory.inspect # => "#<Log::Backend memory>"
+  # ```
+  def inspect : String
+    kind = case self
+           in Memory then "memory"
+           in Stream(1, _) then "stdout"
+           in Stream then "stderr"
+           in File then "file"
+           in Broadcast then "broadcast"
+           end
+    "#<Log::Backend #{kind}>"
+  end
+
+  # Whether an entry written here may reach `goal`.
+  private(drop) def sends_to?(goal : Backend) : Bool
+    # Every broadcast is looked at once, however many ways lead to it.
+    found = [share]
+    i = 0
+    while i < found.size
+      return true if found[i].same?(goal)
+      found[i].targets.each do |t|
+        found << t.backend.share if t.backend.broadcast? && !found.any? { |b| b.same?(t.backend) }
+      end
+      i += 1
+    end
+    false
+  end
+
+  # Whether it takes an entry of this severity.
+  private(drop) def takes?(severity : Severity, level : Severity?) : Bool
+    case self
+    in Broadcast(targets)
+      targets.borrow.any? { |t| severity.reaches?(level || t.level) && t.backend.takes?(severity, level) }
+    in _ then true
+    end
+  end
+
+  # Whether it writes entries with `short_format`, so that `write_line`
+  # with `render`'s line does the same as `write` with an entry.
+  private(drop) def short? : Bool
+    case self
+    in Stream(_, format) then format.same?(SHORT)
+    in File(_, format) then format.same?(SHORT)
+    in _ then false
+    end
+  end
+
+  # Writes a line to a stream or file. Each goes out whole, so that lines
+  # of several threads don't cut each other: a piece of a long one could
+  # read as an entry. Standard output is buffered by the runtime; what
+  # matters most is written through, in case the program is killed next.
+  private(drop) def write_line(own line : String, severity : Severity)
+    line << "\n" unless line.ends_with?("\n")
+    case self
+    in Stream(1, _)
+      STDOUT.print(line)
+      STDOUT.flush if severity >= Severity::Warn
+      nil
+    in Stream then STDERR.print(line)
+    in File(file, _) then _ = file.borrow_mut.print(line)
+    in _ then nil
+    end
+  end
+end
+
+# Held while a broadcast gets a target.
+private APPENDING = Lock.new
+
+# Both find the target and change it while they hold the list, so nothing
+# can move it in between.
+private def set_target!(mut targets : Array(Target), own backend : Backend, level : Severity) : Nil
+  if i = targets.index { |t| t.backend.same?(backend) }
+    targets[i].level = level
+  else
+    targets << Target.new(backend, level)
+  end
+end
+
+private def drop_target!(mut targets : Array(Target), backend : Backend) : Nil
+  i = targets.index { |t| t.backend.same?(backend) }
+  targets.delete_at!(i) if i
+end
+
+# The format of every backend made without one. They share this handle, so
+# a logger can tell that one of them needs only a line, not an entry.
+private SHORT = Shared.new(->(e : Entry) { Log.short_format(e) })

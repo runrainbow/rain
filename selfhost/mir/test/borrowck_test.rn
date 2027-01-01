@@ -1,0 +1,176 @@
+# crates/mir/src/borrowck.rs on MIR built by hand: each check's
+# diagnostic, as the Rust code words and places it.
+require "diagnostics"
+require "hir"
+
+private def bck_span(start : Int64, finish : Int64) : Diagnostics::Span = Diagnostics::Span.new(file: 0, start: start, finish: finish)
+
+private def bck_local(own name : String?, own ty : Mir::Ty, kind : Mir::LocalKind) : Mir::LocalDecl = Mir::LocalDecl.new(name: name, ty: ty, kind: kind)
+
+private def bck_place(i : Int64) : Mir::Place = Mir::Place.local(Mir::Local.new(i))
+
+private def bck_string : Mir::Ty = Mir::Ty::Prim(Mir::Prim::String)
+
+# `Mir::Ty::Prim(...)`, `Mir::LocalKind::Param(...)` and `Mir::Ty::Array(...)`
+# as arguments read as types (E0002), so helpers make them.
+private def bck_prim(p : Mir::Prim) : Mir::Ty = Mir::Ty::Prim(p)
+
+private def bck_param(k : Mir::ParamKind) : Mir::LocalKind = Mir::LocalKind::Param(k)
+
+private def bck_array(own t : Mir::Ty) : Mir::Ty = Mir::Ty::Array(Box.new(t))
+
+private def bck_nil_op : Mir::Operand = Mir::Operand::Const(Mir::Const::Nil)
+
+private def bck_stmt(own s : Mir::Statement, start : Int64) : Mir::Stmt = Mir::Stmt.new(s: s, span: bck_span(start, start + 1))
+
+# One function of one block, returning nil.
+private def bck_program(own locals : Array(Mir::LocalDecl), params : Int64, own stmts : Array(Mir::Stmt)) : Mir::Program
+  b = Mir::Block.new(stmts: stmts, term: Mir::Terminator::Return(bck_nil_op), term_span: bck_span(90, 91))
+  f = Mir::Function.new(name: "f", symbol: "rn.app.f.0", params: params, ret: bck_prim(Mir::Prim::Nil), drop: 0, locals: locals, blocks: [b], span: bck_span(0, 1))
+  p = Mir::Program.new
+  p.funcs << f
+  p
+end
+
+# A diagnostic in one line: code, message, span, label, secondary labels,
+# help and fix.
+private def bck_show(d : Diagnostics::Diagnostic) : String
+  out = "#{d.code} #{d.message}"
+  if s = d.span
+    out << " @#{s.start}-#{s.finish}"
+  end
+  if l = d.label
+    out << " [#{l}]"
+  end
+  d.secondary.each { |x| out << " {@#{x.span.start}-#{x.span.finish} #{x.message}}" }
+  if h = d.help
+    out << " help: #{h}"
+  end
+  if f = d.fix
+    out << " fix: #{f.message}"
+    f.edits.each { |e| out << " @#{e.span.start}-#{e.span.finish} #{e.replacement}" }
+  end
+  out
+end
+
+test "a path map keeps Rust's BTreeMap order and removes by prefix" do
+  m = Mir::PathMap(Int64).new
+  m.insert!(2, [1_i64], 5_i64)
+  m.insert!(1, [] of Int64, 7_i64)
+  m.insert!(2, [] of Int64, 3_i64)
+  m.insert!(2, [0_i64, 4_i64], 9_i64)
+  assert_eq(m.locals, [1_i64, 2_i64, 2_i64, 2_i64])
+  assert_eq(m.vals, [7_i64, 3_i64, 9_i64, 5_i64])
+  m.remove_prefix!(2, [0_i64])
+  assert_eq(m.vals, [7_i64, 3_i64, 5_i64])
+  m.remove_local!(2)
+  assert_eq(m.vals, [7_i64])
+end
+
+test "a moved string used again is E0301 with a clone fix" do
+  locals = [bck_local("s", bck_string, Mir::LocalKind::Var), bck_local("t", bck_string, Mir::LocalKind::Var)]
+  stmts = [
+    bck_stmt(Mir::Statement::Assign(bck_place(0), Mir::Rvalue::Use(Mir::Operand::Const(Mir::Const::Str("a")))), 10),
+    bck_stmt(Mir::Statement::Assign(bck_place(1), Mir::Rvalue::Use(Mir::Operand::Move(bck_place(0), bck_span(20, 21)))), 20),
+    bck_stmt(Mir::Statement::Puts(Mir::Operand::Ref(bck_place(0))), 30),
+  ]
+  ds = Mir::Borrowck.check(bck_program(locals, 0, stmts))
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0301 `s` is used after being moved @30-31 [used here] {@20-21 moved here} fix: move a copy instead @21-21 .clone")
+end
+
+test "a variable read before it's assigned is E0302, once" do
+  locals = [bck_local("x", bck_prim(Mir::Prim::Bool), Mir::LocalKind::Var)]
+  stmts = [
+    bck_stmt(Mir::Statement::Assert(Mir::Operand::Copy(bck_place(0))), 10),
+    bck_stmt(Mir::Statement::Assert(Mir::Operand::Copy(bck_place(0))), 20),
+  ]
+  ds = Mir::Borrowck.check(bck_program(locals, 0, stmts))
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0302 `x` may be used before it's assigned @10-11 help: give `x` a value on every path before this point")
+end
+
+test "changing a read-only parameter is E0307" do
+  locals = [bck_local("s", bck_string, bck_param(Mir::ParamKind::Read))]
+  stmts = [bck_stmt(Mir::Statement::Assign(bck_place(0), Mir::Rvalue::Use(Mir::Operand::Const(Mir::Const::Str("b")))), 10)]
+  ds = Mir::Borrowck.check(bck_program(locals, 1, stmts))
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0307 can't change `s`: `s` is borrowed read-only @10-11 help: declare the parameter `mut s : ...` (callers then write `mut` too), or `own s : ...` to take ownership")
+end
+
+test "returning a borrowed parameter is E0304" do
+  locals = [bck_local("s", bck_string, bck_param(Mir::ParamKind::Read)), bck_local(nil, bck_string, Mir::LocalKind::Return)]
+  stmts = [bck_stmt(Mir::Statement::Assign(bck_place(1), Mir::Rvalue::Use(Mir::Operand::Move(bck_place(0), bck_span(12, 13)))), 10)]
+  ds = Mir::Borrowck.check(bck_program(locals, 1, stmts))
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0304 can't return `s`: it's borrowed, and borrows end with the call @12-13 [borrowed here] help: copy it with `.clone`, or take ownership with `own s : ...` fix: use a copy @13-13 .clone")
+end
+
+test "lending a place for writing and reading it in one call is E0308" do
+  arr = bck_array(bck_prim(Mir::Prim::Int64))
+  locals = [bck_local("v", arr, bck_param(Mir::ParamKind::Mut)), bck_local(nil, bck_prim(Mir::Prim::Nil), Mir::LocalKind::Temp)]
+  call = Mir::Rvalue::Call(Mir::Callee::Check, [Mir::Operand::RefMut(bck_place(0)), Mir::Operand::Ref(bck_place(0))])
+  stmts = [bck_stmt(Mir::Statement::Assign(bck_place(1), call), 10)]
+  ds = Mir::Borrowck.check(bck_program(locals, 1, stmts))
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0308 `v` is lent for writing and also read in the same call @10-11 help: pass different values, or copy one first; different fields of one value may be lent at once")
+end
+
+test "a moved value in a loop's earlier iteration says so" do
+  locals = [bck_local("s", bck_string, bck_param(Mir::ParamKind::Own)), bck_local("t", bck_string, Mir::LocalKind::Var)]
+  mv = bck_stmt(Mir::Statement::Assign(bck_place(1), Mir::Rvalue::Use(Mir::Operand::Move(bck_place(0), bck_span(20, 21)))), 20)
+  b0 = Mir::Block.new(stmts: [mv], term: Mir::Terminator::Goto(Mir::BlockId.new(0)), term_span: bck_span(30, 31))
+  f = Mir::Function.new(name: "f", symbol: "rn.app.f.1", params: 1, ret: bck_prim(Mir::Prim::Nil), drop: 0, locals: locals, blocks: [b0], span: bck_span(0, 1))
+  p = Mir::Program.new
+  p.funcs << f
+  ds = Mir::Borrowck.check(p)
+  assert_eq(ds.size, 1)
+  assert_eq(bck_show(ds[0]), "E0301 `s` is used after being moved @20-21 [used here] {@20-21 moved here, in an earlier iteration of the loop} fix: move a copy instead @21-21 .clone")
+end
+
+test "check_each skips instances and what the block refuses" do
+  locals = [bck_local("x", bck_prim(Mir::Prim::Bool), Mir::LocalKind::Var)]
+  p = bck_program(locals, 0, [bck_stmt(Mir::Statement::Assert(Mir::Operand::Copy(bck_place(0))), 10)])
+  assert_eq(Mir::Borrowck.check_each(p) { |_, _| false }.size, 0)
+  got = Mir::Borrowck.check_each(p) { |i, f| i == 0 && f.name == "f" }
+  assert_eq(got.size, 1)
+  assert_eq(got[0][0], 0_i64)
+  p.funcs[0].instance = true
+  assert_eq(Mir::Borrowck.check(p).size, 0)
+end
+
+# `if` chains of `n` conditions, each branch assigning its own local, as a
+# long `case` lowers: blocks 3i (the condition), 3i + 1 (the branch) and
+# 3i + 2 (what follows it), then the last `else`.
+private def bck_chain(n : Int64) : Mir::Function
+  locals = [bck_local("c", bck_prim(Mir::Prim::Bool), bck_param(Mir::ParamKind::Read))]
+  blocks = [] of Mir::Block
+  n.times do |i|
+    locals << bck_local("t#{i}", bck_prim(Mir::Prim::Bool), Mir::LocalKind::Temp)
+    set = bck_stmt(Mir::Statement::Assign(bck_place(i + 1), Mir::Rvalue::Use(Mir::Operand::Copy(bck_place(0)))), 10)
+    use = bck_stmt(Mir::Statement::Assert(Mir::Operand::Copy(bck_place(i + 1))), 20)
+    over = i == 0 ? Mir::Terminator::Return(bck_nil_op) : Mir::Terminator::Goto(Mir::BlockId.new(i * 3 - 1))
+    blocks << Mir::Block.new(stmts: [] of Mir::Stmt, term: Mir::Terminator::If(Mir::Operand::Copy(bck_place(0)), Mir::BlockId.new(i * 3 + 1), Mir::BlockId.new(i * 3 + 3)), term_span: bck_span(30, 31))
+    blocks << Mir::Block.new(stmts: [set, use], term: Mir::Terminator::Goto(Mir::BlockId.new(i * 3 + 2)), term_span: bck_span(30, 31))
+    blocks << Mir::Block.new(stmts: [] of Mir::Stmt, term: over, term_span: bck_span(30, 31))
+  end
+  blocks << Mir::Block.new(stmts: [] of Mir::Stmt, term: Mir::Terminator::Goto(Mir::BlockId.new(n * 3 - 1)), term_span: bck_span(30, 31))
+  Mir::Function.new(name: "f", symbol: "rn.app.f.2", params: 1, ret: bck_prim(Mir::Prim::Nil), drop: 0, locals: locals, blocks: blocks, span: bck_span(0, 1))
+end
+
+test "blocks are visited after all that lead to them" do
+  f = bck_chain(3)
+  # Each condition's else side first; then the branches, inside out.
+  assert_eq(Mir::Borrowck.block_order(f), [0_i64, 3_i64, 6_i64, 9_i64, 7_i64, 8_i64, 4_i64, 5_i64, 1_i64, 2_i64])
+end
+
+test "a long chain needs no state of its branches' own locals" do
+  f = bck_chain(2000)
+  needed = Mir::Needed.of(f, Mir::Borrowck.block_order(f))
+  assert_eq(needed.count, 1_i64)
+  assert(needed.has?(0, 0))
+  assert(!needed.has?(0, 1))
+  p = Mir::Program.new
+  p.funcs << f
+  assert_eq(Mir::Borrowck.check(p).size, 0)
+end

@@ -1,0 +1,119 @@
+require "uuid"
+require "json"
+require "./helper"
+
+test "variants and versions" do
+  id = Uuid.max_uuid
+  assert_eq(id.variant, Uuid::Variant::Future)
+  assert_eq(id.version, Uuid::Version::Unknown)
+  assert_eq(Uuid.nil_uuid.variant, Uuid::Variant::Ncs)
+  assert_eq(Uuid.nil_uuid.version, Uuid::Version::Unknown)
+
+  # Every value of byte 8's top 4 bits.
+  names = [] of String
+  16.times { |top| names << Uuid.new(0, top.to_u64 << 60).variant.to_s }
+  assert_eq(names.first(8).uniq, ["Ncs"])
+  assert_eq(names[8, 4].uniq, ["Rfc4122"])
+  assert_eq(names[12, 2].uniq, ["Microsoft"])
+  assert_eq(names[14, 2].uniq, ["Future"])
+
+  numbers = [] of Int64
+  16.times { |bits| numbers << Uuid.new(bits.to_u64 << 12, 0).version.to_i }
+  assert_eq(numbers, [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0])
+end
+
+test "setting the variant and version changes only their bits" do
+  [Uuid.nil_uuid, Uuid.max_uuid, Uuid::Namespace::Dns.uuid].each do |id|
+    [
+      {Uuid::Variant::Ncs, 1},
+      {Uuid::Variant::Rfc4122, 2},
+      {Uuid::Variant::Microsoft, 3},
+      {Uuid::Variant::Future, 3},
+    ].each do |pair|
+      variant, bits = pair
+      changed = id.with_variant(variant)
+      assert_eq(changed.variant, variant)
+      assert_eq(changed.high, id.high)
+      assert_eq((changed.low ^ id.low) & (UInt64::MAX >> bits.to_u64), 0_u64)
+    end
+    assert_eq(id.with_variant(Uuid::Variant::Unknown), id)
+
+    [Uuid::Version::V1, Uuid::Version::V2, Uuid::Version::V3, Uuid::Version::V4, Uuid::Version::V5, Uuid::Version::V6, Uuid::Version::V7, Uuid::Version::V8].each do |version|
+      changed = id.with_version(version)
+      assert_eq(changed.version, version)
+      assert_eq(changed.low, id.low)
+      assert_eq((changed.high ^ id.high) & 0xffff_ffff_ffff_0fff_u64, 0_u64)
+    end
+    assert_eq(id.with_version(Uuid::Version::Unknown), id)
+  end
+end
+
+test "the RFC's examples say how they were made" do
+  assert_eq(must("c232ab00-9414-11ec-b3c8-9f6bdeced846").version, Uuid::Version::V1)
+  assert_eq(must("1ec9414c-232a-6b00-b3c8-9f6bdeced846").version, Uuid::Version::V6)
+  assert(must("919108f7-52d1-4320-9bac-f847db4148a8").v4?)
+  v7 = must("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")
+  assert(v7.v7?)
+  assert_eq(v7.time, Time.unix_ms(1_645_557_742_000))
+  # The version alone isn't enough.
+  other = v7.with_variant(Uuid::Variant::Microsoft)
+  assert(!other.v7?)
+  assert(other.time.nil?)
+  assert(!Uuid.v4.with_variant(Uuid::Variant::Ncs).v4?)
+  # The largest time that fits is far past what `v7_at` can make.
+  assert(must("ffffffff-ffff-7000-8000-000000000000").time.nil?)
+end
+
+test "text forms" do
+  id = must("00c0ffee-0123-4567-89ab-cdef09afAF90")
+  assert_eq(id.to_s, "00c0ffee-0123-4567-89ab-cdef09afaf90")
+  assert_eq(id.hexstring, "00c0ffee0123456789abcdef09afaf90")
+  assert_eq(id.urn, "urn:uuid:00c0ffee-0123-4567-89ab-cdef09afaf90")
+  assert_eq(id.inspect, "Uuid(00c0ffee-0123-4567-89ab-cdef09afaf90)")
+end
+
+property "every id reads back from each of its forms" do |high : UInt64, low : UInt64|
+  id = Uuid.new(high, low)
+  [id.to_s, id.hexstring, id.urn, id.to_s.upcase].each { |text| assert_eq(must(text), id) }
+  must_bytes(id.bytes) == id && Uuid.from_json(id.to_json) == id
+end
+
+property "ids compare as their bytes do" do |a : UInt64, b : UInt64, c : UInt64, same : Bool|
+  first = Uuid.new(a, b)
+  second = Uuid.new(same ? a : c, c)
+  by_text = first.to_s <=> second.to_s
+  assert_eq((first <=> second) < 0, by_text < 0)
+  assert_eq((first <=> second) > 0, by_text > 0)
+  assert_eq(first == second, by_text == 0)
+  first == second || first != second
+end
+
+test "keys and copies" do
+  names = {} of Uuid => String
+  names[Uuid::Namespace::Dns.uuid] = "dns"
+  names[Uuid::Namespace::Url.uuid] = "url"
+  assert_eq(names[must("6BA7B810-9DAD-11D1-80B4-00C04FD430C8")], "dns")
+  assert_eq(names[Uuid::Namespace::Url.uuid], "url")
+end
+
+@[Derive(Json)]
+struct Job
+  getter id : Uuid
+  getter parent : Uuid?
+  getter tags : Array(Uuid)
+end
+
+test "JSON" do
+  id = Uuid::Namespace::Dns.uuid
+  job = Job.new(id, nil, [Uuid.nil_uuid])
+  text = job.to_json
+  assert_eq(text, "{\"id\":\"#{id}\",\"tags\":[\"#{Uuid.nil_uuid}\"]}")
+  back = Job.from_json(text)
+  assert(back.is_a?(Job) && back.id == id && back.parent.nil? && back.tags == [Uuid.nil_uuid])
+
+  bad = Job.from_json("{\"id\":\"not-a-uuid\",\"tags\":[]}")
+  assert_eq(bad.is_a?(Job) ? "" : bad.message, "Invalid UUID: 10 characters, not 32, 36 or 45: \"not-a-uuid\"")
+  ["", "null", "12", "[]", "\"", "\"\"", "{}"].each { |json| assert(Uuid.from_json(json).is_a?(Json::ParseError)) }
+  number = Uuid.from_json("12")
+  assert_eq(number.is_a?(Uuid) ? "" : number.message, "Invalid UUID: not a JSON string")
+end

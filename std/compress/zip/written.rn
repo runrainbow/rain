@@ -1,0 +1,274 @@
+require "../bytes"
+require "./ending"
+require "./record"
+
+# The versions of the format (APPNOTE 4.4.3) that a reader needs, times
+# ten: for folders and deflated data, and for Zip64.
+private NEEDS = 20_u64
+private NEEDS_ZIP64 = 45_u64
+
+# The system entries are said to come from: Unix, whose files have modes.
+# They're in the upper half of the attributes, and the lower has DOS's, a
+# flag for folders among them.
+private MADE_ON_UNIX = 0x300_u64
+private FILE_MODE = 0o100644_u64
+private FOLDER_MODE = 0o040755_u64
+private DOS_FOLDER = 0x10_u64
+
+# An entry as it's written.
+private struct Written
+  getter name : String
+  getter comment : String
+  # Without a Zip64 field.
+  getter extra : Array(UInt8)
+  getter method : UInt64
+  getter date : UInt64
+  getter clock : UInt64
+  getter descriptor : Bool
+  getter crc : UInt64
+  getter compressed : UInt64
+  getter size : UInt64
+  getter offset : UInt64
+
+  # Whether either size needs Zip64, and so both get it before the data.
+  def big? : Bool = @compressed >= MAX32 || @size >= MAX32
+
+  private def flags : UInt64
+    flags = 0_u64
+    flags = flags | HAS_DESCRIPTOR if @descriptor
+    flags = flags | UTF8 if !@name.ascii_only? || !@comment.ascii_only?
+    flags
+  end
+
+  # The numbers of the Zip64 field in the directory: those that don't fit.
+  private def wide : Array(UInt64) = [@size, @compressed, @offset].select { |n| n >= MAX32 }
+
+  # An error if it can't be written.
+  def refusal : IoError?
+    field = 4 + 8 * Math.max(wide.size, big? ? 2 : 0)
+    extra = @extra.size + (field > 4 ? field : 0)
+    return too_long("name", @name.bytesize) if @name.bytesize > LONGEST
+    return too_long("comment", @comment.bytesize) if @comment.bytesize > LONGEST
+    return too_long("extra field", extra) if extra > LONGEST
+    nil
+  end
+
+  private def too_long(what : String, size : Int64) : IoError
+    IoError.new(IoError::Kind::InvalidInput, "A zip entry's #{what} is #{size} bytes, over #{LONGEST}", "")
+  end
+
+  # What both headers have between the version and the lengths.
+  private def put_common(mut out : Array(UInt8), crc : UInt64, compressed : UInt64, size : UInt64) : Nil
+    put!(mut out, flags, 2)
+    put!(mut out, @method, 2)
+    put!(mut out, @clock, 2)
+    put!(mut out, @date, 2)
+    put!(mut out, crc, 4)
+    put!(mut out, Math.min(compressed, MAX32), 4)
+    put!(mut out, Math.min(size, MAX32), 4)
+    put!(mut out, @name.bytesize.to_u64, 2)
+  end
+
+  # Adds the length of the extra field.
+  private def put_extra_size(mut out : Array(UInt8), wide : Array(UInt64)) : Nil
+    put!(mut out, (@extra.size + (wide.empty? ? 0 : 4 + 8 * wide.size)).to_u64, 2)
+  end
+
+  # Adds the name, and the extra field with `wide` in its Zip64 part.
+  private def put_name_and_extra(mut out : Array(UInt8), wide : Array(UInt64)) : Nil
+    out.concat!(@name.bytes)
+    if !wide.empty?
+      put!(mut out, ZIP64_EXTRA, 2)
+      put!(mut out, (8 * wide.size).to_u64, 2)
+      wide.each { |n| put!(mut out, n, 8) }
+    end
+    out.concat!(@extra.clone)
+  end
+
+  # The header before the data.
+  def local : Array(UInt8)
+    out = [] of UInt8
+    put!(mut out, LOCAL_SIGNATURE, 4)
+    put!(mut out, big? ? NEEDS_ZIP64 : NEEDS, 2)
+    # With a descriptor, the zeros say that the numbers follow the data. A
+    # Zip64 field of zeros says that they're the larger ones then.
+    crc = @descriptor ? 0_u64 : @crc
+    compressed = @descriptor ? 0_u64 : @compressed
+    size = @descriptor ? 0_u64 : @size
+    wide = big? ? [size, compressed] : [] of UInt64
+    put_common(mut out, crc, big? ? MAX32 : compressed, big? ? MAX32 : size)
+    put_extra_size(mut out, wide)
+    put_name_and_extra(mut out, wide)
+    out
+  end
+
+  # What follows the data; nothing without a descriptor.
+  def trailer : Array(UInt8)
+    out = [] of UInt8
+    return out if !@descriptor
+    width = big? ? 8 : 4
+    put!(mut out, DESCRIPTOR_SIGNATURE, 4)
+    put!(mut out, @crc, 4)
+    put!(mut out, @compressed, width)
+    put!(mut out, @size, width)
+    out
+  end
+
+  # Adds the header in the directory.
+  def put_central(mut out : Array(UInt8)) : Nil
+    folder = @name.ends_with?("/")
+    put!(mut out, CENTRAL_SIGNATURE, 4)
+    needs = wide.empty? ? NEEDS : NEEDS_ZIP64
+    put!(mut out, MADE_ON_UNIX + needs, 2)
+    put!(mut out, needs, 2)
+    put_common(mut out, @crc, @compressed, @size)
+    put_extra_size(mut out, wide)
+    put!(mut out, @comment.bytesize.to_u64, 2)
+    # The disk, and whether it's text.
+    put!(mut out, 0_u64, 4)
+    put!(mut out, folder ? FOLDER_MODE << 16 | DOS_FOLDER : FILE_MODE << 16, 4)
+    put!(mut out, Math.min(@offset, MAX32), 4)
+    put_name_and_extra(mut out, wide)
+    out.concat!(@comment.bytes)
+  end
+end
+
+# The records at the end of an archive whose directory of `count` headers
+# is `size` bytes at `offset`. Those of Zip64 come first, if they're needed.
+private def end_records(count : UInt64, size : UInt64, offset : UInt64, comment : String, wide : Bool = false) : Array(UInt8)
+  out = [] of UInt8
+  if wide || count >= MAX16 || size >= MAX32 || offset >= MAX32
+    put!(mut out, END64_SIGNATURE, 4)
+    put!(mut out, (END64_SIZE - 12).to_u64, 8)
+    put!(mut out, MADE_ON_UNIX + NEEDS_ZIP64, 2)
+    put!(mut out, NEEDS_ZIP64, 2)
+    # The number of this disk, and of the directory's.
+    put!(mut out, 0_u64, 8)
+    put!(mut out, count, 8)
+    put!(mut out, count, 8)
+    put!(mut out, size, 8)
+    put!(mut out, offset, 8)
+    put!(mut out, LOCATOR_SIGNATURE, 4)
+    put!(mut out, 0_u64, 4)
+    put!(mut out, offset + size, 8)
+    # How many disks there are.
+    put!(mut out, 1_u64, 4)
+  end
+  put!(mut out, END_SIGNATURE, 4)
+  put!(mut out, 0_u64, 4)
+  put!(mut out, Math.min(count, MAX16), 2)
+  put!(mut out, Math.min(count, MAX16), 2)
+  put!(mut out, Math.min(size, MAX32), 4)
+  put!(mut out, Math.min(offset, MAX32), 4)
+  put!(mut out, comment.bytesize.to_u64, 2)
+  out.concat!(comment.bytes)
+  out
+end
+
+# `extra` without the fields that an entry read from an archive may have but
+# that say what the writer says itself: Zip64's, about where that one was,
+# and the Unicode name and comment, which some readers would take for this
+# entry's. Up to three zeros at the end are padding, which some writers add,
+# and go too. An error if a field is cut short: some readers refuse all of
+# an archive for that.
+private def own_fields(extra : Array(UInt8)) : Array(UInt8) | IoError
+  out = [] of UInt8
+  at = 0
+  while at < extra.size
+    rest = extra.size - at
+    break if rest < 4 && extra[at, rest].all? { |b| b == 0_u8 }
+    stop = rest < 4 ? Int64::MAX : at + 4 + little(extra, at + 2, 2).to_i64
+    if stop > extra.size
+      return IoError.new(IoError::Kind::InvalidInput, "A zip entry's extra field has a part that's cut short", "")
+    end
+    kind = little(extra, at, 2)
+    out.concat!(extra[at, stop - at]) if kind != ZIP64_EXTRA && kind != UNICODE_COMMENT && kind != UNICODE_NAME
+    at = stop
+  end
+  out
+end
+
+# Entries over 4 GB are tested here: their headers can be made without their
+# data, but only where what makes them is in sight.
+private def numbers(bytes : Array(UInt8), at : Int64, widths : Array(Int64)) : Array(UInt64)
+  out = [] of UInt64
+  i = at
+  widths.each do |width|
+    out << little(bytes, i, width)
+    i += width
+  end
+  out
+end
+
+private def written(compressed : UInt64, size : UInt64, offset : UInt64, descriptor : Bool = false) : Written
+  Written.new(name: "a", comment: "", extra: [0x99_u8, 0x99_u8, 0_u8, 0_u8], method: 8_u64, date: 0x21_u64, clock: 0_u64, descriptor: descriptor, crc: 5_u64, compressed: compressed, size: size, offset: offset)
+end
+
+private BIG = 0x1_2345_6789_u64
+private MAX = 0xFFFF_FFFF_u64
+
+test "a large size puts both in the local header's Zip64 field" do
+  bytes = written(7_u64, BIG, 0_u64).local
+  assert_eq(numbers(bytes, 4, [2]), [45_u64])
+  assert_eq(numbers(bytes, 14, [4, 4, 4, 2, 2]), [5_u64, MAX, MAX, 1_u64, 24_u64])
+  # Number 1, 16 bytes: the size and then the compressed one (APPNOTE
+  # 4.5.3), then the entry's own fields.
+  assert_eq(numbers(bytes, 31, [2, 2, 8, 8, 2, 2]), [1_u64, 16_u64, BIG, 7_u64, 0x9999_u64, 0_u64])
+  record = Record.local(bytes, 0)
+  assert(record.with_zip64!(bytes) && record.size == BIG.to_i64 && record.compressed == 7)
+end
+
+test "a size of just 32 ones needs it too, and one less doesn't" do
+  assert(written(7_u64, MAX, 0_u64).big?)
+  assert(!written(MAX - 1_u64, MAX - 1_u64, 0_u64).big?)
+  assert_eq(written(MAX - 1_u64, MAX - 1_u64, 0_u64).local.size, 35)
+end
+
+test "the directory's Zip64 field has only what doesn't fit" do
+  [
+    {written(7_u64, BIG, 9_u64), [BIG]},
+    {written(BIG, BIG + 1_u64, 9_u64), [BIG + 1_u64, BIG]},
+    {written(7_u64, 8_u64, BIG), [BIG]},
+    {written(BIG, BIG + 1_u64, BIG + 2_u64), [BIG + 1_u64, BIG, BIG + 2_u64]},
+  ].each do |pair|
+    bytes = [] of UInt8
+    pair[0].put_central(mut bytes)
+    size = pair[1].size
+    assert_eq(numbers(bytes, 6, [2]), [45_u64])
+    assert_eq(numbers(bytes, 47, [2, 2]), [1_u64, (8 * size).to_u64])
+    pair[1].each_with_index { |n, i| assert_eq(little(bytes, 51 + 8 * i, 8), n) }
+    record = Record.central(bytes, 0)
+    assert(record.with_zip64!(bytes))
+    assert_eq([record.compressed.to_u64, record.size.to_u64, record.offset.to_u64], [pair[0].compressed, pair[0].size, pair[0].offset])
+  end
+end
+
+test "a large entry's descriptor has 8-byte sizes, and zeros before it" do
+  entry = written(7_u64, BIG, 0_u64, descriptor: true)
+  assert_eq(numbers(entry.trailer, 0, [4, 4, 8, 8]), [0x08074B50_u64, 5_u64, 7_u64, BIG])
+  local = entry.local
+  assert_eq(numbers(local, 14, [4, 4, 4]), [0_u64, MAX, MAX])
+  assert_eq(numbers(local, 35, [8, 8]), [0_u64, 0_u64])
+end
+
+test "the extra field's limit counts Zip64's part" do
+  entry = written(7_u64, BIG, 0_u64)
+  assert(entry.refusal.nil?)
+  long = Written.new(name: "a", comment: "", extra: ("." * 65_516).bytes, method: 8_u64, date: 0_u64, clock: 0_u64, descriptor: false, crc: 0_u64, compressed: 7_u64, size: BIG, offset: 0_u64)
+  refused = long.refusal
+  assert(!refused.nil? && refused.message.includes?("65536"))
+end
+
+test "the end records' numbers" do
+  assert_eq(end_records(65_534_u64, MAX - 1_u64, MAX - 1_u64, "").size, 22)
+  [{65_535_u64, 1_u64, 1_u64}, {1_u64, MAX, 1_u64}, {1_u64, 1_u64, MAX}, {70_000_u64, BIG, BIG}].each do |n|
+    bytes = end_records(n[0], n[1], n[2], "c")
+    assert_eq(bytes.size, 56 + 20 + 23)
+    assert_eq(numbers(bytes, 0, [4, 8]), [0x06064B50_u64, 44_u64])
+    assert_eq(numbers(bytes, 16, [4, 4, 8, 8, 8, 8]), [0_u64, 0_u64, n[0], n[0], n[1], n[2]])
+    assert_eq(numbers(bytes, 56, [4, 4, 8, 4]), [0x07064B50_u64, 0_u64, n[1] + n[2], 1_u64])
+    assert_eq(numbers(bytes, 76, [4, 2, 2]), [0x06054B50_u64, 0_u64, 0_u64])
+    least = Math.min(n[0], 65_535_u64)
+    assert_eq(numbers(bytes, 84, [2, 2, 4, 4, 2]), [least, least, Math.min(n[1], MAX), Math.min(n[2], MAX), 1_u64])
+  end
+end

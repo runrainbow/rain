@@ -1,0 +1,480 @@
+# crates/mir/src/clones.rs: clones that aren't needed (L0010).
+#
+# A `.clone` isn't needed when the program checks and behaves the same
+# without it. The ownership checker decides the first part: each candidate
+# is taken out of a copy of its function's checked body, the function is
+# lowered again and checked, so every rule lowering applies counts: moving
+# a variable that isn't used again, lending to a parameter that only
+# reads, a name that keeps a borrow, and a `String` copied where it's
+# stored (SPEC §1). A function's candidates are tried in source order,
+# each with the ones before it that could go already gone, so all its
+# warnings can be fixed together.
+#
+# What the checker can't see is ruled out before trying:
+#
+# - a clone that's changed (a `mut` argument, the receiver of a method that
+#   changes `self`, a field set on it, or anything reached from those):
+#   without the copy the original would change;
+# - a type whose `clone` may do more than copy: one written by hand outside
+#   the standard library, one with `finalize`, a generic parameter, an
+#   interface, a proc or an abstract class;
+# - methods that yield (their body is lowered into each caller, which would
+#   need checking again) and contract clauses.
+#
+# How the port differs: Rust's lowering borrows the program and takes the
+# replaced bodies beside it; here the bodies are swapped into the program
+# and back. Rust's `Options` closures are a list of drops and the source
+# map, and the functions are tried on one thread.
+
+require "diagnostics"
+require "hir"
+require "syntax"
+require "./lib"
+require "./lower"
+require "./borrowck"
+
+# A `.clone` that can go.
+@[Derive(Clone)]
+struct UnneededClone
+  # The function it's in.
+  property func : Hir::FuncId
+  # The whole call, `name.clone`.
+  property span : Diagnostics::Span
+  # What the fix deletes: `.clone`.
+  property edit : Diagnostics::Span
+  # The cloned value's type, as source writes it.
+  property ty : String
+  # Without it, the value is a `String` copied where it's kept (SPEC §1),
+  # as it is now.
+  property copied : Bool
+
+  # The L0010 warning, with the fix `rain fix` applies.
+  def diagnostic : Diagnostics::Diagnostic
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::L0010, "this `.clone` of `#{@ty}` isn't needed", @span)
+    d.notes << (@copied ? "without it the code still checks, and the `String` is copied where it's kept, as now (SPEC §1)" : "without it the code still checks and does the same: the value moves or is lent instead (SPEC §1)")
+    d.fix!("remove `.clone`", @edit, "", Diagnostics::Applicability::Auto)
+    d
+  end
+end
+
+# A `.clone` worth trying (Rust's `Candidate`), and whether every copy of
+# the call found so far qualifies: code the checker desugars may hold one
+# call twice, and the fix removes the text they share.
+@[Derive(Clone)]
+private struct CloneCandidate
+  property span : Diagnostics::Span
+  property edit : Diagnostics::Span?
+  property ty : String
+  property ok : Bool
+end
+
+# A function's candidates taken out so far, and the groups still to try
+# (the next one last). A group is tried with those already out; one that
+# doesn't check is split in two, until single candidates are left. All of a
+# function's candidates usually go at once, and when only a few are needed
+# this finds them in a few tries.
+private struct CloneTries
+  property func : Hir::FuncId
+  property cands : Array(CloneCandidate)
+  property gone : Array(Int64) = [] of Int64
+  property copied : Array(Int64) = [] of Int64
+  property todo : Array(Array(Int64))
+  # The group being tried.
+  property trying : Array(Int64) = [] of Int64
+  # Where its ownership errors point: their secondary places (where a value
+  # moved), then their own.
+  property failed : Bool = false
+  property moved : Array(Diagnostics::Span) = [] of Diagnostics::Span
+  property at : Array(Diagnostics::Span) = [] of Diagnostics::Span
+
+  # The calls to leave out this time.
+  private(drop) def out : Array(Diagnostics::Span)
+    spans = [] of Diagnostics::Span
+    @gone.each { |i| spans << @cands[i].span }
+    @trying.each { |i| spans << @cands[i].span }
+    spans
+  end
+
+  # Those of the group being tried that one of `spans` is inside of.
+  private def blamed(spans : Array(Diagnostics::Span)) : Array(Int64)
+    @trying.select { |i| spans.any? { |k| Clones.within(k, @cands[i].span) } }
+  end
+
+  # Goes on after trying a group: `copies` is where lowering copied a
+  # `String` that's kept.
+  private(drop) def settle!(copies : Array(Diagnostics::Span)) : Nil
+    group = replace(mut @trying, [] of Int64)
+    if !@failed
+      group.each do |i|
+        @copied << i if copies.any? { |k| Clones.within(k, @cands[i].span) }
+        @gone << i
+      end
+      return
+    end
+    # The candidates an error points into stay, and the rest of the group
+    # is tried again without them: first where a value moved (E0301 is
+    # reported where it's used next, which may be the next candidate),
+    # else where the errors are.
+    @trying = group.clone
+    stay = blamed(@moved)
+    stay = blamed(@at) if stay.empty?
+    @trying = [] of Int64
+    if !stay.empty?
+      rest = group.reject { |i| stay.includes?(i) }
+      @todo << rest if !rest.empty?
+    elsif group.size > 1
+      half = group.size // 2
+      @todo << group[half...group.size]
+      @todo << group[0...half]
+    end
+  end
+end
+
+# clones.rs's functions.
+module Clones
+  # Whether what's walked is changed there (`Clones.walk`): named here since
+  # an argument before a `mut` one can't be.
+  CHANGED = true
+  LEFT_ALONE = false
+
+  # Whether `k` is inside `span`.
+  #
+  # ```rain
+  # a = Diagnostics::Span.new(file: 0, start: 4, finish: 9)
+  # Clones.within(Diagnostics::Span.at(0, 5), a) # => true
+  # ```
+  def self.within(k : Diagnostics::Span, span : Diagnostics::Span) : Bool
+    k.file == span.file && k.start >= span.start && k.finish <= span.finish
+  end
+
+  # The `.clone`s in `funcs` that can go, in source order. Each function in
+  # `funcs` must have checked cleanly, ownership included. `trusted` says
+  # of each drop whether its `clone` methods only copy (the standard
+  # library's). The program is only read (see this file's header).
+  def self.find(mut hir : Hir::Program, map : Diagnostics::SourceMap, funcs : Array(Hir::FuncId), trusted : Array(Bool)) : Array(UnneededClone)
+    states = [] of CloneTries
+    funcs.each do |f|
+      cands = Clones.candidates(hir, map, f, trusted)
+      if !cands.empty?
+        all = [] of Int64
+        cands.size.times { |i| all << i }
+        states << CloneTries.new(func: f, cands: cands, todo: [all])
+      end
+    end
+    while true
+      # Every function's next group in one lowering: a function's verdict
+      # depends on its own MIR only.
+      trying = [] of Int64
+      i = 0
+      while i < states.size
+        if g = states[i].todo.pop!
+          states[i].trying = g
+          trying << i
+        end
+        i += 1
+      end
+      break if trying.empty?
+      copies = Clones.try_without!(mut hir, mut states, trying)
+      trying.each { |t| states[t].settle!(copies) }
+    end
+    out = [] of UnneededClone
+    states.each do |s|
+      s.gone.each do |i|
+        c = s.cands[i]
+        if edit = c.edit
+          out << UnneededClone.new(func: s.func, span: c.span, edit: edit, ty: c.ty, copied: s.copied.includes?(i))
+        end
+      end
+    end
+    out.sort! { |a, b| Clones.order(a.span, b.span) }
+    out
+  end
+
+  # Source order.
+  private def self.order(a : Diagnostics::Span, b : Diagnostics::Span) : Int32
+    return a.file <=> b.file if a.file != b.file
+    return a.start <=> b.start if a.start != b.start
+    a.finish <=> b.finish
+  end
+
+  # Lowers and checks each function in `trying` with the calls it's trying
+  # to do without taken out of its body, noting in its state whether it
+  # still checks and where its errors point; gives where the lowered code
+  # copies a `String` that's kept.
+  private def self.try_without!(mut hir : Hir::Program, mut states : Array(CloneTries), trying : Array(Int64)) : Array(Diagnostics::Span)
+    only = Hir::SortedSet(Hir::FuncId).new
+    # The bodies as they were, to put back.
+    saved = [] of Hir::FuncBody
+    trying.each do |t|
+      f = states[t].func
+      _ = only.add!(f)
+      states[t].failed = false
+      states[t].moved = [] of Diagnostics::Span
+      states[t].at = [] of Diagnostics::Span
+      was = hir.funcs[f.index].body.clone
+      case was
+      in Hir::FuncBody::Code(body)
+        b = body.clone
+        b.expr = Clones.strip(b.expr, states[t].out)
+        hir.funcs[f.index].body = Hir::FuncBody::Code(b)
+      else
+      end
+      saved << was
+    end
+    taken = replace(mut hir, Hir::Program.new)
+    mir = Lower.lower_only_keep(taken, only, mut hir)
+    trying.each_with_index { |t, n| hir.funcs[states[t].func.index].body = saved[n].clone }
+    unknown = !mir.diags.empty? && mir.diag_fns.empty?
+    Borrowck.check_each(mir) { |_, _| true }.each do |x|
+      k = Clones.state_of(mir, states, trying, x[0])
+      if k < 0
+        unknown = true
+      else
+        states[k].failed = true
+        x[1].secondary.each { |l| states[k].moved << l.span }
+        if at = x[1].span
+          states[k].at << at
+        end
+      end
+    end
+    mir.diag_fns.each do |f|
+      k = Clones.state_of(mir, states, trying, f.index)
+      if k < 0
+        unknown = true
+      else
+        states[k].failed = true
+      end
+    end
+    out = [] of Diagnostics::Span
+    if unknown
+      # An error in code that isn't theirs: nothing is known about any.
+      trying.each do |t|
+        states[t].failed = true
+        states[t].moved = [] of Diagnostics::Span
+        states[t].at = [] of Diagnostics::Span
+      end
+      return out
+    end
+    mir.copies.each { |c| out << c[0] }
+    out
+  end
+
+  # The state of the function MIR function `i` was lowered from, or -1.
+  private def self.state_of(mir : Program, states : Array(CloneTries), trying : Array(Int64), i : Int64) : Int64
+    if i < mir.origins.size
+      if o = mir.origins[i]
+        trying.each { |t| return t if states[t].func == o }
+      end
+    end
+    -1
+  end
+
+  # `e` with each `.clone` call at one of `spans` replaced by its receiver.
+  private def self.strip(e : Hir::Expr, spans : Array(Diagnostics::Span)) : Hir::Expr
+    # Nothing to take out in here.
+    return e.clone if !spans.any? { |k| Clones.within(k, e.span) } && !Clones.outside(e, spans)
+    if spans.includes?(e.span)
+      case e.kind
+      in Hir::ExprKind::Call(_, recv, _, _, _)
+        if r = recv
+          return Clones.strip(r.value, spans)
+        end
+      else
+      end
+    end
+    x = e.clone
+    x.map_children! { |c| Clones.strip(c, spans) }
+    x
+  end
+
+  # Whether something in `e`, whose own span holds none of `spans`, is at
+  # one of them: code the checker writes can hold code from elsewhere.
+  private def self.outside(e : Hir::Expr, spans : Array(Diagnostics::Span)) : Bool
+    return true if spans.includes?(e.span)
+    found = false
+    e.each_child { |c| found = true if !found && Clones.outside(c, spans) }
+    found
+  end
+
+  # The `.clone` calls in `f`'s body that could go if the checker agrees,
+  # in source order.
+  private def self.candidates(hir : Hir::Program, map : Diagnostics::SourceMap, f : Hir::FuncId, trusted : Array(Bool)) : Array(CloneCandidate)
+    found = [] of CloneCandidate
+    return found if !hir.funcs[f.index].block.nil?
+    case hir.funcs[f.index].body
+    in Hir::FuncBody::Code(body) then Clones.walk(hir, map, body.expr, Clones::LEFT_ALONE, trusted, mut found)
+    else
+    end
+    out = found.select { |c| c.ok }
+    out.sort! { |a, b| Clones.order(a.span, b.span) }
+    out
+  end
+
+  # Notes a `.clone` call of `recv`.
+  private def self.note(hir : Hir::Program, map : Diagnostics::SourceMap, e : Hir::Expr, recv : Hir::Expr, changed : Bool, trusted : Array(Bool), mut found : Array(CloneCandidate)) : Nil
+    edit = Clones.clone_text(map, recv.span, e.span)
+    ok = !changed && !edit.nil? && recv.ty == e.ty && Clones.plain(hir, trusted, e.ty, [] of {Hir::ParamId, Hir::Ty}, 0)
+    if at = found.index { |c| c.span == e.span }
+      found[at].ok = false if !ok
+      return
+    end
+    found << CloneCandidate.new(span: e.span, edit: edit, ty: hir.ty_name(e.ty), ok: ok)
+  end
+
+  private def self.walk(hir : Hir::Program, map : Diagnostics::SourceMap, e : Hir::Expr, changed : Bool, trusted : Array(Bool), mut found : Array(CloneCandidate)) : Nil
+    case e.kind
+    in Hir::ExprKind::Call(func, recv, args, _, block)
+      if r = recv
+        if hir.funcs[func.index].name == "clone" && hir.funcs[func.index].params.empty? && block.nil?
+          Clones.note(hir, map, e, r.value, changed, trusted, mut found)
+        end
+        mut_self = false
+        case hir.funcs[func.index].owner
+        in Hir::Owner::Instance then mut_self = Lower.self_kind_of(hir, func) == ParamKind::Mut
+        else
+        end
+        Clones.walk(hir, map, r.value, changed || mut_self, trusted, mut found)
+      end
+      i = 0
+      while i < args.size
+        if a = args[i]
+          m = i < hir.funcs[func.index].params.size && hir.funcs[func.index].params[i].mode == Syntax::Mode::Mut
+          Clones.walk(hir, map, a, m, trusted, mut found)
+        end
+        i += 1
+      end
+      if b = block
+        Clones.walk(hir, map, b.value.body, Clones::LEFT_ALONE, trusted, mut found)
+      end
+      # A part of a value changed is the value changed.
+    in Hir::ExprKind::Field(recv, _) then Clones.walk(hir, map, recv.value, changed, trusted, mut found)
+    in Hir::ExprKind::Convert(x) then Clones.walk(hir, map, x.value, changed, trusted, mut found)
+    in Hir::ExprKind::Dyn(x) then Clones.walk(hir, map, x.value, changed, trusted, mut found)
+    in Hir::ExprKind::Super(x) then Clones.walk(hir, map, x.value, changed, trusted, mut found)
+    in Hir::ExprKind::SetField(recv, _, value)
+      Clones.walk(hir, map, recv.value, Clones::CHANGED, trusted, mut found)
+      Clones.walk(hir, map, value.value, Clones::LEFT_ALONE, trusted, mut found)
+    in Hir::ExprKind::ArrayPointer(x) then Clones.walk(hir, map, x.value, Clones::CHANGED, trusted, mut found)
+    else
+      e.each_child { |c| Clones.walk(hir, map, c, Clones::LEFT_ALONE, trusted, mut found) }
+    end
+  end
+
+  # Whether a type's `clone` only copies, so one fewer copy changes nothing
+  # but the copying. `env` gives what the generic parameters of the type
+  # being looked into stand for (always types without parameters).
+  private def self.plain(hir : Hir::Program, trusted : Array(Bool), ty : Hir::Ty, env : Array({Hir::ParamId, Hir::Ty}), depth : Int64) : Bool
+    return false if depth > 16
+    case ty
+    in Hir::Ty::Param(p)
+      env.each { |x| return Clones.plain(hir, trusted, x[1], [] of {Hir::ParamId, Hir::Ty}, depth + 1) if x[0] == p }
+      return false
+    in Hir::Ty::Union
+      hir.union_members(ty).each { |m| return false if !Clones.plain(hir, trusted, m, env, depth + 1) }
+      return true
+    in Hir::Ty::Named, Hir::Ty::App
+      if h = hir.head(ty)
+        return Clones.plain_type(hir, trusted, h[0], h[1], env, depth)
+      end
+      return false
+    else
+      return false
+    end
+  end
+
+  private def self.plain_type(hir : Hir::Program, trusted : Array(Bool), t : Hir::TypeId, args : Array(Hir::Ty), env : Array({Hir::ParamId, Hir::Ty}), depth : Int64) : Bool
+    return false if hir.types[t.index].is_abstract || hir.types[t.index].methods.has_key?("finalize")
+    drop = -1_i64
+    if ms = hir.types[t.index].methods["clone"]?
+      ms.each { |m| drop = hir.funcs[m.index].drop if drop < 0 && hir.funcs[m.index].params.empty? }
+    end
+    return false if drop < 0
+    if drop < trusted.size && trusted[drop]
+      args.each { |a| return false if !Clones.plain(hir, trusted, a, env, depth + 1) }
+      return true
+    end
+    return false if !Clones.derived_clone(hir, t)
+    # A derived `clone` clones each field.
+    inner = [] of {Hir::ParamId, Hir::Ty}
+    i = 0
+    while i < hir.types[t.index].params.size && i < args.size
+      arg = args[i]
+      case args[i]
+      in Hir::Ty::Param(q)
+        known = false
+        env.each do |x|
+          if x[0] == q
+            arg = x[1]
+            known = true
+          end
+        end
+        return false if !known
+      else
+        return false if Clones.has_param(hir, args[i], 0)
+      end
+      inner << {hir.types[t.index].params[i], arg}
+      i += 1
+    end
+    if hir.types[t.index].kind == Hir::TypeKind::Enum
+      hir.types[t.index].variants.each do |v|
+        hir.types[v.index].fields.each { |f| return false if !Clones.plain(hir, trusted, f.ty, inner, depth + 1) }
+      end
+    else
+      hir.types[t.index].fields.each { |f| return false if !Clones.plain(hir, trusted, f.ty, inner, depth + 1) }
+    end
+    true
+  end
+
+  # Whether `t`'s `clone` is the one `@[Derive(Clone)]` writes.
+  private def self.derived_clone(hir : Hir::Program, t : Hir::TypeId) : Bool
+    hir.derived.any? { |d| d[0] == t && d[1].lstrip.starts_with?("def clone") }
+  end
+
+  # Whether a type mentions a generic parameter.
+  private def self.has_param(hir : Hir::Program, ty : Hir::Ty, depth : Int64) : Bool
+    return true if depth > 16
+    case ty
+    in Hir::Ty::Param, Hir::Ty::Proc, Hir::Ty::Error then true
+    in Hir::Ty::Union then hir.union_members(ty).any? { |m| Clones.has_param(hir, m, depth + 1) }
+    in Hir::Ty::App
+      found = true
+      if h = hir.head(ty)
+        found = h[1].any? { |a| Clones.has_param(hir, a, depth + 1) }
+      end
+      found
+    in Hir::Ty::Named, Hir::Ty::Never, Hir::Ty::Int then false
+    end
+  end
+
+  # The span of `.clone` in `recv.clone` (also `(a + b).clone` and
+  # `x.clone()`), when the source between the receiver and the call's end
+  # reads only that, on one line; nil otherwise, so a clone the compiler
+  # wrote, or one written some other way, is left alone (Rust's
+  # `clone_text`, in the driver's clone_lint.rs).
+  #
+  # ```rain
+  # map = Diagnostics::SourceMap.new
+  # f = map.add!("t.rn", "x = (a) .clone\n")
+  # s = Clones.clone_text(map, Diagnostics::Span.new(file: f, start: 5, finish: 6), Diagnostics::Span.new(file: f, start: 4, finish: 14))
+  # s.nil? # => false
+  # ```
+  def self.clone_text(map : Diagnostics::SourceMap, recv : Diagnostics::Span, call : Diagnostics::Span) : Diagnostics::Span?
+    return nil if recv.file != call.file || recv.finish > call.finish || recv.start < call.start
+    gap = map.snippet(Diagnostics::Span.new(file: call.file, start: recv.finish, finish: call.finish))
+    written = gap.ends_with?("()") ? 8 : 6
+    return nil if gap.bytesize < written
+    dot = gap.bytesize - written
+    after = gap.byte_slice(dot, written)
+    return nil if after != ".clone" && after != ".clone()"
+    # A space before the dot goes too: `(x) .clone` reads `(x)`.
+    spaces = 0
+    i = 0
+    while i < dot
+      b = gap.byte_at(i)
+      return nil if b != 32_u8 && b != 41_u8
+      spaces = b == 32_u8 ? spaces + 1 : 0
+      i += 1
+    end
+    Diagnostics::Span.new(file: call.file, start: recv.finish + dot - spaces, finish: call.finish)
+  end
+end

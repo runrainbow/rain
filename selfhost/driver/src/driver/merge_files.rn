@@ -1,0 +1,944 @@
+# crates/driver/src/merge.rs, lines 946 to 1912: the merge of three
+# versions (`identities`, `Merger`, `line_merge`, `merge`), drafts
+# (`park`) and the commands `rain merge` and `rain drafts`. The split and
+# the own-text merge are merge.rn.
+#
+# How the port differs: an identity's nodes (Rust's `Ident { at: [Option
+# <usize>; 3] }`) are an `Array(Int64)` of three, -1 for none, and `of`'s
+# `usize::MAX` is -1 too; a holder is an `Int64` (-1 for the file, Rust's
+# `None`). Rust's `render` closures are `render!`'s `side` (-1: only
+# merged texts). `git merge-file`'s output is read as Rain reads a
+# process's output (invalid UTF-8 becomes U+FFFD where Rust's says it
+# isn't UTF-8), and the temporary folder is `Dir.tempdir` (`TMPDIR`
+# without its trailing `/`), named only in error messages.
+require "diagnostics"
+require "syntax"
+require "./merge"
+require "./index"
+require "./native"
+require "./paths"
+require "./iface"
+
+# How each of the three versions was split.
+@[Derive(Eq)]
+enum MergeSplitKind
+  # By the syntax tree: all three parse.
+  Syntax
+  # By layout (`--layout`): one or more didn't parse.
+  Layout
+  # Not split: a line merge.
+  Lines
+
+  # As the log names it.
+  def name : String
+    case self
+    in Syntax then "syntax"
+    in Layout then "layout"
+    in Lines then "lines"
+    end
+  end
+end
+
+# The result of a merge (Rust's `Merged`).
+@[Derive(Clone)]
+struct Merged
+  # The merged text, with conflict markers where it has conflicts.
+  property text : String
+  # One line per conflict: `Cart#total/0: both changed it`.
+  property conflicts : Array(String) = [] of String
+  # How it was split.
+  property split : MergeSplitKind = MergeSplitKind::Syntax
+  # Why it wasn't split by its syntax tree.
+  property unparsed : Array(String) = [] of String
+  # Types (or the file) whose own text was merged line by line.
+  property line_merged : Array(String) = [] of String
+  # Definitions both sides changed, merged as a rename on one side.
+  property renames : Array(String) = [] of String
+  # Conflict hunks in all.
+  property hunks : Int64 = 0
+end
+
+# Merge options (Rust's `Options`).
+@[Derive(Clone)]
+struct MergeOptions
+  # Labels for the markers: ours, base, theirs.
+  property labels : Array(String) = ["ours", "base", "theirs"]
+  # Marker length.
+  property marker : Int64 = 7
+  # Split versions that don't parse by layout instead of line merging.
+  property layout : Bool = false
+end
+
+# A definition's merged text, or why there's none (Rust's `Out`).
+@[Derive(Clone)]
+enum MergeOut
+  Text(text : String)
+  # Deleted (by one side, the other left it as it was, or by both).
+  Gone
+  # Changed on one side, deleted on the other: no one text.
+  Undecided
+
+  # The text, or nil.
+  def merged_text : String?
+    case self
+    in Text(t) then t.clone
+    else
+      nil
+    end
+  end
+
+  # Whether it's `Undecided`.
+  def undecided? : Bool
+    case self
+    in Undecided then true
+    else
+      false
+    end
+  end
+end
+
+# A half-typed definition (Rust's `Draft`).
+@[Derive(Clone)]
+struct MergeDraft
+  # Its key, from its header.
+  property key : String
+  # Its first and last lines (1-based), doc comment included.
+  property first_line : Int64
+  property last_line : Int64
+  # The reference's definition that took its place, or nil (left out).
+  property from : String? = nil
+end
+
+# `git merge-file`'s result: the text and how many conflicts.
+struct MergeLines
+  property text : String
+  property hunks : Int64
+end
+
+# A file with its drafts put back as the reference has them.
+@[Derive(Clone)]
+struct Parked
+  property text : String
+  property drafts : Array(MergeDraft) = [] of MergeDraft
+end
+
+# The merge of three split versions (Rust's `Merger`).
+struct Merger
+  property trees : Array(MergeTree)
+  property ids : Array(Array(Int64))
+  property of_side : Array(Array(Int64))
+  property opts : MergeOptions
+  property memo : Hash(Int64, MergeOut) = {} of Int64 => MergeOut
+  property conflicts : Array(String) = [] of String
+  property line_merged : Array(String) = [] of String
+  property renames : Array(String) = [] of String
+  property hunks : Int64 = 0
+  property errors : Array(String) = [] of String
+
+  # Identity `id`'s node on side `s`, or -1.
+  def node(id : Int64, s : Int64) : Int64 = @ids[id][s]
+
+  # Identity `id`'s node on side `s`, cloned, or nil.
+  def node_of(id : Int64, s : Int64) : MergeNode?
+    n = @ids[id][s]
+    return nil if n < 0
+    @trees[s].nodes[n].clone
+  end
+
+  # The key of identity `id`: base's, else ours', else theirs'.
+  def key(id : Int64) : String
+    [0_i64, 1_i64, 2_i64].each do |s|
+      n = @ids[id][s]
+      return @trees[s].nodes[n].key.clone if n >= 0
+    end
+    ""
+  end
+
+  # A conflict over one definition: both texts between markers.
+  def block!(id : Int64, why : String) : MergeOut
+    m = @opts.marker
+    o = ""
+    n = @ids[id][1]
+    o = "#{@trees[1].nodes[n].indent}#{@trees[1].nodes[n].text}\n" if n >= 0
+    t = ""
+    n = @ids[id][2]
+    t = "#{@trees[2].nodes[n].indent}#{@trees[2].nodes[n].text}\n" if n >= 0
+    text = "#{"<" * m} #{@opts.labels[0]}\n#{o}#{"=" * m}\n#{t}#{">" * m} #{@opts.labels[2]}"
+    k = key(id)
+    @conflicts << "#{k}: #{why}"
+    @hunks += 1
+    MergeOut::Text(text)
+  end
+
+  # Identity `id`'s merged text, worked out once.
+  def merged!(id : Int64) : MergeOut
+    if o = @memo[id]?
+      return o.clone
+    end
+    out = merge_one!(id)
+    @memo[id] = out.clone
+    out
+  end
+
+  private def merge_one!(id : Int64) : MergeOut
+    b = node_of(id, 0)
+    o = node_of(id, 1)
+    t = node_of(id, 2)
+    if bb = b
+      if oo = o
+        if tt = t
+          return merge_three!(id, bb, oo, tt)
+        end
+        return one_side!(id, bb, oo)
+      end
+      if tt = t
+        return one_side!(id, bb, tt)
+      end
+      return MergeOut::Gone
+    end
+    if oo = o
+      if tt = t
+        return MergeOut::Text(oo.text) if oo.text == tt.text
+        return block!(id, "both added it, differently")
+      end
+      return MergeOut::Text(oo.text)
+    end
+    if tt = t
+      return MergeOut::Text(tt.text)
+    end
+    MergeOut::Gone
+  end
+
+  # In the base and on one side only.
+  private def one_side!(id : Int64, b : MergeNode, x : MergeNode) : MergeOut
+    return MergeOut::Gone if x.text == b.text
+    k = key(id)
+    @conflicts << "#{k}: changed on one side, deleted on the other"
+    MergeOut::Undecided
+  end
+
+  private def merge_three!(id : Int64, b : MergeNode, o : MergeNode, t : MergeNode) : MergeOut
+    return MergeOut::Text(o.text) if o.text == t.text
+    if !b.parts.nil? && !o.parts.nil? && !t.parts.nil?
+      return MergeOut::Text(t.text) if o.text == b.text
+      return MergeOut::Text(o.text) if t.text == b.text
+      return holder!(id)
+    end
+    return MergeOut::Text(t.text) if o.text == b.text
+    return MergeOut::Text(o.text) if t.text == b.text
+    # Both changed it: one side only renamed it (and the other kept its
+    # name)?
+    if r = rename!(b, o, t)
+      return r
+    end
+    if r = rename!(b, t, o)
+      return r
+    end
+    why = o.draft || t.draft ? "both changed it (one half-typed)" : "both changed it"
+    block!(id, why)
+  end
+
+  private def rename!(b : MergeNode, r : MergeNode, other : MergeNode) : MergeOut?
+    if r.key != b.key && other.key == b.key && r.body_hash == b.body_hash && r.sig_hash == b.sig_hash
+      if text = MergeFiles.renamed(other.text, b.name, r.name)
+        @renames << "#{b.key} -> #{r.key}"
+        return MergeOut::Text(text)
+      end
+    end
+    nil
+  end
+
+  # The parts of holder `id` (-1: the file) on side `s`, with identities
+  # for children; nil when it's not there.
+  def parts(id : Int64, s : Int64) : Array(MergePart)?
+    if id < 0
+      return map_parts(@trees[s].top, s)
+    end
+    n = @ids[id][s]
+    return nil if n < 0
+    if ps = @trees[s].nodes[n].parts
+      return map_parts(ps, s)
+    end
+    nil
+  end
+
+  private def map_parts(ps : Array(MergePart), s : Int64) : Array(MergePart)
+    out = [] of MergePart
+    ps.each do |p|
+      c = p.child
+      if c >= 0
+        out << MergePart::Child(@of_side[s][c])
+      else
+        out << p.clone
+      end
+    end
+    out
+  end
+
+  # Writes parts out, each definition as merged; with `side` >= 0, as
+  # that side has it where there's no one merged text.
+  def render!(parts : Array(MergePart), side : Int64) : String
+    out = ""
+    marker = "<" * @opts.marker
+    parts.each do |p|
+      c = p.child
+      if c < 0
+        out << p.lit
+      else
+        t = ""
+        if x = merged!(c).merged_text
+          t = x
+        elsif side >= 0
+          n = @ids[c][side]
+          t = @trees[side].nodes[n].text if n >= 0
+        end
+        if t.starts_with?(marker)
+          # Markers start their lines.
+          out = out.rstrip(" \t")
+          out << "\n" if !(out.empty? || out.ends_with?("\n"))
+        end
+        out << t
+      end
+    end
+    out
+  end
+
+  # The key a definition's merged text has: a side's new key when one
+  # side renamed it, else the one it has.
+  def result_key(id : Int64) : String
+    nb = @ids[id][0]
+    [1_i64, 2_i64].each do |s|
+      n = @ids[id][s]
+      if n >= 0
+        if nb < 0 || @trees[s].nodes[n].key != @trees[0].nodes[nb].key
+          return @trees[s].nodes[n].key.clone
+        end
+      end
+    end
+    return @trees[0].nodes[nb].key.clone if nb >= 0
+    key(id)
+  end
+
+  # A merged holder's parts with no key placed twice.
+  def once_per_key!(parts : Array(MergePart)) : Array(MergePart)
+    first = {} of String => Int64
+    dropped = Set(Int64).new
+    i = 0
+    while i < parts.size
+      c = parts[i].child
+      if c >= 0
+        if text = merged!(c).merged_text
+          if !text.empty?
+            k = result_key(c)
+            if at = first[k]?
+              f = parts[at].child
+              if ft = merged!(f).merged_text
+                dropped << i
+                if ft != text
+                  conflict_twice!(f, k, ft, text)
+                end
+              end
+            else
+              first[k] = i
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    return parts.clone if dropped.empty?
+    MergeSplit.without(parts, dropped)
+  end
+
+  private def conflict_twice!(f : Int64, k : String, ft : String, text : String) : Nil
+    m = @opts.marker
+    indent = ""
+    found = false
+    [1_i64, 2_i64, 0_i64].each do |s|
+      n = @ids[f][s]
+      if !found && n >= 0
+        indent = @trees[s].nodes[n].indent
+        found = true
+      end
+    end
+    block = "#{"<" * m} #{@opts.labels[0]}\n#{indent}#{ft}\n#{"=" * m}\n#{indent}#{text}\n#{">" * m} #{@opts.labels[2]}"
+    @conflicts << "#{k}: placed twice, with different texts"
+    @hunks += 1
+    @memo[f] = MergeOut::Text(block)
+  end
+
+  # Merges every definition `ps` places; whether one has no one text.
+  private def any_undecided!(ps : Array(MergePart)) : Bool
+    found = false
+    ps.each do |p|
+      c = p.child
+      found = true if c >= 0 && merged!(c).undecided?
+    end
+    found
+  end
+
+  # The merge of a type's own text and what's in it (-1: the file).
+  def holder!(id : Int64) : MergeOut
+    pb = parts(id, 0)
+    po = parts(id, 1)
+    pt = parts(id, 2)
+    return MergeOut::Undecided if pb.nil? || po.nil? || pt.nil?
+    b = pb
+    o = po
+    t = pt
+    m3 = MergeSplit.merge3(b, o, t)
+    # Every definition any side places here, merged.
+    ub = any_undecided!(b)
+    uo = any_undecided!(o)
+    ut = any_undecided!(t)
+    undecided = ub || uo || ut
+    if m = m3
+      if !undecided
+        once = once_per_key!(m)
+        return MergeOut::Text(render!(once, -1))
+      end
+    end
+    # Line by line, every definition written as merged (or as each side
+    # has it, where there's no one text).
+    name = id < 0 ? "the file" : key(id)
+    @line_merged << name
+    tb = render!(b, 0)
+    to = render!(o, 1)
+    tt = render!(t, 2)
+    r = MergeFiles.line_merge(tb, to, tt, @opts)
+    if r.is_a?(MergeFail)
+      @errors << r.why
+      return MergeOut::Undecided
+    end
+    n = r.hunks
+    if n > 0
+      @conflicts << "#{name}: its own text, line by line (#{n} hunks)"
+      @hunks += n
+    end
+    MergeOut::Text(r.text)
+  end
+end
+
+# merge.rs's merge of three versions, drafts and commands.
+module MergeFiles
+  # Matches the three versions' definitions: by key, then renames. Each
+  # identity's node on each side (-1 for none), and each side's nodes'
+  # identities.
+  def self.identities(trees : Array(MergeTree)) : {Array(Array(Int64)), Array(Array(Int64))}
+    ids = [] of Array(Int64)
+    sides = [] of Array(Int64)
+    3.times do |s|
+      row = [] of Int64
+      trees[s].nodes.size.times { row << -1 }
+      sides << row
+    end
+    by_key = {} of String => Int64
+    n = 0
+    while n < trees[0].nodes.size
+      sides[0][n] = ids.size
+      by_key[trees[0].nodes[n].key] = ids.size
+      ids << [n, -1_i64, -1_i64]
+      n += 1
+    end
+    added = {} of String => Int64
+    [1_i64, 2_i64].each do |s|
+      left = [] of Int64
+      n = 0
+      while n < trees[s].nodes.size
+        matched = false
+        if i = by_key[trees[s].nodes[n].key]?
+          if ids[i][s] < 0
+            ids[i][s] = n
+            sides[s][n] = i
+            matched = true
+          end
+        end
+        left << n if !matched
+        n += 1
+      end
+      # Renames: a function gone on this side, and one new function of
+      # the same kind and body in its place, each the only one.
+      gone_by = {} of String => Array(Int64)
+      b = 0
+      while b < trees[0].nodes.size
+        if ids[sides[0][b]][s] < 0 && !trees[0].nodes[b].draft
+          k = MergeFiles.sig(trees[0].nodes[b])
+          l = [] of Int64
+          if gl = gone_by[k]?
+            l = gl.clone
+          end
+          l << b
+          gone_by[k] = l
+        end
+        b += 1
+      end
+      left_by = {} of String => Int64
+      left.each do |m|
+        k = MergeFiles.sig(trees[s].nodes[m])
+        c = 0_i64
+        if lc = left_by[k]?
+          c = lc
+        end
+        left_by[k] = c + 1
+      end
+      rest = [] of Int64
+      left.each do |ln|
+        taken = false
+        if MergeSplit.def_kinds.includes?(trees[s].nodes[ln].kind) && !trees[s].nodes[ln].draft
+          k = MergeFiles.sig(trees[s].nodes[ln])
+          back = 0_i64
+          if bc = left_by[k]?
+            back = bc
+          end
+          if cands = gone_by[k]?
+            if cands.size == 1 && back == 1
+              gi = sides[0][cands[0]]
+              if ids[gi][s] < 0
+                ids[gi][s] = ln
+                sides[s][ln] = gi
+                taken = true
+              end
+            end
+          end
+        end
+        rest << ln if !taken
+      end
+      rest.each do |rn|
+        key = trees[s].nodes[rn].key
+        taken = false
+        if s == 2
+          if i = added[key]?
+            if ids[i][2] < 0
+              ids[i][2] = rn
+              sides[2][rn] = i
+              taken = true
+            end
+          end
+        end
+        if !taken
+          id = [-1_i64, -1_i64, -1_i64]
+          id[s] = rn
+          sides[s][rn] = ids.size
+          added[key] = ids.size if s == 1
+          ids << id
+        end
+      end
+    end
+    {ids, sides}
+  end
+
+  # What renames match on: kind and body hash.
+  def self.sig(nd : MergeNode) : String = "#{nd.kind}\u{0}#{nd.body_hash}"
+
+  # `text` (a function) with its name `old` in its header made `new`.
+  #
+  # ```rain
+  # MergeFiles.renamed("def a(x)\nend", "a", "b") # => "def b(x)\nend"
+  # ```
+  def self.renamed(text : String, old : String, new : String) : String?
+    ["def self.", "def "].each do |lead|
+      if at = text.byte_index(lead)
+        from = at + lead.bytesize
+        if MergeText.at?(text, from, old)
+          return text.byte_slice(0, from) + new + text.byte_slice(from + old.bytesize, text.bytesize - from - old.bytesize)
+        end
+      end
+    end
+    nil
+  end
+
+  # `git merge-file` on three texts: the result and how many conflicts.
+  def self.line_merge(base : String, ours : String, theirs : String, opts : MergeOptions) : MergeLines | MergeFail
+    # A fresh folder only this user can enter.
+    tmp = Dir.tempdir
+    made = Native.fresh_private_dir(tmp, "rain-merge")
+    if made.is_a?(IoError)
+      return MergeFail.new(why: "#{tmp}: #{made.message}")
+    end
+    dir = made
+    pb = Paths.join(dir, "base")
+    po = Paths.join(dir, "ours")
+    pt = Paths.join(dir, "theirs")
+    if e = MergeFiles.write_three(dir, [pb, po, pt], [base.clone, ours.clone, theirs.clone])
+      return e
+    end
+    args = ["merge-file", "-p", "--marker-size=#{opts.marker}", "-L", opts.labels[0], "-L", opts.labels[1], "-L", opts.labels[2], po, pb, pt]
+    r = Process.run("git", args)
+    _ = Os.remove_tree(dir)
+    if r.is_a?(IoError)
+      return MergeFail.new(why: "git merge-file: #{r.message}")
+    end
+    if r.status < 0 || r.status > 127
+      return MergeFail.new(why: "git merge-file failed: #{r.error.strip}")
+    end
+    MergeLines.new(text: r.output, hunks: r.status)
+  end
+
+  # Writes `texts` into `paths` (in folder `dir`): nil, or the error
+  # (the folder removed).
+  private def self.write_three(dir : String, paths : Array(String), texts : Array(String)) : MergeFail?
+    k = 0
+    while k < 3
+      r = Os.write_file(paths[k], texts[k], append: false)
+      if r < 0
+        _ = Os.remove_tree(dir)
+        return MergeFail.new(why: "#{paths[k]}: #{MergeFiles.os_error(-r)}")
+      end
+      k += 1
+    end
+    nil
+  end
+
+  # An error number as Rust's `io::Error` shows it.
+  def self.os_error(e : Int64) : String = "#{Os.error_message(e)} (os error #{e})"
+
+  # Merges three versions of a file.
+  def self.merge(base : String, ours : String, theirs : String, opts : MergeOptions) : Merged | MergeFail
+    # Nothing to merge.
+    if ours == theirs || base == theirs
+      return Merged.new(text: ours.clone)
+    end
+    return Merged.new(text: theirs.clone) if base == ours
+    names = ["base", "ours", "theirs"]
+    texts = [base.clone, ours.clone, theirs.clone]
+    unparsed = [] of String
+    trees = [] of MergeTree
+    k = 0
+    while k < 3
+      r = MergeSplit.split(texts[k])
+      if r.is_a?(MergeFail)
+        unparsed << "#{names[k]}: #{r.why}"
+      else
+        trees << r
+      end
+      k += 1
+    end
+    how = MergeSplitKind::Syntax
+    if !unparsed.empty?
+      return MergeFiles.lines(base, ours, theirs, opts, unparsed) if !opts.layout
+      trees = [] of MergeTree
+      k = 0
+      while k < 3
+        r = MergeSplit.split_layout(texts[k])
+        if r.is_a?(MergeFail)
+          unparsed << "#{names[k]} (layout): #{r.why}"
+          return MergeFiles.lines(base, ours, theirs, opts, unparsed)
+        end
+        trees << r
+        k += 1
+      end
+      how = MergeSplitKind::Layout
+    end
+    found = MergeFiles.identities(trees)
+    m = Merger.new(trees: trees, ids: found[0].clone, of_side: found[1].clone, opts: opts.clone)
+    out = m.holder!(-1)
+    text = ""
+    if t = out.merged_text
+      text = t
+    else
+      why = unparsed
+      m.errors.each { |e| why << e }
+      why << "the file couldn't be merged by definition"
+      return MergeFiles.lines(base, ours, theirs, opts, why)
+    end
+    if !m.errors.empty?
+      return MergeFail.new(why: m.errors[0])
+    end
+    # A clean merge of versions that parse must parse.
+    if how == MergeSplitKind::Syntax && m.hunks == 0 && !Syntax::Parser.parse(0, text).complete
+      return MergeFiles.lines(base, ours, theirs, opts, ["the merged text didn't parse"])
+    end
+    Merged.new(text: text, conflicts: m.conflicts.clone, split: how, unparsed: unparsed, line_merged: m.line_merged.clone, renames: m.renames.clone, hunks: m.hunks)
+  end
+
+  # The whole file merged line by line.
+  private def self.lines(base : String, ours : String, theirs : String, opts : MergeOptions, unparsed : Array(String)) : Merged | MergeFail
+    r = MergeFiles.line_merge(base, ours, theirs, opts)
+    return r if r.is_a?(MergeFail)
+    n = r.hunks
+    conflicts = [] of String
+    conflicts << "the file, line by line (#{n} hunks)" if n > 0
+    Merged.new(text: r.text, conflicts: conflicts, split: MergeSplitKind::Lines, unparsed: unparsed.clone, line_merged: ["the file"], hunks: n)
+  end
+
+  # Key without its arity and `~n`: `Cart#total/0` is `Cart#total`.
+  #
+  # ```rain
+  # MergeFiles.name_key("Cart#total/0~2") # => "Cart#total"
+  # MergeFiles.name_key("LIMIT") # => "LIMIT"
+  # ```
+  def self.name_key(key : String) : String
+    k = key.split("~")[0]
+    if i = k.byte_rindex("/")
+      digits = k.byte_slice(i + 1, k.bytesize - i - 1)
+      if !digits.empty?
+        all = true
+        digits.each_char { |c| all = false if c < '0' || c > '9' }
+        return k.byte_slice(0, i) if all
+      end
+    end
+    k
+  end
+
+  # `text` with each draft replaced by `reference`'s definition of the
+  # same key (else of the same name), or left out with its line when the
+  # reference has none (docs/merge.md, "Drafts").
+  def self.park(text : String, reference : String?) : Parked | MergeFail
+    if Syntax::Parser.parse(0, text).complete
+      return Parked.new(text: text.clone)
+    end
+    tree = MergeSplit.split_layout(text)
+    return tree if tree.is_a?(MergeFail)
+    refs : MergeTree? = nil
+    if r = reference
+      rs = MergeSplit.split(r)
+      if rs.is_a?(MergeTree)
+        refs = rs
+      else
+        rl = MergeSplit.split_layout(r)
+        if rl.is_a?(MergeFail)
+          return MergeFail.new(why: "the reference: #{rl.why}")
+        end
+        refs = rl
+      end
+    end
+    keys = Set(String).new
+    tree.nodes.each { |nd| keys << nd.key }
+    # Each node's first byte in `text`.
+    starts = [] of Int64
+    tree.nodes.size.times { starts << 0 }
+    _ = MergeFiles.walk(tree, tree.top, 0, mut starts)
+    drafts = [] of MergeDraft
+    put = {} of Int64 => String
+    out_of = Set(Int64).new
+    n = 0
+    while n < tree.nodes.size
+      if tree.nodes[n].draft
+        found : MergeNode? = nil
+        if rt = refs
+          found = MergeFiles.reference_of(rt, tree.nodes[n], keys)
+        end
+        s = starts[n]
+        d = MergeDraft.new(key: tree.nodes[n].key, first_line: MergeFiles.line_at(text, s), last_line: MergeFiles.line_at(text, s + tree.nodes[n].text.bytesize))
+        if fm = found
+          d.from = fm.key
+          put[n] = fm.text
+        else
+          out_of << n
+        end
+        drafts << d
+      end
+      n += 1
+    end
+    Parked.new(text: MergeFiles.render_parked(tree, tree.top, put, out_of), drafts: drafts)
+  end
+
+  # The reference's definition a draft is put back as, or nil.
+  private def self.reference_of(r : MergeTree, node : MergeNode, keys : Set(String)) : MergeNode?
+    r.nodes.each do |m|
+      return m.clone if !m.draft && m.key == node.key
+    end
+    same = [] of Int64
+    k = 0
+    while k < r.nodes.size
+      if !r.nodes[k].draft && MergeFiles.name_key(r.nodes[k].key) == MergeFiles.name_key(node.key) && r.nodes[k].kind == node.kind && !keys.includes?(r.nodes[k].key)
+        same << k
+      end
+      k += 1
+    end
+    return r.nodes[same[0]].clone if same.size == 1
+    nil
+  end
+
+  # Line of byte `b` (1-based).
+  private def self.line_at(text : String, b : Int64) : Int64
+    n = 1_i64
+    i = 0
+    while i < b && i < text.bytesize
+      n += 1 if text.byte_at(i) == 10_u8
+      i += 1
+    end
+    n
+  end
+
+  # Records each node's first byte; the byte after `parts`.
+  private def self.walk(tree : MergeTree, parts : Array(MergePart), from : Int64, mut starts : Array(Int64)) : Int64
+    at = from
+    parts.each do |p|
+      c = p.child
+      if c < 0
+        at += p.lit.bytesize
+      else
+        starts[c] = at
+        if !tree.nodes[c].draft
+          if ps = tree.nodes[c].parts
+            _ = MergeFiles.walk(tree, ps, at, mut starts)
+          end
+        end
+        at += tree.nodes[c].text.bytesize
+      end
+    end
+    at
+  end
+
+  # `parts` written out, each draft as `put` has it or left out.
+  private def self.render_parked(tree : MergeTree, parts : Array(MergePart), put : Hash(Int64, String), out_of : Set(Int64)) : String
+    level = [] of MergePart
+    dropped = Set(Int64).new
+    parts.each do |p|
+      c = p.child
+      if c < 0
+        level << p.clone
+      elsif r = put[c]?
+        level << MergePart::Lit(r)
+      elsif out_of.includes?(c)
+        dropped << level.size
+        level << p.clone
+      elsif ps = tree.nodes[c].parts
+        level << MergePart::Lit(MergeFiles.render_parked(tree, ps, put, out_of))
+      else
+        level << MergePart::Lit(tree.nodes[c].text)
+      end
+    end
+    s = ""
+    MergeSplit.without(level, dropped).each { |p| s << p.lit }
+    s
+  end
+
+  # A file's text, or the error Rust's `read_to_string` gives.
+  def self.read(p : String) : String | MergeFail
+    bytes = Os.read_bytes(p)
+    e = Os.error
+    return MergeFail.new(why: "#{Paths.display(p)}: #{MergeFiles.os_error(e)}") if e != 0
+    s = String.from_bytes(bytes)
+    if s.bytesize != bytes.size || s.bytes != bytes
+      return MergeFail.new(why: "#{Paths.display(p)}: stream did not contain valid UTF-8")
+    end
+    s
+  end
+
+  # Writes `text` to `path`: nil, or the error.
+  private def self.write(path : String, text : String) : String?
+    r = Os.write_file(path, text, append: false)
+    return "#{Paths.display(path)}: #{MergeFiles.os_error(-r)}" if r < 0
+    nil
+  end
+
+  # `rain drafts FILE [--from REF] [-o OUT] [--path P] [-q]`.
+  def self.drafts_command(file : String, from : String?, output : String?, path : String?, quiet : Bool) : Int64
+    shown = Paths.display(file)
+    if p = path
+      shown = p.clone
+    end
+    name = Diagnostics::Render.visible(shown)
+    text = MergeFiles.read(file)
+    if text.is_a?(MergeFail)
+      STDERR.puts("error: #{text.why}")
+      return 2
+    end
+    reference : String? = nil
+    if fp = from
+      rr = MergeFiles.read(fp)
+      if rr.is_a?(MergeFail)
+        STDERR.puts("error: #{rr.why}")
+        return 2
+      end
+      reference = rr
+    end
+    parked = MergeFiles.park(text, reference)
+    if parked.is_a?(MergeFail)
+      STDERR.puts("error: #{name}: #{parked.why}")
+      return 2
+    end
+    if out = output
+      if out == "-"
+        print parked.text
+      elsif e = MergeFiles.write(out, parked.text)
+        STDERR.puts("error: #{e}")
+        return 2
+      end
+    end
+    if !quiet
+      STDERR.puts("rain drafts: #{name}: #{parked.drafts.size}")
+      parked.drafts.each do |d|
+        what = from.nil? ? "left out" : "left out (not in the reference)"
+        if k = d.from
+          what = "put back as the reference has #{k}"
+        end
+        STDERR.puts("  draft: #{d.key} (lines #{d.first_line}-#{d.last_line}): #{what}")
+      end
+    end
+    0
+  end
+
+  # `rain merge BASE OURS THEIRS`: writes the merge into OURS (or `-o`);
+  # 0 when it's clean, 1 with conflicts, 2 when it couldn't merge.
+  def self.command(base_path : String, ours_path : String, theirs_path : String, output : String?, labels : Array(String), path : String?, marker_size : Int64, layout : Bool, quiet : Bool) : Int64
+    t0 = Os.clock_mono
+    texts = [] of String
+    [base_path.clone, ours_path.clone, theirs_path.clone].each do |p|
+      r = MergeFiles.read(p)
+      if r.is_a?(MergeFail)
+        STDERR.puts("error: #{r.why}")
+        return 2
+      end
+      texts << r
+    end
+    opts = MergeOptions.new(marker: marker_size < 1 ? 1_i64 : marker_size, layout: layout)
+    ls = opts.labels.clone
+    k = 0
+    while k < labels.size && k < 3
+      ls[k] = labels[k]
+      k += 1
+    end
+    opts.labels = ls
+    # Git's %P may hold control characters: shown, not sent to the
+    # terminal.
+    shown = Paths.display(ours_path)
+    if p = path
+      shown = p.clone
+    end
+    name = Diagnostics::Render.visible(shown)
+    m = MergeFiles.merge(texts[0], texts[1], texts[2], opts)
+    if m.is_a?(MergeFail)
+      STDERR.puts("error: #{name}: #{m.why}")
+      return 2
+    end
+    out = ours_path.clone
+    if o = output
+      out = o.clone
+    end
+    if out == "-"
+      print m.text
+    elsif e = MergeFiles.write(out, m.text)
+      STDERR.puts("error: #{e}")
+      return 2
+    end
+    if !quiet
+      how = "by definition"
+      how = "by definition, split by layout" if m.split == MergeSplitKind::Layout
+      how = "line by line" if m.split == MergeSplitKind::Lines
+      STDERR.puts("rain merge: #{name}: merged #{how}")
+      m.unparsed.each { |u| STDERR.puts("  doesn't parse: #{u}") }
+      m.renames.each { |r| STDERR.puts("  renamed: #{r}") }
+      m.conflicts.each { |c| STDERR.puts("  conflict: #{c}") }
+    end
+    if log = ENV["RAIN_MERGE_LOG"]?
+      if !log.empty?
+        ms = (Os.clock_mono - t0) // 1000000
+        rec = JsonValue::Obj([
+          {"path", JsonValue::Str(name)},
+          {"split", JsonValue::Str(m.split.name)},
+          {"unparsed", JsonValue.strs(m.unparsed)},
+          {"conflicts", JsonValue.strs(m.conflicts)},
+          {"line_merged", JsonValue.strs(m.line_merged)},
+          {"renames", JsonValue.strs(m.renames)},
+          {"hunks", JsonValue::Int(m.hunks)},
+          {"ms", JsonValue::Int(ms)},
+        ])
+        _ = Os.write_file(log, "#{rec.to_s}\n", append: true)
+      end
+    end
+    m.hunks > 0 ? 1_i64 : 0_i64
+  end
+end

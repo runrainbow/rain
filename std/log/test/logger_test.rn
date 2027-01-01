@@ -1,0 +1,180 @@
+require "log"
+require "./helper"
+
+def logger(backend : Log::Backend, level : Log::Severity = Log::Severity::Info) : Log
+  Log.new("app", backend.share, level)
+end
+
+test "each method logs at its level" do
+  memory = Log::Backend.memory
+  log = logger(memory, Log::Severity::Trace)
+  data = Log::Metadata.new.extend("n", 1)
+  log.trace("m", data, "e")
+  log.debug("m", data, "e")
+  log.info("m", data, "e")
+  log.notice("m", data, "e")
+  log.warn("m", data, "e")
+  log.error("m", data, "e")
+  log.fatal("m", data, "e")
+  log.trace { "m" }
+  log.debug { "m" }
+  log.info { "m" }
+  log.notice { "m" }
+  log.warn { "m" }
+  log.error { "m" }
+  log.fatal { "m" }
+  entries = memory.entries
+  assert_eq(entries.map { |e| e.severity.to_i }, [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6])
+  assert(entries.first(7).all? { |e| e.data == data && e.error == "e" && e.message == "m" && e.source == "app" })
+  assert(entries.last(7).all? { |e| e.data.empty? && e.error.nil? && e.message == "m" })
+end
+
+test "below the level nothing is written and no block runs" do
+  memory = Log::Backend.memory
+  log = logger(memory, Log::Severity::Warn)
+  ran = 0
+  log.info("no")
+  log.info {
+    ran += 1
+    "no"
+  }
+  log.emit(Log::Severity::Notice) {
+    ran += 1
+    "no"
+  }
+  log.emit(Log::Severity::Notice, "no", Log::Metadata.new, nil)
+  assert_eq(ran, 0)
+  log.warn {
+    ran += 1
+    "yes"
+  }
+  log.error {
+    ran += 1
+    nil
+  }
+  log.emit(Log::Severity::Fatal) { "last" }
+  assert_eq(ran, 2)
+  assert_eq(messages(memory), ["yes", "last"])
+end
+
+test "at None, or without a backend, nothing is enabled" do
+  memory = Log::Backend.memory
+  off = logger(memory, Log::Severity::None)
+  nowhere = Log.new("app", nil, Log::Severity::Trace)
+  [Log::Severity::Trace, Log::Severity::Fatal, Log::Severity::None].each do |severity|
+    assert(!off.enabled?(severity))
+    assert(!nowhere.enabled?(severity))
+    off.emit(severity, "no", Log::Metadata.new, nil)
+    nowhere.emit(severity, "no", Log::Metadata.new, nil)
+    nowhere.emit(severity) { panic("ran") }
+  end
+  assert_eq(memory.entries.size, 0)
+end
+
+test "the time is read only for what's written" do
+  file = Log.new("app", Log::Backend.file(open("/dev/null")), Log::Severity::Warn)
+  # A test's clock moves a microsecond each time it's read.
+  before = Time.utc
+  file.info("no")
+  file.info { "no" }
+  assert_eq(Time.utc.since(before), 1.microseconds)
+  file.warn("yes")
+  assert_eq(Time.utc.since(before), 3.microseconds)
+end
+
+test "an entry's time is now, in UTC" do
+  memory = Log::Backend.memory
+  before = Time.utc
+  logger(memory).info("m")
+  written = memory.entries[0].timestamp.clone
+  assert(written > before && written < Time.utc && written.utc?)
+end
+
+test "names join with dots" do
+  log = Log.new("", nil, Log::Severity::Info)
+  assert_eq(log.for("a").source, "a")
+  assert_eq(log.for("a").for("b").for("c").source, "a.b.c")
+  assert_eq(log.for("a").for("").source, "a")
+  assert_eq(log.for("").source, "")
+end
+
+test "a logger under another has its backend, level and context" do
+  memory = Log::Backend.memory
+  log = logger(memory).with_context("id", 7)
+  log.level = Log::Severity::Debug
+  child = log.for("db")
+  # What changes later in one doesn't in the other.
+  log.set_context!("id", 8)
+  log.level = Log::Severity::Error
+  child.debug("m")
+  e = memory.entries[0].clone
+  assert_eq(e.source, "app.db")
+  assert_eq(e.context.to_s, "id: 7")
+  assert_eq(child.level, Log::Severity::Debug)
+  assert_eq(child.initial_level, Log::Severity::Info)
+end
+
+test "the context goes with each entry" do
+  memory = Log::Backend.memory
+  log = logger(memory)
+  log.set_context!("a", 1)
+  log.info("one")
+  log.set_context!("a", 2)
+  log.with_context("b", "x").info("two", Log::Metadata.new.extend("c", 3))
+  log.clear_context!
+  log.info("three")
+  entries = memory.entries
+  assert_eq(entries.map { |e| e.context.to_s }, ["a: 1", "a: 2, b: \"x\"", ""])
+  assert_eq(entries[1].data.to_s, "c: 3")
+end
+
+test "a level set on a logger counts for a broadcast's targets" do
+  a = Log::Backend.memory
+  b = Log::Backend.memory
+  both = Log::Backend.broadcast
+  both.append(a.share, Log::Severity::Info)
+  both.append(b.share, Log::Severity::Error)
+  log = logger(both)
+  log.info("one")
+  assert_eq(messages(b), [] of String)
+  log.level = Log::Severity::Debug
+  log.debug("two")
+  log.with_level(Log::Severity::Trace).trace("three")
+  assert_eq(messages(a), ["one", "two", "three"])
+  assert_eq(messages(b), ["two", "three"])
+end
+
+test "enabled? asks a broadcast's targets" do
+  both = Log::Backend.broadcast
+  log = logger(both, Log::Severity::Debug)
+  assert(!log.enabled?(Log::Severity::Fatal))
+  both.append(Log::Backend.memory, Log::Severity::Warn)
+  assert(!log.enabled?(Log::Severity::Info))
+  assert(log.enabled?(Log::Severity::Warn))
+  log.level = Log::Severity::Debug
+  assert(log.enabled?(Log::Severity::Info))
+end
+
+test "a stream gets the line short_format makes of the entry" do
+  File.delete?("/tmp/a")
+  File.delete?("/tmp/b")
+  # One is written without an entry, the other through one.
+  direct = Log.new("app", Log::Backend.file(open("/tmp/a")), Log::Severity::Info).with_context("id", 7)
+  through = Log.new("app", Log::Backend.file(open("/tmp/b")) { |e| Log.short_format(e) }, Log::Severity::Info).with_context("id", 7)
+  data = Log::Metadata.new.extend("text", "a\nb")
+  [direct, through].each do |log|
+    log.info("message\n", data, "error\r")
+    log.warn { "é" }
+  end
+  # The clock differs by a few microseconds: compare what's after it.
+  a = read("/tmp/a").gsub(/\.\d{6}Z/, "")
+  assert_eq(a, read("/tmp/b").gsub(/\.\d{6}Z/, ""))
+  assert_eq(a, "2027-01-01T00:00:00   INFO - app: message\\n -- text: \"a\\nb\" -- id: 7\n  error: error\\r\n2027-01-01T00:00:00   WARN - app: é -- id: 7\n")
+end
+
+test "a logger to standard output" do
+  log = Log.stdout("app")
+  assert_eq(log.level, Log::Severity::Info)
+  assert((log.backend.nil? ? "" : "some") == "some")
+  assert_eq(Log.stdout("app", Log::Severity::Error).level, Log::Severity::Error)
+end

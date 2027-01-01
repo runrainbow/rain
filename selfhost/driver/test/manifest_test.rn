@@ -1,0 +1,137 @@
+# crates/driver/src/manifest.rs's unit tests.
+require "diagnostics"
+
+private def manifest_check(text : String) : Driver::Manifest | Array(Diagnostics::Diagnostic)
+  map = Diagnostics::SourceMap.new
+  f = map.add!("rain.yml", text)
+  Driver::Manifest.parse(map, f)
+end
+
+private def manifest_ok(text : String) : Driver::Manifest
+  r = manifest_check(text)
+  case r
+  in Driver::Manifest then r
+  in Array(Diagnostics::Diagnostic) then panic("expected a manifest: #{r.map { |d| d.message }.join("; ")}")
+  end
+end
+
+private def manifest_errors(text : String) : Array(Diagnostics::Diagnostic)
+  r = manifest_check(text)
+  case r
+  in Driver::Manifest then panic("expected errors")
+  in Array(Diagnostics::Diagnostic) then r.clone
+  end
+end
+
+# Each error's code and message, as `CODE message`.
+private def manifest_codes(text : String) : Array(String)
+  manifest_errors(text).map { |d| "#{d.code} #{d.message}" }
+end
+
+private def manifest_replacement(d : Diagnostics::Diagnostic) : String
+  if f = d.fix
+    return f.edits[0].replacement.clone
+  end
+  panic("no fix")
+end
+
+test "manifest: full manifest" do
+  m = manifest_ok("name: weather_app\nedition: 2026\ncapabilities: [net, fs.read]\ndependencies:\n  json_parser:\n    path: ../json_parser\n    capabilities: []\n  http_client:\n    git: https://example.com/http\n    tag: v1.0.0\n    capabilities: [net]\n")
+  assert_eq(m.name, "weather_app")
+  assert_eq(m.edition, "2026")
+  assert m.capabilities == [Driver::Capability::Net, Driver::Capability::FsRead]
+  assert_eq(m.dependencies.size, 2)
+  assert m.dependencies[0].source == Driver::DepSource::PathDep("../json_parser")
+  assert m.dependencies[0].capabilities.empty?
+  pin = Driver::GitPin::Tag("v1.0.0")
+  assert m.dependencies[1].source == Driver::DepSource::GitDep("https://example.com/http", pin)
+  assert m.dependencies[1].capabilities == [Driver::Capability::Net]
+end
+
+test "manifest: panic setting" do
+  assert manifest_ok("name: app\nedition: \"2026\"\npanic: abort\n").panic_abort
+  assert !manifest_ok("name: app\nedition: \"2026\"\npanic: unwind\n").panic_abort
+  assert !manifest_ok("name: app\nedition: \"2026\"\n").panic_abort
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\npanic: crash\n"), ["E0802 expected `unwind` or `abort` for `panic`, found `crash`"])
+end
+
+test "manifest: doc_examples" do
+  assert manifest_ok("name: app\nedition: \"2026\"\n").doc_examples
+  assert manifest_ok("name: app\nedition: \"2026\"\ndoc_examples: true\n").doc_examples
+  assert !manifest_ok("name: app\nedition: \"2026\"\ndoc_examples: false\n").doc_examples
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ndoc_examples: [false]\n"), ["E0802 expected `true` or `false` for `doc_examples`, found a list"])
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ndoc_examples: no\n"), ["E0802 expected `true` or `false` for `doc_examples`, found `no`"])
+end
+
+test "manifest: test cache settings" do
+  m = manifest_ok("name: app\nedition: \"2026\"\ntest:\n  cached: true\n  cache_outside: [fs.read, time]\n")
+  assert m.test_cached
+  assert_eq(m.test_cache_outside, ["fs.read", "time"])
+  assert !manifest_ok("name: app\nedition: \"2026\"\n").test_cached
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ntest:\n  cached: yes\n  cache_outside: [clock]\n"), ["E0802 expected `true` or `false` for `test: cached`, found `yes`", "E0802 unknown kind of outside-world use `clock` in `test: cache_outside`"])
+end
+
+test "manifest: test jobs" do
+  assert manifest_ok("name: app\nedition: \"2026\"\ntest:\n  jobs: 1\n").test_jobs == 1
+  assert manifest_ok("name: app\nedition: \"2026\"\ntest:\n").test_jobs.nil?
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ntest:\n  jobs: 0\n  job: 2\n"), ["E0802 expected a whole number of at least 1 for `test: jobs`, found `0`", "E0802 unknown field `job` in `test`"])
+  assert_eq(manifest_errors("name: app\nedition: \"2026\"\ntest: 4\n")[0].message, "expected a mapping for `test`, found a string")
+end
+
+test "manifest: minimal manifest" do
+  m = manifest_ok("name: app\nedition: \"2026\"\n")
+  assert m.capabilities.empty? && m.dependencies.empty?
+  assert m.test_jobs.nil?
+end
+
+test "manifest: reports every error" do
+  errors = manifest_errors("name: WeatherApp\nedition: \"2025\"\ncapabilities: [fs, network, net, net]\ndependancies: {}\ndependencies:\n  json-parser:\n    path: ../j\n  a:\n    path: ../a\n    git: https://x\n  b:\n    capabilities: []\n  c:\n    git: https://c\n    tag: v1\n    rev: abc\n  d:\n    path: ../d\n    branch: main\n")
+  assert_eq(errors.map { |d| d.code }, ["E0803", "E0804", "E0805", "E0805", "E0805", "E0802", "E0803", "E0806", "E0806", "E0806", "E0806"])
+end
+
+test "manifest: missing fields get fixes" do
+  errors = manifest_errors("name: app")
+  assert_eq(errors.size, 1)
+  if f = errors[0].fix
+    assert_eq(f.edits[0].replacement, "\nedition: \"2026\"\n")
+    assert f.applicability == Diagnostics::Applicability::Auto
+  else
+    assert false
+  end
+  assert_eq(manifest_errors("").size, 2)
+end
+
+test "manifest: typo suggestions" do
+  errors = manifest_errors("name: app\nedition: \"2026\"\ndependancies: {}\ncapabilities: [nett]\n")
+  assert_eq(manifest_replacement(errors[0]), "dependencies")
+  assert_eq(manifest_replacement(errors[1]), "net")
+end
+
+test "manifest: wrong shapes" do
+  errors = manifest_errors("name: [a]\nedition: \"2026\"\ncapabilities: net\ndependencies: [a]\n")
+  assert_eq(errors.map { |d| d.message }, ["expected a string for drop name, found a list", "expected a list for `capabilities`, found a string", "expected a mapping for `dependencies`, found a list"])
+  assert_eq(manifest_replacement(errors[1]), "[net]")
+end
+
+test "manifest: namespace collision" do
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ndependencies:\n  json_2:\n    path: ../a\n  json2:\n    path: ../b\n"), ["E0213 dependencies `json_2` and `json2` would both be the namespace `Json2`"])
+end
+
+test "manifest: snake case" do
+  ["a", "app", "json_parser", "h2", "a1_b2"].each { |ok| assert Driver::Manifest.is_snake_case(ok) }
+  ["", "App", "1a", "_a", "a_", "a__b", "json-parser", "a.b"].each { |bad| assert !Driver::Manifest.is_snake_case(bad) }
+  assert_eq(Driver::Manifest.to_snake_case("WeatherApp"), "weather_app")
+  assert_eq(Driver::Manifest.to_snake_case("json-parser"), "json_parser")
+  assert_eq(Driver::Manifest.to_snake_case("HTTPClient"), "http_client")
+  assert_eq(Driver::Manifest.to_snake_case("my__app_"), "my_app")
+end
+
+test "manifest: a yaml error is the only diagnostic" do
+  assert_eq(manifest_codes("name: [app\n"), ["E0801 unclosed `[`"])
+end
+
+test "manifest: test jobs reads numbers as Rust's usize parse does" do
+  assert manifest_ok("name: app\nedition: \"2026\"\ntest:\n  jobs: +3\n").test_jobs == 3
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ntest:\n  jobs: -1\n").size, 1)
+  assert_eq(manifest_codes("name: app\nedition: \"2026\"\ntest:\n  jobs: [1]\n"), ["E0802 expected a whole number of at least 1 for `test: jobs`, found a list"])
+end

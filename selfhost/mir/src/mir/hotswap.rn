@@ -1,0 +1,1102 @@
+# crates/mir/src/hotswap.rs: hot swap for `rain dev` (SPEC §16): merges a
+# newly lowered program into the one a running program holds.
+#
+# Functions, structs, interfaces, vtables, C functions and constants are
+# matched by names that survive edits: a function's linker symbol, or for
+# a proc's or spawned block's body its parent's name and its place in the
+# parent (`Function#parent`); a struct's name, or for a proc's captures
+# the proc's name. A function whose new body differs (positions included)
+# is appended under a new id, and every reference to the old version is
+# redirected to it: calls, vtables, `finalize` methods, constants. The
+# old body stays where it was.
+#
+# Names and shapes that differ from the Rust ones:
+# - Rust compares functions by their `{:?}` (`Debug`) text; `MirDebug`
+#   (below) writes the same text for the MIR types, as Rust's derives
+#   do (`Span { file: FileId(0), start: 1, end: 2 }`, `Some(..)`, `[..]`).
+# - Rust's `Maps` holds closures; here each translation is an `IdMap`: a
+#   table, or the identity plus an offset (what the tests use).
+# - `redirect_calls` takes the redirect table itself (a
+#   `Hir::SortedMap(Int64, FnId)`) instead of a closure.
+# - Rust's `Result<Swap, String>` is `Swap | SwapError`.
+# - `Index`'s `BTreeMap`s, only looked up and added to, are `Hash`es;
+#   `callers` is a `Hash(Int64, Array(Int64))`.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+
+# What a swap did.
+@[Derive(Clone)]
+struct Swap
+  # Functions whose code changed, by readable name (`main's proc #1`),
+  # leaving out ones that only moved.
+  property changed : Array(String) = [] of String
+  # Functions added or updated, moved ones included.
+  property replaced : Int64 = 0
+  # Each function appended, with the old function it replaces, or nil for
+  # one new to the program.
+  property appended : Array({FnId, FnId?}) = [] of {FnId, FnId?}
+end
+
+# Why a swap can't be made: the program has to restart.
+#
+# ```rain
+# SwapError.new(message: "constant `X` is new").message # => "constant `X` is new"
+# ```
+struct SwapError
+  include Error
+
+  # What's in the way.
+  getter message : String
+end
+
+# One id translation of `Maps`: `table[i]`, or `i + add` without a
+# table.
+@[Derive(Clone)]
+struct IdMap
+  property table : Array(Int64)? = nil
+  property add : Int64 = 0
+
+  # The identity.
+  def self.same : IdMap = IdMap.new
+
+  # A table.
+  def self.of(own t : Array(Int64)) : IdMap = IdMap.new(table: t)
+
+  # Where `i` goes.
+  def at(i : Int64) : Int64
+    if t = @table
+      return t[i]
+    end
+    i + @add
+  end
+end
+
+# Id translations for `remap_function` and friends.
+@[Derive(Clone)]
+struct Maps
+  property f : IdMap
+  property s : IdMap
+  property d : IdMap
+  property v : IdMap
+  property e : IdMap
+  property g : IdMap
+
+  # A function id translated.
+  def fid(x : FnId) : FnId = FnId.new(@f.at(x.index))
+end
+
+# Rust's `{:?}` (derived `Debug`) of the MIR types, for comparing two
+# versions of a function.
+module MirDebug
+  # A list: `[a, b]`.
+  def self.list(items : Array(String)) : String = "[#{items.join(", ")}]"
+
+  # `Some(x)` or `None`.
+  def self.opt(s : String?) : String
+    if x = s
+      return "Some(#{x})"
+    end
+    "None"
+  end
+
+  def self.bool(b : Bool) : String = b ? "true" : "false"
+
+  def self.span(s : Diagnostics::Span) : String = "Span { file: FileId(#{s.file}), start: #{s.start}, end: #{s.finish} }"
+
+  def self.str(s : String) : String = Syntax::RustDebug.str(s)
+
+  def self.place(p : Place) : String
+    fields = MirDebug.list(p.fields.map { |f| f.to_s })
+    indices = MirDebug.list(p.indices.map { |l| "Local(#{l.index})" })
+    "Place { local: Local(#{p.local.index}), fields: #{fields}, indices: #{indices}, lent: #{MirDebug.bool(p.lent)}, writable: #{MirDebug.bool(p.writable)}, pattern: #{MirDebug.bool(p.pattern)}, hand: #{MirDebug.hand(p.hand)} }"
+  end
+
+  def self.hand(h : Hand?) : String
+    return "None" if h.nil?
+    out = "None"
+    if o = h.out
+      out = "Some(#{o})"
+    end
+    offered = "None"
+    if at = h.offered
+      offered = "Some(#{MirDebug.span(at)})"
+    end
+    "Some(Hand { out: #{out}, param: #{h.param}, depth: #{h.depth}, offered: #{offered} })"
+  end
+
+  def self.ty(t : Ty) : String
+    case t
+    in Ty::Prim(p) then "Prim(#{p.name})"
+    in Ty::Struct(s) then "Struct(#{s})"
+    in Ty::Union(ms) then "Union(#{MirDebug.list(ms.map { |m| MirDebug.ty(m) })})"
+    in Ty::Array(e) then "Array(#{MirDebug.ty(e.value)})"
+    in Ty::Param(p) then "Param(#{p})"
+    in Ty::Shared(e) then "Shared(#{MirDebug.ty(e.value)})"
+    in Ty::Weak(e) then "Weak(#{MirDebug.ty(e.value)})"
+    in Ty::Arena then "Arena"
+    in Ty::Atomic(e) then "Atomic(#{MirDebug.ty(e.value)})"
+    in Ty::Guard then "Guard"
+    in Ty::Dyn(d) then "Dyn(#{d})"
+    in Ty::Fiber(e) then "Fiber(#{MirDebug.ty(e.value)})"
+    in Ty::Scope then "Scope"
+    in Ty::Lock then "Lock"
+    in Ty::Ptr(e) then "Ptr(#{MirDebug.ty(e.value)})"
+    in Ty::StaticArray(e, n) then "StaticArray(#{MirDebug.ty(e.value)}, #{MirDebug.opt_int(n)})"
+    end
+  end
+
+  # Rust's `{:?}` of an `Option<u64>` (or `u32`).
+  def self.opt_int(n : Int64?) : String
+    if x = n
+      return "Some(#{x})"
+    end
+    "None"
+  end
+
+  def self.param_kind(k : ParamKind) : String
+    case k
+    in ParamKind::Read then "Read"
+    in ParamKind::Mut then "Mut"
+    in ParamKind::Own then "Own"
+    end
+  end
+
+  def self.local_kind(k : LocalKind) : String
+    case k
+    in LocalKind::Var then "Var"
+    in LocalKind::Temp then "Temp"
+    in LocalKind::Return then "Return"
+    in LocalKind::Lent then "Lent"
+    in LocalKind::Param(p) then "Param(#{MirDebug.param_kind(p)})"
+    in LocalKind::SelfParam(p) then "SelfParam(#{MirDebug.param_kind(p)})"
+    end
+  end
+
+  def self.local_decl(l : LocalDecl) : String
+    name = "None"
+    if n = l.name
+      name = "Some(#{MirDebug.str(n)})"
+    end
+    span = "None"
+    if s = l.span
+      span = "Some(#{MirDebug.span(s)})"
+    end
+    source = "None"
+    if p = l.source
+      source = "Some(#{MirDebug.place(p)})"
+    end
+    "LocalDecl { name: #{name}, span: #{span}, source: #{source}, binding: #{MirDebug.bool(l.binding)}, ty: #{MirDebug.ty(l.ty)}, kind: #{MirDebug.local_kind(l.kind)} }"
+  end
+
+  def self.const(c : Const) : String
+    case c
+    in Const::Int(v, p) then "Int(#{v.to_s}, #{p.name})"
+    in Const::Float(v, p) then "Float(#{Hir::Dump.float(v)}, #{p.name})"
+    in Const::Bool(b) then "Bool(#{MirDebug.bool(b)})"
+    in Const::Char(ch) then "Char(#{Syntax::RustDebug.char(ch)})"
+    in Const::Nil then "Nil"
+    in Const::Str(s) then "Str(#{MirDebug.str(s)})"
+    in Const::DevBuild then "DevBuild"
+    end
+  end
+
+  def self.operand(o : Operand) : String
+    case o
+    in Operand::Copy(p) then "Copy(#{MirDebug.place(p)})"
+    in Operand::Move(p, s) then "Move(#{MirDebug.place(p)}, #{MirDebug.span(s)})"
+    in Operand::Ref(p) then "Ref(#{MirDebug.place(p)})"
+    in Operand::RefMut(p) then "RefMut(#{MirDebug.place(p)})"
+    in Operand::Const(c) then "Const(#{MirDebug.const(c)})"
+    end
+  end
+
+  def self.ops(os : Array(Operand)) : String = MirDebug.list(os.map { |o| MirDebug.operand(o) })
+
+  def self.opt_operand(o : Operand?) : String
+    if x = o
+      return "Some(#{MirDebug.operand(x)})"
+    end
+    "None"
+  end
+
+  def self.callee(c : Callee) : String
+    case c
+    in Callee::Fn(id) then "Fn(FnId(#{id.index}))"
+    in Callee::Intrinsic(p, n) then "Intrinsic(#{p.name}, #{MirDebug.str(n)})"
+    in Callee::Extern(e) then "Extern(#{e})"
+    in Callee::Check then "Check"
+    in Callee::Array(op) then "Array(#{MirDebug.str(op)})"
+    in Callee::Dyn(d, s) then "Dyn(#{d}, #{s})"
+    in Callee::StaticArray(op) then "StaticArray(#{MirDebug.str(op)})"
+    in Callee::DynCatch(d, s) then "DynCatch(#{d}, #{s})"
+    in Callee::Shared(op) then "Shared(#{MirDebug.str(op)})"
+    in Callee::Atomic(op) then "Atomic(#{MirDebug.str(op)})"
+    in Callee::ArenaNew then "ArenaNew"
+    in Callee::Replace then "Replace"
+    in Callee::Sched(op) then "Sched(#{MirDebug.str(op)})"
+    in Callee::Net(op) then "Net(#{MirDebug.str(op)})"
+    in Callee::Lock(op) then "Lock(#{MirDebug.str(op)})"
+    in Callee::Os(op) then "Os(#{MirDebug.str(op)})"
+    in Callee::Ptr(op) then "Ptr(#{MirDebug.str(op)})"
+    end
+  end
+
+  def self.rvalue(r : Rvalue) : String
+    case r
+    in Rvalue::Use(o) then "Use(#{MirDebug.operand(o)})"
+    in Rvalue::Struct(s, os) then "Struct(#{s}, #{MirDebug.ops(os)})"
+    in Rvalue::Concat(os) then "Concat(#{MirDebug.ops(os)})"
+    in Rvalue::Not(o) then "Not(#{MirDebug.operand(o)})"
+    in Rvalue::Call(c, os) then "Call(#{MirDebug.callee(c)}, #{MirDebug.ops(os)})"
+    in Rvalue::Global(g) then "Global(#{g})"
+    in Rvalue::Variant(t, i, o) then "Variant(#{MirDebug.ty(t)}, #{i}, #{MirDebug.operand(o)})"
+    in Rvalue::IsMember(o, ms) then "IsMember(#{MirDebug.operand(o)}, #{MirDebug.list(ms.map { |m| m.to_s })})"
+    in Rvalue::Array(t, os) then "Array(#{MirDebug.ty(t)}, #{MirDebug.ops(os)})"
+    in Rvalue::StaticArray(os) then "StaticArray(#{MirDebug.ops(os)})"
+    in Rvalue::Index(a, i, n, f) then "Index(#{MirDebug.operand(a)}, #{MirDebug.operand(i)}, #{MirDebug.bool(n)}, #{MirDebug.opt_int(f)})"
+    in Rvalue::Dyn(v, o) then "Dyn(#{v}, #{MirDebug.operand(o)})"
+    in Rvalue::Inner(o) then "Inner(#{MirDebug.operand(o)})"
+    in Rvalue::Guard(o, m) then "Guard(#{MirDebug.operand(o)}, #{MirDebug.bool(m)})"
+    in Rvalue::Spawn(s, f, os, site) then "Spawn(#{MirDebug.operand(s)}, FnId(#{f.index}), #{MirDebug.ops(os)}, #{site})"
+    in Rvalue::Wait(o) then "Wait(#{MirDebug.operand(o)})"
+    in Rvalue::ParMap(f, os, a) then "ParMap(FnId(#{f.index}), #{MirDebug.ops(os)}, #{MirDebug.operand(a)})"
+    end
+  end
+
+  def self.drop_reason(r : DropReason) : String
+    case r
+    in DropReason::Exit then "Exit"
+    in DropReason::Overwrite then "Overwrite"
+    in DropReason::Temporary then "Temporary"
+    in DropReason::Arena then "Arena"
+    end
+  end
+
+  def self.statement(s : Statement) : String
+    case s
+    in Statement::Assign(p, r) then "Assign(#{MirDebug.place(p)}, #{MirDebug.rvalue(r)})"
+    in Statement::Puts(o) then "Puts(#{MirDebug.operand(o)})"
+    in Statement::Assert(o) then "Assert(#{MirDebug.operand(o)})"
+    in Statement::Panic(o) then "Panic(#{MirDebug.operand(o)})"
+    in Statement::Contract(c, m) then "Contract(#{MirDebug.operand(c)}, #{MirDebug.operand(m)})"
+    in Statement::AssertEq(c, a, e, q) then "AssertEq { cond: #{MirDebug.operand(c)}, actual: #{MirDebug.operand(a)}, expected: #{MirDebug.operand(e)}, quote: #{MirDebug.bool(q)} }"
+    in Statement::CheckIndex(a, i) then "CheckIndex(#{MirDebug.operand(a)}, #{MirDebug.operand(i)})"
+    in Statement::CheckKey(o) then "CheckKey(#{MirDebug.operand(o)})"
+    in Statement::ArenaEnter(a) then "ArenaEnter(#{MirDebug.opt_operand(a)})"
+    in Statement::ArenaLeave then "ArenaLeave"
+    in Statement::AllocAt(d) then "AllocAt(#{d})"
+    in Statement::ScopeEnter(p, t, par) then "ScopeEnter(#{MirDebug.place(p)}, #{MirDebug.opt_operand(t)}, #{MirDebug.bool(par)})"
+    in Statement::ScopeCancel(o) then "ScopeCancel(#{MirDebug.operand(o)})"
+    in Statement::ScopeLeave(sc, status, failed)
+      fs = [] of String
+      failed.each do |fp|
+        if x = fp
+          fs << "Some(#{MirDebug.place(x)})"
+        else
+          fs << "None"
+        end
+      end
+      "ScopeLeave { scope: #{MirDebug.operand(sc)}, status: #{MirDebug.place(status)}, failed: #{MirDebug.list(fs)} }"
+    in Statement::FiberFail then "FiberFail"
+    in Statement::Detach(f, os) then "Detach(FnId(#{f.index}), #{MirDebug.ops(os)})"
+    in Statement::Drop(p, t, r) then "Drop(#{MirDebug.place(p)}, #{MirDebug.ty(t)}, #{MirDebug.drop_reason(r)})"
+    in Statement::Hold(os) then "Hold(#{MirDebug.ops(os)})"
+    in Statement::HandOut(id, method, names, os, lent)
+      "HandOut { id: #{id}, method: #{MirDebug.str(method)}, names: #{MirDebug.list(names.map { |x| MirDebug.str(x) })}, ops: #{MirDebug.ops(os)}, lent: #{MirDebug.list(lent.map { |x| MirDebug.place(x) })} }"
+    in Statement::HandBack(id) then "HandBack(#{id})"
+    end
+  end
+
+  def self.terminator(t : Terminator) : String
+    case t
+    in Terminator::Goto(b) then "Goto(BlockId(#{b.index}))"
+    in Terminator::If(c, a, b) then "If(#{MirDebug.operand(c)}, BlockId(#{a.index}), BlockId(#{b.index}))"
+    in Terminator::Return(o) then "Return(#{MirDebug.operand(o)})"
+    in Terminator::Unreachable then "Unreachable"
+    end
+  end
+
+  def self.block(b : Block) : String
+    stmts = MirDebug.list(b.stmts.map { |st| "(#{MirDebug.statement(st.s)}, #{MirDebug.span(st.span)})" })
+    "Block { stmts: #{stmts}, term: #{MirDebug.terminator(b.term)}, term_span: #{MirDebug.span(b.term_span)} }"
+  end
+
+  # A whole function, as Rust's `format!("{f:?}")`.
+  def self.function(f : Function) : String
+    parent = "None"
+    if pa = f.parent
+      parent = "Some((FnId(#{pa[0].index}), #{pa[1]}))"
+    end
+    locals = MirDebug.list(f.locals.map { |l| MirDebug.local_decl(l) })
+    blocks = MirDebug.list(f.blocks.map { |b| MirDebug.block(b) })
+    "Function { name: #{MirDebug.str(f.name)}, symbol: #{MirDebug.str(f.symbol)}, params: #{f.params}, ret: #{MirDebug.ty(f.ret)}, drop: #{f.drop}, check_only: #{MirDebug.bool(f.check_only)}, instance: #{MirDebug.bool(f.instance)}, skipped: #{MirDebug.bool(f.skipped)}, parent: #{parent}, locals: #{locals}, blocks: #{blocks}, span: #{MirDebug.span(f.span)} }"
+  end
+end
+
+# The running program's names, kept up to date across swaps: each
+# function's, struct's, interface's, vtable's, C function's and
+# constant's key, the current version of each key, and who calls each
+# function.
+@[Derive(Clone)]
+struct Index
+  property fkeys : Array(String) = [] of String
+  property fns : Hash(String, Int64) = {} of String => Int64
+  property skeys : Array(String) = [] of String
+  property structs : Hash(String, Int64) = {} of String => Int64
+  property dkeys : Array(String) = [] of String
+  property dyns : Hash(String, Int64) = {} of String => Int64
+  property externs : Hash(String, Int64) = {} of String => Int64
+  property globals : Hash(String, Int64) = {} of String => Int64
+  property vtables : Hash(String, Int64) = {} of String => Int64
+  # For each function, the functions whose code calls it.
+  property callers : Hash(Int64, Array(Int64)) = {} of Int64 => Array(Int64)
+
+  # The function whose key (`Hotswap.fn_keys`) is `key`: after a merge
+  # that replaced it, the replacement.
+  def func(key : String) : FnId?
+    if i = @fns[key]?
+      return FnId.new(i)
+    end
+    nil
+  end
+
+  # The index of a whole program.
+  def self.make(p : Program) : Index
+    idx = Index.new
+    idx.fkeys = Hotswap.fn_keys(p)
+    idx.skeys = Hotswap.struct_keys(p, idx.fkeys)
+    p.dyns.each { |d| idx.dkeys << d.name }
+    i = 0
+    idx.fkeys.each do |k|
+      idx.fns[k] = i
+      i += 1
+    end
+    i = 0
+    idx.skeys.each do |k|
+      idx.structs[k] = i
+      i += 1
+    end
+    i = 0
+    idx.dkeys.each do |k|
+      idx.dyns[k] = i
+      i += 1
+    end
+    i = 0
+    p.externs.each do |e|
+      idx.externs[Hotswap.extern_key(e, idx.skeys, idx.dkeys)] = i
+      i += 1
+    end
+    i = 0
+    p.globals.each do |g|
+      idx.globals[g[0]] = i
+      i += 1
+    end
+    i = 0
+    p.vtables.each do |v|
+      idx.vtables[idx.vtable_key(v)] = i
+      i += 1
+    end
+    i = 0
+    p.funcs.each do |f|
+      Hotswap.callees(f).each { |g| idx.add_caller!(g.index, i) }
+      i += 1
+    end
+    idx
+  end
+
+  # Records that function `caller` calls `callee`.
+  def add_caller!(callee : Int64, caller : Int64) : Nil
+    list = [] of Int64
+    if old = @callers.delete!(callee)
+      list = old
+    end
+    list << caller
+    @callers[callee] = list
+  end
+
+  # The functions that call `callee` (a copy).
+  def callers_of(callee : Int64) : Array(Int64)
+    if cs = @callers[callee]?
+      return cs.clone
+    end
+    [] of Int64
+  end
+
+  def vtable_key(v : Vtable) : String = "#{@dkeys[v.iface]}|#{Hotswap.ty_key(v.ty, @skeys, @dkeys)}"
+end
+
+# hotswap.rs's functions.
+module Hotswap
+  # The stable name of every function (`Function#parent`).
+  def self.fn_keys(p : Program) : Array(String)
+    keys = [] of String?
+    p.funcs.size.times { keys << nil }
+    out = [] of String
+    i = 0
+    while i < p.funcs.size
+      out << Hotswap.key(p, i, mut keys, 0)
+      i += 1
+    end
+    out
+  end
+
+  private def self.key(p : Program, i : Int64, mut keys : Array(String?), depth : Int64) : String
+    if cached = keys[i]
+      return cached.clone
+    end
+    k = p.funcs[i].symbol
+    if pa = p.funcs[i].parent
+      if depth < 64
+        k = "#{Hotswap.key(p, pa[0].index, mut keys, depth + 1)}/#{pa[1]}"
+      end
+    end
+    keys[i] = k
+    k
+  end
+
+  # A readable name for function `i`: its own, or `main's block #1` for a
+  # proc's or spawned block's body.
+  def self.describe(p : Program, i : Int64) : String
+    if pa = p.funcs[i].parent
+      return "#{Hotswap.describe(p, pa[0].index)}'s block ##{pa[1] + 1}"
+    end
+    p.funcs[i].name.clone
+  end
+
+  # The stable name of every struct: its own, except a proc's captures,
+  # named after the proc.
+  def self.struct_keys(p : Program, fkeys : Array(String)) : Array(String)
+    keys = p.structs.map { |s| s.name }
+    i = 0
+    p.funcs.each do |f|
+      if !f.parent.nil? && !f.locals.empty?
+        if s = Hotswap.env_struct(p, f)
+          keys[s] = "env of #{fkeys[i]}"
+        end
+      end
+      i += 1
+    end
+    keys
+  end
+
+  # The struct a proc's body takes as `self`, when it's a proc's captures
+  # (named `... env`).
+  def self.env_struct(p : Program, f : Function) : Int64?
+    return nil if f.locals.empty?
+    case f.locals[0].kind
+    in LocalKind::SelfParam
+      case f.locals[0].ty
+      in Ty::Struct(s)
+        return s if p.structs[s].name.ends_with?(" env")
+      else
+      end
+    else
+    end
+    nil
+  end
+
+  # Whether a struct's fields hold an opaque generic parameter.
+  def self.opaque(s : StructDef) : Bool = s.fields.any? { |f| Hotswap.has_param(f[1]) }
+
+  private def self.has_param(t : Ty) : Bool
+    case t
+    in Ty::Param then true
+    in Ty::Union(ms) then ms.any? { |m| Hotswap.has_param(m) }
+    in Ty::Array(e) then Hotswap.has_param(e.value)
+    in Ty::Shared(e) then Hotswap.has_param(e.value)
+    in Ty::Weak(e) then Hotswap.has_param(e.value)
+    in Ty::Atomic(e) then Hotswap.has_param(e.value)
+    in Ty::Fiber(e) then Hotswap.has_param(e.value)
+    in Ty::StaticArray(e, _) then Hotswap.has_param(e.value)
+    in Ty::Ptr(e) then Hotswap.has_param(e.value)
+    else
+      false
+    end
+  end
+
+  # A C function's key: its C name and its types, since one C function
+  # may be bound several times with different types (`memcpy` in std's
+  # `compress`, `zstd` and `tls`), and each binding is its own entry.
+  def self.extern_key(e : ExternFn, skeys : Array(String), dkeys : Array(String)) : String
+    params = e.params.map { |t| Hotswap.ty_key(t, skeys, dkeys) }
+    "#{e.c_name}(#{params.join(", ")}) #{Hotswap.ty_key(e.ret, skeys, dkeys)}"
+  end
+
+  # A type as text, with structs and interfaces by key.
+  def self.ty_key(t : Ty, skeys : Array(String), dkeys : Array(String)) : String
+    case t
+    in Ty::Struct(s) then "struct #{skeys[s]}"
+    in Ty::Dyn(d) then "dyn #{dkeys[d]}"
+    in Ty::Union(ms) then "union(#{ms.map { |m| Hotswap.ty_key(m, skeys, dkeys) }.join(", ")})"
+    in Ty::Array(e) then "array(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::Shared(e) then "shared(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::Weak(e) then "weak(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::Atomic(e) then "atomic(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::Fiber(e) then "fiber(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::Ptr(e) then "ptr(#{Hotswap.ty_key(e.value, skeys, dkeys)})"
+    in Ty::StaticArray(e, n) then "static_array(#{Hotswap.ty_key(e.value, skeys, dkeys)}, #{MirDebug.opt_int(n)})"
+    else
+      MirDebug.ty(t)
+    end
+  end
+
+  def self.remap_ty(t : Ty, m : Maps) : Ty
+    case t
+    in Ty::Struct(s) then Ty::Struct(m.s.at(s))
+    in Ty::Dyn(d) then Ty::Dyn(m.d.at(d))
+    in Ty::Union(ms) then Ty::Union(ms.map { |x| Hotswap.remap_ty(x, m) })
+    in Ty::Array(e) then Ty::Array(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::Shared(e) then Ty::Shared(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::Weak(e) then Ty::Weak(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::Atomic(e) then Ty::Atomic(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::Fiber(e) then Ty::Fiber(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::Ptr(e) then Ty::Ptr(Box.new(Hotswap.remap_ty(e.value, m)))
+    in Ty::StaticArray(e, n) then Ty::StaticArray(Box.new(Hotswap.remap_ty(e.value, m)), n)
+    else
+      Program.same(t)
+    end
+  end
+
+  def self.remap_callee(c : Callee, m : Maps) : Callee
+    case c
+    in Callee::Fn(f) then Callee::Fn(m.fid(f))
+    in Callee::Extern(e) then Callee::Extern(m.e.at(e))
+    in Callee::Dyn(d, slot) then Callee::Dyn(m.d.at(d), slot)
+    in Callee::DynCatch(d, s) then Callee::DynCatch(m.d.at(d), m.s.at(s))
+    else
+      Hotswap.same_callee(c)
+    end
+  end
+
+  # A copy of `c` (`c.clone` where `case` has narrowed it).
+  def self.same_callee(c : Callee) : Callee = c.clone
+
+  def self.remap_rvalue(r : Rvalue, m : Maps) : Rvalue
+    case r
+    in Rvalue::Struct(s, os) then Rvalue::Struct(m.s.at(s), os.clone)
+    in Rvalue::Call(c, os) then Rvalue::Call(Hotswap.remap_callee(c, m), os.clone)
+    in Rvalue::Global(g) then Rvalue::Global(m.g.at(g))
+    in Rvalue::Variant(t, i, o) then Rvalue::Variant(Hotswap.remap_ty(t, m), i, o.clone)
+    in Rvalue::Array(t, os) then Rvalue::Array(Hotswap.remap_ty(t, m), os.clone)
+    in Rvalue::Dyn(v, o) then Rvalue::Dyn(m.v.at(v), o.clone)
+    in Rvalue::Spawn(s, f, os, site) then Rvalue::Spawn(s.clone, m.fid(f), os.clone, site)
+    in Rvalue::ParMap(f, os, a) then Rvalue::ParMap(m.fid(f), os.clone, a.clone)
+    else
+      Hotswap.same_rvalue(r)
+    end
+  end
+
+  # A copy of `r`.
+  def self.same_rvalue(r : Rvalue) : Rvalue = r.clone
+
+  def self.remap_statement(s : Statement, m : Maps) : Statement
+    case s
+    in Statement::Assign(p, r) then Statement::Assign(p.clone, Hotswap.remap_rvalue(r, m))
+    in Statement::Detach(f, os) then Statement::Detach(m.fid(f), os.clone)
+    in Statement::Drop(p, t, why) then Statement::Drop(p.clone, Hotswap.remap_ty(t, m), why)
+    else
+      Hotswap.same_statement(s)
+    end
+  end
+
+  # A copy of `s`.
+  def self.same_statement(s : Statement) : Statement = s.clone
+
+  # `f`, a function of `p`, with what it refers to remapped by `m`.
+  def self.remap_function(f : Function, p : Program, m : Maps) : Function
+    out = f.clone
+    out.ret = Hotswap.remap_ty(f.ret, m)
+    if pa = f.parent
+      out.parent = {m.fid(pa[0]), pa[1]}
+    end
+    i = 0
+    while i < out.locals.size
+      out.locals[i].ty = Hotswap.remap_ty(f.locals[i].ty, m)
+      i += 1
+    end
+    bi = 0
+    while bi < out.blocks.size
+      si = 0
+      while si < out.blocks[bi].stmts.size
+        s = Hotswap.remap_statement(f.blocks[bi].stmts[si].s, m)
+        # Testing an abstract class's value (`is_a?`) names vtables,
+        # which are numbered by the program they came from; a union's
+        # members are positions, which stay.
+        s = Hotswap.remap_members(s, p, f, m)
+        out.blocks[bi].stmts[si].s = s
+        si += 1
+      end
+      bi += 1
+    end
+    out
+  end
+
+  # `remap_function`'s vtables named by `IsMember` on an interface value.
+  private def self.remap_members(own s : Statement, p : Program, f : Function, m : Maps) : Statement
+    case s
+    in Statement::Assign(d, rv)
+      case rv
+      in Rvalue::IsMember(op, members)
+        if pl = op.place
+          case p.place_ty(f, pl)
+          in Ty::Dyn
+            return Statement::Assign(d.clone, Rvalue::IsMember(op.clone, members.map { |v| m.v.at(v) }))
+          else
+          end
+        end
+      else
+      end
+    else
+    end
+    s
+  end
+
+  # Points every call, spawn and detach in `f` at its redirection, in
+  # place.
+  def self.redirect_calls(mut f : Function, to : Hir::SortedMap(Int64, FnId)) : Nil
+    bi = 0
+    while bi < f.blocks.size
+      si = 0
+      while si < f.blocks[bi].stmts.size
+        if s = Hotswap.redirected(f.blocks[bi].stmts[si].s, to)
+          f.blocks[bi].stmts[si].s = s
+        end
+        si += 1
+      end
+      bi += 1
+    end
+  end
+
+  # A function id after redirection.
+  def self.to(to : Hir::SortedMap(Int64, FnId), f : FnId) : FnId
+    if n = to[f.index]?
+      return n
+    end
+    f
+  end
+
+  # `s` with its callee redirected, if it has one.
+  private def self.redirected(s : Statement, to : Hir::SortedMap(Int64, FnId)) : Statement?
+    case s
+    in Statement::Assign(d, rv)
+      case rv
+      in Rvalue::Call(c, os)
+        case c
+        in Callee::Fn(g) then return Statement::Assign(d.clone, Rvalue::Call(Callee::Fn(Hotswap.to(to, g)), os.clone))
+        else
+          return nil
+        end
+      in Rvalue::Spawn(sc, g, os, site) then return Statement::Assign(d.clone, Rvalue::Spawn(sc.clone, Hotswap.to(to, g), os.clone, site))
+      in Rvalue::ParMap(g, os, a) then return Statement::Assign(d.clone, Rvalue::ParMap(Hotswap.to(to, g), os.clone, a.clone))
+      else
+        return nil
+      end
+    in Statement::Detach(g, os) then Statement::Detach(Hotswap.to(to, g), os.clone)
+    else
+      nil
+    end
+  end
+
+  # `Debug` output without positions: every `Span { .. }` becomes `Span`.
+  #
+  # ```rain
+  # Hotswap.strip_spans("Move(P, Span { file: FileId(0), start: 1, end: 2 })") # => "Move(P, Span)"
+  # ```
+  def self.strip_spans(s : String) : String
+    out = ""
+    rest = s.clone
+    while true
+      i = rest.byte_index("Span {")
+      break if i.nil?
+      out << rest.byte_slice(0, i)
+      out << "Span"
+      after = rest.byte_slice(i, rest.bytesize - i)
+      j = after.byte_index("}")
+      if j.nil?
+        rest = ""
+      else
+        rest = after.byte_slice(j + 1, after.bytesize - j - 1)
+      end
+    end
+    out << rest
+    out
+  end
+
+  # `Debug` output with each position in `file` made relative to `base`:
+  # `Span { file: FileId(F), start: S, end: E }` becomes `start: S-base,
+  # end: E-base` when `F` is `file`.
+  def self.relative_spans(s : String, file : Int64, base : Int64) : String
+    head = "Span { file: FileId("
+    out = ""
+    rest = s.clone
+    while true
+      i = rest.byte_index(head)
+      break if i.nil?
+      out << rest.byte_slice(0, i)
+      tail = rest.byte_slice(i + head.bytesize, rest.bytesize - i - head.bytesize)
+      parsed = Hotswap.parse_span(tail)
+      done = false
+      if pr = parsed
+        if pr[0] == file
+          out << "#{head}#{pr[0]}), start: #{pr[1] - base}, end: #{pr[2] - base} }"
+          rest = pr[3]
+          done = true
+        end
+      end
+      if !done
+        out << head
+        rest = tail
+      end
+    end
+    out << rest
+    out
+  end
+
+  # The rest of a span after `Span { file: FileId(`: the file, start, end
+  # and what follows ` }`.
+  private def self.parse_span(tail : String) : {Int64, Int64, Int64, String}?
+    a = Hotswap.split_once(tail, ")")
+    return nil if a.nil?
+    f = a[0].to_i64
+    return nil if f.nil? || f < 0 || f > 4294967295
+    return nil if !a[1].starts_with?(", start: ")
+    t = a[1].byte_slice(9, a[1].bytesize - 9)
+    b = Hotswap.split_once(t, ", end: ")
+    return nil if b.nil?
+    c = Hotswap.split_once(b[1], " }")
+    return nil if c.nil?
+    st = b[0].to_i64
+    en = c[0].to_i64
+    return nil if st.nil? || en.nil?
+    {f, st, en, c[1]}
+  end
+
+  # Rust's `split_once`.
+  private def self.split_once(s : String, sep : String) : {String, String}?
+    i = s.byte_index(sep)
+    return nil if i.nil?
+    {s.byte_slice(0, i), s.byte_slice(i + sep.bytesize, s.bytesize - i - sep.bytesize)}
+  end
+
+  # The functions `f`'s code calls, spawns or detaches.
+  def self.callees_of(f : Function) : Array(FnId) = Hotswap.callees(f)
+
+  def self.callees(f : Function) : Array(FnId)
+    out = [] of FnId
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Statement::Assign(_, rv)
+          case rv
+          in Rvalue::Call(c, _)
+            case c
+            in Callee::Fn(g) then out << g
+            else
+            end
+          in Rvalue::Spawn(_, g, _, _) then out << g
+          in Rvalue::ParMap(g, _, _) then out << g
+          else
+          end
+        in Statement::Detach(g, _) then out << g
+        else
+        end
+      end
+    end
+    out
+  end
+
+  # Merges `new` into `old` (see the header). On an error, `old` is
+  # unchanged and the program has to restart.
+  def self.merge(mut old : Program, nw : Program) : Swap | SwapError
+    idx = Index.make(old)
+    Hotswap.merge_indexed(mut old, mut idx, nw)
+  end
+
+  # Rust's `assign`: ids in `new` that exist in `old`; new ones get
+  # appended ids. The map, and the indices added.
+  private def self.assign(keys : Array(String), olds : Hash(String, Int64), nxt : Int64) : {Array(Int64), Array(Int64)}
+    map = [] of Int64
+    added = [] of Int64
+    i = 0
+    keys.each do |k|
+      if o = olds[k]?
+        map << o
+      else
+        map << nxt + added.size
+        added << i
+      end
+      i += 1
+    end
+    {map, added}
+  end
+
+  # The fields of a struct as text (for the layout check).
+  private def self.fields_text(st : StructDef, sk : Array(String), dk : Array(String)) : Array(String)
+    st.fields.map { |f| "#{f[0]}: #{Hotswap.ty_key(f[1], sk, dk)}" }
+  end
+
+  # `merge` with the running program's `Index`, which it updates.
+  def self.merge_indexed(mut old : Program, mut idx : Index, nw : Program) : Swap | SwapError
+    nfk = Hotswap.fn_keys(nw)
+    nsk = Hotswap.struct_keys(nw, nfk)
+    ndk = nw.dyns.map { |d| d.name }
+    nvk = nw.vtables.map { |v| "#{ndk[v.iface]}|#{Hotswap.ty_key(v.ty, nsk, ndk)}" }
+    # Constants can't change here (the declarations didn't).
+    nw.globals.each do |g|
+      return SwapError.new(message: "constant `#{g[0]}` is new") if !idx.globals.has_key?(g[0])
+    end
+    sa = Hotswap.assign(nsk, idx.structs, old.structs.size)
+    smap = sa[0]
+    sadd = sa[1]
+    da = Hotswap.assign(ndk, idx.dyns, old.dyns.size)
+    dmap = da[0]
+    dadd = da[1]
+    nek = nw.externs.map { |e| Hotswap.extern_key(e, nsk, ndk) }
+    ea = Hotswap.assign(nek, idx.externs, old.externs.size)
+    emap = ea[0]
+    eadd = ea[1]
+    ngk = nw.globals.map { |g| g[0] }
+    ga = Hotswap.assign(ngk, idx.globals, old.globals.size)
+    gmap = ga[0]
+    va = Hotswap.assign(nvk, idx.vtables, old.vtables.size)
+    vmap = va[0]
+    vadd = va[1]
+    # Which functions changed: compare each with its old version, ids
+    # translated (a call compares by the callee's name). A function new
+    # to the program gets a placeholder (Rust's `u32::MAX - i`).
+    tentative = [] of Int64
+    i = 0
+    nfk.each do |k|
+      if o = idx.fns[k]?
+        tentative << o
+      else
+        tentative << 4294967295 - i
+      end
+      i += 1
+    end
+    compare_maps = Maps.new(f: IdMap.of(tentative.clone), s: IdMap.of(smap.clone), d: IdMap.of(dmap.clone), v: IdMap.of(vmap.clone), e: IdMap.of(emap.clone), g: IdMap.of(gmap.clone))
+    changed = [] of Int64
+    # Functions that only moved in their file: their code stays, and they
+    # take their new positions.
+    moved = [] of {Int64, Function}
+    # Stubs whose function moved: the old function and its new span.
+    stub_moved = [] of {Int64, Diagnostics::Span}
+    swap = Swap.new
+    i = 0
+    while i < nw.funcs.size
+      f = nw.funcs[i].clone
+      found = idx.fns[nfk[i]]?
+      if found.nil?
+        # A stub stands for unchanged code, which must exist.
+        return SwapError.new(message: "`#{f.name}` has no code to keep") if f.skipped
+        changed << i
+        i += 1
+        next
+      end
+      o = found
+      if f.skipped
+        # Unchanged: the old code stays, at its new place if it moved.
+        osp = old.funcs[o].span
+        if (f.span.file != osp.file || f.span.start != osp.start || f.span.finish != osp.finish) && f.span.file == osp.file
+          stub_moved << {o, f.span}
+        end
+        i += 1
+        next
+      end
+      g = Hotswap.remap_function(f, nw, compare_maps)
+      if !f.parent.nil?
+        # A proc's or block's name and symbol number it by where lowering
+        # reached it; it's matched by its parent and place instead.
+        g.name = old.funcs[o].name
+        g.symbol = old.funcs[o].symbol
+      end
+      a = MirDebug.function(g)
+      b = MirDebug.function(old.funcs[o])
+      if a != b
+        ra = Hotswap.relative_spans(a, g.span.file, g.span.start)
+        rb = Hotswap.relative_spans(b, old.funcs[o].span.file, old.funcs[o].span.start)
+        if ra == rb
+          g.name = old.funcs[o].name
+          g.symbol = old.funcs[o].symbol
+          moved << {o, g}
+          i += 1
+          next
+        end
+        if Hotswap.strip_spans(a) != Hotswap.strip_spans(b) && !f.check_only
+          swap.changed << Hotswap.describe(nw, i)
+        end
+        changed << i
+      end
+      i += 1
+    end
+    # A struct both programs have must keep its layout: values of it may
+    # be alive. One holding an opaque generic parameter belongs to the
+    # check-only copy of generic code, which never runs.
+    i = 0
+    while i < nw.structs.size
+      if so = idx.structs[nsk[i]]?
+        if !Hotswap.opaque(nw.structs[i]) && !Hotswap.opaque(old.structs[so])
+          if Hotswap.fields_text(nw.structs[i], nsk, ndk) != Hotswap.fields_text(old.structs[so], idx.skeys, idx.dkeys)
+            what = nsk[i].starts_with?("env of ") ? "what a proc captures changed" : "the fields of `#{nw.structs[i].name}` changed"
+            return SwapError.new(message: what)
+          end
+        end
+      end
+      i += 1
+    end
+    # Final ids: changed functions are appended.
+    base = old.funcs.size
+    fmap = tentative.clone
+    n = 0
+    changed.each do |ci|
+      fmap[ci] = base + n
+      n += 1
+    end
+    maps = Maps.new(f: IdMap.of(fmap.clone), s: IdMap.of(smap.clone), d: IdMap.of(dmap.clone), v: IdMap.of(vmap.clone), e: IdMap.of(emap.clone), g: IdMap.of(gmap.clone))
+    sadd.each do |si|
+      st = nw.structs[si].clone
+      fi = 0
+      while fi < st.fields.size
+        st.fields[fi] = {st.fields[fi][0], Hotswap.remap_ty(nw.structs[si].fields[fi][1], maps)}
+        fi += 1
+      end
+      if fin = st.finalizer
+        st.finalizer = FnId.new(fmap[fin.index])
+      end
+      idx.structs[nsk[si]] = old.structs.size
+      idx.skeys << nsk[si]
+      old.structs << st
+    end
+    dadd.each do |di|
+      d = nw.dyns[di].clone
+      k = 0
+      while k < d.slots.size
+        pi = 0
+        while pi < d.slots[k].params.size
+          d.slots[k].params[pi] = {Hotswap.remap_ty(nw.dyns[di].slots[k].params[pi][0], maps), nw.dyns[di].slots[k].params[pi][1]}
+          pi += 1
+        end
+        d.slots[k].ret = Hotswap.remap_ty(nw.dyns[di].slots[k].ret, maps)
+        k += 1
+      end
+      idx.dyns[ndk[di]] = old.dyns.size
+      idx.dkeys << ndk[di]
+      old.dyns << d
+    end
+    eadd.each do |ei|
+      e = nw.externs[ei].clone
+      e.params = nw.externs[ei].params.map { |t| Hotswap.remap_ty(t, maps) }
+      e.ret = Hotswap.remap_ty(nw.externs[ei].ret, maps)
+      idx.externs[nek[ei]] = old.externs.size
+      old.externs << e
+    end
+    vadd.each do |vi|
+      methods = nw.vtables[vi].methods.map { |m| FnId.new(fmap[m.index]) }
+      idx.vtables[nvk[vi]] = old.vtables.size
+      old.vtables << Vtable.new(iface: dmap[nw.vtables[vi].iface], ty: Hotswap.remap_ty(nw.vtables[vi].ty, maps), methods: methods)
+    end
+    # Moved functions take their new positions in place; their code (and
+    # id, callers and symbol) stays.
+    moved.each { |mv| old.funcs[mv[0]] = mv[1].clone }
+    # A moved stub's blocks and procs aren't in the new program: they move
+    # with it.
+    if !stub_moved.empty?
+      shift = {} of Int64 => Int64
+      stub_moved.each do |sm|
+        shift[sm[0]] = sm[1].start - old.funcs[sm[0]].span.start
+        old.funcs[sm[0]].span = sm[1]
+      end
+      c = 0
+      while c < old.funcs.size
+        up = old.funcs[c].parent
+        k = 0
+        while k < 64
+          break if up.nil?
+          pid = up[0].index
+          if d = shift[pid]?
+            sp = old.funcs[c].span
+            st = sp.start + d
+            st = 0_i64 if st < 0
+            en = sp.finish + d
+            en = 0_i64 if en < 0
+            old.funcs[c].span = Diagnostics::Span.new(file: sp.file, start: st, finish: en)
+            break
+          end
+          up = old.funcs[pid].parent
+          k += 1
+        end
+        c += 1
+      end
+    end
+    changed.each do |ci|
+      f = Hotswap.remap_function(nw.funcs[ci], nw, maps)
+      id = old.funcs.size
+      Hotswap.callees(f).each { |g| idx.add_caller!(g.index, id) }
+      idx.fns[nfk[ci]] = id
+      idx.fkeys << nfk[ci]
+      old.funcs << f
+    end
+    # Redirect everything that refers to a replaced function: its callers
+    # (by the index), vtables, `finalize` methods, constants.
+    redirect = Hir::SortedMap(Int64, FnId).new
+    changed.each do |ci|
+      t = tentative[ci]
+      redirect[t] = FnId.new(fmap[ci]) if t < base
+    end
+    touched = Hir::SortedSet(Int64).new
+    redirect.keys.each do |o|
+      if cs = idx.callers[o]?
+        cs.each { |c| touched.add!(c) if c < base }
+      end
+    end
+    touched.items.each { |c| Hotswap.redirect_calls(mut old.funcs[c], redirect) }
+    # The new versions' callers: who called the old version now calls the
+    # new one.
+    redirect.keys.each do |o|
+      nid = Hotswap.to(redirect, FnId.new(o)).index
+      idx.callers_of(o).each { |c| idx.add_caller!(nid, c) }
+    end
+    vi = 0
+    while vi < old.vtables.size
+      old.vtables[vi].methods = old.vtables[vi].methods.map { |m| Hotswap.to(redirect, m) }
+      vi += 1
+    end
+    si = 0
+    while si < old.structs.size
+      if fin = old.structs[si].finalizer
+        old.structs[si].finalizer = Hotswap.to(redirect, fin)
+      end
+      si += 1
+    end
+    gi = 0
+    while gi < old.globals.size
+      old.globals[gi] = {old.globals[gi][0], Hotswap.to(redirect, old.globals[gi][1])}
+      gi += 1
+    end
+    # Procs and spawned blocks appended now name their captures' struct
+    # after themselves.
+    n = 0
+    changed.each do |ci|
+      fi = base + n
+      if !old.funcs[fi].parent.nil?
+        if est = Hotswap.env_struct(old, old.funcs[fi])
+          ek = "env of #{nfk[ci]}"
+          idx.structs[ek] = est
+          idx.skeys[est] = ek
+        end
+      end
+      n += 1
+    end
+    swap.replaced = changed.size
+    changed.each do |ci|
+      t = tentative[ci]
+      prev : FnId? = nil
+      prev = FnId.new(t) if t < base
+      swap.appended << {FnId.new(fmap[ci]), prev}
+    end
+    swap
+  end
+end

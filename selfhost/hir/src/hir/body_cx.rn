@@ -1,0 +1,1553 @@
+# crates/hir/src/body.rs, part 2 of 9 (body.rn has part 1): the body
+# checker's state (`Cx` and the types around it: `Want`, `ArgIn`,
+# `CallArg`, `BlockTarget`, `ProcFrame`, `ScopeFrame`, `Jump`, `NKey` (`NarrowKey`),
+# `NBase` (`NarrowBase`), `TypedRead`), flow typing, locals, coercion, conditions,
+# blocks and `expr` (Rust lines 1167-2533).
+#
+# How the port's body checker differs in shape from Rust's:
+# - Rust's `Cx` borrows the checker (`ck: &mut Checker`). Rain can't keep
+#   a reference, so the checker holds the state of the body being checked
+#   (`Checker#cx`), and every `Cx` method is a `Checker` method: Rust's
+#   `self.ck.prog` is `@prog`, `self.locals` is `@cx.locals`. Each place
+#   Rust makes a `Cx` swaps in a fresh one (`saved = replace(mut @cx,
+#   Cx.make(...))`) and puts the old one back when done, so a body checked
+#   while another is (an inferred return type) doesn't disturb it.
+# - The syntax being checked is lent down the calls, as in Rust; a
+#   `CallArg` owns a copy of its argument's syntax (Rust borrows it).
+# - Renamed for clashes with the checker's own methods or with Rain's
+#   names: `declare` is `declare_local!`, `local` is `local!`,
+#   `unsupported` is `unsupported_expr!`, `Cx::error` is
+#   `Bodies.error`, `ex` is `Bodies.ex`; `assert`, `template`, `embed`,
+#   `panic`, `assert_eq`, `p` and `puts` end in `_call!`. `err`, `prim`
+#   and `name` are the checker's `err!`, `@prog.prim` and
+#   `@prog.ty_name`. Rust's `Scope` fields named `scope` are `sc`.
+# - `Want::Value(Some(t))` is `Want::Typed(t)`, `Want::Value(None)` is
+#   `Want::Value`.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+
+# What the surrounding code needs from an expression.
+@[Derive(Eq, Clone)]
+enum Want
+  # A value of this type (Rust's `Want::Value(Some(t))`).
+  Typed(ty : Ty)
+  # A value of any type (Rust's `Want::Value(None)`).
+  Value
+  # Nothing: a statement whose value is discarded.
+  Discard
+
+  # Rust's `Want::Value(t)`.
+  def self.of(t : Ty?) : Want
+    if x = t
+      return Want::Typed(x)
+    end
+    Want::Value
+  end
+
+  # The type wanted, if known.
+  def expected : Ty?
+    case self
+    in Typed(t) then t
+    else
+      nil
+    end
+  end
+
+  # Whether it's `Discard`.
+  def discard? : Bool
+    case self
+    in Discard then true
+    else
+      false
+    end
+  end
+end
+
+# An argument before it is matched to a parameter (Rust's `ArgIn`,
+# which borrows the syntax; this owns a copy).
+@[Derive(Clone)]
+enum ArgIn
+  # A value.
+  Ast(expr : Syntax::Expr)
+  # `mut expr`: lends the argument for writing.
+  Mut(expr : Syntax::Expr)
+  # Already checked.
+  Typed(expr : Expr)
+  # The call's block, always last.
+  Block(block : Syntax::Block)
+end
+
+# An argument with its name, if it's named.
+@[Derive(Clone)]
+struct CallArg
+  # `name: value`'s name.
+  property name : Syntax::Name? = nil
+  # The value.
+  property value : ArgIn
+  # Where it's written.
+  property span : Diagnostics::Span
+
+  # Whether it's the call's block.
+  def block? : Bool
+    case @value
+    in Block then true
+    else
+      false
+    end
+  end
+end
+
+# What a block given to a call is (SPEC §8).
+@[Derive(Eq, Clone)]
+enum BlockTarget
+  # The proc for the parameter at this index.
+  Param(index : Int64)
+  # The block the method yields to, or none: checked as a yielded block
+  # (which reports a method that doesn't take one).
+  Yield
+  # Unclear which (reported).
+  Ambiguous
+end
+
+# A proc body or a spawned block being checked: its locals start at
+# `base`; variables from before it that it names are its captures (SPEC
+# §8, §9).
+@[Derive(Clone)]
+struct ProcFrame
+  # Its first local.
+  property base : Int64
+  # Variables from outside it that it names.
+  property captures : Array(LocalId) = [] of LocalId
+  # "a proc" or "a spawned block", for messages.
+  property what : String
+  # It owns its captures and may change them (a detached fiber).
+  property owns : Bool = false
+  # The call that keeps it, for a proc made as a call's argument.
+  property kept_by : KeptBy? = nil
+  # The statement it's made in, for `rain fix`'s copies (a `->` proc or
+  # a kept block).
+  property stmt : Diagnostics::Span? = nil
+end
+
+# A `scope` block being checked (SPEC §9).
+@[Derive(Clone)]
+struct ScopeFrame
+  # Its `s`.
+  property local : LocalId
+  # How many proc frames enclosed it: its own code is at that depth.
+  property procs : Int64
+  # Each spawn site's value type.
+  property sites : Array(Ty) = [] of Ty
+  # `scope(parallel: true)`: its fibers may run on other threads.
+  property parallel : Bool = false
+end
+
+# What `next` and `break` leave.
+@[Derive(Clone)]
+enum Jump
+  # A `while` or `until` loop.
+  Loop
+  # A block: `next v` gives `v` to the `yield` (of type `block`, nil
+  # when its value is ignored); `break v` makes `v` the call's result (of
+  # type `call`).
+  Block(block : Ty?, call : Ty)
+  # A `scope` block, which can't be left early (E0704).
+  Scope
+end
+
+# What a narrowing is about's base: a variable or `self`.
+@[Derive(Eq, Compare, Clone)]
+enum NarrowBase
+  # A local.
+  Local(id : LocalId)
+  # `self`.
+  SelfRef
+end
+
+# What a narrowing is about: a variable or `self`, and a path of fields
+# (reached directly or through getters).
+@[Derive(Eq, Clone)]
+struct NarrowKey
+  include Comparable(NarrowKey)
+
+  # The variable or `self`.
+  property base : NarrowBase
+  # Field indices from it.
+  property fields : Array(Int64) = [] of Int64
+
+  # The key of a local.
+  def self.local(id : LocalId) : NarrowKey = NarrowKey.new(base: NarrowBase::Local(id))
+
+  # Rust's derived order: the base, then the fields as a sequence.
+  def <=>(other : NarrowKey) : Int32
+    c = @base <=> other.base
+    return c if c != 0
+    i = 0
+    while i < @fields.size && i < other.fields.size
+      return @fields[i] < other.fields[i] ? -1 : 1 if @fields[i] != other.fields[i]
+      i += 1
+    end
+    return 0 if @fields.size == other.fields.size
+    @fields.size < other.fields.size ? -1 : 1
+  end
+
+  # Whether `self` is `other` or inside it (`x.@a` is inside `x`).
+  def within(other : NarrowKey) : Bool
+    return false if @base != other.base || @fields.size < other.fields.size
+    i = 0
+    while i < other.fields.size
+      return false if @fields[i] != other.fields[i]
+      i += 1
+    end
+    true
+  end
+end
+
+# A temporary holding a checked value, assigned to a target (multiple
+# assignment).
+@[Derive(Clone)]
+struct TypedRead
+  # The temporary.
+  property local : LocalId
+  # Its type.
+  property ty : Ty
+  # Where the value is written.
+  property span : Diagnostics::Span
+end
+
+# While a contract clause is checked: what `old` and `result` may do there.
+@[Derive(Clone)]
+struct ClauseState
+  # The kind of clause being checked.
+  property kind : Syntax::ClauseKind? = nil
+  # The `old(...)` values made so far, in order.
+  property olds : Array({LocalId, Expr}) = [] of {LocalId, Expr}
+  # Inside an `old(...)`'s argument.
+  property in_old : Bool = false
+  # The local `result` names, while `ensures` clauses are checked.
+  property result : LocalId? = nil
+end
+
+# The state of the body being checked (Rust's `Cx` without its `ck`).
+@[Derive(Clone)]
+struct Cx
+  # Templates expanded so far, naming each one's string.
+  property templates : Int64 = 0
+  # Where the code is (Rust's `scope`).
+  property sc : CheckScope
+  # The type whose method this is.
+  property self_ty : TypeId? = nil
+  # An instance method.
+  property instance : Bool = false
+  # The body's locals.
+  property locals : Array(LocalDef) = [] of LocalDef
+  # Names in scope, innermost last.
+  property names : Array({String, LocalId}) = [] of {String, LocalId}
+  # Locals first assigned by a plain `name = value`, whose type came from
+  # that value: E0403 offers to write a wider type there.
+  property untyped : Array(LocalId) = [] of LocalId
+  # The `if`s and `case ... when`s being checked, innermost last: how many
+  # names were in scope when each began, and when its current arm began.
+  # A name bound between the two is in an earlier arm.
+  property constructs : Array({Int64, Int64}) = [] of {Int64, Int64}
+  # Locals that a name got in one arm because its earlier binding, of
+  # another type, is in an earlier arm (SPEC §3): out of scope when the
+  # arm ends.
+  property arm_locals : Array(LocalId) = [] of LocalId
+  # Declared return type; nil while inferring it.
+  property ret : Ty? = nil
+  # Types of `return` values seen while inferring.
+  property returns : Array(Ty) = [] of Ty
+  # Enclosing loops and blocks, innermost last: what `next` and `break`
+  # leave.
+  property jumps : Array(Jump) = [] of Jump
+  # How many `unsafe` blocks enclose the current expression.
+  property unsafe_depth : Int64 = 0
+  # The function whose body this is.
+  property func : FuncId? = nil
+  # Flow typing: places (variables and fields) whose union type is
+  # narrowed here, to the type they're known to have (SPEC §6). Absent
+  # means the declared type.
+  property narrow : SortedMap(NarrowKey, Ty) = SortedMap(NarrowKey, Ty).new
+  # Proc bodies being checked, innermost last.
+  property procs : Array(ProcFrame) = [] of ProcFrame
+  # Explicit arenas used by `use` blocks: how often, and where first (for
+  # the lint that suggests `arena do`).
+  property arena_uses : SortedMap(LocalId, {Int64, Diagnostics::Span}) = SortedMap(LocalId, {Int64, Diagnostics::Span}).new
+  # `scope` blocks being checked, innermost last.
+  property scope_frames : Array(ScopeFrame) = [] of ScopeFrame
+  # While a `case` guard is checked: every place it may change, and where
+  # (E0511, SPEC §6).
+  property guard_changes : Array({NarrowKey, Diagnostics::Span})? = nil
+  # Set while a `->` proc that a call's argument or a variable's value is
+  # checked: what keeps it, for messages about its captures.
+  property kept_hint : KeptBy? = nil
+  # Set while a `->` proc is checked as an argument whose expected proc
+  # type returns a generic parameter the call infers (`map(f : T -> U)
+  # forall U`): its return type is inferred from its body, and the call
+  # learns `U` from it.
+  property infer_proc_ret : Bool = false
+  # Variables holding a proc that were passed to a call: the call and the
+  # parameter (`link_proc_vars`).
+  property proc_vars : Array({LocalId, String, String}) = [] of {LocalId, String, String}
+  # The statement being checked, innermost (`block`).
+  property stmt : Diagnostics::Span? = nil
+  # Names bound in a condition inside `||`, and the `||`'s span: the body
+  # isn't narrowed by them, which E0503 explains (SPEC §4).
+  property or_bound : SortedMap(LocalId, Diagnostics::Span) = SortedMap(LocalId, Diagnostics::Span).new
+  # While a contract clause is checked: what `old` and `result` do.
+  property clause : ClauseState = ClauseState.new
+
+  # Rust's `Cx::new` (without the checker).
+  def self.make(sc : CheckScope, self_ty : TypeId?, instance : Bool, ret : Ty?) : Cx = Cx.new(sc: sc, self_ty: self_ty, instance: instance, ret: ret)
+
+  # A state for no body.
+  def self.blank : Cx = Cx.new(sc: CheckScope.new(ns: NsId.new(0), drop: 0, file: 0))
+end
+
+struct Checker
+  # ----- flow typing -----
+
+  # Reads a local, as its narrowed type if flow typing narrowed it.
+  def read_local!(id : LocalId, span : Diagnostics::Span) : Expr
+    declared = @cx.locals[id.index].ty
+    if @prog.prim_of(declared) == Prim::Scope
+      name = @cx.locals[id.index].name
+      err_help!("E0703", "`#{name}` is only for `#{name}.spawn` in its scope's block", span, "spawn the fiber in the block itself, and call methods inside the fiber (SPEC §9)")
+      return Bodies.error(span)
+    end
+    narrowed!(Bodies.ex(ExprKind::Local(id), declared, span))
+  end
+
+  # A place expression (variable, field, getter) as its narrowed type, if
+  # flow typing narrowed that place: a single member reads that member of
+  # the union (like a field), a smaller union converts.
+  def narrowed!(own e : Expr) : Expr
+    return e if !@prog.is_union(e.ty)
+    key = key_of(e)
+    return e if key.nil?
+    if t = @cx.narrow[key]?
+      if t != e.ty && t != Ty::Never
+        return view!(e, t)
+      end
+    end
+    e
+  end
+
+  # The place an expression reads, for narrowing.
+  def key_of(e : Expr) : NarrowKey?
+    case e.kind
+    in Local(id) then return NarrowKey.local(id)
+    in SelfRef then return NarrowKey.new(base: NarrowBase::SelfRef)
+    in Field(recv, index)
+      # A narrowed view reads the union place underneath.
+      return key_of(recv.value) if @prog.is_union(recv.value.ty)
+      k = key_of(recv.value)
+      return nil if k.nil?
+      fs = k.fields.clone
+      fs << index
+      return NarrowKey.new(base: k.base, fields: fs)
+    in Convert(recv)
+      return key_of(recv.value) if @prog.is_union(recv.value.ty)
+      return nil
+    in Call(func, recv, _, _, _)
+      return nil if recv.nil?
+      case @prog.funcs[func.index].body
+      in Getter(i)
+        k = key_of(recv.value)
+        return nil if k.nil?
+        fs = k.fields.clone
+        fs << i
+        return NarrowKey.new(base: k.base, fields: fs)
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+  end
+
+  # The declared type of a place.
+  def key_ty!(k : NarrowKey) : Ty
+    ty = Ty::Error
+    case k.base
+    in Local(id) then ty = @cx.locals[id.index].ty
+    in SelfRef
+      if t = @cx.self_ty
+        ty = self_type!(t)
+      end
+    end
+    k.fields.each do |f|
+      h = @prog.head(ty)
+      if hh = h
+        if f < @prog.types[hh[0].index].fields.size
+          ty = field_ty!(ty, hh[0], f)
+        else
+          ty = Ty::Error
+        end
+      else
+        ty = Ty::Error
+      end
+    end
+    ty
+  end
+
+  # The type of field `i` of a value of type `recv` (a struct `t`, or a
+  # generic instance of it: `Box(Int64)`'s `@value` is an `Int64`).
+  def field_ty!(recv : Ty, t : TypeId, i : Int64) : Ty
+    raw = @prog.types[t.index].fields[i].ty
+    args = [] of Ty
+    if h = @prog.head(recv)
+      args = h[1].clone
+    end
+    map = param_map(@prog.types[t.index].params, args)
+    @prog.subst!(raw, map)
+  end
+
+  # Forgets what's known about a place and everything inside it: it may
+  # have changed (assigned, lent `mut`, or its owner called a `!` method).
+  def invalidate!(e : Expr) : Nil
+    if k = key_of(e)
+      cx_forget_within!(k, keep_self: false)
+      note_change!(k, e.span)
+    end
+  end
+
+  # Drops the narrowings of places inside `k` (and of `k` itself unless
+  # `keep_self`): Rust's `narrow.retain`.
+  private def cx_forget_within!(k : NarrowKey, keep_self : Bool) : Nil
+    kept = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < @cx.narrow.size
+      if (keep_self && @cx.narrow.keys[i] == k) || !@cx.narrow.keys[i].within(k)
+        kept[@cx.narrow.keys[i].clone] = @cx.narrow.values[i]
+      end
+      i += 1
+    end
+    @cx.narrow = kept
+  end
+
+  # While a `case` guard is checked, records a place it may change.
+  def note_change!(own k : NarrowKey, span : Diagnostics::Span) : Nil
+    if log = @cx.guard_changes
+      log2 = log.clone
+      log2 << {k, span}
+      @cx.guard_changes = log2
+    end
+  end
+
+  # What flow typing knew about a value's fields, after a method that
+  # changes it (`f.close!`): the value itself keeps its narrowed type,
+  # since a method can't change which member of a union holds it.
+  def invalidate_inside!(e : Expr) : Nil
+    if k = key_of(e)
+      cx_forget_within!(k, keep_self: true)
+      note_change!(k, e.span)
+    end
+  end
+
+  # A narrowed place read back as the place itself, with its declared
+  # union type: type tests look at the declared type, so testing a place
+  # flow typing already narrowed is allowed (and still checked at run
+  # time).
+  def unview(own e : Expr) : Expr
+    case e.kind
+    in Field(recv, _)
+      if @prog.is_union(recv.value.ty)
+        return Expr.new(kind: recv.value.kind.clone, ty: recv.value.ty, span: e.span)
+      end
+    in Convert(recv)
+      if @prog.is_union(recv.value.ty)
+        return Expr.new(kind: recv.value.kind.clone, ty: recv.value.ty, span: e.span)
+      end
+    else
+      nil
+    end
+    e
+  end
+
+  # A union value seen as `t`, a member or a smaller union.
+  def view!(own e : Expr, t : Ty) : Expr
+    span = e.span
+    members = @prog.union_members(e.ty)
+    # Inside an enum the value holds (`Text` of a `Message?`): through the
+    # enum first.
+    if !members.includes?(t) && @prog.is_union(e.ty)
+      wanted = @prog.union_members(t)
+      holder : Ty? = nil
+      members.each do |m|
+        if holder.nil? && !@prog.enum_of(m).nil?
+          vs = @prog.union_members(m)
+          holder = m if wanted.all? { |w| vs.includes?(w) }
+        end
+      end
+      if m = holder
+        whole = view!(e, m)
+        return view!(whole, t)
+      end
+    end
+    pos = members.index(t)
+    if i = pos
+      # A type parameter may stand for a union (`T | Err` with `T` a `P?`),
+      # whose members are then members of the whole union: a conversion,
+      # which reads the member when `T` is one type.
+      is_param = false
+      case t
+      in Param then is_param = true
+      else
+        nil
+      end
+      return Bodies.ex(ExprKind::Convert(Box.new(e)), t, span) if is_param
+      if @prog.is_union(e.ty)
+        return Bodies.ex(ExprKind::Field(Box.new(e), i), t, span)
+      end
+    end
+    Bodies.ex(ExprKind::Convert(Box.new(e)), t, span)
+  end
+
+  # What `cond` proves when it's true, and when it's false.
+  def facts!(cond : Expr) : {Array({NarrowKey, Ty}), Array({NarrowKey, Ty})}
+    case cond.kind
+    in IsMember(value, members)
+      key = key_of(value.value)
+      return {[] of {NarrowKey, Ty}, [] of {NarrowKey, Ty}} if key.nil?
+      all = @prog.union_members(value.value.ty)
+      # What earlier tests already ruled out stays ruled out: a place
+      # narrowed to some of its members keeps only those on both sides of
+      # this test.
+      current : Array(Ty)? = nil
+      if nt = @cx.narrow[key]?
+        ms = @prog.union_members(nt)
+        current = ms if ms.all? { |m| all.includes?(m) }
+      end
+      yes = [] of Ty
+      members.each do |i|
+        if cur = current
+          yes << all[i] if cur.includes?(all[i])
+        else
+          yes << all[i]
+        end
+      end
+      no = [] of Ty
+      j = 0
+      while j < all.size
+        if !members.includes?(j)
+          if cur = current
+            no << all[j] if cur.includes?(all[j])
+          else
+            no << all[j]
+          end
+        end
+        j += 1
+      end
+      y = @prog.union_of!(yes)
+      n = @prog.union_of!(no)
+      return {[{key.clone, y}], [{key, n}]}
+    in Not(x)
+      f = facts!(x.value)
+      return {f[1].clone, f[0].clone}
+    in And(a, b)
+      # The right side of `&&` runs only when the left is true (of `||`,
+      # false), so its facts are worked out with the left's in place:
+      # `!r.is_a?(E) && !r.nil?` leaves only what both allow.
+      t = facts!(a.value)[0].clone
+      before = @cx.narrow.clone
+      apply!(t)
+      facts!(b.value)[0].each { |x| t << x.clone }
+      @cx.narrow = before
+      return {t, [] of {NarrowKey, Ty}}
+    in Or(a, b)
+      f = facts!(a.value)[1].clone
+      before = @cx.narrow.clone
+      apply!(f)
+      facts!(b.value)[1].each { |x| f << x.clone }
+      @cx.narrow = before
+      return {[] of {NarrowKey, Ty}, f}
+    in Block(v)
+      return {[] of {NarrowKey, Ty}, [] of {NarrowKey, Ty}} if v.empty?
+      return facts!(v[v.size - 1])
+    else
+      return {[] of {NarrowKey, Ty}, [] of {NarrowKey, Ty}}
+    end
+  end
+
+  # Narrows each place in `facts` (Rust's `apply`).
+  def apply!(facts : Array({NarrowKey, Ty})) : Nil
+    facts.each do |f|
+      declared = key_ty!(f[0])
+      t = f[1]
+      if t == declared || t == Ty::Error
+        @cx.narrow.delete!(f[0])
+      elsif t != Ty::Never
+        @cx.narrow[f[0].clone] = t
+      end
+    end
+  end
+
+  # The narrowing after branches that end in the given states (nil for a
+  # branch that can't continue, like one ending in `return`).
+  def merge!(own states : Array(SortedMap(NarrowKey, Ty)?)) : SortedMap(NarrowKey, Ty)
+    live = [] of SortedMap(NarrowKey, Ty)
+    states.each do |s|
+      if x = s
+        live << x.clone
+      end
+    end
+    return @cx.narrow.clone if live.empty?
+    out = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < live[0].size
+      key = live[0].keys[i]
+      tys = [live[0].values[i]]
+      everywhere = true
+      j = 1
+      while j < live.size
+        if u = live[j][key]?
+          tys << u
+        else
+          everywhere = false
+        end
+        j += 1
+      end
+      if everywhere
+        u = @prog.union_of!(tys)
+        out[key.clone] = u if u != key_ty!(key)
+      end
+      i += 1
+    end
+    out
+  end
+
+  # After assigning a value of type `vt` to a place: it's known to hold
+  # that type until it changes or a branch merge loses it.
+  def narrow_after_assign_place!(place : Expr, vt : Ty) : Nil
+    invalidate!(place)
+    key = key_of(place)
+    return if key.nil?
+    declared = key_ty!(key)
+    if @prog.is_union(declared) && vt != declared && vt != Ty::Error && vt != Ty::Never && @prog.is_subtype(vt, declared)
+      @cx.narrow[key] = vt
+    end
+  end
+
+  # After assigning a value of type `vt` to local `id`.
+  def narrow_after_assign!(id : LocalId, vt : Ty) : Nil
+    declared = @cx.locals[id.index].ty
+    place = Bodies.ex(ExprKind::Local(id), declared, Diagnostics::Span.at(0, 0))
+    narrow_after_assign_place!(place, vt)
+  end
+
+  # At a loop's start and end: forget what's known about locals the loop
+  # changes, and about every field (its body may change them before the
+  # next iteration).
+  def forget_for_loop!(changed : Array(LocalId)) : Nil
+    kept = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < @cx.narrow.size
+      keep = false
+      if @cx.narrow.keys[i].fields.empty?
+        case @cx.narrow.keys[i].base
+        in Local(id) then keep = !changed.includes?(id)
+        in SelfRef then keep = false
+        end
+      end
+      kept[@cx.narrow.keys[i].clone] = @cx.narrow.values[i] if keep
+      i += 1
+    end
+    @cx.narrow = kept
+  end
+
+  # Locals assigned anywhere in `stmts` and `extra` (Rust's
+  # `assigned_locals(&[&ast::Expr])`; a loop passes its body and its
+  # condition), for loops, whose body runs again after it assigns them.
+  def assigned_locals(stmts : Array(Syntax::Expr), extra : Syntax::Expr?) : Array(LocalId)
+    names = [] of String
+    stmts.each { |s| Bodies.assigned_names(s, mut names) }
+    if x = extra
+      Bodies.assigned_names(x, mut names)
+    end
+    out = [] of LocalId
+    names.each do |n|
+      if id = local_quiet(n)
+        out << id
+      end
+    end
+    out
+  end
+
+  # Reports E0002 (Rust's `Cx::unsupported`); an error expression.
+  def unsupported_expr!(span : Diagnostics::Span, what : String, milestone : String) : Expr
+    d = Checker.dg("E0002", "#{what} arrive in #{milestone}", span)
+    d.note!("Rain doesn't have this yet")
+    err!(d)
+    Bodies.error(span)
+  end
+
+  # Declares a local (Rust's `Cx::declare`).
+  def declare_local!(name : String, ty : Ty, span : Diagnostics::Span) : LocalId
+    id = LocalId.new(@cx.locals.size)
+    @cx.locals << LocalDef.new(name: name.clone, ty: ty, span: span)
+    @cx.names << {name.clone, id}
+    id
+  end
+
+  # The local `name` refers to; inside a proc, a variable from outside it
+  # becomes one of its captures (Rust's `Cx::local`).
+  def local!(name : String) : LocalId?
+    id = local_quiet(name)
+    return nil if id.nil?
+    i = 0
+    while i < @cx.procs.size
+      if id.index < @cx.procs[i].base && !@cx.procs[i].captures.includes?(id)
+        @cx.procs[i].captures << id
+      end
+      i += 1
+    end
+    id
+  end
+
+  # Whether a local is a capture of the innermost proc being checked (one
+  # that only reads its captures).
+  def captured(id : LocalId) : Bool
+    return false if @cx.procs.empty?
+    n = @cx.procs.size - 1
+    id.index < @cx.procs[n].base && !@cx.procs[n].owns
+  end
+
+  # The local `name` refers to, without capturing it.
+  def local_quiet(name : String) : LocalId?
+    i = @cx.names.size - 1
+    while i >= 0
+      return @cx.names[i][1] if @cx.names[i][0] == name
+      i -= 1
+    end
+    nil
+  end
+
+  # Starts an `if` or a `case ... when` (its arms follow).
+  def construct_begin! : Nil
+    n = @cx.names.size
+    @cx.constructs << {n, n}
+    nil
+  end
+
+  def construct_end! : Nil
+    @cx.constructs.pop!
+    nil
+  end
+
+  # Starts an arm of the innermost `if` or `case`.
+  def arm_begin! : Nil
+    return nil if @cx.constructs.empty?
+    last = @cx.constructs.size - 1
+    @cx.constructs[last] = {@cx.constructs[last][0], @cx.names.size}
+    nil
+  end
+
+  # Ends an arm: the locals it gave a name of an earlier arm go out of
+  # scope, so after the `if` or `case` the name is the earlier local.
+  def arm_end! : Nil
+    return nil if @cx.constructs.empty?
+    start = @cx.constructs[@cx.constructs.size - 1][1]
+    return nil if start > @cx.names.size
+    kept = [] of {String, LocalId}
+    i = start
+    while i < @cx.names.size
+      id = @cx.names[i][1]
+      kept << {@cx.names[i][0], id} if !@cx.arm_locals.includes?(id)
+      i += 1
+    end
+    while @cx.names.size > start
+      @cx.names.pop!
+    end
+    kept.each { |k| @cx.names << {k[0], k[1]} }
+    nil
+  end
+
+  # Whether `name`'s binding is in an earlier arm of an `if` or `case`
+  # whose later arm is being checked (one that can't run before this).
+  def bound_in_earlier_arm(name : String) : Bool
+    i = @cx.names.size - 1
+    while i >= 0
+      break if @cx.names[i][0] == name
+      i -= 1
+    end
+    return false if i < 0
+    @cx.constructs.any? { |c| c[0] <= i && i < c[1] }
+  end
+
+  # A temporary local for desugaring.
+  def temp!(ty : Ty, span : Diagnostics::Span) : LocalId
+    id = LocalId.new(@cx.locals.size)
+    @cx.locals << LocalDef.new(name: "%tmp#{id.index}", ty: ty, span: span)
+    id
+  end
+
+  # ----- coercion -----
+
+  # Checks `e` has type `expected`; reports a mismatch otherwise.
+  def coerce!(own e : Expr, expected : Ty, what : String) : Expr
+    if e.ty == expected || e.ty == Ty::Error || e.ty == Ty::Never || expected == Ty::Error
+      return e
+    end
+    # A narrowed view of a place whose own type is the one expected (a
+    # variant of `v : Any` passed where an `Any` goes) is the place, so a
+    # borrowed value isn't moved out. Copy members convert as usual.
+    members = @prog.union_members(e.ty)
+    all_variants = members.all? { |m| cx_variant_member(m) }
+    all_copy = members.all? { |m| cx_copy_member(m) }
+    if all_variants && !all_copy
+      if place = cx_variant_place(e, expected)
+        return place
+      end
+    end
+    # A member of the union as it is.
+    if @prog.is_union(expected) && !@prog.is_abstract_class(expected) && @prog.union_members(expected).includes?(e.ty)
+      span = e.span
+      return Bodies.ex(ExprKind::Convert(Box.new(e)), expected, span)
+    end
+    # A struct as an interface value (SPEC §5), a subclass as its abstract
+    # class, or either inside a union that holds one.
+    if iface = dyn_target!(e.ty, expected)
+      span = e.span
+      dv = Bodies.ex(ExprKind::Dyn(Box.new(e)), iface, span)
+      return dv if iface == expected
+      return Bodies.ex(ExprKind::Convert(Box.new(dv)), expected, span)
+    end
+    if @prog.is_union(expected) && @prog.is_subtype(e.ty, expected)
+      span = e.span
+      return Bodies.ex(ExprKind::Convert(Box.new(e)), expected, span)
+    end
+    got = @prog.ty_name(e.ty)
+    want = @prog.ty_name(expected)
+    gp = @prog.prim_of(e.ty)
+    wp = @prog.prim_of(expected)
+    if Bodies.numeric_prim(gp) && Bodies.numeric_prim(wp)
+      method = Bodies.conversion_method(wp)
+      file = e.span.file
+      d = Checker.dg("E0408", "expected #{want} for #{what}, found #{got}", e.span)
+      d.label = "this is #{got}"
+      d.note!("Rain never converts between numeric types implicitly")
+      edits = [Diagnostics::Edit.new(span: Diagnostics::Span.at(file, e.span.start), replacement: "("), Diagnostics::Edit.new(span: Diagnostics::Span.at(file, e.span.finish), replacement: ").#{method}")]
+      d.fix = Diagnostics::Fix.new(message: "convert with `.#{method}`", edits: edits, applicability: Diagnostics::Applicability::Suggestion)
+      err!(d)
+    elsif sizes = size_difference(expected, e.ty)
+      # Types alike but for an integer argument (SPEC §5).
+      pairs = sizes.map { |x| "#{@prog.ty_name(x[0])} and #{@prog.ty_name(x[1])}" }
+      d = Checker.dg("E0514", "expected #{want} for #{what}, found #{got}: the sizes differ (#{pairs.join("; ")})", e.span)
+      d.label = "this is #{got}"
+      d.help = "a static array's size is part of its type; make the code generic over it (`forall N : Int64`) to take any size"
+      err!(d)
+    else
+      d = Checker.dg("E0403", "expected #{want} for #{what}, found #{got}", e.span)
+      d.label = "this is #{got}"
+      err!(d)
+    end
+    e.ty = Ty::Error
+    e
+  end
+
+  # Whether `m` is an enum variant's type.
+  private def cx_variant_member(m : Ty) : Bool
+    case m
+    in Named(id) then !@prog.types[id.index].variant_of.nil?
+    else
+      false
+    end
+  end
+
+  # Whether `m` is a copy type.
+  private def cx_copy_member(m : Ty) : Bool
+    case m
+    in Named(id) then @prog.types[id.index].is_copy
+    else
+      false
+    end
+  end
+
+  # The union place under narrowed view `inner` whose type is `expected`
+  # (`coerce`'s loop), cloned.
+  private def cx_variant_place(inner : Expr, expected : Ty) : Expr?
+    case inner.kind
+    in Field(recv, _) then return cx_variant_recv(recv.value, expected)
+    in Convert(recv) then return cx_variant_recv(recv.value, expected)
+    else
+      return nil
+    end
+  end
+
+  private def cx_variant_recv(recv : Expr, expected : Ty) : Expr?
+    return nil if !@prog.is_union(recv.ty) || key_of(recv).nil?
+    return recv.clone if recv.ty == expected
+    cx_variant_place(recv, expected)
+  end
+
+  # `a[3]` or `a[3] = x` on a `StaticArray` of a known size of 3 or less:
+  # sure to panic, so E0515 (SPEC §4). `[]?` isn't checked.
+  def check_static_index!(own e : Expr) : Expr
+    case e.kind
+    in Call(func, recv, args, _, _)
+      fname = @prog.funcs[func.index].name
+      if (fname == "[]" || fname == "[]=") && !args.empty?
+        if r = recv
+          if parts = @prog.static_array_parts(r.value.ty)
+            case parts[1]
+            in Int(n)
+              if a0 = args[0]
+                case a0.kind
+                in Int(i)
+                  if (i.negative && i.magnitude != 0) || (i <=> I128.from_i64(n)) >= 0
+                    rt = @prog.ty_name(r.value.ty)
+                    d = Checker.dg("E0515", "index #{i} is out of range for a #{rt}", a0.span)
+                    d.label = n == 0 ? "it has no elements" : "indexes run from 0 to #{n - 1}"
+                    d.help = "this would panic when it runs (R0107); `[]?` gives nil instead"
+                    err!(d)
+                  end
+                else
+                  nil
+                end
+              end
+            else
+              nil
+            end
+          end
+        end
+      end
+    else
+      nil
+    end
+    e
+  end
+
+  # The integer arguments in which `want` and `got` differ, when that's
+  # their only difference (`StaticArray(Int32, 4)` and `StaticArray(Int32,
+  # 3)`).
+  def size_difference(want : Ty, got : Ty) : Array({Ty, Ty})?
+    out = [] of {Ty, Ty}
+    return out if cx_size_walk(want, got, mut out) && !out.empty?
+    nil
+  end
+
+  private def cx_size_walk(w : Ty, g : Ty, mut out : Array({Ty, Ty})) : Bool
+    return true if w == g
+    if @prog.is_int_arg(w) && @prog.is_int_arg(g)
+      out << {w, g}
+      return true
+    end
+    hw = @prog.head(w)
+    hg = @prog.head(g)
+    return false if hw.nil? || hg.nil?
+    return false if hw[0] != hg[0] || hw[1].size != hg[1].size
+    i = 0
+    while i < hw[1].size
+      return false if !cx_size_walk(hw[1][i], hg[1][i], mut out)
+      i += 1
+    end
+    true
+  end
+
+  # The interface `expected` is, or holds as a union member, that a value
+  # of type `got` can become: `got` includes it.
+  def dyn_target!(got : Ty, expected : Ty) : Ty?
+    return nil if !@prog.interface_of(got).nil? || @prog.is_union(got)
+    # The interface itself (an abstract class's union members are its
+    # subclasses, not it), or a union member that is one.
+    candidates = @prog.interface_of(expected).nil? ? @prog.union_members(expected) : [expected]
+    candidates.each do |m|
+      return m if m != got && !@prog.interface_of(m).nil? && satisfies!(got, m)
+    end
+    nil
+  end
+
+  # A value, coerced to `expected` when given.
+  def value!(e : Syntax::Expr, expected : Ty?) : Expr
+    x = expr!(e, Want.of(expected))
+    if t = expected
+      return coerce!(x, t, "this value")
+    end
+    x
+  end
+end
+
+module Bodies
+  # Whether `p` is a number type (an integer or a float).
+  def self.numeric_prim(p : Prim?) : Bool
+    if x = p
+      return !x.int_range.nil? || x.float?
+    end
+    false
+  end
+
+  # The method converting to number type `wp` (`coerce`'s fix).
+  def self.conversion_method(wp : Prim?) : String
+    if p = wp
+      return "to_i8" if p == Prim::Int8
+      return "to_i16" if p == Prim::Int16
+      return "to_i32" if p == Prim::Int32
+      return "to_i64" if p == Prim::Int64
+      return "to_u8" if p == Prim::UInt8
+      return "to_u16" if p == Prim::UInt16
+      return "to_u32" if p == Prim::UInt32
+      return "to_u64" if p == Prim::UInt64
+      return "to_f32" if p == Prim::Float32
+    end
+    "to_f64"
+  end
+
+  # The names assigned anywhere in `e` (`assigned_locals`'s walk).
+  def self.assigned_names(e : Syntax::Expr, mut out : Array(String)) : Nil
+    case e.kind
+    in Assign(target, _)
+      case target.value.kind
+      in Ident(n) then out << n
+      else
+        nil
+      end
+    in OpAssign(target, _, _)
+      case target.value.kind
+      in Ident(n) then out << n
+      else
+        nil
+      end
+    in MultiAssign(targets, _)
+      targets.each do |t|
+        case t.kind
+        in Ident(n) then out << n
+        else
+          nil
+        end
+      end
+    in Call(_, _, args, _, _, _) then Bodies.lent_names(args, mut out)
+    in YieldExpr(args, _) then Bodies.lent_names(args, mut out)
+    in SuperCall(args) then Bodies.lent_names(args, mut out)
+    else
+      nil
+    end
+    e.each_child { |c| Bodies.assigned_names(c, mut out) }
+  end
+
+  # The variables `args` lend `mut`.
+  def self.lent_names(args : Array(Syntax::Arg), mut out : Array(String)) : Nil
+    args.each do |a|
+      case a
+      in Mut(x)
+        case x.kind
+        in Ident(n) then out << n
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+  end
+
+  # Whether `e`, inside any parentheses, is `a || b`.
+  def self.cx_or?(e : Syntax::Expr) : Bool
+    case e.kind
+    in Paren(x) then return Bodies.cx_or?(x.value)
+    in Binary(op, _, _) then return op == Syntax::BinOp::Or
+    else
+      return false
+    end
+  end
+
+  # Whether `s` starts with an ASCII capital.
+  def self.cx_upper(s : String) : Bool = s.bytesize > 0 && s.byte_at(0) >= 65 && s.byte_at(0) <= 90
+end
+
+struct Checker
+  # A condition: a Bool, or a nilable value tested for nil.
+  def cond!(e : Syntax::Expr) : Expr
+    # In a condition, `a || b` is the boolean or of what each operand
+    # proves, a nilable one true when it isn't nil (SPEC §6); as a value
+    # it's the nil default (`binary!`).
+    case e.kind
+    in Paren(px)
+      if Bodies.cx_or?(px.value)
+        x = cond!(px.value)
+        x.span = e.span
+        return x
+      end
+    in Binary(op, lhs, rhs)
+      if op == Syntax::BinOp::Or
+        l = cond!(lhs.value)
+        return logic!(op, l, lhs.value, rhs.value, e.span)
+      end
+    else
+      nil
+    end
+    # `if name = names[2]?`: a variable first assigned here may be lent.
+    # So may one bound in an operand of `&&`, `||` or `!`, which needs
+    # parentheses: `if (a = x) && (b = y)` (SPEC §4).
+    new_binding = cx_new_binding(e)
+    x = expr!(e, Want::Value)
+    if try_never_true!(e, x)
+      x.ty = Ty::Error
+      return x
+    end
+    cond_finish!(x, new_binding)
+  end
+
+  # E0414 for `if why = try check(x)` where `try` leaves only `Nil`: the
+  # error it would have bound returns from the method instead. Whether it
+  # was reported. `cond` may be in parentheses.
+  def try_never_true!(cond : Syntax::Expr, x : Expr) : Bool
+    case cond.kind
+    in Paren(p) then return try_never_true!(p.value, x)
+    else
+      nil
+    end
+    is_try = false
+    vspan = cond.span
+    inner_start = 0_i64
+    what = "the condition is always nil"
+    case cond.kind
+    in Assign(target, value)
+      case value.value.kind
+      in TryExpr(t)
+        is_try = true
+        vspan = value.value.span
+        inner_start = t.value.span.start
+      else
+        nil
+      end
+      case target.value.kind
+      in Ident(n) then what = "`#{n}` is always nil here"
+      else
+        nil
+      end
+    in TryExpr(t)
+      is_try = true
+      inner_start = t.value.span.start
+    else
+      nil
+    end
+    return false if !is_try
+    return false if x.ty != @prog.prim(Prim::Nil)
+    d = Checker.dg("E0414", "this condition is never true: `try` leaves only nil", vspan)
+    d.label = "`try` returns early with the error, so #{what}"
+    d.help = "to look at the error, leave `try` out so the condition binds it; to pass it on, write `try` as a statement of its own"
+    d.fix!("leave `try` out", Diagnostics::Span.new(file: vspan.file, start: vspan.start, finish: inner_start), "", Diagnostics::Applicability::Suggestion)
+    err!(d)
+    true
+  end
+
+  # A checked operand as a condition: a `Bool`, or a nilable value's test
+  # that it isn't nil.
+  def cond_finish!(own x : Expr, new_binding : Bool) : Expr
+    case x.kind
+    in Assign(id, _)
+      @cx.locals[id.index].binding = true if new_binding || @cx.arm_locals.includes?(id)
+    else
+      nil
+    end
+    b = @prog.prim(Prim::Bool)
+    return x if x.ty == b || x.ty == Ty::Error || x.ty == Ty::Never
+    if @prog.is_nilable(unview(x.clone).ty)
+      x = unview(x)
+    end
+    # A nilable value is true when it isn't nil (SPEC §6).
+    if @prog.is_nilable(x.ty)
+      members = @prog.union_members(x.ty)
+      if members.includes?(b)
+        got = @prog.ty_name(x.ty)
+        err_help!("E0414", "a #{got} can't be a condition: false and nil would both count as false", x.span, "compare explicitly, for example `flag == true` or `!flag.nil?`")
+        x.ty = Ty::Error
+        return x
+      end
+      nil_t = @prog.prim(Prim::Nil)
+      present = [] of Int64
+      i = 0
+      while i < members.size
+        present << i if members[i] != nil_t
+        i += 1
+      end
+      span = x.span
+      assigned : LocalId? = nil
+      case x.kind
+      in Assign(id, _) then assigned = id
+      else
+        nil
+      end
+      if id = assigned
+        # `if user = find(id)`: test the variable just assigned.
+        read = read_local!(id, span)
+        test = Bodies.ex(ExprKind::IsMember(Box.new(read), present), b, span)
+        return Bodies.ex(ExprKind::Block([x, test]), b, span)
+      end
+      return Bodies.ex(ExprKind::IsMember(Box.new(x), present), b, span)
+    end
+    got = @prog.ty_name(x.ty)
+    help = "use a comparison that produces a Bool"
+    if p = @prog.prim_of(x.ty)
+      if Bodies.numeric_prim(p)
+        help = "compare explicitly, for example `count > 0` or `!count.zero?`"
+      elsif p == Prim::String
+        help = "test explicitly, for example `!text.empty?`"
+      end
+    end
+    d = Checker.dg("E0414", "condition must be Bool, found #{got}", x.span)
+    d.label = "this is #{got}"
+    d.help = help
+    err!(d)
+    x.ty = Ty::Error
+    x
+  end
+
+  # Whether `e` (inside any parentheses) assigns a variable not yet
+  # declared (`cond`'s `new_binding`).
+  private def cx_new_binding(e : Syntax::Expr) : Bool
+    case e.kind
+    in Paren(x) then return cx_new_binding(x.value)
+    in Assign(target, _)
+      case target.value.kind
+      in Ident(n) then return local_quiet(n).nil?
+      else
+        return false
+      end
+    else
+      return false
+    end
+  end
+
+  # ----- statements -----
+
+  # A block of statements.
+  def block!(stmts : Array(Syntax::Expr), want : Want, span : Diagnostics::Span) : Expr
+    nil_t = @prog.prim(Prim::Nil)
+    return Bodies.ex(ExprKind::Nil, nil_t, span) if stmts.empty?
+    out = [] of Expr
+    i = 0
+    while i < stmts.size
+      last = i + 1 == stmts.size
+      w = last ? want : Want::Discard
+      outer = @cx.stmt
+      @cx.stmt = stmts[i].span
+      e = expr!(stmts[i], w)
+      @cx.stmt = outer
+      check_discarded!(stmts[i], e) if w.discard?
+      out << e
+      i += 1
+    end
+    # A block whose last statement never finishes (`return`, `next`,
+    # `panic`) never finishes either, even when its value is discarded:
+    # flow typing after an `if` relies on that to drop the branch.
+    last_ty = out[out.size - 1].ty
+    ty = last_ty
+    if want.discard?
+      ty = last_ty == Ty::Never ? Ty::Never : nil_t
+    end
+    whole = Diagnostics::Span.new(file: span.file, start: stmts[0].span.start, finish: stmts[stmts.size - 1].span.finish)
+    if out.size == 1
+      e = out.delete_at!(0)
+      if want.discard? && e.ty != Ty::Never
+        return Bodies.ex(ExprKind::Block([e]), nil_t, whole)
+      end
+      return e
+    end
+    Bodies.ex(ExprKind::Block(out), ty, whole)
+  end
+
+  # E0510: a call whose value can be an `Error`, used as a statement,
+  # would drop the error unseen (SPEC §7). `_ = call` drops it on purpose.
+  def check_discarded!(s : Syntax::Expr, e : Expr) : Nil
+    is_call = false
+    case s.kind
+    in Call then is_call = true
+    else
+      nil
+    end
+    return if !is_call || e.ty == Ty::Error || e.ty == Ty::Never
+    errs = error_members!(e.ty)
+    return if errs.empty?
+    members = @prog.union_members(e.ty)
+    names = errs.map { |i| @prog.ty_name(members[i]) }
+    ty = @prog.ty_name(e.ty)
+    d = Checker.dg("E0510", "the #{names.join(" or ")} this call can return would be dropped (its value is #{ty})", s.span)
+    d.help = "pass it on with `try`, handle it with `case ... in`, or drop it on purpose with `_ = ...`"
+    d.fix!("drop it on purpose", Diagnostics::Span.new(file: s.span.file, start: s.span.start, finish: s.span.start), "_ = ", Diagnostics::Applicability::Suggestion)
+    err!(d)
+  end
+
+  # ----- expressions -----
+
+  # Checks an expression.
+  def expr!(e : Syntax::Expr, want : Want) : Expr
+    span = e.span
+    nil_t = @prog.prim(Prim::Nil)
+    case e.kind
+    in NilLit then return Bodies.ex(ExprKind::Nil, nil_t, span)
+    in BoolLit(b) then return Bodies.ex(ExprKind::Bool(b), @prog.prim(Prim::Bool), span)
+    in IntLit(text) then return int_lit!(text, negate: false, span: span, expected: want.expected)
+    in FloatLit(text) then return float_lit!(text, negate: false, span: span, expected: want.expected)
+    in CharLit(c) then return Bodies.ex(ExprKind::Char(c), @prog.prim(Prim::Char), span)
+    in StrExpr(lit) then return string!(lit, span)
+    in Heredoc(lit, _) then return string!(lit, span)
+    in Symbol(name) then return symbol!(name, want, span)
+    in RegexLit(source, flags) then return regex_lit!(source, flags, span)
+    in ArrayLit(elems, of_type) then return array_lit!(elems, of_type, want, span)
+    in HashLit(entries, of_type) then return hash_lit!(entries, of_type, want, span)
+    in TupleLit(elems) then return tuple_lit!(elems, want, span)
+    in RangeExpr(from, to, exclusive) then return range_lit!(from, to, exclusive, want, span)
+    in Ident(name)
+      if id = local!(name)
+        return read_local!(id, span)
+      end
+      return call_args!(Syntax::Name.new(text: name, span: span), [] of CallArg, span)
+    in FieldRead(name)
+      return self_in_proc!(span) if !@cx.procs.empty?
+      return field_read!(nil, name, span)
+    in OtherField(recv, name) then return field_read!(recv, name.text, span)
+    in PathExpr(p) then return path_value!(p, span)
+    in SelfValue
+      return self_in_proc!(span) if !@cx.procs.empty?
+      if @cx.instance
+        if t = @cx.self_ty
+          me = self_type!(t)
+          return Bodies.ex(ExprKind::SelfRef, me, span)
+        end
+        panic("instance has a type")
+      end
+      err_help!("E0417", "`self` is only a value inside an instance method", span, "a class method (`def self.name`) has no `self`; call instance methods on a value")
+      return Bodies.error(span)
+    in ImplicitObj then return Bodies.error(span)
+    in Call(recv, name, args, _, block, _) then return cx_call!(recv, name, args, block, span)
+    in Index(recv, args, nilable) then return cx_index!(recv.value, args, nilable, want, span)
+    in Binary(op, lhs, rhs) then return binary!(op, lhs.value, rhs.value, span)
+    in Unary(op, x) then return unary!(op, x.value, span, want)
+    in Ternary(cond, then_expr, els)
+      c = cond!(cond.value)
+      return branches!(c, [then_expr.value.clone], [els.value.clone], want, span)
+    in Assign(target, value) then return assign!(target.value, value.value, span)
+    in OpAssign(target, op, value) then return op_assign!(target.value, op, value.value, span)
+    in MultiAssign(targets, values) then return multi_assign!(targets, values, span)
+    in LocalDecl(name, type, value)
+      t = resolve_ty!(type, @cx.sc)
+      v = value!(value.value, t)
+      if !local!(name.text).nil?
+        err_help!("E0410", "`#{name.text}` is already a local variable", name.span, "assign to it without the type, or use a new name")
+      end
+      vt = v.ty
+      case v.kind
+      in Convert(inner) then vt = inner.value.ty
+      else
+        nil
+      end
+      id = declare_local!(name.text, t, name.span)
+      narrow_after_assign!(id, vt)
+      return Bodies.ex(ExprKind::Assign(id, Box.new(v)), t, span)
+    in IfExpr(cond, then_body, elsifs, els, _)
+      c = cond!(cond.value)
+      return branches!(c, then_body, els, want, span) if elsifs.empty?
+      # Nest elsifs as else-ifs, from the last: all at once, as a long chain
+      # copied again for each of them took memory that grew with its square.
+      rest = els.clone
+      k = elsifs.size - 1
+      while k >= 0
+        at = Diagnostics::Span.new(file: span.file, start: elsifs[k].cond.span.start, finish: span.finish)
+        rest = [Syntax::Expr.new(kind: Syntax::ExprKind::IfExpr(Box.new(elsifs[k].cond.clone), elsifs[k].body.clone, [] of Syntax::Elsif, rest, suffix: false), span: at)]
+        k -= 1
+      end
+      return branches!(c, then_body, rest, want, span)
+    in UnlessExpr(cond, then_body, els, _)
+      c = cond!(cond.value)
+      ty = c.ty
+      nt = Bodies.ex(ExprKind::Not(Box.new(c)), ty, cond.value.span)
+      return branches!(nt, then_body, els, want, span)
+    in WhileExpr(cond, body, is_until)
+      # Locals the loop assigns lose their narrowing: the body and
+      # condition run again after the assignment.
+      assigned = assigned_locals(body, cond.value)
+      forget_for_loop!(assigned)
+      c = cond!(cond.value)
+      if is_until
+        ty = c.ty
+        c = Bodies.ex(ExprKind::Not(Box.new(c)), ty, cond.value.span)
+      end
+      before = @cx.narrow.clone
+      f = facts!(c)
+      apply!(f[0])
+      @cx.jumps << Jump::Loop
+      b = block!(body, Want::Discard, span)
+      @cx.jumps.pop!
+      @cx.narrow = before
+      forget_for_loop!(assigned)
+      return Bodies.ex(ExprKind::While(Box.new(c), Box.new(b)), nil_t, span)
+    in CaseWhen(subject, whens, els) then return case_when!(subject, whens, els, want, span)
+    in CaseIn(subject, arms, els) then return case_in!(subject.value, arms, els, want, span)
+    in ReturnExpr(v) then return ret!(v, span)
+    in NextExpr(v) then return cx_jump!(v, is_break: false, span: span)
+    in BreakExpr(v) then return cx_jump!(v, is_break: true, span: span)
+    in YieldExpr(args, _) then return yield_expr!(args, span)
+    in TryExpr(inner) then return try_expr!(inner.value, span)
+    in SuperCall(args) then return super_call!(args, span)
+    in UnsafeExpr(body)
+      @cx.unsafe_depth += 1
+      x = block!(body, want, span)
+      @cx.unsafe_depth -= 1
+      return x
+    in ProcLit(params, ret, body, _) then return proc_lit!(params, ret, body, want, span)
+    in Paren(inner)
+      x = expr!(inner.value, want)
+      x.span = span
+      return x
+    in Magic(m)
+      if m == "__LINE__"
+        line = @input.map.line_col(span.file, span.start).line
+        return Bodies.ex(ExprKind::Int(I128.from_i64(line)), @prog.prim(Prim::Int64), span)
+      end
+      fname = @input.map.name(span.file)
+      if m == "__DIR__"
+        dir = "."
+        if slash = fname.byte_rindex("/")
+          dir = fname.byte_slice(0, slash)
+        end
+        return Bodies.ex(ExprKind::Str(dir), @prog.prim(Prim::String), span)
+      end
+      return Bodies.ex(ExprKind::Str(fname), @prog.prim(Prim::String), span)
+    in Require then return Bodies.ex(ExprKind::Nil, nil_t, span)
+    in DefItem, TypeItem, EnumItem, Lib, Alias, Test
+      err_help!("E0418", "declarations can't appear inside a method", span, "move it to the top level or into a type")
+      return Bodies.error(span)
+    in MemberItem, FieldDecl, Include, Contract, Delegate, PrivateNew, PrivateConst then return Bodies.error(span)
+    in ErrorNode then return Bodies.error(span)
+    end
+  end
+
+  # `expr`'s call arm: `recv.name(args) { block }`.
+  private def cx_call!(recv : Box(Syntax::Expr)?, name : Syntax::Name, args : Array(Syntax::Arg), block : Box(Syntax::Block)?, span : Diagnostics::Span) : Expr
+    if recv.nil? && name.text == "sizeof" && local_quiet("sizeof").nil?
+      return size_of!(args, span)
+    end
+    if recv.nil? && name.text == "old" && !@cx.clause.kind.nil?
+      return old_value!(args, span)
+    end
+    if r = recv
+      return nil_test!(r.value, span) if name.text == "nil?" && args.empty?
+      if name.text == "is_a?" && args.size == 1
+        case args[0]
+        in TypeArg(t) then return is_a!(r.value, t, span)
+        else
+          nil
+        end
+      end
+    end
+    call_args = [] of CallArg
+    args.each do |a|
+      x = call_arg!(a)
+      return Bodies.error(span) if x.nil?
+      call_args << x
+    end
+    if b = block
+      call_args << CallArg.new(name: nil, value: ArgIn::Block(b.value.clone), span: b.value.span)
+    end
+    upper = Bodies.cx_upper(name.text)
+    if r = recv
+      return const_call!(recv, name, call_args, span) if upper
+      return method_call_ast!(r.value, name, call_args, span)
+    end
+    return const_call!(nil, name, call_args, span) if upper
+    # `arena do ... end` (unless something else is named `arena`).
+    if name.text == "arena" && args.empty? && local_quiet("arena").nil?
+      if b = block
+        return arena_block!(nil, b.value, span)
+      end
+    end
+    # `spawn_detached { ... }`.
+    if name.text == "spawn_detached" && local_quiet("spawn_detached").nil? && !block.nil?
+      return detach_block!(call_args, span)
+    end
+    # `scope do |s| ... end` (unless something else is named `scope`).
+    if name.text == "scope" && local_quiet("scope").nil? && !block.nil?
+      return scope_block!(call_args, span)
+    end
+    call_args!(name, call_args, span)
+  end
+
+  # `expr`'s index arm: `recv[args]`, `recv[args]?`.
+  private def cx_index!(recv : Syntax::Expr, args : Array(Syntax::Arg), nilable : Bool, want : Want, span : Diagnostics::Span) : Expr
+    if !nilable && is_static_array_path!(recv)
+      return static_array_lit!(args, want, span)
+    end
+    # `a[1..3]` slices (`slice`, `slice_or_nil`): Rain has no overloading
+    # by type, so ranges get their own method.
+    range = false
+    if args.size == 1
+      case args[0]
+      in Pos(a)
+        case a.kind
+        in RangeExpr then range = true
+        in Ident(n)
+          if id = local!(n)
+            t = @cx.locals[id.index].ty
+            h0 : TypeId? = nil
+            if h = @prog.head(t)
+              h0 = h[0]
+            end
+            range = h0 == core_type_named("Range")
+          end
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+    text = range ? (nilable ? "slice_or_nil" : "slice") : (nilable ? "[]?" : "[]")
+    name = Syntax::Name.new(text: text, span: span)
+    call_args = [] of CallArg
+    args.each do |a|
+      x = call_arg!(a)
+      return Bodies.error(span) if x.nil?
+      call_args << x
+    end
+    e = method_call_ast!(recv, name, call_args, span)
+    check_static_index!(e)
+  end
+
+  # `expr`'s `next` and `break` arm.
+  private def cx_jump!(v : Box(Syntax::Expr)?, is_break : Bool, span : Diagnostics::Span) : Expr
+    word = is_break ? "break" : "next"
+    if @cx.jumps.empty?
+      err_help!("E0418", "`#{word}` outside a loop or block", span, "`break` and `next` belong inside `while`, `until` or a block")
+      return Bodies.error(span)
+    end
+    jump = @cx.jumps[@cx.jumps.size - 1]
+    value : Box(Expr)? = nil
+    in_block = false
+    case jump
+    in Scope
+      err_help!("E0704", "`#{word}` can't leave a scope's block", span, "a scope waits for its fibers before it has a value; let the block end, or put the loop inside it (SPEC §9)")
+      return Bodies.error(span)
+    in Loop
+      if x = v
+        err_help!("E0418", "`#{word}` in a loop takes no value", x.value.span, "loops have no value; a value is for `next` and `break` in a block")
+        return Bodies.error(span)
+      end
+    in Block(blk, call)
+      w : Ty? = blk
+      w = call if is_break
+      nil_t = @prog.prim(Prim::Nil)
+      if x = v
+        if t = w
+          value = Box.new(value!(x.value, t))
+        else
+          value = Box.new(expr!(x.value, Want::Discard))
+        end
+      elsif t = w
+        if t != nil_t && t != Ty::Error
+          tn = @prog.ty_name(t)
+          err_at!("E0403", "`#{word}` here needs a #{tn} value", span)
+        end
+      end
+      in_block = true
+    end
+    return Bodies.ex(ExprKind::Break(value, in_block), Ty::Never, span) if is_break
+    Bodies.ex(ExprKind::Next(value, in_block), Ty::Never, span)
+  end
+end

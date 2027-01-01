@@ -1,0 +1,938 @@
+require "./errors"
+require "./options"
+require "./bytes"
+require "./wire"
+require "./columns"
+require "./value"
+require "./rows"
+require "./login"
+
+# The letters of the messages the driver sends for a statement.
+private SEND_BIND = 66_u8 # B
+private SEND_CLOSE = 67_u8 # C
+private SEND_DESCRIBE = 68_u8 # D
+private SEND_EXECUTE = 69_u8 # E
+private SEND_PARSE = 80_u8 # P
+private SEND_SYNC = 83_u8 # S
+private SEND_GOODBYE = 88_u8 # X
+private SEND_COPY_FAIL = 102_u8 # f
+
+# The letters of the messages that answer them.
+private LETTER_PARSED = 49 # 1
+private LETTER_BOUND = 50 # 2
+private LETTER_CLOSED = 51 # 3
+private LETTER_NOTIFICATION = 65 # A
+private LETTER_DONE = 67 # C
+private LETTER_ROW = 68 # D
+private LETTER_COPY_IN = 71 # G
+private LETTER_COPY_OUT = 72 # H
+private LETTER_EMPTY = 73 # I
+private LETTER_COLUMNS = 84 # T
+private LETTER_COPY_ENDED = 99 # c
+private LETTER_COPY_DATA = 100 # d
+private LETTER_NO_COLUMNS = 110 # n
+private LETTER_PARAMETERS = 116 # t
+
+# What the server says about transactions each time it's ready.
+private STATE_IDLE = 73 # I
+private STATE_IN_TRANSACTION = 84 # T
+private STATE_FAILED = 69 # E
+
+# The most parameters a statement can have: their count has two bytes.
+private MAX_PARAMS = 65_535
+
+# A statement the server has prepared, for running many times. It works
+# only on the connection that made it, until it's closed there.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::Connection)
+#   s = c.prepare!("select $1::int + $2")
+#   if s.is_a?(Postgres::Statement)
+#     s.param_count # => 2
+#   end
+# end
+# ```
+struct Statement
+  private(drop) new
+
+  # The name the server has it by.
+  getter name : String
+  # How many values it takes: the highest `$` number in it.
+  getter param_count : Int64
+  # How many columns its result has; 0 when it gives no rows.
+  getter column_count : Int64
+  # The connection that made it.
+  @owner : UInt64
+
+  private(drop) def owner : UInt64 = @owner
+end
+
+# What a statement gave: its columns when it gives rows, which
+# `Connection#next_row!` then reads, and what it changed.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::Connection)
+#   r = c.exec!("delete from visits where day < $1", ["2026-01-01"] of Postgres::Value)
+#   if r.is_a?(Postgres::Result)
+#     r.affected_rows
+#   end
+# end
+# ```
+struct Result
+  private(drop) new
+
+  @heading : Shared(Heading)
+  @gives_rows : Bool
+  # What the server calls what it did, such as "INSERT 0 1", "SELECT 5" or
+  # "BEGIN". A statement that gives rows is only done after the last one,
+  # so from `query!` it's "" for those; `exec!` waits, and has it.
+  getter tag : String
+
+  # How many rows were added, changed, deleted or merged; 0 for other
+  # statements, and as long as `tag` is "".
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.exec!("update people set age = age + 1 where id = 7")
+  #   if r.is_a?(Postgres::Result)
+  #     r.affected_rows # => 1
+  #   end
+  # end
+  # ```
+  def affected_rows : Int64
+    words = @tag.split(" ")
+    case words[0]
+    when "INSERT", "UPDATE", "DELETE", "MERGE" then words[words.size - 1].to_i64 || 0
+    else
+      0
+    end
+  end
+
+  # The columns, in order; none when the statement gives no rows.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.query!("select 1 as one, 2 as two")
+  #   if r.is_a?(Postgres::Result)
+  #     r.columns.map { |column| column.name } # => ["one", "two"]
+  #   end
+  # end
+  # ```
+  def columns : Array(Column) = @heading.borrow.columns.clone
+
+  # Whether the statement gives rows, if only none this time.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.query!("select 1")
+  #   if r.is_a?(Postgres::Result)
+  #     r.rows? # => true
+  #   end
+  # end
+  # ```
+  def rows? : Bool = @gives_rows
+
+  # The number of the first column named `name`; nil when there's none.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.query!("select 1 as one, 2 as two")
+  #   if r.is_a?(Postgres::Result)
+  #     r.column_index("two") # => 1
+  #   end
+  # end
+  # ```
+  def column_index(name : String) : Int64? = @heading.borrow.index(name)
+end
+
+# A connection to a PostgreSQL server, logged in. One fiber uses it at a
+# time; dropping it closes it.
+#
+# An error the server sends for a statement leaves the connection usable,
+# and so do `Usage` and `Value` errors; inside a transaction the server
+# then refuses everything until a `rollback` (`transaction_failed?`). After
+# a timeout, a cancelled fiber, a broken socket or bytes that make no
+# sense, nobody can know where in the conversation the two sides are, so
+# the connection is closed (`usable?` is false) and later calls give a
+# `Usage` error.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::Connection)
+#   _ = c.exec!("insert into people (name, age) values ($1, $2)", ["Ada", 36] of Postgres::Value)
+#   rows = c.query_all!("select name from people where age > $1", [30] of Postgres::Value)
+#   if rows.is_a?(Array(Postgres::Row))
+#     rows.map { |row| row.string("name") }.size
+#   end
+#   c.close!
+# end
+# ```
+struct Connection
+  private new
+
+  # The server's version as it gives it, such as "19.0".
+  getter server_version : String
+  # The number of the server's process for this connection, which
+  # `pg_stat_activity` and `pg_terminate_backend` use.
+  getter process_id : Int64
+  # Whether the connection is over a Unix socket.
+  @unix : Bool
+  @wire : Wire
+  # What the server last said about transactions.
+  @state : Int64 = STATE_IDLE
+  # A random number that says which statements are this connection's.
+  @identity : UInt64
+  # How many statements were prepared, for the next one's name.
+  @prepared : Int64 = 0
+  # Statements to close when the next command is sent, which saves a round
+  # trip, and how many of those the server has yet to confirm.
+  @to_close : Array(String) = [] of String
+  @closing : Int64 = 0
+
+  # The result being read: whether rows may still come from the server,
+  # and those that have come and weren't given out yet.
+  @reading : Bool = false
+  @heading : Shared(Heading)
+  @no_columns : Shared(Heading)
+  @batch : Shared(Batch)? = nil
+  @next_row : Int64 = 0
+  @row_count : Int64 = 0
+  # What the server called the last statement that ended.
+  @tag : String = ""
+
+  private(drop) def self.open(own options : Options) : Connection | PostgresError | Cancelled
+    unix = options.unix?
+    wire = Wire.over(try dial(options), options.io_timeout, options.max_message)
+    login = Login.new(options: options)
+    session = try login.run!(mut wire)
+    nothing = Shared.new(Heading.of([] of Column))
+    identity = 0_u64
+    Random.secure_bytes(8).each { |b| identity = (identity << 8) | b.to_u64 }
+    Connection.new(
+      server_version: session.version,
+      process_id: session.process_id,
+      unix: unix,
+      wire: wire,
+      identity: identity,
+      heading: nothing.share,
+      no_columns: nothing,
+    )
+  end
+
+  # ----- what the connection is -----
+
+  # Whether it's encrypted with TLS.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.tls? # => false
+  # end
+  # ```
+  def tls? : Bool = @wire.tls?
+
+  # The TLS cipher in use, by OpenSSL's name for it; "" without TLS.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.cipher # => ""
+  # end
+  # ```
+  def cipher : String = @wire.cipher
+
+  # Whether it's over a Unix socket.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.unix? # => true
+  # end
+  # ```
+  def unix? : Bool = @unix
+
+  # Whether it can still be used: false once it's closed or has failed.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.usable? # => true
+  # end
+  # ```
+  def usable? : Bool = @wire.open?
+
+  # Whether a transaction is open, a failed one included, as the server
+  # last said. With rows pending that was before their statement.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.exec!("begin")
+  #   c.in_transaction? # => true
+  # end
+  # ```
+  def in_transaction? : Bool = @state != STATE_IDLE
+
+  # Whether an error has ended the open transaction in all but name: the
+  # server refuses every statement until a `rollback`.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.exec!("begin")
+  #   _ = c.exec!("select 1 / 0")
+  #   c.transaction_failed? # => true
+  # end
+  # ```
+  def transaction_failed? : Bool = @state == STATE_FAILED
+
+  # Whether the last statement's rows haven't all been read. Its end
+  # counts as read once `next_row!` has given nil.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.rows_pending? # => false
+  # end
+  # ```
+  def rows_pending? : Bool = @reading && usable?
+
+  # ----- statements -----
+
+  # Runs a statement and gives its columns, or what it changed. The rows
+  # stay with the server until `next_row!` asks for them; starting another
+  # statement drops those that are left. An error can still come with the
+  # rows, so a statement that changes something and gives rows (`insert
+  # ... returning`) is only done once `next_row!` has given nil.
+  #
+  # `$1` in `sql` stands for the first of `params`, `$2` for the second.
+  # They're sent apart from the statement, so a value is never read as SQL,
+  # and the server decides their types from where they stand; where it
+  # can't, `$1::date` says so. One call runs one statement: several with
+  # `;` between are the server's error.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select name from people where age > $1", [30] of Postgres::Value)
+  # end
+  # ```
+  def query!(sql : String, params : Array(Value) = [] of Value) : Result | PostgresError | Cancelled
+    return PostgresError.usage("a statement can't have a zero byte in it") if sql.includes?("\0")
+    size = try params_size(params)
+    try begin_command!(sql.bytesize + size)
+    # No name, the statement, and no types: those are for the server to
+    # work out.
+    @wire.begin_message!(SEND_PARSE, sql.bytesize + 4)
+    @wire.put_byte!(0_u8)
+    try @wire.put_ended!(sql)
+    @wire.put_int!(0, 2)
+    try put_run!("", params, size)
+    try expect!(LETTER_PARSED)
+    read_result!
+  end
+
+  # Runs a statement for what it does, dropping any rows it gives.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.exec!("insert into people (name) values ($1)", ["Ada"] of Postgres::Value)
+  #   if r.is_a?(Postgres::Result)
+  #     r.tag # => "INSERT 0 1"
+  #   end
+  # end
+  # ```
+  def exec!(sql : String, params : Array(Value) = [] of Value) : Result | PostgresError | Cancelled
+    result = try query!(sql, params)
+    return result if !result.rows?
+    try discard_rows!
+    Result.new(@heading.share, gives_rows: true, tag: @tag)
+  end
+
+  # Runs a statement and gives all its rows at once. When they'd take more
+  # than about `max_bytes` of memory, that's a `TooLarge` error; the
+  # connection still works, and the next statement drops the rows left.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   rows = c.query_all!("select id, name from people")
+  #   if rows.is_a?(Array(Postgres::Row))
+  #     rows.size
+  #   end
+  # end
+  # ```
+  def query_all!(sql : String, params : Array(Value) = [] of Value, max_bytes : Int64 = 67_108_864) : Array(Row) | PostgresError | Cancelled
+    try query!(sql, params)
+    rows = [] of Row
+    used = 0
+    while row = try next_row!
+      used += row.cost
+      if used > max_bytes
+        return PostgresError.of(PostgresError::Kind::TooLarge, "the rows take more than max_bytes (#{max_bytes} bytes): read them one at a time with next_row!")
+      end
+      rows << row
+    end
+    rows
+  end
+
+  # The next row of the last statement; nil after the last one. Rows are
+  # read as they're asked for, so a long result takes little memory.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 1 union select 2")
+  #   while row = c.next_row!
+  #     break if !row.is_a?(Postgres::Row)
+  #     puts row.int64(0)
+  #   end
+  # end
+  # ```
+  def next_row! : Row | Nil | PostgresError | Cancelled
+    while true
+      if @next_row < @row_count
+        if batch = @batch
+          row = Row.new(batch.share, @next_row * @heading.borrow.columns.size)
+          @next_row += 1
+          return row
+        end
+      end
+      if !@reading
+        return usable? ? nil : closed_error
+      end
+      try fetch_rows!(keep: true)
+    end
+    nil
+  end
+
+  # Reads and drops the rows the last statement has left.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   _ = c.query!("select 1 union select 2")
+  #   _ = c.discard_rows!
+  #   c.rows_pending? # => false
+  # end
+  # ```
+  def discard_rows! : Nil | PostgresError | Cancelled
+    return closed_error if !usable?
+    drop_batch!
+    while @reading
+      try fetch_rows!(keep: false)
+    end
+    nil
+  end
+
+  # Prepares a statement for running many times with `execute!`. The
+  # server keeps it until `close_statement!` or the connection's end.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   s = c.prepare!("select name from people where id = $1")
+  #   if s.is_a?(Postgres::Statement)
+  #     _ = c.execute!(s, [7] of Postgres::Value)
+  #   end
+  # end
+  # ```
+  def prepare!(sql : String) : Statement | PostgresError | Cancelled
+    return PostgresError.usage("a statement can't have a zero byte in it") if sql.includes?("\0")
+    try begin_command!(sql.bytesize)
+    @prepared += 1
+    name = "rain_#{@prepared}"
+    @wire.begin_message!(SEND_PARSE, name.bytesize + sql.bytesize + 4)
+    try @wire.put_ended!(name)
+    try @wire.put_ended!(sql)
+    @wire.put_int!(0, 2)
+    @wire.begin_message!(SEND_DESCRIBE, name.bytesize + 2)
+    @wire.put_byte!(83_u8) # S, a statement
+    try @wire.put_ended!(name)
+    try send_command!
+    try expect!(LETTER_PARSED)
+    kind = try take!
+    walk = @wire.scan
+    params = walk.int!(@wire.data, 2)
+    # Their types follow, which the server works out again each time.
+    return garbled!("the answer to preparing a statement") if kind != LETTER_PARAMETERS || walk.failed || walk.rest != params * 4
+    columns = 0
+    kind = try take!
+    if kind == LETTER_COLUMNS
+      found = read_columns(@wire.data, @wire.scan) || return garbled!("the columns' description")
+      columns = found.size
+    elsif kind != LETTER_NO_COLUMNS || !@wire.bare?
+      return garbled!("the answer to preparing a statement")
+    end
+    try finish!
+    Statement.new(name, params, columns, @identity)
+  end
+
+  # Runs a prepared statement, with a value for each of its parameters, and
+  # gives what `query!` gives.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   s = c.prepare!("insert into people (name, age) values ($1, $2)")
+  #   if s.is_a?(Postgres::Statement)
+  #     _ = c.execute!(s, ["Ada", 36] of Postgres::Value)
+  #     _ = c.execute!(s, ["Alan", nil] of Postgres::Value)
+  #   end
+  # end
+  # ```
+  def execute!(stmt : Statement, params : Array(Value) = [] of Value) : Result | PostgresError | Cancelled
+    try check_owner(stmt)
+    if params.size != stmt.param_count
+      return PostgresError.usage("the statement takes #{stmt.param_count} parameters, not #{params.size}")
+    end
+    size = try params_size(params)
+    try begin_command!(size)
+    try put_run!(stmt.name, params, size)
+    read_result!
+  end
+
+  # Lets the server forget a prepared statement. That's told along with
+  # the next command, which saves waiting for an answer.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   s = c.prepare!("select 1")
+  #   if s.is_a?(Postgres::Statement)
+  #     _ = c.close_statement!(s)
+  #   end
+  # end
+  # ```
+  def close_statement!(stmt : Statement) : Nil | PostgresError | Cancelled
+    return closed_error if !usable?
+    try check_owner(stmt)
+    @to_close << stmt.name
+    nil
+  end
+
+  # Asks the server whether it's there.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.ping!.nil? # => true
+  # end
+  # ```
+  def ping! : Nil | PostgresError | Cancelled
+    try begin_command!(0)
+    try send_command!
+    finish!
+  end
+
+  # Says goodbye to the server and closes the connection; an open
+  # transaction is rolled back. Closing one that's closed does nothing.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   c.close!
+  #   c.usable? # => false
+  # end
+  # ```
+  def close! : Nil
+    if usable?
+      drop_batch!
+      @reading = false
+      @wire.begin_message!(SEND_GOODBYE, 0)
+      # Whether it arrives doesn't matter any more.
+      _ = @wire.flush!
+      @wire.close!
+    end
+  end
+
+  # ----- sending -----
+
+  private def closed_error : PostgresError = PostgresError.usage("the connection is closed: it was closed, or an earlier error ended it")
+
+  private def check_owner(stmt : Statement) : Nil | PostgresError
+    return nil if stmt.owner == @identity
+    PostgresError.usage("the statement was prepared on another connection")
+  end
+
+  # Begins a command whose largest message has about `size` bytes, once the
+  # last one's answer has been read to its end.
+  private def begin_command!(size : Int64) : Nil | PostgresError | Cancelled
+    return closed_error if !usable?
+    if size > @wire.max_message
+      return PostgresError.of(PostgresError::Kind::TooLarge, "the statement and its values are larger than max_message (#{@wire.max_message} bytes)")
+    end
+    try discard_rows!
+    while @wire.unread?
+      # What a server may say when nothing was asked: settings, notices,
+      # and that it's ending the connection. `take!` passes over the first
+      # two; anything it gives has no place here.
+      try read_unasked!
+    end
+    @closing = @to_close.size
+    while name = @to_close.shift!
+      @wire.begin_message!(SEND_CLOSE, name.bytesize + 2)
+      @wire.put_byte!(83_u8) # S, a statement
+      try @wire.put_ended!(name)
+    end
+    nil
+  end
+
+  # Gives a statement its values and runs it: everything up to its end.
+  private def put_run!(name : String, params : Array(Value), size : Int64) : Nil | PostgresError | Cancelled
+    # The portal and the statement; a form for each value, 1 for bytes and
+    # 0 for text; the values; and no forms for the columns, which then come
+    # as text.
+    @wire.begin_message!(SEND_BIND, name.bytesize + 8 + params.size * 2 + size)
+    @wire.put_byte!(0_u8)
+    try @wire.put_ended!(name)
+    @wire.put_int!(params.size, 2)
+    params.each { |v| @wire.put_int!(v.is_a?(Array(UInt8)) ? 1 : 0, 2) }
+    @wire.put_int!(params.size, 2)
+    i = 0
+    while i < params.size
+      try put_param!(params[i])
+      i += 1
+    end
+    @wire.put_int!(0, 2)
+    @wire.begin_message!(SEND_DESCRIBE, 2)
+    @wire.put_byte!(80_u8) # P, the portal
+    @wire.put_byte!(0_u8)
+    # The portal, and all its rows.
+    @wire.begin_message!(SEND_EXECUTE, 5)
+    @wire.put_byte!(0_u8)
+    @wire.put_int!(0, 4)
+    send_command!
+  end
+
+  private def put_param!(value : Value) : Nil | PostgresError | Cancelled
+    case value
+    in Nil then @wire.put_int!(4_294_967_295, 4) # -1
+    in Bool
+      @wire.put_int!(1, 4)
+      @wire.put_byte!(value ? 116_u8 : 102_u8) # t or f
+    in Int64
+      text = value.to_s
+      @wire.put_int!(text.bytesize, 4)
+      try @wire.put_text!(text)
+    in Float64
+      text = float_text(value)
+      @wire.put_int!(text.bytesize, 4)
+      try @wire.put_text!(text)
+    in String
+      @wire.put_int!(value.bytesize, 4)
+      try @wire.put_text!(value)
+    in Array(UInt8)
+      @wire.put_int!(value.size, 4)
+      try @wire.put_bytes!(value)
+    end
+    nil
+  end
+
+  # Asks for the end of the exchange, and sends everything.
+  private def send_command! : Nil | PostgresError | Cancelled
+    @wire.begin_message!(SEND_SYNC, 0)
+    try @wire.flush!
+    # The statements that were closed with it come first.
+    while @closing > 0
+      try expect!(LETTER_CLOSED)
+      @closing -= 1
+    end
+    nil
+  end
+
+  # ----- receiving -----
+
+  private def garbled!(what : String) : PostgresError = @wire.fail!(PostgresError.protocol("#{what} can't be read"))
+
+  # Sees to the message just received if it's one that may come at any
+  # time: a notice, a notification, or a setting's new value. Whether it
+  # was.
+  private def aside!(kind : Int64) : Bool | PostgresError
+    if kind == LETTER_SETTING
+      walk = @wire.scan
+      name = walk.text!(@wire.data)
+      value = walk.text!(@wire.data)
+      return garbled!("a setting") if walk.failed || walk.rest > 0
+      if name == "client_encoding" && value != "UTF8"
+        return @wire.fail!(PostgresError.protocol("client_encoding was changed to #{printable(value, 40)}: this driver reads and writes only UTF8"))
+      end
+      return true
+    end
+    kind == LETTER_NOTICE || kind == LETTER_NOTIFICATION
+  end
+
+  # Waits for the next message that belongs to the answer; its letter. An
+  # error is read to its end and given.
+  private def take! : Int64 | PostgresError | Cancelled
+    while true
+      try @wire.receive!
+      kind = @wire.kind
+      return failed! if kind == LETTER_ERROR
+      return kind if !(try aside!(kind))
+    end
+    0
+  end
+
+  # A message that has come though nothing was asked.
+  private def read_unasked! : Nil | PostgresError | Cancelled
+    try @wire.receive!
+    if @wire.kind == LETTER_ERROR
+      error = server_error(@wire.data, @wire.scan)
+      return @wire.fail!(error.parting) if error.server? && error.fatal?
+    elsif try aside!(@wire.kind)
+      return nil
+    end
+    @wire.fail!(PostgresError.protocol("the server sent more than was asked for"))
+  end
+
+  # Waits for the message `letter` stands for, which has nothing in it.
+  private def expect!(letter : Int64) : Nil | PostgresError | Cancelled
+    kind = try take!
+    return garbled!("the server's answer") if kind != letter || !@wire.bare?
+    nil
+  end
+
+  # The server's error in the message just received. The server passes over
+  # what it was sent up to the command's end, so once it's ready again so
+  # is the connection.
+  private def failed! : PostgresError | Cancelled
+    @reading = false
+    @closing = 0
+    error = server_error(@wire.data, @wire.scan)
+    return @wire.fail!(error) if !error.server?
+    return @wire.fail!(error.parting) if error.fatal?
+    while true
+      try @wire.receive!
+      kind = @wire.kind
+      if kind == LETTER_ERROR
+        later = server_error(@wire.data, @wire.scan)
+        return @wire.fail!(later.fatal? ? later.parting : PostgresError.protocol("the server sent a second error for one statement"))
+      end
+      break if !(try aside!(kind))
+    end
+    try read_ready!
+    error
+  end
+
+  # Reads the "ready" that ends every exchange, which is the message just
+  # received.
+  private def read_ready! : Nil | PostgresError
+    walk = @wire.scan
+    state = walk.int!(@wire.data, 1)
+    if @wire.kind != LETTER_READY || walk.failed || walk.rest > 0 || (state != STATE_IDLE && state != STATE_IN_TRANSACTION && state != STATE_FAILED)
+      return garbled!("the end of the server's answer")
+    end
+    @state = state
+    nil
+  end
+
+  private def finish! : Nil | PostgresError | Cancelled
+    try take!
+    read_ready!
+  end
+
+  # What a statement gives, once it has been given its values: columns with
+  # rows to follow, or what it did.
+  private def read_result! : Result | PostgresError | Cancelled
+    try expect!(LETTER_BOUND)
+    kind = try take!
+    if kind == LETTER_COLUMNS
+      columns = read_columns(@wire.data, @wire.scan) || return garbled!("the columns' description")
+      @heading = Shared.new(Heading.of(columns))
+      @reading = true
+      return Result.new(@heading.share, gives_rows: true, tag: "")
+    end
+    return garbled!("the server's answer") if kind != LETTER_NO_COLUMNS || !@wire.bare?
+    kind = try take!
+    return refuse_copy!(kind) if kind == LETTER_COPY_IN || kind == LETTER_COPY_OUT
+    try read_done!(kind)
+    try finish!
+    Result.new(@no_columns.share, gives_rows: false, tag: @tag)
+  end
+
+  # Reads the message that ends a statement, just received: what it did, or
+  # that there was none.
+  private def read_done!(kind : Int64) : Nil | PostgresError
+    if kind == LETTER_EMPTY && @wire.bare?
+      @tag = ""
+      return nil
+    end
+    walk = @wire.scan
+    @tag = printable(walk.text!(@wire.data), 100)
+    return garbled!("the server's answer") if kind != LETTER_DONE || walk.failed || walk.rest > 0
+    nil
+  end
+
+  # Ends a COPY, which this driver doesn't do, so that the connection stays
+  # usable: one that wants data is told there's none, and what one sends is
+  # read and dropped.
+  private def refuse_copy!(kind : Int64) : PostgresError | Cancelled
+    why = PostgresError.usage("COPY to or from the client isn't supported")
+    if kind == LETTER_COPY_IN
+      # The server passed over the command's end while it waited for data,
+      # so it needs another.
+      text = "not supported by this client"
+      @wire.begin_message!(SEND_COPY_FAIL, text.bytesize + 1)
+      try @wire.put_ended!(text)
+      @wire.begin_message!(SEND_SYNC, 0)
+      try @wire.flush!
+      ended = take!
+      case ended
+      in Int64 then return garbled!("the server's answer")
+      in Cancelled then return ended
+      in PostgresError then return ended.server? ? why : ended
+      end
+    end
+    while true
+      next_kind = try take!
+      break if next_kind == LETTER_COPY_ENDED && @wire.bare?
+      return garbled!("the server's answer") if next_kind != LETTER_COPY_DATA
+    end
+    try read_done!(try take!)
+    try finish!
+    why
+  end
+
+  private def drop_batch!
+    @batch = nil
+    @next_row = 0
+    @row_count = 0
+  end
+
+  # Waits for more rows and takes all that have come, or reads the
+  # result's end. Rows are checked here, whether they're kept or not.
+  private def fetch_rows!(keep : Bool) : Nil | PostgresError | Cancelled
+    drop_batch!
+    cells = [] of Int32
+    count = @heading.borrow.columns.size
+    rows = 0
+    while true
+      if rows > 0
+        @wire.take_ready!
+      else
+        kind = try take!
+        if kind != LETTER_ROW
+          @reading = false
+          try read_done!(kind)
+          return finish!
+        end
+      end
+      return garbled!("a row") if !split_row(@wire.data, @wire.from, @wire.stop, count, mut cells)
+      rows += 1
+      cells.clear! if !keep
+      # Whatever isn't a row is left for the next call.
+      break if !@wire.ready? || @wire.next_kind != LETTER_ROW
+    end
+    if keep
+      @row_count = rows
+      types = @heading.borrow.columns.map { |column| column.type_oid }
+      @batch = Shared.new(Batch.new(@wire.take_data!, cells, @heading.share, types))
+    end
+    nil
+  end
+end
+
+# How many bytes the values take in a message, each with its length; an
+# error for what can't be sent.
+private def params_size(params : Array(Value)) : Int64 | PostgresError
+  return PostgresError.usage("a statement can have #{MAX_PARAMS} parameters, not #{params.size}") if params.size > MAX_PARAMS
+  total = 0
+  i = 0
+  while i < params.size
+    total += 4
+    case value = params[i]
+    in Nil then nil
+    in Bool then total += 1
+    in Int64 then total += value.to_s.bytesize
+    in Float64 then total += float_text(value).bytesize
+    in String
+      # The server's text has none, and refuses one less clearly.
+      return PostgresError.usage("parameter $#{i + 1} has a zero byte in it, which text can't have; send it as bytes") if value.includes?("\0")
+      total += value.bytesize
+    in Array(UInt8) then total += value.size
+    end
+    i += 1
+  end
+  total
+end
+
+# A number in the shortest digits that give it back, with the server's
+# words for those that have no digits.
+private def float_text(value : Float64) : String
+  return "NaN" if value != value
+  return value > 0.0 ? "Infinity" : "-Infinity" if !value.finite?
+  value.to_s
+end
+
+# The connected socket `options` name.
+private def dial(options : Options) : TcpStream | PostgresError | Cancelled
+  if folder = options.socket
+    path = "#{folder.chomp("/")}/.s.PGSQL.#{options.port}"
+    fd = Net.connect_unix(path)
+    return PostgresError.from_io(PostgresError::Kind::Connect, "connecting to #{printable(path, 200)}", IoError.net(fd)) if fd < 0
+    # A stream is a stream: plain reading works the same on it.
+    return TcpStream.from_descriptor(fd)
+  end
+  made = TcpStream.connect(options.host, options.port)
+  case made
+  in TcpStream then made
+  in Cancelled then made
+  in IoError then PostgresError.from_io(PostgresError::Kind::Connect, "connecting to #{printable(options.host, 200)}:#{options.port}", made)
+  end
+end

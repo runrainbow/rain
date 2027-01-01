@@ -1,0 +1,447 @@
+require "base64"
+require "digest"
+require "tls"
+require "./connection"
+require "./client/client"
+require "./client/errors"
+require "./client/request"
+require "./client/text"
+require "./client/url"
+
+# WebSockets (RFC 6455). The server side: `Http::Server.new(handler,
+# websocket: proc)` answers a request that asks to upgrade with a 101, then
+# hands the connection to the proc as a `WebSocket`. Messages are text.
+#
+#     sockets = ->(req : Http::Request, ws : Http::WebSocket) {
+#       while true
+#         m = ws.receive
+#         break unless m.is_a?(String)
+#         ws.send("you said " + m)
+#       end
+#     }
+#     server = Http::Server.new(handler, websocket: sockets)
+#
+# The client side: `WebSocket.connect(url)` opens one
+# to a `ws://` or `wss://` URL and gives the same `WebSocket`, which then
+# masks what it sends, as RFC 6455 requires of clients.
+#
+#     ws = try Http::WebSocket.connect("wss://example.com/socket", headers: {"authorization" => "Bearer t"})
+#     try ws.send("hello")
+#     reply = try ws.receive
+
+# What RFC 6455 appends to the client's key before hashing it.
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# The largest message a socket reads; a larger one closes it (1009).
+WEBSOCKET_MAX = 1_048_576
+
+# An open WebSocket. `send` and `receive` work through a read-only borrow,
+# so over plain HTTP one fiber can wait for messages while another sends.
+# Over HTTPS one fiber at a time may use it: a TLS connection can't be
+# used by two fibers at once, and a `send` while another fiber waits in
+# `receive` panics (R0109).
+#
+# ```rain
+# require "http"
+#
+# Http::WebSocket.accept_key("dGhlIHNhbXBsZSBub25jZQ==") # => "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+# ```
+struct WebSocket
+  @conn : Connection
+  # Whether this end is the client (`connect`): it masks every frame it
+  # sends and refuses masked frames, the mirror of the server's rules.
+  private(drop) getter client : Bool = false
+
+  # Opens a WebSocket to `url` (`ws://` or `wss://`, the latter over
+  # `Tls::Context.client`), sending `headers` with the upgrade request
+  # (an `authorization`, say). The answer must be a 101 that agrees to
+  # upgrade and returns the right `sec-websocket-accept`, with no
+  # extension or protocol this side didn't ask for; anything else is a
+  # `ClientError` naming the status line. `deny_private` refuses
+  # addresses outside the public internet, as `Client#deny_private`
+  # does. Connecting and the handshake must finish within `timeout` (30
+  # seconds unless given; nil waits as long as it takes); after that the
+  # socket has no deadline but what `send` and `receive` are given.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::WebSocket.connect("http://example.com/").is_a?(Http::ClientError) # => true
+  # Http::WebSocket.connect("ws://127.0.0.1:9/", deny_private: true).is_a?(Http::ClientError) # => true
+  # ```
+  def self.connect(url : String, headers : Hash(String, String) = {} of String => String, deny_private : Bool = false, timeout : Duration? = 30.seconds) : WebSocket | ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    http_url = if url.starts_with?("wss://")
+                 "https://" + url[6, url.size - 6]
+               elsif url.starts_with?("ws://")
+                 "http://" + url[5, url.size - 5]
+               else
+                 return ClientError.new("Not a WebSocket URL (ws:// or wss://): #{quoted_url(url)}")
+               end
+    place = try read_url(http_url)
+    key = Base64.strict_encode_bytes(Random.secure_bytes(16))
+    all = {} of String => String
+    headers.each do |k, v|
+      name = k.downcase
+      skip = name == "upgrade" || name == "connection" || name.starts_with?("sec-websocket-")
+      all[k.clone] = v.clone unless skip
+    end
+    all["upgrade"] = "websocket"
+    all["connection"] = "Upgrade"
+    all["sec-websocket-key"] = key.clone
+    all["sec-websocket-version"] = "13"
+    host = host_field(place.host, place.port, secure: place.secure, local: false)
+    head = try make_head("GET", place.target, host, all, 0)
+    tls = place.secure ? try Tls::Context.client : nil
+    if limit = timeout
+      scope(timeout: limit) do |s|
+        f = s.spawn { WebSocket.open(place.host, place.port, tls, deny_private, head.text, key) }
+        f.wait
+      end
+    else
+      WebSocket.open(place.host, place.port, tls, deny_private, head.text, key)
+    end
+  end
+
+  # Connects, sends the upgrade request and checks the answer. The
+  # answer's head is read a byte at a time, so no frame the server sends
+  # right after it is read into a buffer the socket wouldn't see.
+  private def self.open(host : String, port : Int64, tls : Tls::Context?, deny_private : Bool, head : String, key : String) : WebSocket | ClientError | Tls::TlsError | IoError | Cancelled
+    link = try Client.open(host, port, tls, nil, deny_private)
+    conn = link.into_conn
+    try conn.write(head)
+    reply = ""
+    while !reply.ends_with?("\r\n\r\n")
+      return ClientError.new("The WebSocket handshake's answer is too long") if reply.bytesize > 16384
+      chunk = try conn.read(1)
+      return ClientError.new("The server closed the connection during the WebSocket handshake") if chunk.empty?
+      reply << chunk
+    end
+    lines = reply.split("\r\n")
+    status = lines[0].clone
+    parts = status.split(" ")
+    return ClientError.new("The server didn't upgrade to a WebSocket: #{quoted(status)}") unless parts.size >= 2 && parts[1] == "101"
+    upgrade = ""
+    connection = ""
+    accept = ""
+    extra = ""
+    lines.each do |line|
+      colon = line.index_of(":")
+      if colon > 0
+        field = line[0, colon].strip.downcase
+        value = line[colon + 1, line.size - colon - 1].strip
+        upgrade = value.clone if field == "upgrade"
+        connection = value.clone if field == "connection"
+        accept = value.clone if field == "sec-websocket-accept"
+        extra = field.clone if field == "sec-websocket-extensions" || field == "sec-websocket-protocol"
+      end
+    end
+    return ClientError.new("The server's 101 doesn't upgrade to websocket: #{quoted(upgrade)}") unless same_word?(upgrade, "websocket")
+    agreed = false
+    connection.split(",").each { |t| agreed = true if same_word?(t.strip, "upgrade") }
+    return ClientError.new("The server's 101 has no `connection: upgrade`") unless agreed
+    return ClientError.new("The server's sec-websocket-accept doesn't match the key sent") unless accept == WebSocket.accept_key(key)
+    return ClientError.new("The server chose a #{extra} this client didn't ask for") unless extra.empty?
+    WebSocket.new(conn, client: true)
+  end
+
+  # The `sec-websocket-accept` value for a client's `sec-websocket-key`.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::WebSocket.accept_key("x3JJHMbDL1EzLkh9GBhXDw==") # => "HSmrc0sMlYUkAGmm5OPpG2HaGWk="
+  # ```
+  def self.accept_key(key : String) : String
+    Base64.strict_encode_bytes(Digest::Sha1.digest(key + WEBSOCKET_GUID))
+  end
+
+  # Sends a text message.
+  #
+  # ```rain
+  # require "http"
+  #
+  # hello = ->(req : Http::Request, ws : Http::WebSocket) {
+  # _ =   ws.send("hello from #{req.path}")
+  #   nil
+  # }
+  # server = Http::Server.new(websocket: hello) { |req| Http::Response.text("hi") }
+  # _ = server.listen(8080) if Os.args.size > 1000
+  # ```
+  #
+  # With `deadline:` (a `Time.monotonic` value), a client that doesn't
+  # read can't hold the send past it: an `IoError` of kind `TimedOut`.
+  def send(text : String, deadline : Duration? = nil) : Nil | IoError | Cancelled
+    @conn.write_bytes(out_frame(0x1_u8, text.bytes), deadline: deadline)
+  end
+
+  # The next text message; nil once the other side closes, or sends
+  # something this side doesn't take (a binary message, a message over
+  # `WEBSOCKET_MAX` bytes, a frame that breaks the protocol), after
+  # closing it with the reason. Pings are answered on the way.
+  #
+  # Closed as RFC 6455 says (2026-11-02, security review finding 28): 1007
+  # for a text message or close reason that isn't UTF-8; 1002 for a
+  # continuation with no message to continue, a new message inside a
+  # fragmented one, a control frame (close, ping, pong) that's fragmented
+  # or over 125 bytes, a close frame of one byte or with a code no
+  # endpoint may send, an unknown opcode, an unmasked frame or RSV bits.
+  #
+  # ```rain
+  # require "http"
+  #
+  # echo = ->(req : Http::Request, ws : Http::WebSocket) {
+  #   while true
+  #     m = ws.receive
+  #     break unless m.is_a?(String)
+  # _ =     ws.send(m)
+  #   end
+  # }
+  # server = Http::Server.new(websocket: echo) { |req| Http::Response.text("hi") }
+  # _ = server.listen(8080) if Os.args.size > 1000
+  # ```
+  #
+  # A socket waits for its next message as long as it takes unless given
+  # `deadline:` (a `Time.monotonic` value): past it, an `IoError` of kind
+  # `TimedOut`, so a client that sends nothing, or a message a byte at a
+  # time, can't hold a connection for ever (HTTP security review
+  # 2026-11-04). Pongs answered on the way are due by it too.
+  def receive(deadline : Duration? = nil) : String | Nil | IoError | Cancelled
+    message = [] of UInt8
+    # Whether a text message has started and not finished.
+    open = false
+    # The code to close with when a frame is refused; every refusal goes
+    # through the one `close_with` below.
+    refuse = 0
+    while refuse == 0
+      head = try WebSocket.read_exact(@conn, 2, deadline)
+      return nil if head.nil?
+      fin = (head[0] & 0x80_u8) != 0_u8
+      opcode = head[0] & 0x0f_u8
+      masked = (head[1] & 0x80_u8) != 0_u8
+      size = (head[1] & 0x7f_u8).to_i64
+      if size == 126
+        b = try WebSocket.read_exact(@conn, 2, deadline)
+        return nil if b.nil?
+        size = b[0].to_i64 * 256 + b[1].to_i64
+      elsif size == 127
+        b = try WebSocket.read_exact(@conn, 8, deadline)
+        return nil if b.nil?
+        size = 0
+        b.each { |x| size = size * 256 + x.to_i64 if size <= WEBSOCKET_MAX }
+      end
+      if size > WEBSOCKET_MAX || message.size + size > WEBSOCKET_MAX
+        refuse = 1009
+        next
+      end
+      key = [0_u8, 0_u8, 0_u8, 0_u8]
+      if masked
+        k = try WebSocket.read_exact(@conn, 4, deadline)
+        return nil if k.nil?
+        key = k
+      end
+      # Read whole before it's refused, so the connection ends cleanly.
+      payload = try WebSocket.read_exact(@conn, size, deadline)
+      return nil if payload.nil?
+      refuse = WebSocket.refusal(head[0], masked, size, open, @client)
+      next if refuse != 0
+      i = 0
+      while i < payload.size
+        payload[i] = payload[i] ^ key[i % 4]
+        i += 1
+      end
+      if opcode == 0x8_u8
+        # Close: answer with its code, then the conversation is over.
+        refuse = WebSocket.close_refusal(payload)
+        next if refuse != 0
+        echo = payload.size >= 2 ? payload[0, 2] : [] of UInt8
+        try @conn.write_bytes(out_frame(0x8_u8, echo), deadline: deadline)
+        return nil
+      elsif opcode == 0x9_u8
+        try @conn.write_bytes(out_frame(0xa_u8, payload), deadline: deadline)
+      elsif opcode == 0x1_u8 || opcode == 0x0_u8
+        payload.each { |x| message << x }
+        open = !fin
+        if fin
+          return String.from_bytes(message) if WebSocket.utf8?(message)
+          refuse = 1007
+        end
+      end
+    end
+    try close_with(refuse, deadline)
+    nil
+  end
+
+  # The code to close with for a frame with first byte `b0` (FIN, RSV bits
+  # and opcode), or 0 if it's taken: clients must mask every frame and
+  # servers must mask none (`client` is whether this end is the client), RSV
+  # bits mean extensions this side never agreed to, control frames are
+  # whole and at most 125 bytes, a continuation needs a message to
+  # continue (`open`) and a new message can't start inside one, binary
+  # messages aren't taken (1003), and other opcodes are unknown.
+  private def self.refusal(b0 : UInt8, masked : Bool, size : Int64, open : Bool, client : Bool) : Int64
+    fin = (b0 & 0x80_u8) != 0_u8
+    opcode = b0 & 0x0f_u8
+    return 1002 if masked == client || (b0 & 0x70_u8) != 0_u8
+    return 1002 if opcode >= 0x8_u8 && (!fin || size > 125)
+    return 1003 if opcode == 0x2_u8
+    return 1002 if (opcode == 0x0_u8 || opcode == 0x1_u8) && (opcode == 0x0_u8) != open
+    return 0 if opcode <= 0x1_u8 || (opcode >= 0x8_u8 && opcode <= 0xa_u8)
+    1002
+  end
+
+  # The code to close with for a close frame's payload, or 0 to answer it:
+  # one byte, a code no endpoint may send, or a reason that isn't UTF-8 is
+  # refused.
+  private def self.close_refusal(payload : Array(UInt8)) : Int64
+    return 1002 if payload.size == 1
+    return 0 if payload.size == 0
+    code = payload[0].to_i64 * 256 + payload[1].to_i64
+    return 1002 unless WebSocket.close_code?(code)
+    WebSocket.utf8?(payload[2, payload.size - 2]) ? 0_i64 : 1007_i64
+  end
+
+  # Closes the socket normally (1000); the connection ends when the proc
+  # returns.
+  #
+  # ```rain
+  # require "http"
+  #
+  # bye = ->(req : Http::Request, ws : Http::WebSocket) {
+  # _ =   ws.send("bye")
+  # _ =   ws.close
+  #   nil
+  # }
+  # server = Http::Server.new(websocket: bye) { |req| Http::Response.text("hi") }
+  # _ = server.listen(8080) if Os.args.size > 1000
+  # ```
+  def close : Nil | IoError | Cancelled
+    try close_with(1000, nil)
+    nil
+  end
+
+  # Sends a ping; the other side answers with a pong, which `receive`
+  # skips. A quiet connection stays open through proxies that drop idle
+  # ones, and a side that pings now and then and reads with a deadline
+  # finds out when the other has gone.
+  #
+  # ```rain
+  # require "http"
+  #
+  # alive = ->(req : Http::Request, ws : Http::WebSocket) {
+  # _ =   ws.ping
+  #   nil
+  # }
+  # server = Http::Server.new(websocket: alive) { |req| Http::Response.text("hi") }
+  # _ = server.listen(8080) if Os.args.size > 1000
+  # ```
+  def ping(deadline : Duration? = nil) : Nil | IoError | Cancelled
+    @conn.write_bytes(out_frame(0x9_u8, [] of UInt8), deadline: deadline)
+  end
+
+  # Whether a close frame may carry `code` (RFC 6455 section 7.4): the
+  # defined codes but those only for reports (1004-1006, 1015), and the
+  # ranges for libraries and applications (3000-4999).
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::WebSocket.close_code?(1000) # => true
+  # Http::WebSocket.close_code?(1005) # => false
+  # Http::WebSocket.close_code?(4999) # => true
+  # Http::WebSocket.close_code?(999) # => false
+  # ```
+  def self.close_code?(code : Int64) : Bool
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)
+  end
+
+  # Whether the bytes are UTF-8: what `String.from_bytes` makes of them
+  # (each invalid sequence becomes U+FFFD) is the same bytes.
+  private def self.utf8?(bytes : Array(UInt8)) : Bool
+    String.from_bytes(bytes).bytes == bytes
+  end
+
+  # Sends a close frame with a status code, by `deadline`: a side that
+  # reads nothing mustn't hold a `receive` that refuses its frame.
+  private def close_with(code : Int64, deadline : Duration?) : Nil | IoError | Cancelled
+    @conn.write_bytes(out_frame(0x8_u8, [(code // 256).to_u8, (code % 256).to_u8]), deadline: deadline)
+  end
+
+  # A frame as this end sends it: masked with a fresh random key from a
+  # client, plain from a server.
+  private def out_frame(opcode : UInt8, payload : Array(UInt8)) : Array(UInt8)
+    return WebSocket.masked_frame(opcode, payload, Random.secure_bytes(4)) if @client
+    WebSocket.frame(opcode, payload)
+  end
+
+  # One final frame masked with `key` (four bytes), as a client sends it.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::WebSocket.masked_frame(0x1_u8, "hi".bytes, [1_u8, 2_u8, 3_u8, 4_u8]) # => [129, 130, 1, 2, 3, 4, 105, 107]
+  # ```
+  def self.masked_frame(opcode : UInt8, payload : Array(UInt8), key : Array(UInt8)) : Array(UInt8)
+    plain = WebSocket.frame(opcode, [] of UInt8)
+    out = [plain[0]]
+    n = payload.size
+    if n < 126
+      out << (0x80 | n).to_u8
+    elsif n < 65536
+      out << 254_u8
+      out << (n // 256).to_u8
+      out << (n % 256).to_u8
+    else
+      out << 255_u8
+      shift = 56
+      while shift >= 0
+        out << ((n >> shift) & 0xff).to_u8
+        shift -= 8
+      end
+    end
+    key.each { |b| out << b }
+    i = 0
+    while i < n
+      out << (payload[i] ^ key[i % 4])
+      i += 1
+    end
+    out
+  end
+
+  # One unmasked frame, final, with its payload (servers never mask).
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::WebSocket.frame(0x1_u8, "hi".bytes) # => [129, 2, 104, 105]
+  # ```
+  def self.frame(opcode : UInt8, payload : Array(UInt8)) : Array(UInt8)
+    out = [0x80_u8 | opcode]
+    n = payload.size
+    if n < 126
+      out << n.to_u8
+    elsif n < 65536
+      out << 126_u8
+      out << (n // 256).to_u8
+      out << (n % 256).to_u8
+    else
+      out << 127_u8
+      shift = 56
+      while shift >= 0
+        out << ((n >> shift) & 0xff).to_u8
+        shift -= 8
+      end
+    end
+    payload.each { |b| out << b }
+    out
+  end
+
+  # Exactly `n` bytes, or nil if the connection ends first.
+  private def self.read_exact(conn : Connection, n : Int64, deadline : Duration?) : Array(UInt8) | Nil | IoError | Cancelled
+    out = [] of UInt8
+    while out.size < n
+      chunk = try conn.read_bytes(n - out.size, deadline: deadline)
+      return nil if chunk.empty?
+      chunk.each { |b| out << b }
+    end
+    out
+  end
+end

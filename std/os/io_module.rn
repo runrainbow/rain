@@ -1,0 +1,411 @@
+require "./io/line_search"
+require "./io/loan"
+require "./io/utf8"
+require "./io/window"
+
+# The most bytes the methods here ask a stream for at once, so that a count
+# from outside takes no memory before its bytes come.
+private PIECE = 65_536
+
+# What the first look for a line's end asks for; each further one asks for
+# twice as much.
+private FIRST_LOOK = 256
+
+# A stream of bytes. A type includes it and gives three methods, and gets
+# lines, characters, exact counts and the rest from them:
+#
+# - `read_bytes(max)`: up to `max` bytes, waiting until there's at least
+#   one; none means the end.
+# - `write(bytes)`: all of them.
+# - `unread(count)`: the last `count` bytes read come again.
+#
+# An error ends a call as soon as it comes, and what the call had read of a
+# line is given back, so nothing is lost.
+#
+# ```rain
+# io = Io::Memory.from("one\ntwo\n")
+# io.gets # => "one"
+# io.read # => "two\n"
+# ```
+module Io
+  # Up to `max` bytes; none only at the end (or if `max` is 0 or less).
+  #
+  # ```rain
+  # io = Io::Memory.from("abc")
+  # io.read_bytes(2) # => [97, 98]
+  # io.read_bytes(2) # => [99]
+  # io.read_bytes(2) # => []
+  # ```
+  abstract def read_bytes(max : Int64) : Array(UInt8) | IoError
+
+  # Writes all the bytes.
+  #
+  # ```rain
+  # io = Io::Memory.new
+  # io.write([104_u8, 105_u8]) # => nil
+  # io.to_s # => "hi"
+  # ```
+  abstract def write(bytes : Array(UInt8)) : Nil | IoError
+
+  # Makes the last `count` bytes that were read come again.
+  #
+  # ```rain
+  # io = Io::Memory.from("abc")
+  # _ = io.read_bytes(3)
+  # io.unread(2) # => nil
+  # io.read # => "bc"
+  # ```
+  abstract def unread(count : Int64) : Nil | IoError
+
+  # Everything left, as text (invalid UTF-8 becomes U+FFFD).
+  #
+  # ```rain
+  # Io::Memory.from("a\nb").read # => "a\nb"
+  # ```
+  def read : String | IoError
+    String.from_bytes(try read_rest)
+  end
+
+  # Everything left, as bytes.
+  #
+  # ```rain
+  # Io::Memory.from("hi").read_rest # => [104, 105]
+  # ```
+  def read_rest : Array(UInt8) | IoError
+    all = [] of UInt8
+    while true
+      # Never more than has come already, but for the first piece.
+      more = try read_bytes(Math.max(PIECE, all.size))
+      return all if more.empty?
+      all.concat!(more)
+    end
+    all
+  end
+
+  # The next line, or nil at the end. `chomp` leaves out its `\n` or
+  # `\r\n`. With a `limit`, a longer line comes in parts of that many bytes,
+  # and up to three more so that no part ends inside a character.
+  #
+  # ```rain
+  # io = Io::Memory.from("one\r\ntwo")
+  # io.gets # => "one"
+  # io.gets(limit: 2) # => "tw"
+  # io.gets # => "o"
+  # io.gets # => nil
+  # ```
+  def gets(chomp : Bool = true, limit : Int64 = -1) : String | Nil | IoError
+    gets_until("\n", chomp, limit)
+  end
+
+  # What comes next up to and with `delimiter`, or all that's left if it
+  # doesn't come (or is empty); nil at the end. `chomp` leaves the
+  # delimiter out. `limit` is as for `gets`: 0 gives `""`, and a number
+  # below -1 (no limit) panics.
+  #
+  # ```rain
+  # io = Io::Memory.from("a, b, c")
+  # io.gets_until(", ") # => "a, "
+  # io.gets_until(", ", chomp: true) # => "b"
+  # io.gets_until(", ") # => "c"
+  # io.gets_until(", ") # => nil
+  # ```
+  def gets_until(delimiter : String, chomp : Bool = false, limit : Int64 = -1) : String | Nil | IoError
+    return "" if no_room?(limit)
+    search = IoLineSearch.of(delimiter, limit)
+    window = IoWindow.new
+    look = FIRST_LOOK
+    size = -1
+    while size < 0
+      more = read_bytes(look)
+      if more.is_a?(IoError)
+        # The error matters more than whether the bytes could go back.
+        _ = unread(window.left) if window.left > 0
+        return more
+      end
+      ended = more.empty?
+      window.add!(more)
+      size = window.line_size!(mut search, delimiter, ended)
+      look = Math.min(look * 2, PIECE)
+    end
+    line = window.line!(size, search, delimiter, chomp)
+    try unread(window.left) if window.left > 0
+    line
+  end
+
+  # Whether a line with this limit has no room at all. A limit below -1 is
+  # a mistake in the program.
+  private(drop) def no_room?(limit : Int64) : Bool
+    panic("Negative limit") if limit < -1
+    limit == 0
+  end
+
+  # `gets`, with an `EndOfFile` error at the end instead of nil.
+  #
+  # ```rain
+  # io = Io::Memory.from("one\n")
+  # io.read_line # => "one"
+  # r = io.read_line
+  # r.is_a?(IoError) && r.kind == IoError::Kind::EndOfFile # => true
+  # ```
+  def read_line(chomp : Bool = true, limit : Int64 = -1) : String | IoError
+    read_line_until("\n", chomp, limit)
+  end
+
+  # `gets_until`, with an `EndOfFile` error at the end instead of nil.
+  #
+  # ```rain
+  # io = Io::Memory.from("a;b")
+  # io.read_line_until(";", chomp: true) # => "a"
+  # io.read_line_until(";", chomp: true) # => "b"
+  # io.read_line_until(";").is_a?(IoError) # => true
+  # ```
+  def read_line_until(delimiter : String, chomp : Bool = false, limit : Int64 = -1) : String | IoError
+    line = try gets_until(delimiter, chomp, limit)
+    line.nil? ? IoError.end_of_file : line
+  end
+
+  # Runs the block with each character left.
+  #
+  # ```rain
+  # seen = [] of Char
+  # Io::Memory.from("añ").each_char { |c| seen << c } # => nil
+  # seen # => ['a', 'ñ']
+  # ```
+  def each_char(& : Char -> Nil) : Nil | IoError
+    pace = IoLoanPace.new
+    while true
+      c = try read_char
+      return nil if c.nil?
+      yield c
+      next if pace.resting!
+      loan = lend_ahead(pace.most)
+      next if loan.nil?
+      pace.ended!(used_up: loan.borrow.each_char { |d| yield d })
+    end
+    nil
+  end
+
+  # Runs the block with each byte left.
+  #
+  # ```rain
+  # sum = 0
+  # Io::Memory.from("ab").each_byte { |b| sum += b.to_i64 } # => nil
+  # sum # => 195
+  # ```
+  def each_byte(& : UInt8 -> Nil) : Nil | IoError
+    pace = IoLoanPace.new
+    while true
+      byte = try read_byte
+      return nil if byte.nil?
+      yield byte
+      next if pace.resting!
+      loan = lend_ahead(pace.most)
+      next if loan.nil?
+      pace.ended!(used_up: loan.borrow.each_byte { |b| yield b })
+    end
+    nil
+  end
+
+  # The next bytes, up to `most`, for a loop to go through without asking
+  # for each; nil if none are at hand. Only `File` and `Memory` have some.
+  private(drop) def lend_ahead(most : Int64) : Shared(IoLoan)? = nil
+
+  # Runs the block with each line left, without its line ending if `chomp`.
+  #
+  # ```rain
+  # lines = [] of String
+  # Io::Memory.from("a\nb").each_line { |line| lines << line } # => nil
+  # lines # => ["a", "b"]
+  # ```
+  def each_line(chomp : Bool = true, & : String -> Nil) : Nil | IoError
+    while true
+      line = try gets(chomp)
+      return nil if line.nil?
+      yield line
+    end
+    nil
+  end
+
+  # The next byte, or nil at the end.
+  #
+  # ```rain
+  # io = Io::Memory.from("a")
+  # io.read_byte # => 97
+  # io.read_byte # => nil
+  # ```
+  def read_byte : UInt8 | Nil | IoError
+    byte = try read_bytes(1)
+    byte.empty? ? nil : byte[0]
+  end
+
+  # The next character, or nil at the end. Bytes that aren't UTF-8, or
+  # break off inside a character, are an `InvalidInput` error; reading on
+  # goes on behind them.
+  #
+  # ```rain
+  # io = Io::Memory.from("é!")
+  # io.read_char # => 'é'
+  # io.read_char # => '!'
+  # io.read_char # => nil
+  # ```
+  def read_char : Char | Nil | IoError
+    window = IoWindow.new
+    # Byte by byte, so that at most one is read too many.
+    while window.char_open?
+      more = try read_bytes(1)
+      break if more.empty?
+      window.add!(more)
+    end
+    c = window.char!
+    try unread(window.left) if window.left > 0
+    c
+  end
+
+  # Exactly `bytesize` bytes as text, or an `EndOfFile` error. A negative
+  # number panics.
+  #
+  # ```rain
+  # io = Io::Memory.from("hello")
+  # io.read_string(4) # => "hell"
+  # io.read_string(4).is_a?(IoError) # => true
+  # ```
+  def read_string(bytesize : Int64) : String | IoError
+    String.from_bytes(try read_fully(bytesize))
+  end
+
+  # Exactly `count` bytes, or an `EndOfFile` error. A negative count
+  # panics. A count that's far too big takes no more memory than the bytes
+  # that come.
+  #
+  # ```rain
+  # io = Io::Memory.from("hello")
+  # io.read_fully(2) # => [104, 101]
+  # io.read_fully(Int64::MAX).is_a?(IoError) # => true
+  # ```
+  def read_fully(count : Int64) : Array(UInt8) | IoError
+    panic("Negative count") if count < 0
+    all = [] of UInt8
+    while all.size < count
+      more = try read_bytes(Math.min(count - all.size, Math.max(PIECE, all.size)))
+      return IoError.end_of_file if more.empty?
+      all.concat!(more)
+    end
+    all
+  end
+
+  # Reads past exactly `count` bytes, or gives an `EndOfFile` error. A
+  # negative count panics.
+  #
+  # ```rain
+  # io = Io::Memory.from("hello")
+  # io.skip(3) # => nil
+  # io.read # => "lo"
+  # ```
+  def skip(count : Int64) : Nil | IoError
+    panic("Negative count") if count < 0
+    left = count
+    while left > 0
+      passed = try read_bytes(Math.min(left, PIECE))
+      return IoError.end_of_file if passed.empty?
+      left -= passed.size
+    end
+    nil
+  end
+
+  # Reads to the end and keeps nothing.
+  #
+  # ```rain
+  # io = Io::Memory.from("hello")
+  # io.skip_to_end # => nil
+  # io.read # => ""
+  # ```
+  def skip_to_end : Nil | IoError
+    while true
+      passed = try read_bytes(PIECE)
+      return nil if passed.empty?
+    end
+    nil
+  end
+
+  # Writes text.
+  #
+  # ```rain
+  # io = Io::Memory.new
+  # io.print("hi") # => nil
+  # io.to_s # => "hi"
+  # ```
+  def print(text : String) : Nil | IoError = write(text.bytes)
+
+  # Writes text, and a newline unless it ends with one.
+  #
+  # ```rain
+  # io = Io::Memory.new
+  # _ = io.puts("a")
+  # _ = io.puts("b\n")
+  # io.to_s # => "a\nb\n"
+  # ```
+  def puts(text : String = "") : Nil | IoError
+    bytes = text.bytes
+    bytes << 10_u8 if !text.ends_with?("\n")
+    write(bytes)
+  end
+
+  # Writes one byte.
+  #
+  # ```rain
+  # io = Io::Memory.new
+  # _ = io.write_byte(33_u8)
+  # io.to_s # => "!"
+  # ```
+  def write_byte(byte : UInt8) : Nil | IoError = write([byte])
+
+  # Writes what's left of `src` to `dst`, or its next `limit` bytes, a
+  # piece at a time, and returns how many bytes that was. At most `limit`
+  # bytes are read. After an error, what was read last may not have been
+  # written. A `limit` below -1 (none) is an `InvalidInput` error.
+  #
+  # ```rain
+  # src = Io::Memory.from("hello")
+  # dst = Io::Memory.new
+  # Io.copy(src, dst, limit: 4) # => 4
+  # dst.to_s # => "hell"
+  # src.read # => "o"
+  # ```
+  def self.copy(src : S, dst : D, limit : Int64 = -1) : Int64 | IoError forall S : Io, D : Io
+    return IoError.new(IoError::Kind::InvalidInput, "Negative limit", "") if limit < -1
+    copied = 0
+    while limit < 0 || copied < limit
+      piece = try src.read_bytes(limit < 0 ? PIECE : Math.min(limit - copied, PIECE))
+      break if piece.empty?
+      try dst.write(piece)
+      copied += piece.size
+    end
+    copied
+  end
+
+  # Whether `line` ends with `delim`.
+  #
+  # ```rain
+  # Io.ends_with?([1_u8, 2_u8, 3_u8], [2_u8, 3_u8]) # => true
+  # Io.ends_with?([3_u8], [2_u8, 3_u8]) # => false
+  # ```
+  def self.ends_with?(line : Array(UInt8), delim : Array(UInt8)) : Bool
+    from = line.size - delim.size
+    return false if from < 0
+    i = 0
+    while i < delim.size
+      return false if line[from + i] != delim[i]
+      i += 1
+    end
+    true
+  end
+
+  # Whether `line` ends inside a UTF-8 character: whether more bytes could
+  # complete the one it ends with.
+  #
+  # ```rain
+  # Io.inside_char?("é".bytes[0, 1]) # => true
+  # Io.inside_char?("é".bytes) # => false
+  # ```
+  def self.inside_char?(line : Array(UInt8)) : Bool = cut_char(line, 0, line.size) >= 0
+end

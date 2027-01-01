@@ -1,0 +1,199 @@
+# Fuzzing with headers put together from pieces, which get deeper into the
+# parsers than bytes at random do.
+require "http"
+require "./helper"
+
+PIECES = [
+  "a",
+  "b",
+  "=",
+  "=",
+  ";",
+  "; ",
+  "; ",
+  " ",
+  "\t",
+  "\"",
+  ",",
+  "\\",
+  "\r\n",
+  "\0",
+  "é",
+  "\u{2000}",
+  "%5F",
+  "-",
+  ".",
+  "/",
+  "0",
+  "9",
+  "1994",
+  "__Host-",
+  "__secure-",
+  "__HOST",
+  "Domain=",
+  "domain",
+  "Path=",
+  "path=/",
+  "Expires=",
+  "expires=Sun, 06 Nov 1994 08:49:37 GMT",
+  "Max-Age=",
+  "max-age=-1",
+  "Secure",
+  "HttpOnly",
+  "SameSite=",
+  "Lax",
+  "strict",
+  "NONE",
+  "example.com",
+  ".example.com",
+  "1.2.3.4",
+  "Partitioned",
+  "a=1; ",
+  "$Version=1",
+]
+DATE_PIECES = [
+  "Sun",
+  "sunday",
+  "MON",
+  ",",
+  ", ",
+  " ",
+  "  ",
+  "-",
+  "06",
+  "6",
+  "31",
+  "00",
+  "Nov",
+  "feb",
+  "DEC",
+  " Nov ",
+  "-Nov-",
+  "1994",
+  "94",
+  "0000",
+  "9999",
+  "0001",
+  "08:49:37",
+  "08:49",
+  "24:00:00",
+  "23:59:59",
+  " GMT",
+  " gmt",
+  " UTC",
+  " EST",
+  " +0100",
+  " -2359",
+  " +9999",
+  "Z",
+  "Sun, 06 Nov 1994 ",
+  "Sun Nov  6 ",
+  "Sunday, 06-Nov-",
+  "é",
+]
+
+def built(data : Array(UInt8), pieces : Array(String)) : String
+  out = ""
+  data.each { |b| out << pieces[b.to_i64 % pieces.size] }
+  out
+end
+
+# What a cookie's rules say, looked at from outside.
+def sound?(c : Cookie) : Bool
+  prefix = c.name.downcase
+  return false if (prefix.starts_with?("__host-") || prefix.starts_with?("__secure-")) && !c.secure
+  return false if prefix.starts_with?("__host-") && (c.path != "/" || !c.domain.nil?)
+  # The line's parts are just the attributes there are.
+  parts = 1
+  parts += 1 unless c.path.nil?
+  parts += 1 unless c.domain.nil?
+  parts += 1 unless c.extension.nil?
+  parts += 1 unless c.expires.nil?
+  parts += 1 unless c.max_age.nil?
+  parts += 1 unless c.samesite.nil?
+  parts += 1 if c.secure
+  parts += 1 if c.http_only
+  line = c.to_set_cookie_header
+  return false if line.split(";").size != parts || line.bytes.any? { |b| b < 32_u8 || b > 126_u8 }
+  back = Cookie.parse_set_cookie(line)
+  return false if back.nil?
+  # A line's domain is read in lowercase and without its dot.
+  same = c.clone
+  domain = c.domain
+  _ = same.domain!(domain.lchop(".").downcase) unless domain.nil?
+  back == same && back.max_age == c.max_age
+end
+
+fuzz "set-cookie lines from pieces" do |data : Array(UInt8)|
+  c = Cookie.parse_set_cookie(built(data, PIECES))
+  assert(c.nil? || sound?(c))
+  c = Cookie.parse_set_cookie("a=1; " + built(data, PIECES))
+  assert(!c.nil? && sound?(c))
+  nil
+end
+
+# The parser against a plain one that splits and strips.
+fuzz "cookie headers from pieces" do |data : Array(UInt8)|
+  header = built(data, PIECES)
+  expected = [] of String
+  first = [] of String
+  seen = {} of String => Bool
+  header.split(";").each do |part|
+    at = part.byte_index("=") || next
+    name = part.byte_slice(0, at).strip(" \t")
+    value = part.byte_slice(at + 1).strip(" \t")
+    value = value.byte_slice(1, value.bytesize - 2) if value.bytesize > 1 && value.starts_with?("\"") && value.ends_with?("\"")
+    next unless Cookie.valid_name?(name) && Cookie.valid_value?(value)
+    pair = name + "=" + value
+    expected << pair
+    first << pair unless seen.has_key?(name)
+    seen[name] = true
+  end
+  cookies = Cookie.parse_cookies(header)
+  assert_eq(cookies.map { |c| c.to_cookie_header }, expected)
+  assert(cookies.all? { |c| sound?(c) })
+  assert_eq(Cookies.from_client_headers({"cookie" => header}).to_cookie_header, first.join("; "))
+  nil
+end
+
+# Every setter in any order: an error changes nothing, and what's left can
+# always be written.
+fuzz "setters in any order" do |data : Array(UInt8)|
+  c = good(Cookie.create("a", "1"))
+  i = 0
+  while i + 1 < data.size
+    before = c.clone
+    text = PIECES[data[i + 1].to_i64 % PIECES.size]
+    text = text + "x" if data[i + 1] >= 128_u8
+    maybe = data[i + 1] == 0_u8 ? nil : text
+    error = case data[i] % 9
+            when 0 then c.name!(text)
+            when 1 then c.value!(text)
+            when 2 then c.path!(maybe)
+            when 3 then c.domain!(maybe)
+            when 4 then c.extension!(maybe)
+            when 5 then c.secure!(data[i + 1] % 2 == 0)
+            when 6 then c.max_age!((data[i + 1].to_i64 - 9).seconds)
+            when 7
+              c.expire!
+              nil
+            else
+              c.http_only = !c.http_only
+              nil
+            end
+    assert(error.nil? || c == before && c.max_age == before.max_age)
+    assert(sound?(c))
+    i += 2
+  end
+  nil
+end
+
+fuzz "dates from pieces" do |data : Array(UInt8)|
+  at = Http.parse_time(built(data, DATE_PIECES))
+  unless at.nil?
+    text = Http.format_time(at)
+    assert_eq(text, at.to_s("%a, %d %b %Y %H:%M:%S GMT"))
+    assert(Http.parse_time(text) == at)
+  end
+  nil
+end

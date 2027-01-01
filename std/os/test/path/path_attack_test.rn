@@ -1,0 +1,205 @@
+# Paths made to lead somewhere else, and paths made to take long.
+
+require "./helpers"
+
+private def normal(name : String) : String = windows(name).normalize.to_s
+
+test "no Windows path comes to mean a drive, a share or a device" do
+  assert_eq(normal("a\\..\\C:\\b"), ".\\C:\\b")
+  assert_eq(normal(".\\C:x"), ".\\C:x")
+  assert_eq(normal("a/../c:"), ".\\c:")
+  assert_eq(normal("a\\..\\..\\C:\\b"), "..\\C:\\b")
+  assert_eq(normal("\\a\\..\\??\\C:\\x"), "\\.\\??\\C:\\x")
+  assert_eq(normal("/??/C:/x"), "\\.\\??\\C:\\x")
+  assert_eq(normal("a\\..\\??\\x"), "??\\x")
+  assert_eq(normal("\\a\\..\\\\srv\\share\\x"), "\\srv\\share\\x")
+  assert_eq(normal("\\\\\\\\srv\\share"), "\\srv\\share")
+  assert_eq(normal("\\\\srv\\\\share"), "\\srv\\share")
+  assert_eq(normal("C:\\a\\..\\..\\..\\??\\x"), "C:\\??\\x")
+  assert_eq(normal("//./COM1"), "\\\\.\\COM1")
+  assert_eq(normal("//?/C:/a/../b"), "\\\\?\\C:\\b")
+end
+
+test "nor does joining, taking a way or a sibling" do
+  assert_eq((windows("\\") / "\\\\evil\\share\\x").to_s, "\\evil\\share\\x")
+  assert_eq((windows("/") / "//evil/share/x").to_s, "/evil/share/x")
+  assert_eq((windows("\\") / "\\\\.\\C:\\x").to_s, "\\.\\C:\\x")
+  assert_eq((windows("\\") / "??\\C:\\x").to_s, "\\.\\??\\C:\\x")
+  assert_eq((windows("\\") / "\\??\\C:\\x").to_s, "\\.\\??\\C:\\x")
+  way = windows("C:\\a\\D:\\x").relative_to(windows("C:\\a"))
+  assert_eq(way.nil? ? "" : way.to_s, ".\\D:\\x")
+  way = windows("C:\\a\\D:x").relative_to(windows("C:\\a\\b"))
+  assert_eq(way.nil? ? "" : way.to_s, "..\\D:x")
+  assert_eq(windows("\\??\\C:\\x").expand("C:\\b").to_s, "C:\\??\\C:\\x")
+  assert_eq(windows("srv\\share\\x").expand("\\").to_s, "\\srv\\share\\x")
+  assert_eq(windows("srv\\share\\x").expand("\\\\").to_s, "\\srv\\share\\x")
+  # A POSIX path with two slashes isn't a share of a stranger's.
+  assert_eq(posix("//evil/share/x").to_windows.to_s, "/evil/share/x")
+  assert_eq(posix("//./COM1").to_windows.to_s, "/./COM1")
+  assert_eq(posix("///evil/share/x").to_windows.drive.nil?, true)
+  assert_eq(posix("C:/x").to_windows.drive.nil?, true)
+  assert_eq(posix("/??/C:").to_windows.normalize.to_s, "\\\u{f03f}\u{f03f}\\C\u{f03a}")
+end
+
+test "a stem is never a folder" do
+  # A program that writes to `stem + ".bak"` or into `stem` stays put.
+  ["..a", "...a", "x/..a", ".a", "..", "."].each do |name|
+    path = posix(name)
+    assert_eq(path.stem, path.basename)
+    assert_eq(path.extension, "")
+  end
+  assert_eq(posix("..a.b").stem, "..a")
+end
+
+test "letters that Windows keeps apart" do
+  # The Kelvin sign, the long s and the dotted capital I.
+  assert(windows("\u{212a}") != windows("k"))
+  assert(windows("\u{17f}") != windows("s"))
+  assert(windows("\u{130}") != windows("i"))
+  assert(windows("ß") != windows("ss"))
+  assert(windows("C:\\\u{212a}\\x").relative_to(windows("C:\\k")).inspect.includes?(".."))
+end
+
+test "a name from outside, checked as `join` says" do
+  out = ->(name : String) do
+    way = (posix("/srv/up") / name).relative_to(posix("/srv/up"))
+    way.nil? || way.parts.first == ".."
+  end
+  ["..", "../up2", "a/../../x", "../up/../../etc", "/../..", "./..//../x"].each { |name| assert(out.call(name)) }
+  ["a", "", ".", "a/..", "/etc/passwd", "..a", "a/../b", "../up/x", "...", "..\\x"].each { |name| assert(!out.call(name)) }
+end
+
+# The pieces random paths are made of.
+private def made(choices : Array(UInt8), kind : Bool) : Path
+  pieces = ["/", "/", "/", ".", "..", "a", "b", "A", "C:", "?", "??", "é", ".x", "~", "\\", "\\", "\\\\", "\0"]
+  name = ""
+  choices.each { |c| name << pieces[c.to_i64 % pieces.size] }
+  kind ? windows(name) : posix(name)
+end
+
+# Where a path leads, worked out the slow way: its drive, whether it has a
+# root, and the parts.
+private def meaning(path : Path) : Array(String)
+  names = path.parts
+  root = path.root
+  drive = path.drive
+  names = names.skip(1) if !path.anchor.nil?
+  left = [] of String
+  names.each do |name|
+    if name == ".."
+      if !left.empty? && left[left.size - 1] != ".."
+        _ = left.pop!
+      elsif root.nil?
+        left << name
+      end
+    elsif name != "."
+      left << name
+    end
+  end
+  front = drive.nil? ? "" : drive.to_s.gsub("/", "\\")
+  [front, root.nil? ? "relative" : "rooted"] + left
+end
+
+private def both(choices : Array(UInt8), & : Path -> Nil)
+  yield made(choices, kind: false)
+  yield made(choices, kind: true)
+end
+
+property "normalize keeps the meaning, and does nothing the second time" do |choices : Array(UInt8)|
+  both(choices) do |path|
+    done = path.normalize
+    assert_eq(meaning(done), meaning(path))
+    assert_eq(done.normalize.to_s, done.to_s)
+    kept = path.normalize(remove_final_separator: false)
+    assert_eq(meaning(kept), meaning(path))
+    assert_eq(kept.normalize.to_s, done.to_s)
+    assert(!(done / "").to_s.starts_with?("\\??\\")) if path.windows?
+  end
+  nil
+end
+
+property "the way from one path to another leads there" do |a : Array(UInt8), b : Array(UInt8)|
+  [false, true].each do |kind|
+    path = made(a, kind: kind)
+    base = made(b, kind: kind)
+    way = path.relative_to(base)
+    # Joined to `C:` alone, anything starts from the drive's root.
+    if !way.nil? && base.normalize.to_s != "C:"
+      assert(way.anchor.nil?)
+      assert_eq(meaning(base.normalize / way.to_s).map { |t| t.downcase }, meaning(path).map { |t| t.downcase })
+    end
+    whole = path.expand("/base")
+    assert(whole.to_s == whole.normalize(remove_final_separator: false).to_s)
+    assert(!whole.root.nil?)
+  end
+  nil
+end
+
+property "the pieces of a path fit together" do |choices : Array(UInt8)|
+  both(choices) do |path|
+    assert_eq(path.stem + path.extension, path.basename)
+    parents = path.parents
+    assert(parents.size <= path.parts.size)
+    parents.each { |p| assert(path.to_s.starts_with?(p.to_s) || p.to_s == ".") }
+    back = path.to_windows.to_posix
+    assert_eq(back.normalize.to_s, path.normalize.to_s) if !path.windows?
+    assert(path == path.clone)
+    assert_eq(path <=> path.clone, 0_i32)
+  end
+  nil
+end
+
+property "order is one order, and equal paths hash the same" do |a : Array(UInt8), b : Array(UInt8), c : Array(UInt8)|
+  paths = [] of Path
+  [a, b, c].each { |choices| both(choices.first(2)) { |path| paths << path.clone } }
+  paths.each do |x|
+    paths.each do |y|
+      assert_eq((x <=> y) == 0_i32, x == y)
+      assert_eq(x <=> y, 0_i32 - (y <=> x))
+      assert(x.hash == y.hash) if x == y
+      paths.each { |z| assert((x <=> z) <= 0_i32) if (x <=> y) <= 0_i32 && (y <=> z) <= 0_i32 }
+    end
+  end
+  nil
+end
+
+fuzz "any text is a path" do |data : Array(UInt8)|
+  text = String.from_bytes(data)
+  [posix(text), windows(text)].each do |path|
+    _ = path.normalize
+    _ = path.basename(".x")
+    _ = path.stem
+    _ = path.parents
+    _ = path.sibling(text)
+    _ = path.expand(text, home: true)
+    _ = path.relative_to(path.join(text, text))
+    _ = path.to_windows
+    _ = path.to_posix
+    assert_eq(path.join(text).to_s.bytesize <= 2 * text.bytesize + 3, true)
+  end
+  nil
+end
+
+test "long paths take no longer than their length" do
+  count = 100_000
+  deep = "a/" * count
+  up = "../" * count
+  assert_eq(posix(deep + up).normalize.to_s, ".")
+  assert_eq(posix(deep + up + "../x").normalize.to_s, "../x")
+  assert_eq(posix("/" + up).normalize.to_s, "/")
+  assert_eq(posix(up).normalize.to_s.bytesize, 3 * count - 1)
+  assert_eq(windows(deep + up + "C:/x").normalize.to_s, ".\\C:\\x")
+  assert_eq(windows(deep).normalize.to_s.bytesize, 2 * count - 1)
+  assert_eq(posix("./" * count + "a").normalize.to_s, "a")
+  assert_eq(posix("/" * count).normalize.to_s, "/")
+  assert_eq(posix("." * count).stem.bytesize, count)
+  assert_eq(posix("x" + "." * count).extension, "")
+  assert_eq(posix(deep).parts.size, count)
+  way = posix(deep).relative_to(posix("b/" * count))
+  assert_eq(way.nil? ? 0 : way.to_s.bytesize, 5 * count - 1)
+  long = posix("a")
+  seen = 0
+  long.join(deep, deep).each_part { |_part| seen += 1 }
+  assert_eq(seen, 2 * count + 1)
+  assert_eq(windows("\\\\" + "s" * count).drive.nil?, true)
+end

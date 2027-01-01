@@ -1,0 +1,140 @@
+# crates/mir/src/lower.rs, the contract part (SPEC §3, "Contracts"):
+# `expects` on entry, `ensures` and the type's invariant at every return.
+# Rust's `in_dev`, which takes a closure, is `dev_start!` and `dev_end!`.
+
+require "diagnostics"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./lower_types"
+
+module Lower
+  # The operand of the `Statement::Hold` that marks a contract clause only
+  # tested (an inherited `expects` group): the capability check finds the
+  # clause's calls by its span.
+  #
+  # ```rain
+  # Lower.contract_mark == Lower.contract_mark # => true
+  # ```
+  def self.contract_mark : Operand = Operand::Const(Const::Str("%contract"))
+end
+
+struct Lowerer
+  # Starts code that runs only in dev builds when `dev` is set: gives the
+  # block after it, for `dev_end!`.
+  private def dev_start!(dev : Bool, span : Diagnostics::Span) : BlockId?
+    return nil if !dev
+    yes = new_block!(span)
+    after = new_block!(span)
+    dev_build = Operand::Const(Const::DevBuild)
+    set_term!(Terminator::If(dev_build, yes, after), span)
+    switch_to!(yes)
+    after
+  end
+
+  # Ends what `dev_start!` began.
+  private def dev_end!(after : BlockId?, span : Diagnostics::Span) : Nil
+    if a = after
+      set_term!(Terminator::Goto(a), span)
+      switch_to!(a)
+    end
+  end
+
+  # Checks one contract clause: panics with R0115 and the clause's report
+  # unless it holds. A `dev` clause runs only in dev builds.
+  private def check_clause!(c : Hir::Clause) : Nil
+    after = dev_start!(c.dev, c.span)
+    @b.frames << [] of Local
+    ok = operand!(c.cond, Use::Borrow)
+    push!(Statement::Contract(ok, Operand::Const(Const::Str(c.report))), c.span)
+    drop_frame!(c.span)
+    dev_end!(after, c.span)
+  end
+
+  # Jumps to `no` unless clause `c` holds (a `dev` clause holds in release
+  # builds, which leave it out).
+  private def test_clause!(c : Hir::Clause, no : BlockId) : Nil
+    after = dev_start!(c.dev, c.span)
+    # Marks the clause's span for the capability check (E0912).
+    push!(Statement::Hold([Lower.contract_mark]), c.span)
+    @b.frames << [] of Local
+    ok = operand!(c.cond, Use::Borrow)
+    yes = new_block!(c.span)
+    fail = new_block!(c.span)
+    set_term!(Terminator::If(ok, yes, fail), c.span)
+    switch_to!(fail)
+    temps = @b.frames[@b.frames.size - 1].clone
+    drop_frame!(c.span)
+    @b.frames << temps
+    set_term!(Terminator::Goto(no), c.span)
+    switch_to!(yes)
+    drop_frame!(c.span)
+    dev_end!(after, c.span)
+  end
+
+  # The contract's entry checks: one `expects` group must hold (each group
+  # before the last only tested, the last checked clause by clause), then
+  # the `old(...)` values are kept.
+  def entry_contracts!(span : Diagnostics::Span) : Nil
+    found = @b.contracts.clone
+    return if found.nil?
+    c = found
+    n = c.expects.size
+    if n > 0
+      done = new_block!(span)
+      i = 0
+      while i < n - 1
+        after = new_block!(span)
+        c.expects[i].each { |cl| test_clause!(cl, after) }
+        set_term!(Terminator::Goto(done), span)
+        switch_to!(after)
+        i += 1
+      end
+      c.expects[n - 1].each { |cl| check_clause!(cl) }
+      set_term!(Terminator::Goto(done), span)
+      switch_to!(done)
+    end
+    c.olds.each do |o|
+      @b.frames << [] of Local
+      v = operand!(o[1], Use::Consume)
+      place = local(o[0])
+      push!(Statement::Assign(place, Rvalue::Use(v)), o[1].span)
+      drop_frame!(o[1].span)
+    end
+  end
+
+  # The contract's checks at a return of the value in `r`: each `ensures`
+  # clause (`result` is `r`), then the type's invariant.
+  def exit_contracts!(r : Local, span : Diagnostics::Span) : Nil
+    found = @b.contracts.clone
+    return if found.nil?
+    c = found
+    if res = c.result
+      @b.scopes[0].map[res.index] = Place.local(r)
+    end
+    c.ensures.each { |cl| check_clause!(cl) }
+    if inv = c.invariant
+      if s = @b.scopes[0].self_place.clone
+        targs = [] of Lty
+        if !@b.check
+          @hir.generic_params(inv).each do |p|
+            if t = @b.scopes[0].env[p]?
+              targs << t
+            end
+          end
+        end
+        call_invariant!(inv, targs, s, span)
+      end
+    end
+  end
+
+  # Calls a type's hidden invariant method on the value at `place`, with
+  # the type's arguments `targs`.
+  def call_invariant!(inv : Hir::FuncId, targs : Array(Lty), place : Place, span : Diagnostics::Span) : Nil
+    callee = Callee::Check
+    callee = Callee::Fn(instance!(inv, targs.clone)) if !@b.check
+    nil_ty = @hir.prim(Hir::Prim::Nil)
+    _ = temp_of!(Rvalue::Call(callee, [Operand::Ref(place.clone)]), nil_ty, span)
+  end
+end

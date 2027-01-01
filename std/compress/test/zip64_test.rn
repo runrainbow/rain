@@ -1,0 +1,73 @@
+# Archives past what 16 and 32 bits can say. The headers of entries over 4 GB
+# are tested beside the code that makes them, in src/zip/written.rn.
+require "compress"
+require "./drip"
+require "./forge"
+require "./support"
+require "./tools"
+
+test "an extra field read from a Zip64 archive isn't written twice" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  extra = zip64_extra([5, 5])
+  extra.concat!(hex("9999 0100 07"))
+  _ = writer.add("a", "rain".bytes, extra: extra)
+  _ = writer.close
+  zip = Compress::Zip::File.from_bytes(out.to_bytes)
+  assert(zip.is_a?(Compress::Zip::File) && zip.entries[0].extra == hex("9999 0100 07") && shown(zip.read("a")) == "rain")
+end
+
+test "70,000 entries" do
+  out = Io::Memory.new
+  writer = Compress::Zip::Writer.from(out.share)
+  70_000.times { |i| _ = writer.add("e#{i}", [] of UInt8, method: Compress::Zip::CompressionMethod::Stored) }
+  assert_eq(shown(writer.close(comment: "many")), "nil")
+  zip = Compress::Zip::File.from_bytes(out.to_bytes)
+  assert(zip.is_a?(Compress::Zip::File) && zip.entries.size == 70_000 && zip.comment == "many" && shown(zip.read("e69999")) == "")
+end
+
+# An `Io` over a file that leaves out long runs of zeros, which the disk
+# then doesn't hold either.
+private struct Sparse
+  include Io
+  @file : Shared(File)
+
+  def self.open(path : String) : Sparse
+    file = File.open(path, "w")
+    panic(file.message) if file.is_a?(IoError)
+    Sparse.new(file: Shared.new(file))
+  end
+
+  def read_bytes(max : Int64) : IoError | Array(UInt8) = [] of UInt8
+
+  def write(bytes : Array(UInt8)) : IoError?
+    return @file.borrow_mut.write(bytes) if bytes.size < 1_000_000
+    _ = try @file.borrow_mut.seek(bytes.size, 1)
+    nil
+  end
+
+  def unread(count : Int64) : IoError? = nil
+end
+
+test "entries past 4 GB, as Python's zipfile sees them too" do
+  dir = scratch
+  path = "#{dir}/large.zip"
+  zeros = many(0_u8, 64_000_000)
+  writer = Compress::Zip::Writer.from(Sparse.open(path))
+  70.times { |i| assert_eq(shown(writer.add("zeros-#{i}", zeros, method: Compress::Zip::CompressionMethod::Stored)), "nil") }
+  assert_eq(shown(writer.add("late.txt", "rain".bytes, descriptor: true)), "nil")
+  assert_eq(shown(writer.close(comment: "large")), "nil")
+  zip = Compress::Zip::File.open(path)
+  if zip.is_a?(Compress::Zip::File)
+    assert_eq(zip.entries.size, 71)
+    assert(zip.entries[70].offset > 0xFFFF_FFFF_u64)
+    assert_eq(shown(zip.read("late.txt")), "rain")
+    assert(zip.read("zeros-69") == zeros)
+  else
+    assert_eq(zip.message, "")
+  end
+  if have?("python3")
+    assert_eq(sh("python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); print(len(z.namelist()), z.read(\"late.txt\"), z.comment)' '#{path}'"), "71 b'rain' b'large'\n")
+  end
+  sh("rm -rf '#{dir}'")
+end

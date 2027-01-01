@@ -1,0 +1,72 @@
+# `WebSocket#receive(deadline:)`: a client that upgrades and then sends
+# nothing, or a frame a byte at a time, can't hold the socket past the
+# deadline (HTTP security review 2026-11-04).
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def upgrade(port : Int64) : TcpStream | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+  got = ""
+  while !got.includes?("\r\n\r\n")
+    chunk = try conn.read(4096)
+    break if chunk.empty?
+    got << chunk
+  end
+  conn
+end
+
+# Waits for the server to close the connection.
+def until_closed(conn : TcpStream) : String
+  deadline = Time.monotonic + 5.seconds
+  while true
+    chunk = conn.read_bytes(4096, deadline: deadline)
+    return "closed" if chunk.is_a?(Array(UInt8)) && chunk.empty?
+    return "still open" unless chunk.is_a?(Array(UInt8))
+  end
+  ""
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  silent = try upgrade(port)
+  puts "silent client: #{until_closed(silent)}"
+  slow = try upgrade(port)
+  # The first byte of a masked text frame, then nothing more.
+  try slow.write_bytes([0x81_u8])
+  puts "slow client: #{until_closed(slow)}"
+  Stop.new
+end
+
+sockets = ->(req : Http::Request, ws : Http::WebSocket) {
+  m = ws.receive(deadline: Time.monotonic + 300.milliseconds)
+  if m.is_a?(IoError)
+    puts "server: #{m.kind}"
+  else
+    puts "server: #{m.is_a?(String) ? m.clone : "no message"}"
+  end
+  nil
+}
+server = Http::Server.new(websocket: sockets) { |req| Http::Response.text("plain") }
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

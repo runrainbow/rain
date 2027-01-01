@@ -1,0 +1,508 @@
+# After the login, against a fake server: framing, hostile lengths, and
+# answers that make no sense.
+require "tls"
+require "./helper"
+require "./fake"
+require "mysql"
+
+def plain(o : Options, max_packet : Int64 = 67_108_864) : Options
+  options = o.clone
+  options.ssl_mode = SslMode::Disabled
+  options.max_packet = max_packet
+  options
+end
+
+# What the server answers one text query with, and what comes of it.
+def asked(answer : Array(UInt8), max_packet : Int64 = 67_108_864, own offers : UInt64 = NO_TLS) : Talk
+  steps = welcome(offers)
+  steps << Step::Read
+  steps << Step::Send(answer.clone)
+  steps << Step::Wait
+  talk(steps, ->(o : Options) { answers(plain(o, max_packet), "select 1") })
+end
+
+def said(answer : Array(UInt8)) : String = asked(answer).said.clone
+
+ONE_COLUMN = [1_u8]
+
+def ones(n : Int64) : Array(UInt8) = [255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8, 255_u8][0, n]
+
+# A result with one text column and these rows.
+def rows(values : Array(Array(UInt8)), type_code : UInt64 = 253) : Array(UInt8)
+  frames(1, [ONE_COLUMN, column("a", type_code)] + values + [rows_end])
+end
+
+test "rows, NULL among them" do
+  assert_eq(said(rows([counted("x"), [251_u8], counted(""), counted("y" * 300)])), "x,NULL,,#{"y" * 300}")
+end
+
+test "servers before 5.7.5 end the columns and the rows with an EOF" do
+  answer = frames(1, [ONE_COLUMN, column("a", 253), old_end, counted("x"), counted("y"), old_end])
+  assert_eq(asked(answer, offers: NO_TLS ^ OK_ENDS_ROWS).said, "x,y")
+end
+
+test "messages in pieces, and rows cut anywhere" do
+  answer = rows([counted("one"), counted("two"), counted("three" * 100)])
+  [1, 3, 7, 50, 333].each do |size|
+    steps = welcome
+    steps << Step::Read
+    i = 0
+    while i < answer.size
+      steps << Step::Send(answer[i, answer.size - i < size ? answer.size - i : size])
+      i += size
+    end
+    steps << Step::Wait
+    t = talk(steps, ->(o : Options) { answers(plain(o), "select 1") })
+    assert_eq(t.said, "one,two,#{"three" * 100}")
+  end
+end
+
+# ----- 3: files -----
+
+def run_prepared(o : Options) : String
+  c = Mysql.connect(plain(o))
+  return "no login" if !c.is_a?(Connection)
+  s = c.prepare!("select 1")
+  return "not prepared" if !s.is_a?(Mysql::Statement)
+  r = c.execute!(s)
+  r.is_a?(MysqlError) ? "#{r} usable=#{c.usable?}" : "no error"
+end
+
+test "a request for a local file is refused, whatever was sent" do
+  file = [251_u8] + "/etc/passwd".bytes
+  t = asked(frame(1, file))
+  assert(t.said.starts_with?("MySQL protocol error: the server asked for a file from this computer"))
+  assert(t.said.ends_with?("usable=false"))
+  # The login, the query, and nothing after them but the end.
+  assert_eq(t.messages.size, 2)
+  ["load data local infile '/etc/passwd' into table t", "insert into t values (1)"].each do |sql|
+    steps = welcome
+    steps << Step::Read
+    steps << Step::Send(frame(1, file))
+    steps << Step::Wait
+    t = talk(steps, ->(o : Options) { answers(plain(o), sql) })
+    assert(t.said.includes?("which is always refused usable=false"))
+    assert_eq(t.messages.size, 2)
+  end
+  # For a prepared statement, and for the second of several results.
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frames(1, [prepared(0, 0)]))
+  steps << Step::Read
+  steps << Step::Send(frame(1, file))
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { run_prepared(o) })
+  assert(t.said.includes?("which is always refused usable=false"))
+  assert(said(frames(1, [ok(status: 10), file])).includes?("which is always refused usable=false"))
+end
+
+# ----- 6: lengths -----
+
+def prepared(columns : UInt64, params : UInt64) : Array(UInt8) = [0_u8] + number(5, 4) + number(columns, 2) + number(params, 2) + [0_u8] + number(0, 2)
+
+test "a value longer than its row" do
+  [[5_u8, 65_u8], [252_u8, 1_u8], [252_u8, 255_u8, 255_u8, 65_u8], [253_u8, 255_u8, 255_u8, 255_u8], [254_u8] + number(UInt64::MAX, 8), [254_u8] + number(0x7FFF_FFFF_FFFF_FFFF, 8), [254_u8, 1_u8], [255_u8, 1_u8][1, 1] + [65_u8, 65_u8], [] of UInt8].each do |row|
+    # One starting with 254 is taken for the end of the rows, and isn't.
+    got = said(rows([row.clone]))
+    assert(got == "MySQL protocol error: a row can't be read usable=false" || (row.size > 0 && row[0] == 254_u8 && got == "MySQL protocol error: the server's OK can't be read usable=false"))
+  end
+end
+
+test "a number of columns that can't be" do
+  [[254_u8] + number(UInt64::MAX, 8), [253_u8] + number(65_536, 3), [252_u8, 1_u8], [1_u8, 0_u8], [] of UInt8].each do |count|
+    assert_eq(said(frame(1, count)), "MySQL protocol error: the number of columns can't be read usable=false")
+  end
+end
+
+test "a column's description that ends early" do
+  whole = column("a", 253)
+  [0, 1, 5, 12, whole.size - 14, whole.size - 4].each do |size|
+    assert_eq(said(frames(1, [ONE_COLUMN, whole[0, size]])), "MySQL protocol error: a column's description can't be read usable=false")
+  end
+  long = counted("def") + [254_u8] + number(UInt64::MAX, 8)
+  assert_eq(said(frames(1, [ONE_COLUMN, long])), "MySQL protocol error: a column's description can't be read usable=false")
+end
+
+test "OKs that end early or say what can't be" do
+  [[0_u8], [0_u8, 0_u8, 0_u8, 2_u8], [0_u8, 254_u8] + number(1, 7), ok(affected: 0x8000_0000_0000_0000)].each do |bad|
+    assert_eq(said(frame(1, bad)), "MySQL protocol error: the server's OK can't be read usable=false")
+  end
+  assert_eq(said(frame(1, [255_u8, 1_u8])), "MySQL protocol error: the server sent an error that can't be read usable=false")
+end
+
+test "a message larger than max_packet, in one frame or several" do
+  big = number(2000, 3) + [1_u8]
+  assert_eq(asked(big, max_packet: 1000).said, "MySQL size limit: the server sent a message larger than max_packet (1000 bytes) usable=false")
+  # Exactly as large is fine.
+  row = counted("x" * 997)
+  assert_eq(row.size, 1000)
+  assert_eq(asked(rows([row]), max_packet: 1000).said, "x" * 997)
+  # A full frame says more follows, and all of them count.
+  joined = frames(1, [ONE_COLUMN, column("a", 253)]) + frame(3, ("x" * 16_777_215).bytes) + number(1, 3) + [4_u8]
+  assert_eq(asked(joined, max_packet: 16_777_215).said, "MySQL size limit: the server sent a message larger than max_packet (16777215 bytes) usable=false")
+end
+
+test "a message that's cut off" do
+  whole = rows([counted("one"), counted("two")])
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(whole[0, whole.size - 15])
+  t = talk(steps, ->(o : Options) { answers(plain(o), "select 1") })
+  assert_eq(t.said, "MySQL connection error: the server closed the connection usable=false")
+end
+
+test "small messages that claim a lot cost little memory" do
+  before = peak_memory
+  # A frame of 16 MiB that never comes, a million columns' worth of
+  # counts, and a value said to be as large as memory.
+  [number(16_777_215, 3) + [1_u8, 1_u8], frame(1, [252_u8, 255_u8, 255_u8]), rows([[254_u8] + number(0x3FFF_FFFF, 8)])].each do |claim|
+    steps = welcome
+    steps << Step::Read
+    steps << Step::Send(claim.clone)
+    t = talk(steps, ->(o : Options) { answers(plain(o), "select 1") })
+    assert(t.said.ends_with?("usable=false"))
+  end
+  # A statement said to have as many parameters and columns as can be.
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frame(1, prepared(65_535, 65_535)))
+  t = talk(steps, ->(o : Options) { run_prepared(o) })
+  assert_eq(t.said, "not prepared")
+  assert(peak_memory - before < 8_000_000)
+end
+
+# The memory a message of 15 MB takes that starts with `start` and goes on
+# with the letter x, and what comes of it.
+def large_answer(start : Array(UInt8), client : Options -> String) : String
+  size = 15_000_000
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(number(size.to_u64, 3) + [1_u8] + start)
+  steps << Step::Flood(size - start.size)
+  steps << Step::Wait
+  before = peak_memory
+  t = talk(steps, client)
+  added = peak_memory - before
+  STDERR.puts("a message of 15 MB: #{added // 1024} KiB more memory")
+  # The message in pieces, then whole: twice its size, and nothing for the
+  # text that isn't shown.
+  assert(added < 48_000_000)
+  t.said.clone
+end
+
+test "a very long error takes memory for the message only" do
+  got = large_answer(failure(1064, "42000", ""), ->(o : Options) { answers(plain(o), "select 1") })
+  assert_eq(got, "MySQL server error 1064 (42000): #{"x" * 512}... usable=true")
+end
+
+test "a very long text in an OK does too" do
+  got = large_answer(ok) do |o|
+    c = Mysql.connect(plain(o))
+    return "no login" if !c.is_a?(Connection)
+    r = c.exec!("do 1")
+    r.is_a?(Mysql::Result) ? r.info.clone : "no result"
+  end
+  assert_eq(got, "x" * 512 + "...")
+end
+
+test "a server's text is cut between characters" do
+  # Characters of 4 bytes, more of them than are shown, and one that ends
+  # the message early.
+  text = "\u{1F327}" * 600
+  assert_eq(said(frame(1, failure(1064, "42000", text))), "MySQL server error 1064 (42000): #{"\u{1F327}" * 512}... usable=true")
+  exact = "\u{1F327}" * 512
+  assert_eq(said(frame(1, failure(1064, "42000", exact))), "MySQL server error 1064 (42000): #{exact} usable=true")
+end
+
+# ----- 7: the numbers of frames -----
+
+test "a frame out of order ends the connection" do
+  wrong = "MySQL protocol error: the server's messages are out of order usable=false"
+  assert_eq(said(frame(0, ok)), wrong)
+  assert_eq(said(frame(2, ok)), wrong)
+  assert_eq(said(frame(1, ONE_COLUMN) + frame(3, column("a", 253))), wrong)
+  late = frames(1, [ONE_COLUMN, column("a", 253), counted("x")]) + frame(5, counted("y"))
+  assert_eq(said(late), wrong)
+  t = talk([Step::Send(frame(1, greeting(offers: NO_TLS))), Step::Wait], ->(o : Options) { outcome(plain(o)) })
+  assert_eq(t.said, "MySQL protocol error: the server's messages are out of order")
+end
+
+test "the numbers go round after 255" do
+  values = [] of Array(UInt8)
+  600.times { |i| values << counted(i.to_s) }
+  assert_eq(said(rows(values)).split(",").size, 600)
+end
+
+def ping_twice(o : Options) : String
+  c = Mysql.connect(plain(o))
+  return "no login" if !c.is_a?(Connection)
+  _ = c.ping!
+  r = c.ping!
+  r.is_a?(MysqlError) ? "#{r} usable=#{c.usable?}" : "no error"
+end
+
+test "bytes nobody asked for end the connection" do
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frame(1, ok) + frame(1, ok))
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { ping_twice(o) })
+  assert_eq(t.said, "MySQL protocol error: the server sent more than was asked for usable=false")
+end
+
+# ----- 8: what's sent is one message -----
+
+test "text of any length arrives as one command" do
+  # The command's own byte is one more.
+  [0, 1, 249, 250, 251, 65_534, 65_535, 65_536, 262_143, 262_144, 16_777_213, 16_777_214, 16_777_215, 16_777_216, 33_554_429, 33_554_430].each do |n|
+    steps = welcome
+    steps << Step::Read
+    steps << Step::Send(frame(((n + 1) // 16_777_215 + 1) % 256, ok))
+    steps << Step::Wait
+    t = talk(steps, ->(o : Options) { answers(plain(o), "q" * n) })
+    assert_eq(t.said, "")
+    m = t.messages[1]
+    assert_eq(m.payload.size, n + 1)
+    assert_eq(m.payload[0], 3_u8)
+    assert(n == 0 || (m.payload[1] == 113_u8 && m.payload[n] == 113_u8))
+    full = (n + 1) // 16_777_215
+    sizes = [] of Int64
+    numbers = [] of Int64
+    full.times do |i|
+      sizes << 16_777_215
+      numbers << i
+    end
+    sizes << (n + 1) % 16_777_215
+    numbers << full
+    assert_eq(m.sizes, sizes)
+    assert_eq(m.numbers, numbers)
+    # The next message is the goodbye, not a piece of this one.
+    assert(t.messages.size == 2 || t.payload(2) == [1_u8])
+  end
+end
+
+def send_params(o : Options, params : Array(Value)) : String
+  options = plain(o, 134_217_728)
+  options.io_timeout = 1.second
+  c = Mysql.connect(options)
+  return "no login" if !c.is_a?(Connection)
+  s = c.prepare!("insert")
+  if s.is_a?(Mysql::Statement)
+    _ = c.execute!(s, params)
+  end
+  "done"
+end
+
+# Runs a prepared statement with `params` and gives what was sent for it.
+def executed(own params : Array(Value)) : Array(UInt8)
+  steps = welcome
+  steps << Step::Read
+  count = params.size.to_u64
+  definitions = [prepared(0, count)]
+  params.size.times { |_| definitions << column("?", 253) }
+  steps << Step::Send(frames(1, definitions))
+  steps << Step::Read
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { send_params(o, params) })
+  t.payload(2)
+end
+
+# What comes before the parameters' types and values, for up to 8.
+def heading(nulls : UInt8) : Array(UInt8) = [0x17_u8] + number(5, 4) + [0_u8] + number(1, 4) + [nulls, 1_u8]
+
+test "text and bytes of every length keep their edges" do
+  [0, 1, 250, 251, 65_535, 65_536, 16_777_195, 16_777_196, 16_777_215, 16_777_216].each do |n|
+    value = "v" * n
+    sent = executed([value, value.bytes, 7] of Value)
+    wanted = heading(0) + [254_u8, 0_u8, 252_u8, 0_u8, 8_u8, 0_u8]
+    edge = counted_number(n.to_u64)
+    assert_eq(sent.size, wanted.size + 2 * (edge.size + n) + 8)
+    assert_eq(sent[0, wanted.size], wanted)
+    at = wanted.size
+    2.times do |_|
+      assert_eq(sent[at, edge.size], edge)
+      at += edge.size + n
+    end
+    assert_eq(sent[at, 8], number(7, 8))
+  end
+end
+
+# ----- 9: numbers -----
+
+test "whole numbers keep their sign and size" do
+  [
+    {-1, UInt64::MAX},
+    {Int64::MIN, 0x8000_0000_0000_0000_u64},
+    {Int64::MAX, 0x7FFF_FFFF_FFFF_FFFF_u64},
+    {0, 0_u64},
+    {-256, 0xFFFF_FFFF_FFFF_FF00_u64},
+  ].each do |pair|
+    assert_eq(executed([pair[0]] of Value), heading(0) + [8_u8, 0_u8] + number(pair[1], 8))
+  end
+  [0_u64, 0x8000_0000_0000_0000_u64, UInt64::MAX].each do |n|
+    assert_eq(executed([n] of Value), heading(0) + [8_u8, 128_u8] + number(n, 8))
+  end
+end
+
+test "NULLs, Bools and floats" do
+  sent = executed([nil, true, nil, false, 1.5, nil] of Value)
+  assert_eq(sent, heading(0b100101) + [6_u8, 0_u8, 1_u8, 0_u8, 6_u8, 0_u8, 1_u8, 0_u8, 5_u8, 0_u8, 6_u8, 0_u8] + [1_u8, 0_u8] + number(0x3FF8_0000_0000_0000, 8))
+  # The ninth parameter's bit is in a second byte.
+  nine = executed([nil, nil, nil, nil, nil, nil, nil, nil, nil] of Value)
+  assert_eq(nine[10, 3], [255_u8, 1_u8, 1_u8])
+  assert_eq(nine.size, 13 + 18)
+end
+
+# ----- rows of prepared statements -----
+
+def first_binary_value(o : Options) : String
+  c = Mysql.connect(plain(o))
+  return "no login" if !c.is_a?(Connection)
+  s = c.prepare!("select")
+  return "not prepared" if !s.is_a?(Mysql::Statement)
+  r = c.execute!(s)
+  return r.to_s if r.is_a?(MysqlError)
+  got = c.next_row!
+  case got
+  in Row then text_of(got.string_or_nil(0))
+  in MysqlError then got.to_s
+  in Nil then "none"
+  in Cancelled then "cancelled"
+  end
+end
+
+# The rows a prepared statement gives, as text, from their binary form.
+def binary(type_code : UInt64, flags : UInt64, decimals : UInt64, row : Array(UInt8)) : String
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frames(1, [prepared(1, 0), column("a", type_code)]))
+  steps << Step::Read
+  steps << Step::Send(frames(1, [ONE_COLUMN, column("a", type_code, flags, 63, decimals), row.clone, rows_end]))
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { first_binary_value(o) })
+  t.said.clone
+end
+
+test "binary numbers, dates and times read as their text" do
+  assert_eq(binary(1, 0, 0, [0_u8, 0_u8, 255_u8]), "-1")
+  assert_eq(binary(1, 32, 0, [0_u8, 0_u8, 255_u8]), "255")
+  assert_eq(binary(2, 0, 0, [0_u8, 0_u8, 0_u8, 128_u8]), "-32768")
+  assert_eq(binary(3, 0, 0, [0_u8, 0_u8] + number(0xFFFF_FFFE, 4)), "-2")
+  assert_eq(binary(8, 0, 0, [0_u8, 0_u8] + number(0x8000_0000_0000_0000, 8)), "-9223372036854775808")
+  assert_eq(binary(8, 32, 0, [0_u8, 0_u8] + number(UInt64::MAX, 8)), "18446744073709551615")
+  assert_eq(binary(8, 0, 0, [0_u8, 4_u8]), "NULL")
+  assert_eq(binary(12, 0, 0, [0_u8, 0_u8, 0_u8]), "0000-00-00 00:00:00")
+  assert_eq(binary(12, 0, 3, [0_u8, 0_u8, 4_u8, 234_u8, 7_u8, 1_u8, 31_u8]), "2026-01-31 00:00:00.000")
+  assert_eq(binary(10, 0, 0, [0_u8, 0_u8, 4_u8, 234_u8, 7_u8, 1_u8, 31_u8]), "2026-01-31")
+  assert_eq(binary(11, 0, 0, [0_u8, 0_u8, 0_u8]), "00:00:00")
+  assert_eq(binary(11, 0, 0, [0_u8, 0_u8, 8_u8, 1_u8, 34_u8, 0_u8, 0_u8, 0_u8, 22_u8, 59_u8, 59_u8]), "-838:59:59")
+end
+
+test "binary rows that can't be read" do
+  bad = "MySQL protocol error: a row can't be read"
+  assert_eq(binary(8, 0, 0, [0_u8, 0_u8, 1_u8]), bad)
+  assert_eq(binary(8, 0, 0, [0_u8]), bad)
+  assert_eq(binary(8, 0, 0, [1_u8, 0_u8] + number(1, 8)), bad)
+  assert_eq(binary(8, 0, 0, [0_u8, 0_u8] + number(1, 8) + [0_u8]), bad)
+  assert_eq(binary(12, 0, 0, [0_u8, 0_u8, 5_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8]), bad)
+  assert_eq(binary(11, 0, 0, [0_u8, 0_u8, 4_u8, 1_u8, 1_u8, 1_u8, 1_u8]), bad)
+  assert_eq(binary(253, 0, 0, [0_u8, 0_u8, 254_u8] + number(UInt64::MAX, 8)), bad)
+  # A type the protocol doesn't have, or doesn't send.
+  assert_eq(binary(99, 0, 0, [0_u8, 0_u8, 1_u8, 65_u8]), bad)
+end
+
+test "dates and floats no server stores don't end the program" do
+  wild = [0_u8, 0_u8, 12_u8, 1_u8] + ones(11)
+  assert_eq(binary(11, 0, 6, wild), "-103079215335:255:255.4294967295")
+  assert_eq(binary(12, 0, 6, [0_u8, 0_u8, 11_u8] + ones(11)), "65535-255-255 255:255:255.4294967295")
+  [0x7FF8_0000_0000_0000_u64, 0x7FF0_0000_0000_0000_u64, 0xFFF0_0000_0000_0000_u64, 1_u64, 0x7FEF_FFFF_FFFF_FFFF_u64].each do |bits|
+    [31_u64, 2_u64, 255_u64].each { |decimals| assert(!binary(5, 0, decimals, [0_u8, 0_u8] + number(bits, 8)).empty?) }
+  end
+end
+
+# ----- errors and what's left of the connection -----
+
+def two_errors(o : Options) : String
+  c = Mysql.connect(plain(o))
+  return "no login" if !c.is_a?(Connection)
+  a = c.query!("selec")
+  b = c.query_all!("select a")
+  e = c.ping!
+  return "wrong" if !a.is_a?(MysqlError) || !b.is_a?(MysqlError)
+  "#{a.code} #{a.sql_state} #{a.message}/#{b.code}/#{e.nil?} #{c.usable?}"
+end
+
+test "the server's error leaves the connection usable" do
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frame(1, failure(1064, "42000", "You have an error")))
+  steps << Step::Read
+  steps << Step::Send(frames(1, [ONE_COLUMN, column("a", 253), counted("x"), failure(1317, "70100", "interrupted")]))
+  steps << Step::Read
+  steps << Step::Send(frame(1, ok))
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { two_errors(o) })
+  assert_eq(t.said, "1064 42000 You have an error/1317/true true")
+end
+
+def after_a_timeout(o : Options) : String
+  options = plain(o)
+  options.io_timeout = 200.milliseconds
+  c = Mysql.connect(options)
+  return "no login" if !c.is_a?(Connection)
+  a = c.query!("select sleep(9)")
+  b = c.query!("select 1")
+  d = c.next_row!
+  c.close!
+  return "wrong" if !a.is_a?(MysqlError) || !b.is_a?(MysqlError) || !d.is_a?(MysqlError)
+  "#{a}/#{b.kind}/#{d.kind}/#{c.usable?}"
+end
+
+test "after a timeout nothing more is sent" do
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { after_a_timeout(o) })
+  assert_eq(t.said, "MySQL timeout: waiting for the server: timed out/Usage/Usage/false")
+  assert_eq(t.messages.size, 2)
+end
+
+def cancel_a_ping(o : Options) : String
+  options = plain(o)
+  c = Mysql.connect(options)
+  return "no login" if !c.is_a?(Connection)
+  shared = Shared.new(c)
+  r = scope(timeout: 200.milliseconds) do |s|
+    waiting = s.spawn do
+      _ = shared.borrow_mut.ping!
+      1
+    end
+    waiting.wait
+  end
+  "#{r.is_a?(TimeoutError)} #{shared.borrow.usable?}"
+end
+
+test "a cancelled fiber's connection is closed" do
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Wait
+  t = talk(steps, ->(o : Options) { cancel_a_ping(o) })
+  assert_eq(t.said, "true false")
+end
+
+test "several results: the first is kept, the rest are read" do
+  first = frames(1, [ONE_COLUMN, column("a", 253), counted("x"), rows_end(status: 10)])
+  more = frames(5, [ONE_COLUMN, column("b", 253), counted("y"), rows_end(status: 10), ok])
+  assert_eq(said(first + more), "x")
+  broken = frames(5, [failure(1064, "42000", "second")])
+  assert_eq(said(first + broken), "MySQL server error 1064 (42000): second usable=true")
+end
+
+test "a server that says it always has more results is still read in step" do
+  # Each is asked for no more than it sends; when it stops, that's an end.
+  steps = welcome
+  steps << Step::Read
+  steps << Step::Send(frames(1, [ok(status: 10), ok(status: 10), ok(status: 10)]))
+  t = talk(steps, ->(o : Options) { answers(plain(o), "call p()") })
+  assert_eq(t.said, "MySQL connection error: the server closed the connection usable=false")
+end

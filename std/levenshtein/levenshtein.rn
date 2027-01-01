@@ -1,0 +1,289 @@
+# How different two texts are: the Levenshtein distance is the fewest
+# characters to insert, delete or replace to make one from the other. A
+# `Finder` picks the name nearest to one that wasn't found, for "did you
+# mean" messages.
+#
+# ```rain
+# require "levenshtein"
+#
+# Levenshtein.distance("kitten", "sitting") # => 3
+# Levenshtein.find("biuld", ["test", "build", "run"]) # => "build"
+# ```
+
+# Texts are compared with bits in place of numbers (Myers, 1999). In the
+# usual table of distances, with a row for each character of one text and
+# a column for each of the other, neighbours differ by at most 1. So 64
+# rows of a column are two words, one bit each for "1 more than the row
+# above" and "1 less", and a few operations on them give the next column.
+# Texts of more than 64 characters take one such strip of rows after
+# another.
+
+# The characters that number themselves; others get numbers past them.
+private ASCII = 128
+# The number of every character the shorter text doesn't have.
+private UNKNOWN = ASCII
+private EVERY_BIT = 0xffff_ffff_ffff_ffff_u64
+# How the last row of a strip changes from one column to the next.
+private MORE = 1_u64
+private LESS = 2_u64
+
+# How many characters have to be inserted, deleted or replaced at least to
+# turn one text into the other. Characters are Unicode's, compared one by
+# one: `é` as one character isn't `e` with an accent after it.
+#
+# The time it takes grows with the product of the lengths: two texts of
+# 1,000 characters take tens of microseconds, two of 100,000 take 10,000
+# times that. Limit the length of texts from outside first, or use a
+# `Finder`, which gives up on texts too far apart.
+#
+# ```rain
+# require "levenshtein"
+#
+# Levenshtein.distance("rain", "drain") # => 1
+# Levenshtein.distance("straße", "strasse") # => 2
+# Levenshtein.distance("rain", "rain") # => 0
+# ```
+def distance(string1 : String, string2 : String) : Int64
+  return 0 if string1 == string2
+  distance_within(string1, string2, Int64::MAX)
+end
+
+# The name nearest to `name`, the first of them if several are as near, or
+# nil if none is within `tolerance` (see `Finder#limit`).
+#
+# ```rain
+# require "levenshtein"
+#
+# names = ["start", "stop", "status"]
+# Levenshtein.find("stat", names) # => "start"
+# Levenshtein.find("stopping", names).nil? # => true
+# Levenshtein.find("stopping", names, tolerance: 4) # => "stop"
+# ```
+def find(name : String, names : Array(String), tolerance : Int64? = nil) : String?
+  finder = Finder.new(target: name.clone, tolerance: tolerance)
+  names.each { |candidate| finder.test!(candidate) }
+  finder.best_match
+end
+
+# Finds the name nearest to a target among those it's shown. A name that
+# is too long or too short to be near costs next to nothing, however long
+# it is, and one that turns out to be too far is given up early.
+#
+# ```rain
+# require "levenshtein"
+#
+# finder = Levenshtein::Finder.new(target: "lenth")
+# finder.test!("height")
+# finder.test!("length")
+# finder.best_match # => "length"
+# ```
+struct Finder
+  # The text to find the nearest name to.
+  getter target : String
+  # The largest distance a name may have, if one was given (see `limit`).
+  getter tolerance : Int64? = nil
+  @best : String? = nil
+  @best_distance : Int64 = Int64::MAX
+  # The target's length in characters, counted once a name is tested.
+  @target_size : Int64? = nil
+
+  # Keeps `value` as the best match, or `name` if there's no value, when
+  # `name` is nearer to the target than every name before it and within
+  # `limit`.
+  #
+  # ```rain
+  # require "levenshtein"
+  #
+  # finder = Levenshtein::Finder.new(target: "--hlep")
+  # finder.test!("--help", "shows this text")
+  # finder.best_match # => "shows this text"
+  # ```
+  def test!(name : String, value : String? = nil)
+    size = @target_size || @target.size
+    @target_size = size
+    limit = limit_for(size)
+    limit = @best_distance - 1 if @best_distance <= limit
+    # A character takes 1 to 4 bytes, which says enough about a long name's
+    # length without counting its characters.
+    return if limit < 0
+    return if size - name.bytesize > limit || name.bytesize // 4 - size > limit
+    distance = name == @target ? 0 : distance_within(@target, name, limit)
+    return if distance > limit
+    @best_distance = distance
+    @best = value ? value.clone : name.clone
+  end
+
+  # The value kept for the nearest name, or nil if none was near enough.
+  #
+  # ```rain
+  # require "levenshtein"
+  #
+  # Levenshtein::Finder.new(target: "abc").best_match.nil? # => true
+  # ```
+  def best_match : String? = @best.clone
+
+  # The largest distance a name may have: the tolerance if one was given,
+  # else a fifth of the target's characters, rounded up.
+  #
+  # ```rain
+  # require "levenshtein"
+  #
+  # Levenshtein::Finder.new(target: "length").limit # => 2
+  # Levenshtein::Finder.new(target: "length", tolerance: 1).limit # => 1
+  # ```
+  def limit : Int64 = limit_for(@target.size)
+
+  private def limit_for(size : Int64) : Int64
+    @tolerance || (size + 4) // 5
+  end
+end
+
+# The distance of two texts if it's at most `limit`, else a number above
+# `limit`.
+private def distance_within(a : String, b : String, limit : Int64) : Int64
+  rows = a.size
+  columns = b.size
+  return distance_within(b, a, limit) if rows > columns
+  return columns if rows == 0 || columns - rows > limit
+  if rows <= 64 && rows == a.bytesize && columns == b.bytesize
+    short_distance(a, b)
+  else
+    long_distance(a, b, limit < columns ? limit : columns)
+  end
+end
+
+# The distance of two ASCII texts, the first of 1 to 64 characters.
+private def short_distance(a : String, b : String) : Int64
+  # For each character, the rows it's in.
+  places = StaticArray(UInt64, 128).new(0_u64)
+  row = 1_u64
+  a.each_byte do |byte|
+    places[byte.to_i64] = places[byte.to_i64] | row
+    row <<= 1_u64
+  end
+  strip = Strip.new(last: a.bytesize - 1)
+  distance = a.bytesize
+  b.each_byte do |byte|
+    change = strip.advance!(places[byte.to_i64], MORE)
+    distance += (change & MORE).to_i64 - (change >> 1_u64).to_i64
+  end
+  distance
+end
+
+# The distance of two texts, the first not empty nor longer than the other,
+# if it's at most `limit`, else a number above `limit`. The limit is at
+# least the difference of their lengths and at most the longer one.
+#
+# Every step off the diagonal of the table costs 1, and so does every step
+# back to it. So a distance within `limit` only needs the cells some way to
+# either side (`left` and `right`), and each strip starts and ends that far
+# from the diagonal. Where it starts, and where it goes on further than the
+# one above, the cells count up from their neighbours, which never makes a
+# distance too small.
+private def long_distance(a : String, b : String, limit : Int64) : Int64
+  numbers = {} of Char => Int64
+  down = numbered(a, mut numbers, adding: true)
+  across = numbered(b, mut numbers, adding: false)
+  # For each character, the rows of the current strip it's in.
+  places = [] of UInt64
+  places.resize!(ASCII + 1 + numbers.size, 0_u64)
+  # How the row above the current strip changes at each column. The first
+  # row of the table counts up from 0.
+  changes = [] of UInt64
+  changes.resize!(across.size, MORE)
+  longer = across.size - down.size
+  left = (limit - longer) // 2
+  right = left + longer
+  top = 0
+  # The distance in the row above the next strip, at `column`.
+  distance = 0
+  column = 0
+  while top < down.size
+    # Back along that row to where the next strip starts. If all of it is
+    # above the limit, so is everything below.
+    first = top > left ? top - left : 0
+    nearest = distance
+    while column > first
+      column -= 1
+      distance += (changes[column] >> 1_u64).to_i64 - (changes[column] & MORE).to_i64
+      nearest = distance if distance < nearest
+    end
+    return limit + 1 if nearest > limit
+
+    height = down.size - top < 64 ? down.size - top : 64
+    each_place(down, top, height) { |code, row| places[code] = places[code] | row }
+    strip = Strip.new(last: height - 1)
+    distance += height
+    top += height
+    stop = across.size - top < right ? across.size : top + right
+    while column < stop
+      change = strip.advance!(places[across[column]], changes[column])
+      changes[column] = change
+      distance += (change & MORE).to_i64 - (change >> 1_u64).to_i64
+      column += 1
+    end
+    each_place(down, top - height, height) { |code, _row| places[code] = 0_u64 }
+  end
+  distance
+end
+
+# Runs the block with the character of each row of a strip and the row's
+# bit.
+private def each_place(down : Array(Int64), top : Int64, height : Int64, & : (Int64, UInt64) -> Nil)
+  i = 0
+  while i < height
+    yield(down[top + i], 1_u64 << i.to_u64)
+    i += 1
+  end
+end
+
+# A number for each character of a text: its code for ASCII, and for others
+# the one in `numbers`, where a new one is added if `adding`.
+private def numbered(text : String, mut numbers : Hash(Char, Int64), adding : Bool) : Array(Int64)
+  text.chars.map do |c|
+    code = c.ord.to_i64
+    if code < ASCII
+      code
+    elsif known = numbers[c]?
+      known
+    elsif adding
+      number = UNKNOWN + 1 + numbers.size
+      numbers[c] = number
+      number
+    else
+      UNKNOWN
+    end
+  end
+end
+
+# Up to 64 rows of one column of the table.
+private struct Strip
+  # The last row in use, from 0.
+  @last : Int64
+  # The rows that are 1 more than the row above, and those that are 1 less.
+  # The first column counts up.
+  @more : UInt64 = EVERY_BIT
+  @less : UInt64 = 0_u64
+
+  # Moves on to the next column. `matches` has the rows whose character is
+  # the column's, and `above` says how the row above the strip changes on
+  # the way. Returns how the last row changes.
+  def advance!(matches : UInt64, above : UInt64) : UInt64
+    # Rows equal to the cell diagonally before them (one row up, one column
+    # back): those with a match, the first if the cell above it got smaller,
+    # and the growing rows that follow on from a match, which the carry of
+    # the addition runs along.
+    starts = matches | (above >> 1_u64)
+    diagonal = (((starts & @more) &+ @more) ^ @more) | starts
+    more = @less | ((diagonal | @more) ^ EVERY_BIT)
+    less = @more & diagonal
+    last = @last.to_u64
+    change = ((more >> last) & 1_u64) | (((less >> last) & 1_u64) << 1_u64)
+    more = (more << 1_u64) | (above & MORE)
+    less = (less << 1_u64) | (above >> 1_u64)
+    kept = matches | @less
+    @more = less | ((kept | more) ^ EVERY_BIT)
+    @less = more & kept
+    change
+  end
+end

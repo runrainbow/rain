@@ -1,0 +1,155 @@
+# crates/driver/src/cache.rs's and build_record.rs's unit tests, and tests
+# of the build pieces the port added (keys, panic reports, E0906).
+require "diagnostics"
+require "mir"
+require "codegen"
+
+private def native_scratch(name : String) : String = "#{Dir.tempdir}/rain-native-test-#{Os.pid}-#{name}"
+
+test "cache: names match their patterns" do
+  assert Driver::Cache.matches("{hex}.o", "00ab12.o")
+  assert !Driver::Cache.matches("{hex}.o", "00AB12.o")
+  assert !Driver::Cache.matches("{hex}.o", "x.o")
+  assert Driver::Cache.matches("rt-{hex}.o", "rt-0a.o")
+  assert Driver::Cache.matches("{name}-{hex}.json", "option_parser-00ff.json")
+  assert !Driver::Cache.matches("{name}-{hex}.json", "-00ff.json")
+  assert Driver::Cache.matches(".{any}.tmp", ".abc.o.123.4.tmp")
+  assert Driver::Cache.matches("{any}.{n}.tmp", "0a.json.77.tmp")
+  assert Driver::Cache.matches("{hex}.tmp{n}", "0a.tmp77")
+  assert Driver::Cache.matches("setup-{n}", "setup-123")
+  assert !Driver::Cache.matches("setup-{n}", "setup-")
+  assert Driver::Cache.matches_any(["{hex}/"], "0a", dir: true)
+  assert !Driver::Cache.matches_any(["{hex}/"], "0a", dir: false)
+  assert !Driver::Cache.matches_any(["{hex}"], "0a", dir: true)
+end
+
+test "cache: every kind is registered once" do
+  seen = [] of String
+  Driver::Cache.kinds.each do |k|
+    assert !seen.includes?(k.folder)
+    seen << k.folder
+    assert !k.names.empty?
+  end
+end
+
+test "cache: the port's identity is its own" do
+  assert Driver::Cache.compiler_id.starts_with?("#{Driver::Help::NUMBER}-port ")
+  assert Driver::Cache.identity.bytesize == 16
+end
+
+test "cache: write_atomic makes the folder and leaves no temporary file" do
+  dir = native_scratch("atomic")
+  _ = Os.remove_tree(dir)
+  path = "#{dir}/a/b.txt"
+  assert Driver::Cache.write_atomic(path, "hi".bytes).nil?
+  assert File.read(path) == "hi"
+  kids = Dir.children("#{dir}/a")
+  assert kids.is_a?(Array(String)) && kids.size == 1
+  _ = Os.remove_tree(dir)
+end
+
+# Finding 21 of the security review: the record names the binary this
+# build linked (hashed in staging), so a binary another build renamed over
+# the output afterwards doesn't take this build's fast path.
+test "build record: the record names the binary this build linked" do
+  dir = native_scratch("record")
+  _ = Os.remove_tree(dir)
+  assert Dir.mkdir_p(dir).nil?
+  output = "#{dir}/app"
+  record = Driver::BuildRecord.new(file: "#{dir}/record.json", inputs: "inputs")
+  units = [Driver::RecordUnit.new(name: "main", drop: "app", from_library: false)]
+  assert File.write(output, "ours").nil?
+  ours = Driver::Native.file_hash(output)
+  assert File.write(output, "theirs").nil?
+  record.save(ours, units)
+  assert record.unchanged(output).nil?
+  assert File.write(output, "ours").nil?
+  back = record.unchanged(output)
+  assert !back.nil?
+  if b = back
+    assert b == units
+  end
+  # No hash (the binary couldn't be read): no record at all.
+  record.save(nil, units)
+  assert record.unchanged(output).nil?
+  _ = Os.remove_tree(dir)
+end
+
+test "native: keys differ by kind, content and flavor" do
+  dev = Driver::Native.key("unit", "x", Codegen::Options.new(dev: true))
+  release = Driver::Native.key("unit", "x", Codegen::Options.new)
+  assert dev.bytesize == 32
+  assert dev != release
+  assert Driver::Native.key("unit", "y", Codegen::Options.new) != release
+  assert Driver::Native.key("drop", "x", Codegen::Options.new) != release
+  assert Driver::Native.key("unit", "x", Codegen::Options.new) == release
+end
+
+# Only a test binary's runtime has the world a test sees (the
+# port's tests had the real clock, environment and files).
+test "native: the runtime of a test binary, and only it, has a test's world" do
+  ENV.use_real
+  opts = Codegen::Options.new(dev: true)
+  mark = "RAIN_TEST_FILES_ROOT".bytes
+  [true, false].each do |tests|
+    path = Driver::Native.runtime_object(opts, Driver::BuildKind::Program, tests: tests)
+    assert path.is_a?(String)
+    if path.is_a?(String)
+      object = File.read_bytes(path)
+      assert object.is_a?(Array(UInt8))
+      if object.is_a?(Array(UInt8))
+        assert_eq(!Driver::TestServer.find(object, mark).nil?, tests)
+      end
+    end
+  end
+end
+
+test "native: a run slot is per program and flavor" do
+  a = Driver::Native.slot("run", "/p/a.rn", Codegen::Options.new(dev: true))
+  assert a == Driver::Native.slot("run", "/p/a.rn", Codegen::Options.new(dev: true))
+  assert a != Driver::Native.slot("run", "/p/b.rn", Codegen::Options.new(dev: true))
+  assert a != Driver::Native.slot("run", "/p/a.rn", Codegen::Options.new)
+end
+
+test "main: E0906 names the C functions the linker couldn't find" do
+  span = Diagnostics::Span.new(file: 0, start: 4, finish: 9)
+  ret = Mir::Ty::Struct(0)
+  ext = Mir::ExternFn.new(c_name: "cbrtx", ret: ret, span: span)
+  err = "Undefined symbols for architecture arm64:\n  \"_cbrtx\", referenced from:\n      _main in a.o\n"
+  found = Driver::BuildCmd.missing_c_functions([ext.clone], ["m"], err)
+  assert found.size == 1
+  assert found[0].code == "E0906"
+  assert found[0].message == "C function `cbrtx` wasn't found (linked: `m`)"
+  assert Driver::BuildCmd.missing_c_functions([ext], [] of String, "other error").empty?
+end
+
+test "main: a raw panic report becomes a diagnostic" do
+  map = Diagnostics::SourceMap.new
+  map.add!("a.rn", "x = 1\ny = [1][3]\n")
+  raw = "5:R010119:index out of bounds0:0:0:0 0 0:1 4:main4:a.rn10 16 0:"
+  p = Driver::BuildCmd.parse_raw_panic(map, raw)
+  assert !p.nil?
+  if q = p
+    assert q.code == "R0101"
+    assert q.stack.size == 1
+    d = Driver::BuildCmd.panic_diagnostic(map, q)
+    assert d.notes == ["in `main` at a.rn:2:5"]
+  end
+  assert Driver::BuildCmd.parse_raw_panic(map, "5:E9999").nil?
+end
+
+test "export: C names" do
+  assert Driver::Export.c_name("Geo::Point") == "Geo_Point"
+end
+
+test "link help: says what to install" do
+  mac = Driver::Native.tool_help("ld: library 'ssl' not found\nclang: error: x", true)
+  assert(!mac.nil? && mac.includes?("brew install openssl@3"))
+  ["/usr/bin/ld: cannot find -lssl: No such file or directory\n", "/usr/bin/ld: cannot find -lssl\n", "ld.lld: error: unable to find library -lssl\n"].each do |text|
+    linux = Driver::Native.tool_help(text, false)
+    assert(!linux.nil? && linux.includes?("apt install libssl-dev"))
+  end
+  tools = Driver::Native.tool_help("xcode-select: note: No developer tools were found, x", true)
+  assert(!tools.nil? && tools.includes?("xcode-select --install"))
+  assert(Driver::Native.tool_help("ld: library 'zebra' not found", true).nil?)
+end

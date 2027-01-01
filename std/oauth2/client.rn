@@ -1,0 +1,387 @@
+require "base64"
+require "http"
+require "tls"
+require "uri"
+require "./access_token"
+require "./address"
+require "./answer"
+require "./oauth2"
+require "./pkce"
+require "./text"
+
+# The most bytes of an answer that are read. A token takes a few hundred.
+private MAX_ANSWER = 1_048_576
+
+# One authorization server, and what this program is to it. A
+# `client_secret` belongs in programs that run where only their owner can
+# read them. One that others install has none: give "", with
+# `AuthScheme::RequestBody` and PKCE (RFC 8252).
+#
+# `authorize_uri` and `token_uri` are paths on `host`, or whole URLs. A
+# token request has the secret in it, so it goes over HTTPS, or over HTTP to
+# this machine alone (`localhost`, 127.0.0.0/8 or `[::1]`), for trying
+# things out. An address that programs could read in two ways isn't used: one
+# with a user's name, a fragment, a space or a host that isn't a plain name.
+#
+# ```rain
+# require "oauth2"
+#
+# client = Oauth2::Client.new("localhost", "client_id", "secret", redirect_uri: "uri")
+# client.get_authorize_uri(scope: "foo bar", state: "xyz") # => "https://localhost/oauth2/authorize?client_id=client_id&redirect_uri=uri&response_type=code&scope=foo+bar&state=xyz"
+#
+# remote = Oauth2::Client.new("login.example", "id", "secret", scheme: "http")
+# refused = remote.get_access_token_using_client_credentials
+# refused.is_a?(Http::ClientError) && refused.message.includes?("HTTPS") # => true
+# ```
+struct Client
+  include Inspectable
+
+  # The server's host: a name or an address, without a port.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").host # => "login.example"
+  # ```
+  getter host : String
+  # The name the server gave this program. It isn't a secret.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").client_id # => "id"
+  # ```
+  getter client_id : String
+  # The program's password at the server.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").client_secret # => "secret"
+  # ```
+  getter client_secret : String
+  # The port on `host`; nil for the scheme's own.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret", port: 8443).port # => 8443
+  # ```
+  getter port : Int64? = nil
+  # `https` or `http`, for the addresses that are paths.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").scheme # => "https"
+  # ```
+  getter scheme : String = "https"
+  # Where people are sent to sign in.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").authorize_uri # => "/oauth2/authorize"
+  # ```
+  getter authorize_uri : String = "/oauth2/authorize"
+  # Where tokens are asked for.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").token_uri # => "/oauth2/token"
+  # ```
+  getter token_uri : String = "/oauth2/token"
+  # Where the server sends people back to: your program's callback, exactly
+  # as it's registered there.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").redirect_uri.nil? # => true
+  # ```
+  getter redirect_uri : String? = nil
+  # How the id and secret are sent.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").auth_scheme == Oauth2::AuthScheme::HttpBasic # => true
+  # ```
+  getter auth_scheme : AuthScheme = AuthScheme::HttpBasic
+  # What's trusted over TLS; nil for the system's authorities.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").tls.nil? # => true
+  # ```
+  getter tls : Tls::Context? = nil
+  # How long a request may take, all of it; nil for no limit.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "secret").timeout == 30.seconds # => true
+  # ```
+  getter timeout : Duration? = 30.seconds
+
+  # The URL to send a person to, who comes back to `redirect_uri` with a
+  # `code`. Give a random `state` and a `pkce` pair, and keep both: the
+  # drop's page says why. `params` go last, as given (`{"prompt",
+  # "login"}`); let no outsider choose their names.
+  #
+  # An `authorize_uri` that's neither a path nor an `http` or `https` URL is
+  # taken for a path on `host`, and a user's name in a URL is left out, so
+  # what this gives always goes to the host it shows. A plain `http` one is
+  # taken as it is, whatever its host: the page is the person's to look at,
+  # and nothing secret is in the URL.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("login.example", "id", "secret", authorize_uri: "/a?tenant=t")
+  # pkce = Oauth2::Pkce.new("v", "c")
+  # client.get_authorize_uri(pkce: pkce, params: [{"prompt", "login"}]) # => "https://login.example/a?client_id=id&redirect_uri=&response_type=code&code_challenge=c&code_challenge_method=S256&tenant=t&prompt=login"
+  # ```
+  def get_authorize_uri(scope : String? = nil, state : String? = nil, pkce : Pkce? = nil, params : Array({String, String}) = [] of {String, String}) : String
+    query = Uri::Params::Builder.new
+    query.add!("client_id", @client_id)
+    query.add!("redirect_uri", @redirect_uri)
+    query.add!("response_type", "code")
+    query.add!("scope", scope) if scope
+    query.add!("state", state) if state
+    if pkce
+      query.add!("code_challenge", pkce.challenge)
+      query.add!("code_challenge_method", pkce.method)
+    end
+    uri = locate(@authorize_uri, @scheme, @host, @port) || Uri.new(scheme: "https", host: @host, port: @port, path: "/" + @authorize_uri)
+    uri.user = nil
+    uri.password = nil
+    # The path and the URI's own query, encoded where they have to be. The
+    # fragment isn't part of it, nor of the URL.
+    target = uri.request_target
+    mark = target.byte_index("?")
+    url = "#{uri.scheme || ""}://#{uri.authority || ""}"
+    url << (mark.nil? ? target : target.byte_slice(0, mark))
+    url << "?"
+    url << query.to_s
+    if mark
+      url << "&"
+      url << target.byte_slice(mark + 1)
+    end
+    if !params.empty?
+      more = Uri::Params::Builder.new
+      params.each { |field| more.add!(field[0], field[1]) }
+      url << "&"
+      url << more.to_s
+    end
+    url
+  end
+
+  # The token for a `code` that came back to `redirect_uri` (RFC 6749
+  # section 4.1.3), with the pair whose challenge went out. Compare the
+  # `state` first. A code works once.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("127.0.0.1", "id", "secret", port: 1, scheme: "http")
+  # client.get_access_token_using_authorization_code("c", pkce: Oauth2::Pkce.generate).is_a?(IoError) # => true
+  # client.get_access_token_using_authorization_code("").is_a?(Oauth2::TokenError) # => true
+  # ```
+  def get_access_token_using_authorization_code(authorization_code : String, pkce : Pkce? = nil) : AccessToken | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    return TokenError.new("There's no authorization code to trade for a token") if authorization_code.empty?
+    form = [{"redirect_uri", @redirect_uri || ""}, {"grant_type", "authorization_code"}, {"code", authorization_code.clone}]
+    secrets = [authorization_code.clone]
+    if pkce
+      # Without it a server may think that PKCE wasn't used at all.
+      return TokenError.new("The PKCE verifier is empty") if pkce.verifier.empty?
+      form << {"code_verifier", pkce.verifier}
+      secrets << pkce.verifier
+    end
+    ask(form, secrets)
+  end
+
+  # A new token for a refresh token (RFC 6749 section 6). If no new refresh
+  # token comes with it, it has the one given here. Without one, or with an
+  # empty one, nothing is sent.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("login.example", "id", "secret")
+  # e = client.get_access_token_using_refresh_token(nil)
+  # e.is_a?(Oauth2::TokenError) ? e.message : "" # => "There's no refresh token to get a new token with"
+  # ```
+  def get_access_token_using_refresh_token(refresh_token : String?, scope : String? = nil) : AccessToken | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    if refresh_token.nil? || refresh_token.empty?
+      return TokenError.new("There's no refresh token to get a new token with")
+    end
+    form = [{"grant_type", "refresh_token"}, {"refresh_token", refresh_token.clone}]
+    form << {"scope", scope.clone} if scope
+    token = try ask(form, [refresh_token.clone])
+    token.keeping_refresh_token(refresh_token)
+  end
+
+  # A token for the program itself, not for a person (RFC 6749 section 4.4).
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("127.0.0.1", "id", "secret", port: 1, scheme: "http")
+  # client.get_access_token_using_client_credentials(scope: "read").is_a?(IoError) # => true
+  # ```
+  def get_access_token_using_client_credentials(scope : String? = nil) : AccessToken | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    form = [{"grant_type", "client_credentials"}]
+    form << {"scope", scope.clone} if scope
+    ask(form, [] of String)
+  end
+
+  # A token for a person's own name and password (RFC 6749 section 4.3).
+  # RFC 9700 section 2.4 says not to: the program sees the password, and a
+  # second factor can't be asked for. It's here for old servers.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("127.0.0.1", "id", "secret", port: 1, scheme: "http")
+  # client.get_access_token_using_resource_owner_credentials("ann", "pw").is_a?(IoError) # => true
+  # ```
+  def get_access_token_using_resource_owner_credentials(username : String, password : String, scope : String? = nil) : AccessToken | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    form = [{"grant_type", "password"}, {"username", username.clone}, {"password", password.clone}]
+    form << {"scope", scope.clone} if scope
+    ask(form, [password.clone])
+  end
+
+  # Posts a form to the token endpoint with the client's id and secret, and
+  # gives the answer as it came: for other grants, and for a server with
+  # rules of its own. It's sent where a token request may go, as the others.
+  #
+  # `headers` are added to `accept` and `content-type`, and may replace
+  # them. An `authorization` among them is left out with
+  # `AuthScheme::HttpBasic`, whose own it would replace.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # client = Oauth2::Client.new("127.0.0.1", "id", "secret", port: 1, scheme: "http")
+  # form = [{"grant_type", "urn:ietf:params:oauth:grant-type:device_code"}, {"device_code", "d"}]
+  # client.make_token_request(form, {"x-trace" => "7"}).is_a?(IoError) # => true
+  # ```
+  def make_token_request(form : Array({String, String}), headers : Hash(String, String) = {} of String => String) : Http::Response | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    uri = try token_endpoint
+    target = uri.request_target
+    host = uri.hostname || ""
+    body = body_of(form)
+    sent = headers_with(headers)
+    if uri.scheme == "https"
+      tls = @tls
+      context = tls.nil? ? try Tls::Context.client : tls.share
+      return post(host, uri.port || 443, context, target, body, sent)
+    end
+    port = uri.port || 80
+    return post(host, port, nil, target, body, sent) if !same_word?(host, "localhost")
+    # A name's address comes from elsewhere, and this one has to be this
+    # machine: so it's never looked up. Trying the second address sends
+    # nothing twice, since the first didn't take the connection.
+    if !names?(sent, "host")
+      sent["host"] = port == 80 ? "localhost" : "localhost:#{port}"
+    end
+    answer = post("127.0.0.1", port, nil, target, body, sent)
+    answer.is_a?(IoError) && answer.message == "Connection refused" ? post("::1", port, nil, target, body, sent) : answer
+  end
+
+  private def post(host : String, port : Int64, own tls : Tls::Context?, target : String, body : String, headers : Hash(String, String)) : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    http = Http::Client.new(host.clone, port, tls: tls, timeout: @timeout, max_body: MAX_ANSWER)
+    answer = http.post!(target, body, headers)
+    # It quotes the part of the answer that made no sense, and some servers
+    # send back what they got.
+    if answer.is_a?(Http::ClientError)
+      quote = answer.message.byte_index(": \"")
+      return Http::ClientError.new(answer.message.byte_slice(0, quote)) if quote
+    end
+    answer
+  end
+
+  # What one of the grants above gets for its form, which holds `secrets`.
+  private def ask(form : Array({String, String}), own secrets : Array(String)) : AccessToken | TokenError | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+    now = Time.utc
+    answer = try make_token_request(form)
+    secrets << @client_secret
+    secrets << basic_credentials
+    read_answer(answer, now, secrets)
+  end
+
+  # Where token requests go, if that's a place secrets may be sent to. The
+  # request is then made from this and nothing else. An error doesn't say
+  # what was there: it could be a password in the wrong place.
+  private def token_endpoint : Uri | TokenError | Http::ClientError
+    uri = locate(@token_uri, @scheme, @host, @port)
+    if uri.nil? || odd_byte?(@token_uri)
+      return TokenError.new("The token address can't be used: it has to be a path that starts with / on a host reached over https or http, or a whole URL with one of the two")
+    end
+    if uri.scheme == "http" && !this_machine?(uri.hostname || "")
+      return Http::ClientError.new("A token request has secrets in it: it needs HTTPS, or HTTP to this machine (localhost, 127.0.0.0/8 or [::1])")
+    end
+    return TokenError.new("The token address can't be used: it has a user name (an @) in it") if @token_uri.includes?("@")
+    return TokenError.new("The token address can't be used: it has a fragment (a #) in it") if !uri.fragment.nil?
+    if !plain_host?(uri.host || "")
+      return TokenError.new("The token address can't be used: its host isn't an address or a name in letters, digits, `-`, `.` and `_` (a port goes in `port`)")
+    end
+    uri
+  end
+
+  # The form as a request's body, with the id and secret first if that's
+  # where they go.
+  private def body_of(form : Array({String, String})) : String
+    body = Uri::Params::Builder.new
+    if @auth_scheme == AuthScheme::RequestBody
+      body.add!("client_id", @client_id)
+      body.add!("client_secret", @client_secret)
+    end
+    form.each { |field| body.add!(field[0], field[1]) }
+    body.to_s
+  end
+
+  private def headers_with(given : Hash(String, String)) : Hash(String, String)
+    sent = {} of String => String
+    sent["accept"] = "application/json" if !names?(given, "accept")
+    sent["content-type"] = "application/x-www-form-urlencoded" if !names?(given, "content-type")
+    basic = @auth_scheme == AuthScheme::HttpBasic
+    given.each do |name, value|
+      sent[name] = value if !(basic && same_word?(name, "authorization"))
+    end
+    if basic
+      sent["authorization"] = "Basic " + basic_credentials
+    end
+    sent
+  end
+
+  # The id and secret as the `authorization` header has them. They're
+  # form-encoded first (RFC 6749 section 2.3.1): else an id with a `:` in it
+  # would be another client's, with another secret.
+  private def basic_credentials : String
+    Base64.strict_encode(Uri.encode_www_form(@client_id) + ":" + Uri.encode_www_form(@client_secret))
+  end
+
+  # What it is, without the secret, and without what may be one in an
+  # address: a user's name and password, and the query.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::Client.new("login.example", "id", "s3cret").inspect.includes?("client_secret: [hidden]") # => true
+  # Oauth2::Client.new("login.example", "id", "s3cret").inspect.includes?("s3cret") # => false
+  # ```
+  def inspect : String
+    redirect = @redirect_uri
+    port = @port
+    "Client(host: #{shown_address(@host)}, client_id: #{quoted(@client_id)}, client_secret: #{HIDDEN}, port: #{port.inspect}, scheme: #{quoted(@scheme)}, authorize_uri: #{shown_address(@authorize_uri)}, token_uri: #{shown_address(@token_uri)}, redirect_uri: #{redirect.nil? ? "nil" : shown_address(redirect)}, auth_scheme: #{@auth_scheme.to_s}, tls: #{@tls.nil? ? "nil" : "given"}, timeout: #{@timeout.inspect})"
+  end
+end
+
+# Whether `headers` has `name`, which is in lowercase, in any case.
+private def names?(headers : Hash(String, String), name : String) : Bool
+  headers.keys.any? { |given| same_word?(given, name) }
+end

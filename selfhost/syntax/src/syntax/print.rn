@@ -1,0 +1,224 @@
+# Prints syntax the compiler builds itself, such as the methods a derive
+# writes (`rain query expand`), as Rain source (crates/syntax/src/print.rs).
+# Unlike `Fmt`, it needs no source text: literals print from their values.
+# It covers the expressions generated code uses; anything else prints as
+# its debug form in a comment (`AstDebug`, Rust's `{:?}`).
+#
+# `def` is a keyword, so print.rs's `def` is `Print.def_text`. Its
+# parameters are `PrintParam`s rather than `(Mode, String, String)` tuples.
+
+require "diagnostics"
+require "./ast"
+require "./ast_debug"
+
+# One parameter of a generated method: its mode, name and type, as text.
+#
+# ```rain
+# PrintParam.new(mode: Mode::Own, name: "x", type: "Int64").name # => "x"
+# ```
+@[Derive(Clone)]
+struct PrintParam
+  # How it receives its argument.
+  getter mode : Mode
+  # Its name.
+  getter name : String
+  # Its type, as written.
+  getter type : String
+end
+
+# Prints generated syntax as Rain source.
+#
+# ```rain
+# e = Expr.new(kind: ExprKind::Ident("x"), span: Diagnostics::Span.new(file: 0, start: 0, finish: 0))
+# Print.expr(e) # => "x"
+# ```
+module Print
+  # A method's definition: `def name(params) : ret` (the parameter and
+  # return types are given, since generated methods leave them out), its
+  # body, and `end`.
+  def self.def_text(d : Def, params : Array(PrintParam), ret : String) : String
+    ps = params.map do |p|
+      m = case p.mode
+          in Own then "own "
+          in Mut then "mut "
+          in Borrow then ""
+          end
+      "#{m}#{p.name} : #{p.type}"
+    end
+    out = "def #{d.name.text}"
+    out << "(#{ps.join(", ")})" if !ps.empty?
+    out << " : #{ret}" if !ret.empty? && ret != "Nil"
+    out << "\n"
+    d.body.each { |e| out << Print.stmt(e, 1) }
+    out << "end\n"
+    out
+  end
+
+  # A statement, indented `depth` levels, with its line break.
+  private def self.stmt(e : Expr, depth : Int64) : String
+    pad = "  " * depth
+    case e.kind
+    in IfExpr(cond, then_body, elsifs, els, suffix)
+      if suffix && then_body.size == 1 && elsifs.empty? && els.nil?
+        return "#{pad}#{Print.expr(then_body[0])} if #{Print.expr(cond.value)}\n"
+      end
+    else
+      nil
+    end
+    "#{pad}#{Print.expr(e)}\n"
+  end
+
+  private def self.args(a : Array(Arg)) : String
+    a.map do |x|
+      case x
+      in Pos(e) then Print.expr(e)
+      in Named(n, e) then "#{n.text}: #{Print.expr(e)}"
+      in Mut(e) then "mut #{Print.expr(e)}"
+      in Splat(e) then "*#{Print.expr(e)}"
+      else
+        AstDebug.arg(x)
+      end
+    end.join(", ")
+  end
+
+  # An expression on one line.
+  def self.expr(e : Expr) : String
+    case e.kind
+    in NilLit then "nil"
+    in BoolLit(b) then b ? "true" : "false"
+    in IntLit(t) then t.clone
+    in FloatLit(t) then t.clone
+    in CharLit(c)
+      if c == '\''
+        "'\\''"
+      elsif c == '\\'
+        "'\\\\'"
+      elsif c == '\n'
+        "'\\n'"
+      elsif c == '\t'
+        "'\\t'"
+      elsif c.ord == 0
+        "'\\0'"
+      else
+        "'#{c}'"
+      end
+    in Symbol(s) then ":#{s}"
+    in ArrayLit(elems, of_type)
+      items = elems.map { |x| Print.expr(x) }
+      if t = of_type
+        "[#{items.join(", ")}] of #{Print.ty(t)}"
+      else
+        "[#{items.join(", ")}]"
+      end
+    in HashLit(entries, of_type)
+      items = entries.map { |h| "#{Print.expr(h.key)} => #{Print.expr(h.value)}" }
+      if o = of_type
+        "{#{items.join(", ")}} of #{Print.ty(o.key)} => #{Print.ty(o.value)}"
+      else
+        "{#{items.join(", ")}}"
+      end
+    in TupleLit(elems)
+      items = elems.map { |x| Print.expr(x) }
+      "{#{items.join(", ")}}"
+    in Ident(n) then n.clone
+    in FieldRead(f) then "@#{f}"
+    in OtherField(recv, name) then "#{Print.expr(recv.value)}.@#{name.text}"
+    in SelfValue then "self"
+    in PathExpr(p) then p.text
+    in Paren(inner) then "(#{Print.expr(inner.value)})"
+    in Binary(op, lhs, rhs) then "#{Print.expr(lhs.value)} #{op.text} #{Print.expr(rhs.value)}"
+    in Unary(op, inner) then "#{op.text}#{Print.expr(inner.value)}"
+    in Assign(target, value) then "#{Print.expr(target.value)} = #{Print.expr(value.value)}"
+    in ReturnExpr(v)
+      if x = v
+        "return #{Print.expr(x.value)}"
+      else
+        "return"
+      end
+    in StrExpr(lit)
+      out = "\""
+      lit.parts.each do |part|
+        case part
+        in Text(t)
+          chars = t.chars
+          i = 0_i64
+          while i < chars.size
+            c = chars[i]
+            if c == '"'
+              out << "\\\""
+            elsif c == '\\'
+              out << "\\\\"
+            elsif c == '\n'
+              out << "\\n"
+            elsif c == '#' && i + 1 < chars.size && chars[i + 1] == '{'
+              out << "\\#"
+            else
+              out << c.to_s
+            end
+            i += 1
+          end
+        in Interp(x) then out << "\#{#{Print.expr(x.value)}}"
+        end
+      end
+      out << "\""
+      out
+    in Call(recv, name, a, _, _, _)
+      head = name.text
+      if r = recv
+        head = "#{Print.expr(r.value)}.#{name.text}"
+      end
+      if a.empty?
+        head
+      else
+        "#{head}(#{Print.args(a)})"
+      end
+    in IfExpr(cond, then_body, _, els, _)
+      th = then_body.map { |x| Print.expr(x) }
+      if b = els
+        el = b.map { |x| Print.expr(x) }
+        "#{Print.expr(cond.value)} ? #{th.join("; ")} : #{el.join("; ")}"
+      else
+        "#{th.join("; ")} if #{Print.expr(cond.value)}"
+      end
+    else
+      "# #{AstDebug.expr_kind(e.kind)}"
+    end
+  end
+
+  # A proc type's parameters `ps`, each with `mut` where `muts` says so.
+  def self.proc_params(ps : Array(String), muts : Array(Bool)) : Array(String)
+    out = [] of String
+    ps.each_with_index { |p, i| out << (i < muts.size && muts[i] ? "mut #{p}" : p) }
+    out
+  end
+
+  # A type as written: `Array(String)`, `{Int32, Int32}`, `String?`.
+  def self.ty(t : Type) : String
+    case t.kind
+    in Named(path, args)
+      if args.empty?
+        path.text
+      else
+        a = args.map { |x| Print.ty(x) }
+        "#{path.text}(#{a.join(", ")})"
+      end
+    in Union(ms) then ms.map { |x| Print.ty(x) }.join(" | ")
+    in Nilable(inner) then "#{Print.ty(inner.value)}?"
+    in PointerType(inner) then "#{Print.ty(inner.value)}*"
+    in TupleType(ms) then "{#{ms.map { |x| Print.ty(x) }.join(", ")}}"
+    in ProcType(params, muts, ret)
+      ps = Print.proc_params(params.map { |x| Print.ty(x) }, muts)
+      r = ""
+      if rr = ret
+        r = Print.ty(rr.value)
+      end
+      if ps.size == 1
+        "#{ps[0]} -> #{r}"
+      else
+        "(#{ps.join(", ")}) -> #{r}"
+      end
+    in SelfType then "self"
+    in IntArg(text) then text.clone
+    end
+  end
+end

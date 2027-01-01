@@ -1,0 +1,192 @@
+# Cookies as an attacker would try them:
+# attribute and header injection through a value, path, domain or extension
+# taken from a request (Reflect's RF-11); `__Host-`/`__Secure-` prefix bypasses
+# (PHP's CVE-2022-31629 decoded or rewrote names
+# into a prefix; browsers sent nameless cookies `=__Host-x=v` as
+# `__Host-x=v`; prefixes in other cases); cookie tossing from a sibling
+# subdomain (a repeated name); Set-Cookie lines a browser would refuse; and
+# many cookies (Go's CVE-2025-58186, Python's CVE-2024-7592).
+
+require "http"
+
+def made(own r : Http::Cookie | Http::CookieError) : Http::Cookie
+  panic(r.message) if r.is_a?(Http::CookieError)
+  r
+end
+
+def refused?(r : Http::Cookie | Http::CookieError) : Bool = r.is_a?(Http::CookieError)
+
+test "nothing from a request can add an attribute or a header" do
+  hostile = ["x; Domain=evil.example", "x\r\nSet-Cookie: admin=1", "x\nb", "x\0", "\"quoted\"", "a,b", "a\\b", "é"]
+  hostile.each do |h|
+    assert(refused?(Http::Cookie.create("n", h)))
+    assert(refused?(Http::Cookie.create(h, "v")))
+    assert(refused?(Http::Cookie.create("n", "v", path: "/" + h))) unless h == "\"quoted\"" || h == "a,b" || h == "a\\b"
+    assert(refused?(Http::Cookie.create("n", "v", domain: h)))
+    assert(refused?(Http::Cookie.create("n", "v", extension: h))) unless h == "\"quoted\"" || h == "a,b" || h == "a\\b"
+  end
+  # A path or an extension may hold quotes, commas and backslashes (RFC
+  # 6265's av-octets); never `;` or a control character.
+  assert_eq(made(Http::Cookie.create("n", "v", path: "/a,b")).to_set_cookie_header, "n=v; path=/a,b")
+  assert(refused?(Http::Cookie.create("n", "v", path: "")))
+  assert(refused?(Http::Cookie.create("n", "v", domain: "")))
+  assert(refused?(Http::Cookie.create("n", "v", domain: ".")))
+  assert(refused?(Http::Cookie.create("n", "v", domain: "evil.example/")))
+  assert(refused?(Http::Cookie.create("n", "v", max_age: -(1.seconds))))
+  c = made(Http::Cookie.create("n", "v"))
+  assert(c.max_age!(-(1.seconds)).is_a?(Http::CookieError))
+  assert(c.extension!("a; Domain=x").is_a?(Http::CookieError))
+  assert_eq(c.to_set_cookie_header, "n=v")
+end
+
+test "prefixes are matched in any case" do
+  assert(refused?(Http::Cookie.create("__HOST-id", "1", domain: "example.com")))
+  assert(refused?(Http::Cookie.create("__host-id", "1", secure: false)))
+  assert(refused?(Http::Cookie.create("__SECURE-id", "1", secure: false)))
+  c = made(Http::Cookie.create("__HoSt-id", "1"))
+  assert(c.secure)
+  assert_eq(c.path, "/")
+  # Not a prefix: decoded spellings and a missing dash.
+  d = made(Http::Cookie.create("%5F%5FHost-id", "1", domain: "example.com"))
+  assert(d.domain == "example.com")
+  assert(!made(Http::Cookie.create("__Host_id", "1")).secure)
+end
+
+test "a cookie with no name is never made or read" do
+  # Browsers once sent a nameless cookie `=__Host-id=x` as `__Host-id=x`.
+  assert(refused?(Http::Cookie.create("", "__Host-id=x")))
+  assert(Http::Cookie.parse_set_cookie("=__Host-id=x; Secure; Path=/").nil?)
+  assert(Http::Cookie.parse_cookies("=__Host-id=x").empty?)
+  assert(Http::Cookie.parse_cookies(" =x; =; ;;").empty?)
+end
+
+test "names are never decoded or trimmed into a prefix" do
+  cs = Http::Cookie.parse_cookies("%5F%5FHost-id=1; ..__Host-id=2;  __Host-id =3")
+  assert_eq(cs.size, 3)
+  assert_eq(cs[0].name, "%5F%5FHost-id")
+  assert_eq(cs[1].name, "..__Host-id")
+  # Spaces around a name aren't part of it (RFC 6265 §5.4 parsing).
+  assert_eq(cs[2].name, "__Host-id")
+end
+
+test "a repeated name keeps its first (cookie tossing)" do
+  cs = Http::Cookies.from_client_headers({"cookie" => "session=mine; session=tossed"})
+  assert_eq(cs.size, 1)
+  s = cs["session"]?
+  assert(!s.nil? && s.value == "mine")
+  # Joined `cookie` lines, as the server joins them.
+  r = Http::Request.new("GET", "/", "HTTP/1.1", {"cookie" => "a=1; b=2" + "; " + "a=3"}, "")
+  a = r.cookies["a"]?
+  assert(!a.nil? && a.value == "1")
+  assert_eq(r.cookies.size, 2)
+end
+
+test "Set-Cookie lines a browser would refuse are nil" do
+  assert(Http::Cookie.parse_set_cookie("__Host-id=1; Path=/; Domain=example.com; Secure").nil?)
+  assert(Http::Cookie.parse_set_cookie("__Host-id=1; Path=/").nil?)
+  assert(Http::Cookie.parse_set_cookie("__Host-id=1; Secure; Path=/app").nil?)
+  assert(Http::Cookie.parse_set_cookie("__Secure-id=1").nil?)
+  assert(Http::Cookie.parse_set_cookie("a b=1").nil?)
+  assert(Http::Cookie.parse_set_cookie("").nil?)
+  # A __Host- line without a path gets "/" (browsers would refuse it; the
+  # prefix's rule is what `create` fills in), and one with everything is read.
+  c = Http::Cookie.parse_set_cookie("__Host-id=1; Secure; Path=/")
+  assert(!c.nil? && c.secure)
+end
+
+test "attribute values that don't parse are skipped" do
+  c = Http::Cookie.parse_set_cookie("a=1; Domain=evil_.example; Path=; Expires=tomorrow; Max-Age=soon; SameSite=Maybe")
+  if c.nil?
+    panic("didn't parse")
+  else
+    assert(c.domain.nil? && c.path.nil? && c.expires.nil? && c.max_age.nil? && c.samesite.nil?)
+  end
+  neg = Http::Cookie.parse_set_cookie("a=1; Max-Age=-5")
+  assert(!neg.nil? && neg.max_age == Duration.zero && neg.expired?)
+  huge = Http::Cookie.parse_set_cookie("a=1; Max-Age=99999999999999999999999999")
+  assert(!huge.nil? && huge.max_age == 34_560_000.seconds)
+  upper = Http::Cookie.parse_set_cookie("a=1; DOMAIN=.EXAMPLE.com; PATH=/x; SECURE; HTTPONLY; SAMESITE=lax")
+  assert(!upper.nil? && upper.domain == "example.com" && upper.path == "/x" && upper.secure && upper.http_only && upper.samesite == Http::Cookie::SameSite::Lax)
+end
+
+test "Response#cookies holds typed cookies, one per name" do
+  r = Http::Response.text("hi")
+  r.cookies << made(Http::Cookie.create("a", "1", max_age: 0.seconds))
+  r.cookies["b"] = "2"
+  r.cookies["a"] = made(Http::Cookie.create("a", "3", path: "/"))
+  assert_eq(r.cookies.size, 2)
+  lines = [] of String
+  r.cookies.each { |c| lines << c.to_set_cookie_header }
+  assert_eq(lines, ["a=3; path=/", "b=2"])
+end
+
+# `[]=` can't return an error that has to be handled (E0510 doesn't see
+# an assignment), so a value a header can't carry panics there instead of
+# being dropped without a word; `Cookie.create` and `<<` return it.
+test "Cookies#[]= panics on a value a header can't carry" do
+  p = ->{
+    cs = Http::Cookies.new
+    cs["a"] = "x; Domain=evil.example"
+    nil
+  }
+  caught = p.call_catching
+  assert(caught.is_a?(Panic) && caught.message == "Invalid cookie value")
+end
+
+test "Cookies#[]= panics on a cookie of another name" do
+  p = ->{
+    cs = Http::Cookies.new
+    cs["a"] = made(Http::Cookie.create("b", "c"))
+    nil
+  }
+  caught = p.call_catching
+  assert(caught.is_a?(Panic) && caught.message == "Cookie name must match the given key")
+end
+
+# Found by the fuzz targets (their corpus keeps both): each would write a
+# line that reads back as another cookie.
+test "a domain of two dots and a path with outer spaces aren't kept" do
+  c = Http::Cookie.parse_set_cookie("a=1; Domain=..example.com")
+  assert(!c.nil? && c.domain.nil?)
+  assert(refused?(Http::Cookie.create("a", "1", path: " /x")))
+  assert(refused?(Http::Cookie.create("a", "1", extension: "x ")))
+end
+
+# Read by hand, so reading a response's cookies needs no `fs.read` or
+# `env` (the time zone database); as lenient as the RFC 2822 reader was.
+test "HTTP dates in every form and zone" do
+  t = Time.unix(784111777)
+  ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun, 06-Nov-1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "sun, 6 nov 94 08:49:37 utc", "Sun, 06 Nov 1994 09:49:37 +0100", "Sun, 06 Nov 1994 00:49:37 PST", "Sun, 06 Nov 1994 08:49:37"].each do |d|
+    assert(Http.parse_time(d) == t)
+  end
+  assert(Http.parse_time("Sun, 06 Nov 1994 08:49 GMT") == Time.unix(784111740))
+  assert(Http.parse_time("Sun, 29 Feb 2000 08:49:37 GMT") == Time.unix(951814177))
+  ["Sun, 29 Feb 1900 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:60 GMT", "Sun, 06 Nov 1994 08:49:37 EET", "Sun, 06 Nov 1994 08:49:37 +2400", "Sun Nov  6 08:49 1994", "Sunday, 06-Nov-94 08:49:37 PST"].each do |d|
+    assert(Http.parse_time(d).nil?)
+  end
+end
+
+test "HTTP dates" do
+  assert_eq(Http.format_time(Time.unix(0)), "Thu, 01 Jan 1970 00:00:00 GMT")
+  assert(Http.parse_time(Http.format_time(Time.unix(1257894000))) == Time.unix(1257894000))
+  assert(Http.parse_time("").nil?)
+  assert(Http.parse_time("Sun, 06 Nov 1994 25:49:37 GMT").nil?)
+  assert(Http.parse_time("Sun, 31 Feb 1994 08:49:37 GMT").nil?)
+end
+
+# A 64 KiB head can hold over ten thousand cookies; reading them takes
+# linear time (Python's http.cookies was quadratic: CVE-2024-7592).
+test "a header of 13,000 cookies parses in linear time" do
+  header = ""
+  i = 0
+  while i < 13_000
+    header << "; " unless header.empty?
+    header << "c#{i}=1"
+    i += 1
+  end
+  started = Time.monotonic
+  cs = Http::Cookies.from_client_headers({"cookie" => header})
+  assert_eq(cs.size, 13_000)
+  assert(cs.has_key?("c12999"))
+  assert((Time.monotonic - started) < 2.seconds)
+end

@@ -1,0 +1,91 @@
+# timeout: 60
+# Many concurrent connections to a server whose connection fibers run in a
+# parallel scope; every request is answered and counted once.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def ask(conn : TcpStream, path : String) : String | IoError | Cancelled
+  try conn.write("GET #{path} HTTP/1.1\r\nHost: x\r\n\r\n")
+  reply = ""
+  while !reply.includes?("\r\n\r\n")
+    reply << try conn.read(4096)
+  end
+  head_end = reply.index_of("\r\n\r\n")
+  head = reply[0, head_end]
+  length = 0
+  head.split("\r\n").each do |line|
+    if line.starts_with?("content-length: ")
+      n = line[16, line.size - 16].to_i64
+      length = n if n
+    end
+  end
+  body = reply[head_end + 4, reply.size - head_end - 4]
+  while body.bytesize < length
+    body << try conn.read(4096)
+  end
+  body
+end
+
+def one_client(port : Int64, k : Int64) : Int64 | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  good = 0
+  i = 0
+  while i < 5
+    body = try ask(conn, "/n/#{k}/#{i}")
+    good += 1 if body == "hello #{k} #{i}"
+    i += 1
+  end
+  good
+end
+
+def clients(port : Int64, n : Int64) : Int64 | Stop | IoError | Cancelled
+  total = scope(parallel: true) do |s|
+    hs = [] of Fiber(Int64 | IoError | Cancelled)
+    k = 0
+    while k < n
+      hs.push!(s.spawn(k) { |c| one_client(port, c) })
+      k += 1
+    end
+    acc = 0
+    while hs.size > 0
+      r = hs.delete_at!(0).wait
+      acc += r if r.is_a?(Int64)
+    end
+    acc
+  end
+  puts "answers #{try total}"
+  Stop.new
+end
+
+count = Shared.new(Atomic.new(0))
+counted = count.share
+handler = ->(req : Http::Request) {
+  counted.borrow.add(1)
+  parts = req.path.split("/")
+  Http::Response.text("hello #{parts[2]} #{parts[3]}")
+}
+server = Http::Server.new(handler)
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 50.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| clients(p, 100) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+  puts "handled #{count.borrow.get}"
+end

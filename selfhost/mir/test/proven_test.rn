@@ -1,0 +1,115 @@
+# crates/mir/src/proven.rs's tests (`arith_tests`), and `find` and
+# `normalize` on small hand-built functions.
+require "diagnostics"
+require "hir"
+
+private def pv_w(v : Int64) : Mir::Wide = Mir::Wide.from_i64(v)
+
+private def pv_s(w : Mir::Wide?) : String
+  if x = w
+    return x.to_s
+  end
+  "nil"
+end
+
+private def pv_span : Diagnostics::Span = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+
+private def pv_local(own ty : Mir::Ty) : Mir::LocalDecl = Mir::LocalDecl.new(ty: ty, kind: Mir::LocalKind::Temp)
+
+private def pv_int(v : Int64) : Mir::Operand = Mir::Operand::Const(Mir::Const::Int(Hir::I128.from_i64(v), Mir::Prim::Int64))
+
+private def pv_place(l : Int64) : Mir::Place = Mir::Place.local(Mir::Local.new(l))
+
+private def pv_fn(own stmts : Array(Mir::Stmt), locals : Int64) : Mir::Function
+  ls = [] of Mir::LocalDecl
+  locals.times { ls << pv_local((Mir::Ty::Prim(Mir::Prim::Int64))) }
+  block = Mir::Block.new(stmts: stmts, term: Mir::Terminator::Return(Mir::Operand::Copy(pv_place(0))), term_span: pv_span)
+  Mir::Function.new(name: "f", symbol: "f", params: 0, ret: Mir::Ty::Prim(Mir::Prim::Int64), drop: 0, locals: ls, blocks: [block], span: pv_span)
+end
+
+private def pv_add(d : Int64, own a : Mir::Operand, own b : Mir::Operand) : Mir::Stmt
+  call = Mir::Rvalue::Call(Mir::Callee::Intrinsic(Mir::Prim::Int64, "+"), [a, b])
+  Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(d), call), span: pv_span)
+end
+
+test "bounds saturate instead of overflowing" do
+  u64_max = Mir::Wide.from_u64(18446744073709551615_u64)
+  r = Mir::Proven.arith("*", {pv_w(0), u64_max}, {pv_w(0), u64_max})
+  assert_eq(r[0].to_s, "0")
+  assert_eq(r[1].to_s, "170141183460469231731687303715884105727")
+  assert(r[1] == Mir::Wide.max)
+  assert(Mir::Proven.arith("+", {pv_w(0), Mir::Wide.max}, {pv_w(1), pv_w(1)})[1] == Mir::Wide.max)
+  assert(Mir::Proven.arith("-", {Mir::Wide.min, pv_w(0)}, {pv_w(1), pv_w(1)})[0] == Mir::Wide.min)
+  m = Mir::Proven.arith("*", {pv_w(-3), pv_w(2)}, {pv_w(4), pv_w(5)})
+  assert_eq(m[0].to_s, "-15")
+  assert_eq(m[1].to_s, "10")
+end
+
+test "wide numbers print and order as i128" do
+  assert_eq(Mir::Wide.min.to_s, "-170141183460469231731687303715884105728")
+  assert(pv_w(-1) < pv_w(0))
+  assert(pv_w(-5) < pv_w(-2))
+  assert_eq(pv_w(-7).div_euclid(pv_w(2)).to_s, "-4")
+  assert_eq(pv_w(7).div_euclid(pv_w(2)).to_s, "3")
+  big = Mir::Wide.from_u64(18446744073709551615_u64).sat_mul(Mir::Wide.from_u64(2_u64))
+  assert_eq(big.to_s, "36893488147419103230")
+end
+
+test "constants are normalized to their type's bits" do
+  n = Mir::Proven.normalize(pv_w(255), Mir::Prim::Int8)
+  assert_eq(pv_s(n), "-1")
+  n2 = Mir::Proven.normalize(pv_w(-1), Mir::Prim::UInt64)
+  assert_eq(pv_s(n2), "18446744073709551615")
+  n3 = Mir::Proven.normalize(pv_w(-1), Mir::Prim::Int64)
+  assert_eq(pv_s(n3), "-1")
+  assert(Mir::Proven.normalize(pv_w(1), Mir::Prim::Bool).nil?)
+end
+
+test "an addition of small constants is proven to fit" do
+  set = Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(1), Mir::Rvalue::Use(pv_int(5))), span: pv_span)
+  f = pv_fn([set, pv_add(0, Mir::Operand::Copy(pv_place(1)), pv_int(1))], 2)
+  found = Mir::Proven.find(Mir::Program.new, f)
+  if flags = found
+    assert_eq(flags[0], [0_u8, Mir::Proven::FITS])
+  else
+    assert(false)
+  end
+end
+
+test "an addition of unknown values keeps its check" do
+  f = pv_fn([pv_add(0, Mir::Operand::Copy(pv_place(1)), pv_int(1))], 2)
+  f.locals[1].kind = Mir::LocalKind::Param(Mir::ParamKind::Read)
+  assert(Mir::Proven.find(Mir::Program.new, f).nil?)
+end
+
+# `a <= b` is tested, then `b - a` computed where it's true and where it
+# isn't: only the first can't go below 0.
+test "an order bounds a difference from below" do
+  u = Mir::Prim::UInt64
+  bool = Mir::Prim::Bool
+  ls = [pv_local(Mir::Ty::Prim(u)), pv_local(Mir::Ty::Prim(u)), pv_local(Mir::Ty::Prim(u)), pv_local(Mir::Ty::Prim(bool))]
+  ab = [Mir::Operand::Copy(pv_place(0)), Mir::Operand::Copy(pv_place(1))]
+  ba = [Mir::Operand::Copy(pv_place(1)), Mir::Operand::Copy(pv_place(0))]
+  test = Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(3), Mir::Rvalue::Call(Mir::Callee::Intrinsic(u, "<="), ab)), span: pv_span)
+  sub = Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(2), Mir::Rvalue::Call(Mir::Callee::Intrinsic(u, "-"), ba)), span: pv_span)
+  ret = Mir::Terminator::Return(Mir::Operand::Copy(pv_place(2)))
+  blocks = [
+    Mir::Block.new(stmts: [test], term: Mir::Terminator::If(Mir::Operand::Copy(pv_place(3)), Mir::BlockId.new(1), Mir::BlockId.new(2)), term_span: pv_span),
+    Mir::Block.new(stmts: [sub.clone], term: ret.clone, term_span: pv_span),
+    Mir::Block.new(stmts: [sub], term: ret, term_span: pv_span),
+  ]
+  f = Mir::Function.new(name: "f", symbol: "f", params: 2, ret: Mir::Ty::Prim(u), drop: 0, locals: ls, blocks: blocks, span: pv_span)
+  if flags = Mir::Proven.find(Mir::Program.new, f)
+    assert_eq(flags[1], [Mir::Proven::FITS])
+    assert_eq(flags[2], [0_u8])
+  else
+    assert(false)
+  end
+end
+
+test "nothing is known of a local lent with mut as an interface value" do
+  lent = Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(2), Mir::Rvalue::Dyn(0, Mir::Operand::RefMut(pv_place(1)))), span: pv_span)
+  set = Mir::Stmt.new(s: Mir::Statement::Assign(pv_place(1), Mir::Rvalue::Use(pv_int(5))), span: pv_span)
+  f = pv_fn([lent, set, pv_add(0, Mir::Operand::Copy(pv_place(1)), pv_int(1))], 3)
+  assert(Mir::Proven.find(Mir::Program.new, f).nil?)
+end

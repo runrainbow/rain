@@ -1,0 +1,379 @@
+# crates/codegen_llvm/src/lib.rs: the LLVM backend's entry points.
+#
+# Consumes the same checked MIR as dev mode, so dev and release builds
+# behave identically. The program is split into codegen units, one per
+# source file; each unit becomes LLVM IR text (`Gen#unit_ir!`, ir.rn)
+# and then an object file (emit.rs, through selfhost/llvm). The IR text
+# is deterministic, so its hash is the key for caching objects: after an
+# edit, only units whose IR changed are compiled again.
+#
+# Not here: `build_id` (a hash of the Rust backend's sources and the LLVM
+# it links; the port's comes with the object cache, stage 5) and
+# `RUNTIME_C` (the runtime's source, embedded with the driver, stage 5).
+# Rust's free functions are `Codegen`'s (`Codegen.units(p, map)`).
+# `layout.rs` re-exports `rain_mir::layout`: the port calls `Mir::Layout`.
+
+require "diagnostics"
+require "hir"
+require "mir"
+
+# A codegen unit: the functions of one source file.
+@[Derive(Clone)]
+struct Unit
+  # The file's path as reports show it.
+  property name : String
+  # The drop the file belongs to.
+  property drop : Int64
+  # Its functions.
+  property funcs : Array(Mir::FnId) = [] of Mir::FnId
+  # For a test build's index unit: what `rain_run_test(i)` runs, the
+  # program's tests as listed in `Program#tests` and then the `describe`
+  # functions of `Program#test_describe`; nil for those not built.
+  property tests : Array(Mir::FnId?) = [] of Mir::FnId?
+  # The target's pointer size in bytes (8, or 4 for WASM).
+  property ptr_size : UInt64 = 8_u64
+  # The dev flavor: each function is a trampoline through a slot
+  # (`@"f.slot"`) to its body (`@"f.body"`), and no other unit's
+  # functions are copied in for inlining.
+  property dev : Bool = false
+  # Panic sites relative to their functions.
+  property relative_sites : Bool = false
+  # A panic ends the process (and on WASM): no landing pads, and every
+  # function `nounwind`.
+  property panic_abort : Bool = false
+  # For a dev build's patch (`rain dev`), what it replaces.
+  property patch : Patch? = nil
+  # A dev build `rain dev --api` can look into.
+  property inspect : Bool = false
+  # For an eval's patch: the C entry `rain dev` calls.
+  property eval_entry : EvalEntry? = nil
+  # The unit defining the table of embedded files (`rain_embed_table`,
+  # SPEC §11): their contents, or in a dev build where they are.
+  property embeds : Bool = false
+end
+
+# The entry of an eval snippet (`rain dev --api`, docs/dev.md): a C
+# function `name(ptr table)` that calls `func` with each parameter read
+# from a stopped frame's table (`slots`: its entry for each parameter).
+@[Derive(Clone)]
+struct EvalEntry
+  # The C function's symbol.
+  property name : String
+  # The snippet's function.
+  property func : Mir::FnId
+  # For each parameter, its entry in the frame's table.
+  property slots : Array(Int64) = [] of Int64
+end
+
+# A patch for a running dev build (docs/dev.md): a unit of the functions
+# an edit changed, loaded into the program with `dlopen`.
+@[Derive(Clone)]
+struct Patch
+  # Its number, unique in the running program.
+  property number : Int64 = 0
+  # The functions here that replace one the program has (by `FnId`
+  # number), each with the symbol whose slot it takes over.
+  property replaces : Hir::SortedMap(Int64, String) = Hir::SortedMap(Int64, String).new
+end
+
+# lib.rs's constants and free functions.
+module Codegen
+  # The conventions generated code follows (calling convention, layouts,
+  # runtime interface). Part of every cache key: bumped whenever
+  # generated code stops being compatible with objects built before.
+  ABI_VERSION = 10_i64
+
+  # Where a dev build's frame table goes (with `Unit#inspect`): this many
+  # entries past the frame's slot in its call stack. The runtime's
+  # `RAIN_STACK_FRAMES`.
+  FRAME_TABLES = 10257_i64
+
+  # A unit's size, in MIR statements, past which it may be split; and
+  # the size at which it always is.
+  SPLIT_MIN = 600_i64
+  SPLIT_MAX = 2500_i64
+
+  # With `fine` (`test_units`), a part ends after each function whose
+  # symbol's hash says so (one in `FINE_EVERY`), and after one that
+  # brings it to `FINE_MAX` statements.
+  FINE_EVERY = 8_u64
+  FINE_MAX = 800_i64
+
+  # The locals a frame table lists (with `Unit#inspect`): each named one,
+  # in order.
+  def self.inspect_locals(f : Mir::Function) : Array(Int64)
+    out = [] of Int64
+    i = 0
+    while i < f.locals.size
+      if n = f.locals[i].name
+        out << i if !n.starts_with?("%")
+      end
+      i += 1
+    end
+    out
+  end
+
+  # A dev build's vtables end with their index in `Program#vtables` (with
+  # `Unit#inspect`): at this byte offset past the thunks.
+  def self.vtable_index_offset(p : Mir::Program, d : Int64) : Int64 = 8 * (3 + p.dyns[d].slots.size)
+
+  # Splits a program into units, one per source file that has code, in
+  # file order, plus one for the instances of generic code, which belongs
+  # to the drop being built (drop 0). `test` functions and check-only
+  # copies are left out.
+  def self.units(p : Mir::Program, map : Diagnostics::SourceMap) : Array(Unit)
+    Codegen.test_units(p, map, [] of Int64, [] of Int64)
+  end
+
+  # Like `units`, but the tests of `test_drops` are built too, with an
+  # extra unit defining `rain_run_test(i)`. A test binary never runs
+  # `main`, so `main` and the procs and blocks it makes are left out. The
+  # units of `fine` drops are cut into parts of about 8 functions.
+  def self.test_units(p : Mir::Program, map : Diagnostics::SourceMap, test_drops : Array(Int64), fine : Array(Int64)) : Array(Unit)
+    # Tests not built here, and in a test binary `main` and what it
+    # makes.
+    left_out = Set(Int64).new
+    p.tests.each do |t|
+      left_out << t.func.index if !test_drops.includes?(t.drop)
+    end
+    if main = p.main
+      if !test_drops.empty?
+        i = 0
+        while i < p.funcs.size
+          left_out << i if Codegen.made_by(p, i, main.index)
+          i += 1
+        end
+      end
+    end
+    by_file = Hir::SortedMap(Int64, Array(Mir::FnId)).new
+    instances = [] of Mir::FnId
+    # Each symbol goes in one unit: the same generic instance can be
+    # reached as two functions, and two parts defining it wouldn't link.
+    symbols = Set(String).new
+    i = 0
+    while i < p.funcs.size
+      if !left_out.includes?(i) && !p.funcs[i].check_only && !symbols.includes?(p.funcs[i].symbol)
+        symbols << p.funcs[i].symbol
+        if p.funcs[i].instance
+          instances << Mir::FnId.new(i)
+        else
+          id = Mir::FnId.new(i)
+          by_file.update!(p.funcs[i].span.file, [] of Mir::FnId) do |v|
+            w = v.clone
+            w << id
+            w
+          end
+        end
+      end
+      i += 1
+    end
+    out = [] of Unit
+    k = 0
+    while k < by_file.size
+      file = by_file.keys[k]
+      name = map.name(file)
+      funcs = by_file.values[k]
+      drop = p.funcs[funcs[0].index].drop
+      Codegen.split_unit(p, name, drop, funcs, fine.includes?(drop), mut out)
+      k += 1
+    end
+    if !instances.empty?
+      Codegen.split_unit(p, "<generic instances>", 0, instances, fine.includes?(0), mut out)
+    end
+    if !test_drops.empty?
+      tests = [] of Mir::FnId?
+      p.tests.each do |t|
+        tests << (test_drops.includes?(t.drop) ? t.func : nil)
+      end
+      # Then each property's `describe` function, which prints a failing
+      # case's inputs.
+      p.test_describe.each do |td|
+        built = p.tests.any? { |x| x.func == td[0] && test_drops.includes?(x.drop) }
+        tests << (built ? td[1] : nil)
+      end
+      out << Unit.new(name: "<tests>", drop: 0, tests: tests)
+    end
+    if !p.embeds.empty?
+      out << Unit.new(name: "<embedded files>", drop: 0, embeds: true)
+    end
+    out
+  end
+
+  # Whether function `f` is `main` or made by it (its parents lead there).
+  private def self.made_by(p : Mir::Program, f : Int64, main : Int64) : Bool
+    at = f
+    while true
+      return true if at == main
+      if pa = p.funcs[at].parent
+        at = pa[0].index
+      else
+        return false
+      end
+    end
+    false
+  end
+
+  # A function's size in MIR statements (and block ends).
+  def self.func_weight(p : Mir::Program, f : Mir::FnId) : Int64
+    n = 0_i64
+    p.funcs[f.index].blocks.each { |b| n += b.stmts.size + 1 }
+    n
+  end
+
+  # About how much work a unit is to compile: its functions' MIR
+  # statements. Builds start the heaviest units first.
+  def self.unit_weight(p : Mir::Program, unit : Unit) : Int64
+    n = 0_i64
+    unit.funcs.each { |f| n += Codegen.func_weight(p, f) }
+    n + unit.tests.size
+  end
+
+  # Whether a function's symbol's FNV-1a hash is a multiple of `every`.
+  private def self.marked(p : Mir::Program, f : Mir::FnId, every : UInt64) : Bool
+    h = 14695981039346656037_u64
+    sym = p.funcs[f.index].symbol
+    i = 0
+    while i < sym.bytesize
+      h = (h ^ sym.byte_at(i).to_u64) &* 1099511628211_u64
+      i += 1
+    end
+    h % every == 0_u64
+  end
+
+  # Adds the units for `funcs` (one file's, or the generic instances),
+  # split into parts so big files compile on several threads. A part may
+  # end after a function once it holds `SPLIT_MIN` statements, when a
+  # hash of that function's symbol says so (one in four), and must end at
+  # `SPLIT_MAX`. With `fine`, smaller parts (`FINE_EVERY`). Parts after
+  # the first are named `FILE (part N)`.
+  def self.split_unit(p : Mir::Program, name : String, drop : Int64, funcs : Array(Mir::FnId), fine : Bool, mut out : Array(Unit)) : Nil
+    part = [] of Mir::FnId
+    size = 0_i64
+    n = 1_i64
+    funcs.each do |f|
+      size += Codegen.func_weight(p, f)
+      part << f
+      cut = false
+      if fine
+        cut = size >= FINE_MAX || Codegen.marked(p, f, FINE_EVERY)
+      else
+        cut = size >= SPLIT_MAX || (size >= SPLIT_MIN && Codegen.marked(p, f, 4_u64))
+      end
+      if cut
+        whole = replace(mut part, [] of Mir::FnId)
+        out << Unit.new(name: Codegen.part_name(name, n), drop: drop, funcs: whole)
+        n += 1
+        size = 0
+      end
+    end
+    if !part.empty? || n == 1
+      out << Unit.new(name: Codegen.part_name(name, n), drop: drop, funcs: part)
+    end
+  end
+
+  # Part `n` of a file's units.
+  private def self.part_name(name : String, n : Int64) : String
+    return name.clone if n == 1
+    "#{name} (part #{n})"
+  end
+
+  # Gives internal linkage to the functions of the program's own drop
+  # that no other of its units refers to, as a Rust binary crate's are:
+  # LLVM then knows every call to them. `units` are drop 0's units of a
+  # release build, with their IR in `irs`, in the same order.
+  def self.internalize(p : Mir::Program, units : Array(Unit), mut irs : Array(String)) : Nil
+    ms = [] of Set(String)
+    irs.each { |ir| ms << Codegen.mentions(ir) }
+    internal = Codegen.internal_sets(p, units, ms)
+    i = 0
+    while i < irs.size
+      Codegen.apply_internal(mut irs[i], internal[i])
+      i += 1
+    end
+  end
+
+  # The symbols a unit's IR mentions (`@"SYMBOL"`): what `internalize`
+  # counts as calls from that unit. (Rust's is a `BTreeSet`, only looked
+  # up.)
+  def self.mentions(ir : String) : Set(String)
+    set = Set(String).new
+    at = 0_i64
+    while true
+      if i = ir.byte_index("@\"", at)
+        start = i + 2
+        if j = ir.byte_index("\"", start)
+          set << ir.byte_slice(start, j - start)
+          at = j + 1
+        else
+          return set
+        end
+      else
+        return set
+      end
+    end
+    set
+  end
+
+  # For each of `units`, the symbols of its functions that get internal
+  # linkage: those no other unit's IR mentions.
+  def self.internal_sets(p : Mir::Program, units : Array(Unit), mentions : Array(Set(String))) : Array(Array(String))
+    internal = [] of Array(String)
+    units.each { |_| internal << [] of String }
+    k = 0
+    while k < units.size
+      if units[k].drop == 0
+        units[k].funcs.each do |id|
+          f = id.index
+          if !p.funcs[f].instance && units[k].patch.nil? && !units[k].dev
+            sym = p.funcs[f].symbol
+            other = false
+            j = 0
+            while j < mentions.size
+              other = true if j != k && mentions[j].includes?(sym)
+              j += 1
+            end
+            internal[k] << sym if !other
+          end
+        end
+      end
+      k += 1
+    end
+    internal
+  end
+
+  # Gives the functions `syms` of a unit's IR internal linkage.
+  def self.apply_internal(mut ir : String, syms : Array(String)) : Nil
+    return if syms.empty?
+    set = Set(String).new
+    syms.each { |s| set << " @\"#{s}\"(" }
+    out = ""
+    start = 0_i64
+    n = ir.bytesize
+    while start < n
+      stop = n
+      if e = ir.byte_index("\n", start)
+        stop = e + 1
+      end
+      line = ir.byte_slice(start, stop - start)
+      if line.starts_with?("define ") && !line.starts_with?("define internal ") && !line.starts_with?("define available_externally ") && Codegen.defines_one(line, set)
+        out << "define internal "
+        out << line.byte_slice(7, line.bytesize - 7)
+      else
+        out << line
+      end
+      start = stop
+    end
+    ir = out
+  end
+
+  # Whether a `define` line's function name (` @"NAME"(`, its first) is
+  # in `set`.
+  private def self.defines_one(line : String, set : Set(String)) : Bool
+    if i = line.byte_index(" @\"")
+      if j = line.byte_index("\"(", i)
+        return set.includes?(line.byte_slice(i, j + 2 - i))
+      end
+    end
+    false
+  end
+end

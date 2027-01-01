@@ -1,0 +1,318 @@
+# crates/driver/src/main.rs, the analysis half: `hir_input`, `embedded`,
+# `take_core`, `type_check` and `analyze_both`, over a loaded `Project`
+# (drop.rn).
+#
+# How the port differs: the checker's input owns its syntax trees and
+# source map (Rust's borrow the project's). `type_check` moves them from
+# the project into the input and back after checking, so nothing is
+# copied. `analyze` returns only the MIR, since lowering takes the checked
+# program (Rust's `analyze_both` returns both); the ownership check is
+# `Mir::Borrowck.check` as `rain dump mir` runs it, every function as a
+# debug Rust compiler checks them. The capability check reads
+# `Hir::ListingProject`s made from the loaded drops (`listing_projects`).
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "./drop"
+require "./core"
+require "./caps"
+require "./dump"
+
+# The checker's input and the analysis over a loaded project.
+module Analyze
+  # The core library: the project's, when it was loaded with it, else
+  # parsed now.
+  def self.take_core!(mut project : Project) : LoadedDrop
+    if c = project.core
+      core = c.clone
+      project.core = nil
+      return core
+    end
+    loaded = CoreLib.load(mut project.map)
+    loaded[1].each { |d| project.diagnostics << d.clone }
+    loaded[0].clone
+  end
+
+  # The checker's input: the project's drops, then the core library. The
+  # source map and the trees move into it; `give_back!` returns them.
+  def self.hir_input!(mut project : Project, mut core : LoadedDrop) : Hir::Input
+    n = project.drops.size + 1
+    names = [] of String
+    project.drops.each { |d| names << d.name }
+    names << core.name
+    drops = [] of Hir::InputDrop
+    di = 0
+    while di < project.drops.size
+      drops << Analyze.input_drop(mut project.drops[di], names, core: false)
+      di += 1
+    end
+    drops << Analyze.input_drop(mut core, names, core: true)
+    embeds = Analyze.embedded(project.drops, core)
+    map = replace(mut project.map, Diagnostics::SourceMap.new)
+    _ = n
+    Hir::Input.new(map: map, drops: drops, main_drop: 0, embeds: embeds)
+  end
+
+  # One drop of the input; its trees move out of `d`.
+  private def self.input_drop(mut d : LoadedDrop, names : Array(String), core : Bool) : Hir::InputDrop
+    paths = [] of String
+    d.files.each { |f| paths << f.path }
+    files = [] of Hir::InputFile
+    k = 0
+    while k < d.files.size
+      ast = replace(mut d.files[k].ast, Analyze.empty_tree)
+      requires = [] of Int64
+      d.files[k].requires.each do |p|
+        if i = Analyze.last_index(paths, p)
+          requires << i
+        end
+      end
+      drop_requires = [] of Int64
+      d.files[k].drop_requires.each do |r|
+        if i = Analyze.last_index(names, r)
+          drop_requires << i
+        end
+      end
+      templates = [] of Hir::TemplateRef
+      d.files[k].templates.each { |t| templates << Hir::TemplateRef.new(path: t.lit, file: t.file) }
+      embeds = [] of Hir::EmbedCall
+      d.files[k].embeds.each do |e|
+        ms = [] of Hir::EmbedMatch
+        e.files.each { |x| ms << Hir::EmbedMatch.new(key: x.key, id: x.id) }
+        embeds << Hir::EmbedCall.new(pattern: e.pattern, text: e.text, files: ms)
+      end
+      files << Hir::InputFile.new(id: d.files[k].id, ast: ast, requires: requires, drop_requires: drop_requires, templates: templates, embeds: embeds)
+      k += 1
+    end
+    dev_only = false
+    if m = d.manifest
+      dev_only = m.contracts_dev_only
+    end
+    Hir::InputDrop.new(name: d.name, namespace: d.namespace, core: core, files: files, contracts_dev_only: dev_only)
+  end
+
+  # Rust's `collect()` into a `BTreeMap` keeps the last of equal keys.
+  private def self.last_index(list : Array(String), x : String) : Int64?
+    k = list.size - 1
+    while k >= 0
+      return k if list[k] == x
+      k -= 1
+    end
+    nil
+  end
+
+  # An empty syntax tree, left where one was moved out.
+  def self.empty_tree : Syntax::AstFile = Syntax::AstFile.new(items: [] of Syntax::Expr, comments: [] of Syntax::Comment)
+
+  # For each drop of the checker's input (the project's, then the core
+  # library), the bodies its interface file saved when it was loaded
+  # from one (Rust's `InputDrop::stripped`).
+  def self.stripped_of(project : Project, core : LoadedDrop) : Array(Hash(String, Array(UInt8))?)
+    out = [] of Hash(String, Array(UInt8))?
+    project.drops.each { |d| out << Analyze.stripped_one(d) }
+    out << Analyze.stripped_one(core)
+    out
+  end
+
+  private def self.stripped_one(d : LoadedDrop) : Hash(String, Array(UInt8))?
+    return nil if !d.from_interface
+    if i = d.interface
+      return i.stripped
+    end
+    nil
+  end
+
+  # Gives the trees and the source map back to the project and the core
+  # library after checking.
+  def self.give_back!(mut input : Hir::Input, mut project : Project, mut core : LoadedDrop) : Nil
+    project.map = replace(mut input.map, Diagnostics::SourceMap.new)
+    di = 0
+    while di < project.drops.size
+      k = 0
+      while k < project.drops[di].files.size
+        project.drops[di].files[k].ast = replace(mut input.drops[di].files[k].ast, Analyze.empty_tree)
+        k += 1
+      end
+      di += 1
+    end
+    last = input.drops.size - 1
+    k = 0
+    while k < core.files.size
+      core.files[k].ast = replace(mut input.drops[last].files[k].ast, Analyze.empty_tree)
+      k += 1
+    end
+    nil
+  end
+
+  # Every file the drops' `embed` and `embed_text` calls matched, once
+  # each, sorted by id (the first one found for an id).
+  def self.embedded(drops : Array(LoadedDrop), core : LoadedDrop) : Array(Hir::Embedded)
+    ids = [] of String
+    out = [] of Hir::Embedded
+    drops.each { |d| Analyze.embedded_of(d, mut ids, mut out) }
+    Analyze.embedded_of(core, mut ids, mut out)
+    out
+  end
+
+  private def self.embedded_of(d : LoadedDrop, mut ids : Array(String), mut out : Array(Hir::Embedded)) : Nil
+    d.files.each do |f|
+      f.embeds.each do |call|
+        call.files.each do |x|
+          lo = 0_i64
+          hi = ids.size
+          while lo < hi
+            mid = (lo + hi) // 2
+            if ids[mid] < x.id
+              lo = mid + 1
+            else
+              hi = mid
+            end
+          end
+          if lo >= ids.size || ids[lo] != x.id
+            ids.insert!(lo, x.id)
+            out.insert!(lo, Hir::Embedded.new(id: x.id, path: x.path, bytes: x.bytes.clone))
+          end
+        end
+      end
+    end
+  end
+
+  # Whether loading found an error other than a type error of the
+  # `E020x` kind, which stops checking (Rust's `structural`).
+  def self.structural(project : Project) : Bool
+    project.diagnostics.each do |d|
+      return true if d.severity == Diagnostics::Severity::Error && !d.code.starts_with?("E020")
+    end
+    false
+  end
+
+  # Whether checking runs: no structural error, and some drop has files.
+  def self.checks?(project : Project) : Bool
+    return false if Analyze.structural(project)
+    project.drops.each { |d| return true if !d.files.empty? }
+    false
+  end
+
+  # Type-checks the project (`skip_bodies`: every body left out, as
+  # `rain dump hir --no-bodies`); nil when checking doesn't run. The
+  # checker's diagnostics join the project's.
+  def self.type_check!(mut project : Project, skip_bodies : Bool) : Hir::Program?
+    p = Hir::Program.new
+    return nil if !Analyze.type_check_into!(mut project, mut p, skip_bodies: skip_bodies)
+    p
+  end
+
+  # `type_check!`, putting the program in `out`; whether checking ran.
+  def self.type_check_into!(mut project : Project, mut out : Hir::Program, skip_bodies : Bool) : Bool
+    return false if !Analyze.checks?(project)
+    had_core = !project.core.nil?
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    ck = Hir::Check.begin(input)
+    bc = skip_bodies ? Hir::BodyCache.skipping : Hir::BodyCache.new
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    project.core = core if had_core
+    out = replace(mut checked.program, Hir::Program.new)
+    true
+  end
+
+  # Checks, lowers and checks ownership and capabilities (Rust's
+  # `analyze_both`): whether it all passed, with the MIR in `mir` (every
+  # diagnostic is in the project's).
+  def self.analyze_into!(mut project : Project, mut mir : Mir::Program) : Bool
+    p = Hir::Program.new
+    return false if !Analyze.type_check_into!(mut project, mut p, skip_bodies: false)
+    if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+      Analyze.ownership_despite_errors(project.diagnostics, p).each { |d| project.diagnostics << d.clone }
+      return false
+    end
+    mir = Mir::Lower.lower(p)
+    found = Mir::Borrowck.check(mir)
+    mir.diags.each { |d| found << d.clone }
+    Caps.check(Analyze.listing_projects(project), mir).each { |d| found << d.clone }
+    found = Driver.sort_by_span(found)
+    ok = Diagnostics::Render.count(found, Diagnostics::Severity::Error) == 0
+    found.each { |d| project.diagnostics << d.clone }
+    ok
+  end
+
+  # The ownership errors of a program with type errors (Rust's
+  # `ownership_despite_errors`), when every error is inside a function's
+  # definition and every signature, field and constant type is sound:
+  # those functions are left out (stubs) and the rest are lowered and
+  # checked, so one check sees both kinds. Nothing when an error is
+  # elsewhere or in a method that yields. Sorted by span.
+  def self.ownership_despite_errors(diags : Array(Diagnostics::Diagnostic), program : Hir::Program) : Array(Diagnostics::Diagnostic)
+    none = [] of Diagnostics::Diagnostic
+    bad = [] of Int64
+    diags.each do |d|
+      next if d.severity != Diagnostics::Severity::Error
+      s = d.span
+      return none if s.nil?
+      # The innermost definition holding it (`main`'s statements hold the
+      # entry file's `def`s).
+      best = -1_i64
+      best_len = 0_i64
+      i = 0
+      while i < program.def_spans.size
+        if df = program.def_spans[i]
+          if df.file == s.file && df.start <= s.start && s.finish <= df.finish && (best < 0 || df.finish - df.start < best_len)
+            best = i.to_i64
+            best_len = df.finish - df.start
+          end
+        end
+        i += 1
+      end
+      return none if best < 0
+      bad << best if !bad.includes?(best)
+    end
+    return none if bad.empty?
+    bad.each { |f| return none if !program.funcs[f].block.nil? }
+    err = Hir::Ty::Error
+    program.funcs.each do |f|
+      f.params.each { |pd| return none if program.mentions(pd.ty, err) }
+      return none if program.mentions(f.ret, err)
+      if b = f.block
+        b.params.each { |bt| return none if program.mentions(bt, err) }
+        return none if program.mentions(b.ret, err)
+      end
+    end
+    program.types.each do |t|
+      return none if t.kind == Hir::TypeKind::Unsupported
+      t.fields.each { |fd| return none if program.mentions(fd.ty, err) }
+    end
+    program.consts.each { |c| return none if program.mentions(c.ty, err) }
+    p = program.clone
+    bad.each { |f| p.funcs[f].body = Hir::FuncBody::Missing }
+    mir = Mir::Lower.lower_for_check(p)
+    found = Mir::Borrowck.check(mir)
+    mir.diags.each { |d| found << d.clone }
+    Driver.sort_by_span(found)
+  end
+
+  # What the capability check reads of each drop, as `rain dump input`'s
+  # `project` lines carry it.
+  def self.listing_projects(project : Project) : Array(Hir::ListingProject)
+    out = [] of Hir::ListingProject
+    project.drops.each do |d|
+      lp = Hir::ListingProject.new(name: d.name, std: d.std)
+      if m = d.manifest
+        lp.manifest = true
+        m.capabilities.each { |c| lp.capabilities << c.name }
+        m.dependencies.each do |dep|
+          caps = [] of String
+          dep.capabilities.each { |c| caps << c.name }
+          lp.dependencies << Hir::ListingDep.new(name: dep.name, name_span: dep.name_span, capabilities: caps)
+        end
+      end
+      out << lp
+    end
+    out
+  end
+end

@@ -1,0 +1,109 @@
+# strip.rs's tests (crates/hir/src/strip.rs, `mod tests`), ported, and
+# more on what a stripped body keeps.
+
+require "diagnostics"
+require "syntax"
+
+private def sparse(src : String) : Syntax::AstFile
+  p = Syntax::Parser.parse(0, src)
+  if !p.errors.empty?
+    panic("unexpected errors: #{p.errors.map { |e| "#{e.code} #{e.message}" }.join("; ")}")
+  end
+  p.file.clone
+end
+
+# Each def's name and how many statements its body has, types walked.
+private def sdef_bodies(items : Array(Syntax::Expr), mut out : Array(String)) : Nil
+  items.each do |i|
+    case i.kind
+    in DefItem(d) then out << "#{d.value.name.text} #{d.value.body.size}"
+    in TypeItem(t) then sdef_bodies(t.value.body, mut out)
+    else
+      nil
+    end
+  end
+end
+
+private def sbodies(f : Syntax::AstFile) : Array(String)
+  out = [] of String
+  sdef_bodies(f.items, mut out)
+  out
+end
+
+test "bodies left out keep what collecting reads" do
+  src = <<-SRC
+    struct Box
+      getter v : Int64
+
+      def big : Int64
+        x = 1
+        y = /a+/
+        x + 2
+      end
+
+      def each(& : Int64 -> Nil) : Nil
+        yield @v
+      end
+
+      private def helper
+        @v + 1
+      end
+
+      private def walk(&)
+        yield 1
+      end
+
+      def here : String
+        __FILE__
+      end
+
+      def small : Int64 = 3
+    end
+
+    puts Box.new(1).big
+    X = /b/
+
+    SRC
+  s = Hir::Strip.strip_file(sparse(src))
+  # big: its regex; each: `yield`; helper: return type inferred, kept;
+  # walk: block type inferred, kept; here: `__FILE__`, kept; small: one
+  # line, kept.
+  assert_eq(sbodies(s), ["big 1", "each 1", "helper 1", "walk 1", "here 1", "small 1"])
+  # The statement went; the constant stayed.
+  assert_eq(s.items.size, 2)
+  case s.items[1].kind
+  in Assign then assert(true)
+  else
+    assert(false)
+  end
+end
+
+# The expected dumps are `rain dump ast` (the Rust compiler) of the
+# stripped trees written as source.
+test "what a stripped body keeps, as the tree dumps" do
+  src = "def f(x : Int64) : Nil\n  a = /x/\n  if x > 0\n    b = /y/i\n  end\n  yield 1\nend\n"
+  s = Hir::Strip.strip_file(sparse(src))
+  assert_eq(Syntax::Dump.file(s), "(def f ([x : Int64]) : Nil (regex \"x\") (regex \"y\"i) (yield))")
+  # The marker `yield` points at the name.
+  case s.items[0].kind
+  in DefItem(d) then assert(d.value.body[2].span == d.value.name.span)
+  else
+    assert(false)
+  end
+end
+
+test "macros and templates keep the body" do
+  f = sparse("def a : String\n  embed_text(\"x\")\nend\n\ndef b : String\n  template(\"x.ecr\")\nend\n\ndef c : Int64\n  __LINE__\nend\n\ndef d : String\n  x.embed(\"x\")\nend\n")
+  assert_eq(sbodies(Hir::Strip.strip_file(f)), ["a 1", "b 1", "c 1", "d 0"])
+end
+
+test "nested definitions don't yield for their parent" do
+  f = sparse("private def a : Int64\n  f = ->(x : Int64) { yield x }\n  1\nend\n\nprivate def b\n  1\nend\n")
+  assert_eq(sbodies(Hir::Strip.strip_file(f)), ["a 0", "b 1"])
+end
+
+test "comments, requires and statements" do
+  s = Hir::Strip.strip_file(sparse("require \"./x\"\n# note\nputs(/a/, [/b/])\nx = 1\nenum E\n  A\n  def f : Int64\n    2\n  end\nend\n"))
+  assert(s.comments.empty?)
+  assert_eq(Syntax::Dump.file(s), "(require \"./x\")\n(regex \"a\")\n(regex \"b\")\n(enum E (member A) (def f () : Int64))")
+end

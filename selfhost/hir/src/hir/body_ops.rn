@@ -1,0 +1,1872 @@
+# crates/hir/src/body.rs, part 8 of 9: `try`, hash literals, `nil?`,
+# `is_a?`, methods on unions, operators, branches, `case ... when`, the
+# helpers `case ... in` shares, `return`, assignments, and the free
+# functions `expr_as_type` and `pattern_as_type` (Rust lines 7578-9497:
+# `try_expr` to the end). See body_cx.rn for how the port's body checker
+# is shaped. Rust's `then` parameters are `then_body`, `of` is `of_type`.
+#
+# Shapes that differ from Rust's:
+# - `lint_negative_literal_call` walks the chain of calls with a recursive
+#   helper (`ops_neg_walk`), since a reference can't be kept in a local.
+# - `link_proc_vars`'s `walk` (`Bodies.ops_link_walk`) rebuilds only the
+#   expressions on the way to an assignment it changes
+#   (`Expr#map_children!` copies a node's kind), skipping the rest
+#   (`Bodies.ops_link_needed`).
+# - `ODD` is `Bodies.ops_odd_method?`.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+
+struct Checker
+  # `try x`: an error member of `x`'s union is returned from the method;
+  # otherwise the value, narrowed to its other members.
+  def try_expr!(inner : Syntax::Expr, span : Diagnostics::Span) : Expr
+    if in_scope_body
+      expr!(inner, Want::Value)
+      d = Checker.dg("E0704", "`try` can't return from inside a scope's block", span)
+      d.help = "handle the error with `case ... in` and make it the block's value, or `try` inside a spawned block, where it ends the fiber (SPEC §9)"
+      err!(d)
+      return Bodies.error(span)
+    end
+    e0 = expr!(inner, Want::Value)
+    e = unview(e0)
+    return e if e.ty == Ty::Error || e.ty == Ty::Never
+    err_id = core_type("Error")
+    return unsupported_expr!(span, "`try` without the core library", "never") if err_id.nil?
+    err_ty = Ty::Named(err_id)
+    members = @prog.union_members(e.ty)
+    errs = [] of Int64
+    i = 0
+    while i < members.size
+      errs << i if members[i] == err_ty || satisfies!(members[i], err_ty)
+      i += 1
+    end
+    if errs.empty?
+      return try_nil!(e, span) if @prog.is_nilable(e.ty)
+      if e.ty == @prog.prim(Prim::Nil)
+        d = Checker.dg("E0502", "`try` on Nil, which is always nil", e.span)
+        d.help = "`try` would always return here; write `return` (or `return nil`) if that's meant"
+        err!(d)
+        return e
+      end
+      tn = @prog.ty_name(e.ty)
+      d = Checker.dg("E0502", "`try` on #{tn}, which can't be an error or nil", e.span)
+      d.help = "`try` passes on the `Error` members of a union, like `Int64 | ParseError`, or the nil of a `T?` in a method that can return nil; remove it"
+      err!(d)
+      return e
+    end
+    oks = [] of Ty
+    err_members = [] of Ty
+    i = 0
+    while i < members.size
+      oks << members[i] if !errs.includes?(i)
+      i += 1
+    end
+    errs.each { |x| err_members << members[x] }
+    errs_ty = @prog.union_of!(err_members)
+    ok_ty = @prog.union_of!(oks)
+    # Where the errors go: the method's return type must take them.
+    tmp = temp!(e.ty, e.span)
+    read = Bodies.ex(ExprKind::Local(tmp), e.ty, span)
+    failed = Bodies.error(span)
+    if @prog.is_union(e.ty)
+      failed = view!(read, errs_ty)
+    else
+      failed = read
+    end
+    returned = Bodies.error(span)
+    if @cx.func.nil? && @cx.procs.empty?
+      d = Checker.dg("E0418", "`try` needs a method to return the error from", span)
+      d.help = "handle the error here with `case ... in`, or move this code into a method that returns it"
+      err!(d)
+      returned = Bodies.error(span)
+    elsif t = @cx.ret
+      if @prog.is_subtype(errs_ty, t) || !dyn_target!(errs_ty, t).nil? || t == Ty::Error
+        returned = coerce!(failed, t, "the method's return type")
+      else
+        en = @prog.ty_name(errs_ty)
+        tn = @prog.ty_name(t)
+        d = Checker.dg("E0403", "`try` would return #{en}, but the method returns #{tn}", span)
+        d.help = "add #{en} to the return type (`#{tn} | #{en}`), or handle the error here with `case ... in`"
+        err!(d)
+        returned = Bodies.error(span)
+      end
+    else
+      @cx.returns << errs_ty
+      returned = failed
+    end
+    ret = Bodies.ex(ExprKind::Return(Box.new(returned)), Ty::Never, span)
+    b = @prog.prim(Prim::Bool)
+    ety = e.ty
+    stmts = [Bodies.ex(ExprKind::Assign(tmp, Box.new(e)), ety, span)]
+    if ok_ty == Ty::Never
+      stmts << ret
+      return Bodies.ex(ExprKind::Block(stmts), Ty::Never, span)
+    end
+    all = @prog.union_members(ety)
+    idx = [] of Int64
+    errs.each do |x|
+      if p = all.index(members[x])
+        idx << p
+      end
+    end
+    cond = Bodies.ex(ExprKind::IsMember(Box.new(Bodies.ex(ExprKind::Local(tmp), ety, span)), idx), b, span)
+    stmts << Bodies.ex(ExprKind::If(Box.new(cond), Box.new(ret), nil), @prog.prim(Prim::Nil), span)
+    read2 = Bodies.ex(ExprKind::Local(tmp), ety, span)
+    stmts << view!(read2, ok_ty)
+    Bodies.ex(ExprKind::Block(stmts), ok_ty, span)
+  end
+
+  # `try x` on a nilable value with no `Error` members (SPEC §7): the value
+  # without its nil, returning nil from the method when it is nil, as
+  # `x || return nil` does (only nil, not `false`).
+  def try_nil!(own e : Expr, span : Diagnostics::Span) : Expr
+    nil_ty = @prog.prim(Prim::Nil)
+    ety = e.ty
+    espan = e.span
+    all = @prog.union_members(ety)
+    oks = [] of Ty
+    present = [] of Int64
+    all.each_with_index do |m, i|
+      if m != nil_ty
+        oks << m
+        present << i
+      end
+    end
+    ok_ty = @prog.union_of!(oks)
+    value : Box(Expr)? = nil
+    if @cx.func.nil? && @cx.procs.empty?
+      d = Checker.dg("E0418", "`try` needs a method to return nil from", span)
+      d.help = "handle nil here with `x || DEFAULT` or `if x = ...`, or move this code into a method that can return nil"
+      err!(d)
+      return Bodies.error(span)
+    elsif t = @cx.ret
+      # A method returning Nil: a plain `return`, as `return nil` is.
+      if t != nil_ty && t != Ty::Error
+        if !@prog.is_nilable(t)
+          vn = @prog.ty_name(ety)
+          tn = @prog.ty_name(t)
+          d = Checker.dg("E0502", "`try` on #{vn} would return nil, but the method returns #{tn}", span)
+          d.label = "`try` passes nil up only from a method that can return nil"
+          d.help = "add `| Nil` to the return type (`#{tn} | Nil`), or handle nil here: `x || return VALUE`, `x || DEFAULT` or `if x = ...`"
+          err!(d)
+          return Bodies.error(span)
+        end
+        value = Box.new(coerce!(Bodies.ex(ExprKind::Nil, nil_ty, span), t, "the method's return type"))
+      end
+    else
+      @cx.returns << nil_ty
+      value = Box.new(Bodies.ex(ExprKind::Nil, nil_ty, span))
+    end
+    ret = Bodies.ex(ExprKind::Return(value), Ty::Never, span)
+    tmp = temp!(ety, espan)
+    setup = Bodies.ex(ExprKind::Assign(tmp, Box.new(e)), ety, espan)
+    test = Bodies.ex(ExprKind::IsMember(Box.new(Bodies.ex(ExprKind::Local(tmp), ety, espan)), present), @prog.prim(Prim::Bool), espan)
+    read = view!(Bodies.ex(ExprKind::Local(tmp), ety, espan), ok_ty)
+    pick = Bodies.ex(ExprKind::If(Box.new(test), Box.new(read), Box.new(ret)), ok_ty, span)
+    Bodies.ex(ExprKind::Block([setup, pick]), ok_ty, span)
+  end
+
+  # The core library's `Hash`.
+  def hash_type : TypeId?
+    core = @prog.core_drop
+    return nil if core.nil?
+    i = 0
+    while i < @prog.types.size
+      return TypeId.new(i) if @prog.types[i].name == "Hash" && @prog.types[i].drop == core
+      i += 1
+    end
+    nil
+  end
+
+  # `{k => v, ...}` or `{} of K => V`: a new `Hash` with each entry set in
+  # order.
+  def hash_lit!(entries : Array(Syntax::HashItem), of_type : Syntax::HashOf?, want : Want, span : Diagnostics::Span) : Expr
+    hash = hash_type
+    return unsupported_expr!(span, "hashes without the core library", "never") if hash.nil?
+    kt : Ty? = nil
+    vt : Ty? = nil
+    if o = of_type
+      kt = resolve_ty!(o.key, @cx.sc)
+      vt = resolve_ty!(o.value, @cx.sc)
+    elsif x = want.expected
+      if h = @prog.head(x)
+        if h[0] == hash && h[1].size == 2
+          kt = h[1][0]
+          vt = h[1][1]
+        end
+      end
+    end
+    keys = [] of Expr
+    vals = [] of Expr
+    entries.each do |en|
+      k = expr!(en.key, Want.of(kt))
+      if t = kt
+        k = coerce!(k, t, "this key (a hash's keys are one type)")
+      elsif k.ty != Ty::Error && k.ty != Ty::Never
+        kt = k.ty
+      end
+      v = expr!(en.value, Want.of(vt))
+      if t = vt
+        v = coerce!(v, t, "this value (a hash's values are one type)")
+      elsif v.ty != Ty::Error && v.ty != Ty::Never
+        vt = v.ty
+      end
+      keys << k
+      vals << v
+    end
+    kty = Ty::Error
+    vty = Ty::Error
+    known = false
+    if a = kt
+      if c = vt
+        kty = a
+        vty = c
+        known = true
+      end
+    end
+    if !known
+      if entries.empty?
+        d = Checker.dg("E0505", "can't tell what this empty hash holds", span)
+        d.help = "write `{} of Key => Value`, or use it where its type is known"
+        err!(d)
+      end
+      return Bodies.error(span)
+    end
+    ty = apply_type!(hash, [kty, vty], span, "Hash")
+    return Bodies.error(span) if ty == Ty::Error
+    tmp = temp!(ty, span)
+    new_name = Syntax::Name.new(text: "new", span: span)
+    made = class_call_with!(hash, [kty, vty], new_name, [] of CallArg, span)
+    stmts = [Bodies.ex(ExprKind::Assign(tmp, Box.new(made)), ty, span)]
+    set = Syntax::Name.new(text: "[]=", span: span)
+    while !keys.empty?
+      k = keys.delete_at!(0)
+      v = vals.delete_at!(0)
+      s = Diagnostics::Span.new(file: k.span.file, start: k.span.start, finish: v.span.finish)
+      recv = Bodies.ex(ExprKind::Local(tmp), ty, s)
+      args = [CallArg.new(value: ArgIn::Typed(k), span: s), CallArg.new(value: ArgIn::Typed(v), span: s)]
+      stmts << method_call!(recv, set, args, s)
+    end
+    stmts << Bodies.ex(ExprKind::Local(tmp), ty, span)
+    Bodies.ex(ExprKind::Block(stmts), ty, span)
+  end
+
+  # ----- unions -----
+
+  # `x.nil?`, `x == nil`: whether a nilable value is nil.
+  def nil_test!(e : Syntax::Expr, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    v0 = expr!(e, Want::Value)
+    v = unview(v0)
+    return Bodies.error(span) if v.ty == Ty::Error
+    if !@prog.is_nilable(v.ty)
+      tn = @prog.ty_name(v.ty)
+      d = Checker.dg("E0502", "this is #{tn}, which is never nil", v.span)
+      d.help = "only nilable types (`T?`, `T | Nil`) can be nil"
+      err!(d)
+      return Bodies.error(span)
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    i = 0
+    if p = @prog.union_members(v.ty).index(nil_ty)
+      i = p
+    else
+      panic("nilable")
+    end
+    Bodies.ex(ExprKind::IsMember(Box.new(v), [i]), b, span)
+  end
+
+  # `x.is_a?(T)`: whether a union value currently holds a `T` (or one of
+  # `T`'s members, for a union `T`).
+  def is_a!(e : Syntax::Expr, t : Syntax::Type, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    v0 = expr!(e, Want::Value)
+    v = unview(v0)
+    target = resolve_ty!(t, @cx.sc)
+    return Bodies.error(span) if v.ty == Ty::Error || target == Ty::Error
+    members = @prog.union_members(v.ty)
+    # A whole enum inside a union (`Shape | Oops`) is one member;
+    # otherwise an enum stands for its variants.
+    wanted = [target]
+    wanted = @prog.union_members(target) if !members.includes?(target)
+    idx = [] of Int64
+    i = 0
+    while i < members.size
+      idx << i if wanted.includes?(members[i])
+      i += 1
+    end
+    vn = @prog.ty_name(v.ty)
+    tn = @prog.ty_name(target)
+    if idx.empty? || idx.size == members.size
+      what = idx.empty? ? "never" : "always"
+      d = Checker.dg("E0502", "this is #{vn}, so `is_a?(#{tn})` is #{what} true", span)
+      d.help = "type tests are for union values (`A | B`, `T?`)"
+      err!(d)
+      return Bodies.error(span)
+    end
+    Bodies.ex(ExprKind::IsMember(Box.new(v), idx), b, span)
+  end
+
+  # A method call on a union value: `==` and `!=` with one of its
+  # members; anything else must narrow first (SPEC §6, E0503).
+  def union_method!(own recv : Expr, name : Syntax::Name, own args : Array(CallArg), span : Diagnostics::Span) : Expr
+    rn = @prog.ty_name(recv.ty)
+    if (name.text == "==" || name.text == "!=") && args.size == 1
+      a = Bodies.error(span)
+      blocked = false
+      case args[0].value
+      in Typed(tv) then a = tv.clone
+      in Block(blk)
+        block_not_taken!(blk, name.text)
+        blocked = true
+      in Ast(x) then a = expr!(x, Want::Value)
+      in Mut(x) then a = expr!(x, Want::Value)
+      end
+      return Bodies.error(span) if blocked
+      return Bodies.error(span) if a.ty == Ty::Error
+      members = @prog.union_members(recv.ty)
+      # Some members of an enum (flow typing narrowed it) against one of
+      # the enum's members: `day == DayOfWeek::Friday`.
+      variant : TypeId? = nil
+      case a.kind
+      in Convert(inner)
+        case inner.value.kind
+        in Call(func, _, cargs, _, _)
+          if cargs.all? { |x| x.nil? }
+            case @prog.funcs[func.index].body
+            in Constructor(vid) then variant = vid
+            else
+              nil
+            end
+          end
+        else
+          nil
+        end
+      else
+        nil
+      end
+      if v = variant
+        if vo = @prog.types[v.index].variant_of
+          if ops_all_variants_of(members, vo[0])
+            b = @prog.prim(Prim::Bool)
+            test = Bodies.error(span)
+            if i = members.index(Ty::Named(v))
+              test = Bodies.ex(ExprKind::IsMember(Box.new(recv), [i]), b, span)
+            else
+              test = Bodies.ex(ExprKind::Block([recv, Bodies.ex(ExprKind::Bool(false), b, span)]), b, span)
+            end
+            if name.text == "!="
+              test = Bodies.ex(ExprKind::Not(Box.new(test)), b, span)
+            end
+            return test
+          end
+        end
+      end
+      # Two values of the union (or a narrower union): compared by the
+      # member each holds, when every member is `Equatable` (SPEC §5):
+      # through `Equatable#==` on the union.
+      if @prog.is_union(a.ty) && @prog.enum_of(a.ty).nil? && @prog.union_members(a.ty).all? { |m| members.includes?(m) }
+        if it = core_type_named("Equatable")
+          if satisfies!(recv.ty, Ty::Named(it))
+            cands = [] of FuncId
+            if mi = @prog.types[it.index].methods.index_of("==")
+              cands = @prog.types[it.index].methods.values[mi].clone
+            end
+            eq = Syntax::Name.new(text: "==", span: name.span)
+            arg = CallArg.new(value: ArgIn::Typed(a), span: span)
+            call = resolve_call!(cands, recv, eq, [arg], span, nil, nil)
+            if name.text == "!=" && call.ty != Ty::Error
+              cty = call.ty
+              return Bodies.ex(ExprKind::Not(Box.new(call)), cty, span)
+            end
+            return call
+          end
+        end
+      end
+      mi = members.index(a.ty)
+      if mi.nil?
+        an = @prog.ty_name(a.ty)
+        # Two unions of the same members compare when each member has `==`
+        # (above): say which one hasn't, and how to narrow.
+        without = [] of Ty
+        if @prog.is_union(a.ty)
+          if it = core_type_named("Equatable")
+            k = 0
+            while k < members.size
+              without << members[k] if !satisfies!(members[k], Ty::Named(it))
+              k += 1
+            end
+          end
+        end
+        kept = [] of Ty
+        members.each { |m| kept << m if !without.includes?(m) }
+        help = "compare with a value of one of the union's types, or narrow both first"
+        if !without.empty? && !kept.empty?
+          wn = [] of String
+          without.each { |t| wn << @prog.ty_name(t) }
+          keep = @prog.ty_name(kept[0])
+          verb = wn.size == 1 ? "has" : "have"
+          help = "unions compare when every member has `==`, and #{wn.join(" and ")} #{verb} none; narrow both first: `a.is_a?(#{keep}) && b.is_a?(#{keep}) && a == b`"
+        end
+        d = Checker.dg("E0503", "can't compare #{rn} with #{an}", span)
+        d.help = help
+        err!(d)
+        return Bodies.error(span)
+      end
+      b = @prog.prim(Prim::Bool)
+      # Test the tag, then compare the member: `x == "a"` is
+      # `x.is_a?(String) && <x as String> == "a"`.
+      setup : Expr? = nil
+      r1 = Bodies.error(span)
+      r2 = Bodies.error(span)
+      if is_place(recv)
+        r1 = recv.clone
+        r2 = recv
+      else
+        tmp = temp!(recv.ty, recv.span)
+        rty = recv.ty
+        rspan = recv.span
+        setup = Bodies.ex(ExprKind::Assign(tmp, Box.new(recv)), rty, rspan)
+        r1 = Bodies.ex(ExprKind::Local(tmp), rty, rspan)
+        r2 = Bodies.ex(ExprKind::Local(tmp), rty, rspan)
+      end
+      test = Bodies.ex(ExprKind::IsMember(Box.new(r1), [mi]), b, span)
+      aty = a.ty
+      member = view!(r2, aty)
+      eq = Syntax::Name.new(text: "==", span: name.span)
+      cmp = method_call!(member, eq, [CallArg.new(value: ArgIn::Typed(a), span: span)], span)
+      result = Bodies.ex(ExprKind::And(Box.new(test), Box.new(cmp)), b, span)
+      if name.text == "!="
+        result = Bodies.ex(ExprKind::Not(Box.new(result)), b, span)
+      end
+      if s = setup
+        return Bodies.ex(ExprKind::Block([s.clone, result]), b, span)
+      end
+      return result
+    end
+    # `clone`, `inspect` and `hash` on a union whose members all have
+    # them: the method of the interface, run on the member the value
+    # holds (SPEC §5, decided 2026-10-30).
+    iface : String? = nil
+    if name.text == "clone" && args.size == 0
+      iface = "Clone"
+    elsif name.text == "inspect" && args.size == 0
+      iface = "Inspectable"
+    elsif name.text == "hash" && (args.size == 0 || args.size == 1)
+      iface = "Hashable"
+    end
+    missing : {String, String}? = nil
+    if iname = iface
+      if it = core_type_named(iname)
+        if satisfies!(recv.ty, Ty::Named(it))
+          cands = [] of FuncId
+          if mi = @prog.types[it.index].methods.index_of(name.text)
+            cands = @prog.types[it.index].methods.values[mi].clone
+          end
+          return resolve_call!(cands, recv, name, args, span, nil, nil)
+        end
+        ms = @prog.union_members(recv.ty)
+        ms.each do |m|
+          if missing.nil? && !satisfies!(m, Ty::Named(it))
+            missing = {@prog.ty_name(m), iname}
+          end
+        end
+      end
+    end
+    # `x.take!` on a nilable place is `replace(mut x, nil)` (SPEC §1.10).
+    if name.text == "take!" && args.empty? && @prog.is_nilable(recv.ty) && is_place(recv)
+      if core = @core
+        if fi = @prog.free_funcs[core].index_of("replace")
+          if !@prog.free_funcs[core].values[fi].empty?
+            func = @prog.free_funcs[core].values[fi][0]
+            ty = recv.ty
+            nil_e = Bodies.ex(ExprKind::Nil, @prog.prim(Prim::Nil), span)
+            value = Bodies.ex(ExprKind::Convert(Box.new(nil_e)), ty, span)
+            call_args = [] of Expr?
+            call_args << recv
+            call_args << value
+            return Bodies.ex(ExprKind::Call(func, nil, call_args, [ty], nil), ty, span)
+          end
+        end
+      end
+    end
+    if name.text == "take!" && args.empty? && @prog.is_nilable(recv.ty)
+      d = Checker.dg("E0503", "`take!` needs a place to leave `nil` in: a variable, field or element", span)
+      d.help = "store the value in a variable first, or use it directly"
+      err!(d)
+      return Bodies.error(span)
+    end
+    check_args_only!(args)
+    d = Checker.dg("E0503", "can't call `#{name.text}` on a value of type #{rn}: narrow it to one type first", name.span)
+    if m = missing
+      d.help = "a union has `#{name.text}` only when every member is #{m[1]}, and #{m[0]} isn't; narrow it first"
+    else
+      handled = false
+      case recv.kind
+      in Local(id)
+        if at = @cx.or_bound[id]?
+          if @prog.is_nilable(recv.ty)
+            n = @cx.locals[id.index].name
+            d.secondary!(at, "`#{n}` is bound inside `||`")
+            d.note!("either side of `||` may have made the condition true, so `#{n}` may be nil here")
+            d.help = "bind it with `&&` instead, or test it again: `if #{n}`"
+            handled = true
+          end
+        end
+      else
+        nil
+      end
+      if !handled
+        if @prog.is_nilable(recv.ty)
+          d.help = "check it isn't nil first: `if x`, `return unless x`, or `case x in ...`"
+        else
+          d.help = "narrow it with `case x in ...`, `if x.is_a?(T)`, or an early `return`"
+        end
+      end
+    end
+    err!(d)
+    Bodies.error(span)
+  end
+
+  # Whether every member of `members` is a variant of enum `e`.
+  private def ops_all_variants_of(members : Array(Ty), e : TypeId) : Bool
+    members.each do |m|
+      ok = false
+      case m
+      in Named(t)
+        if vo = @prog.types[t.index].variant_of
+          ok = vo[0] == e
+        end
+      else
+        nil
+      end
+      return false if !ok
+    end
+    true
+  end
+
+  # The condition bindings of a checked condition (`a` in `(a = x) &&
+  # a.size > 0`), through `&&`, `||` and `!`.
+  def condition_bindings(c : Expr, mut out : Array(LocalId)) : Nil
+    case c.kind
+    in Assign(id, _)
+      out << id if @cx.locals[id.index].binding
+    in And(a, b)
+      condition_bindings(a.value, mut out)
+      condition_bindings(b.value, mut out)
+    in Or(a, b)
+      condition_bindings(a.value, mut out)
+      condition_bindings(b.value, mut out)
+    in Not(x) then condition_bindings(x.value, mut out)
+    in Block(v)
+      v.each { |x| condition_bindings(x, mut out) }
+    else
+      nil
+    end
+  end
+
+  # `a op b`.
+  def binary!(op : Syntax::BinOp, lhs : Syntax::Expr, rhs : Syntax::Expr, span : Diagnostics::Span) : Expr
+    # Read before `op` is compared (gap 1: comparing narrows it).
+    op_text = op.text
+    b = @prog.prim(Prim::Bool)
+    if op == Syntax::BinOp::And
+      l = cond!(lhs)
+      return logic!(op, l, lhs, rhs, span)
+    end
+    if op == Syntax::BinOp::Or
+      # As a value, `a || b` with a nilable `a` is the nil default (SPEC §6,
+      # Q11); otherwise the boolean or.
+      new_binding = cx_new_binding(lhs)
+      l = expr!(lhs, Want::Value)
+      # A variable flow typing narrowed is still its declared type here,
+      # as a condition may test it (SPEC §6).
+      if @prog.is_nilable(unview(l.clone).ty)
+        l = unview(l)
+      end
+      if l.ty == @prog.prim(Prim::Nil)
+        # Known to be nil (`s ||= x` after `s : T? = nil`): `b`.
+        r = expr!(rhs, Want::Value)
+        rty = r.ty
+        return Bodies.ex(ExprKind::Block([l, r]), rty, span)
+      end
+      if t = nil_default_of!(l.ty)
+        return or_default!(l, t, rhs, span)
+      end
+      l = cond_finish!(l, new_binding)
+      return logic!(op, l, lhs, rhs, span)
+    end
+    binary_op!(op, op_text, lhs, rhs, span)
+  end
+
+  # What `a || b` gives when `a` isn't nil, if it's the nil default: `a`'s
+  # type without `Nil`, for a nilable type other than `Bool?`.
+  def nil_default_of!(ty : Ty) : Ty?
+    return nil if !@prog.is_nilable(ty)
+    b = @prog.prim(Prim::Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    members = @prog.union_members(ty)
+    return nil if members.includes?(b)
+    present = [] of Ty
+    members.each { |m| present << m if m != nil_ty }
+    @prog.union_of!(present)
+  end
+
+  # `a || b` as a value with `a` nilable: `a`'s value when it isn't nil,
+  # else `b`, evaluated only then. `a` goes into a temporary as it would
+  # into a variable: a call's result or a local moves, and a getter's
+  # value or an element needs `.clone` (E0306), as `name = a` does. With
+  # `b` a `U?` the result is `(T | U)?`, else a `T`.
+  def or_default!(own l : Expr, t : Ty, rhs : Syntax::Expr, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    lty = l.ty
+    lspan = l.span
+    tmp = temp!(lty, lspan)
+    setup = Bodies.ex(ExprKind::Assign(tmp, Box.new(l)), lty, lspan)
+    members = @prog.union_members(lty)
+    present = [] of Int64
+    i = 0
+    while i < members.size
+      present << i if members[i] != nil_ty
+      i += 1
+    end
+    test = Bodies.ex(ExprKind::IsMember(Box.new(Bodies.ex(ExprKind::Local(tmp), lty, lspan)), present), b, lspan)
+    r = expr!(rhs, Want.of(t))
+    result = t
+    if @prog.is_nilable(r.ty)
+      result = @prog.union_of!([lty, r.ty])
+    end
+    r = coerce!(r, result, "the default after `||`")
+    value = view!(Bodies.ex(ExprKind::Local(tmp), lty, lspan), t)
+    value = coerce!(value, result, "the value before `||`")
+    pick = Bodies.ex(ExprKind::If(Box.new(test), Box.new(value), Box.new(r)), result, span)
+    Bodies.ex(ExprKind::Block([setup, pick]), result, span)
+  end
+
+  # `&&` and `||` as the boolean and and or, with the left operand's
+  # condition checked.
+  def logic!(op : Syntax::BinOp, own l : Expr, lhs : Syntax::Expr, rhs : Syntax::Expr, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    if true
+      # `x && x.size > 0`: the right side runs only when the left is true
+      # (for `||`, false), so it sees what that proves.
+      f = facts!(l)
+      before = @cx.narrow.clone
+      if op == Syntax::BinOp::And
+        apply!(f[0])
+      else
+        apply!(f[1])
+      end
+      r = cond!(rhs)
+      @cx.narrow = before
+      if op == Syntax::BinOp::And
+        return Bodies.ex(ExprKind::And(Box.new(l), Box.new(r)), b, span)
+      end
+      # `if (a = x) || (b = y)`: either side may have made it true, so
+      # neither name is narrowed in the body.
+      bound = [] of LocalId
+      condition_bindings(l, mut bound)
+      condition_bindings(r, mut bound)
+      at = Diagnostics::Span.new(file: span.file, start: lhs.span.finish, finish: rhs.span.start)
+      bound.each { |id| @cx.or_bound[id] = at }
+      return Bodies.ex(ExprKind::Or(Box.new(l), Box.new(r)), b, span)
+    end
+    Bodies.error(span)
+  end
+
+  # A binary operator other than `&&` and `||`.
+  def binary_op!(op : Syntax::BinOp, op_text : String, lhs : Syntax::Expr, rhs : Syntax::Expr, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    if (op == Syntax::BinOp::Eq || op == Syntax::BinOp::Ne) && (Bodies.ops_nil_lit?(lhs) || Bodies.ops_nil_lit?(rhs))
+      test = Bodies.error(span)
+      if Bodies.ops_nil_lit?(lhs)
+        test = nil_test!(rhs, span)
+      else
+        test = nil_test!(lhs, span)
+      end
+      if op == Syntax::BinOp::Ne
+        ty = test.ty
+        return Bodies.ex(ExprKind::Not(Box.new(test)), ty, span)
+      end
+      return test
+    end
+    # Between the operands; generated code (derives) shares one span.
+    op_span = span
+    if lhs.span.finish <= rhs.span.start
+      op_span = Diagnostics::Span.new(file: span.file, start: lhs.span.finish, finish: rhs.span.start)
+    end
+    op_name = Syntax::Name.new(text: op_text.clone, span: op_span)
+    # A member compared with a union variable holding it, `"a" == name` on
+    # a `String?`: as the union, when every member is `Equatable` (SPEC
+    # §5).
+    rhs_place = false
+    case rhs.kind
+    in Ident(n) then rhs_place = !local_quiet(n).nil?
+    in FieldRead then rhs_place = true
+    else
+      nil
+    end
+    if (op == Syntax::BinOp::Eq || op == Syntax::BinOp::Ne) && rhs_place && !Bodies.is_numeric_literal(lhs)
+      l = expr!(lhs, Want::Value)
+      r = expr!(rhs, Want::Value)
+      as_union = !@prog.is_union(l.ty) && @prog.is_union(r.ty) && @prog.enum_of(r.ty).nil? && @prog.union_members(r.ty).includes?(l.ty)
+      if as_union
+        uty = r.ty
+        sp = l.span
+        l = Bodies.ex(ExprKind::Convert(Box.new(l)), uty, sp)
+      end
+      arg = CallArg.new(value: ArgIn::Typed(r), span: rhs.span)
+      op_name2 = Syntax::Name.new(text: op_text.clone, span: op_span)
+      return method_call!(l, op_name2, [arg], span)
+    end
+    # A literal on the left takes its type from the right: `1 + small`.
+    if Bodies.is_numeric_literal(lhs) && !Bodies.is_numeric_literal(rhs)
+      r = expr!(rhs, Want::Value)
+      l = expr!(lhs, Want::Typed(r.ty))
+      arg = CallArg.new(value: ArgIn::Typed(r), span: rhs.span)
+      return method_call!(l, op_name, [arg], span)
+    end
+    l = expr!(lhs, Want::Value)
+    arg = CallArg.new(value: ArgIn::Ast(rhs.clone), span: rhs.span)
+    method_call!(l, op_name, [arg], span)
+  end
+
+  # L0007: `-1.5.abs` is `-(1.5.abs)` (the minus applies after the call,
+  # as in Rust), not `(-1.5).abs`. Warns when the operand
+  # of a unary minus is a method call, or a chain of them, on a number
+  # literal, unless every method in the chain gives the same value either
+  # way (clippy's `precedence` lint's odd functions, plus Rain's own:
+  # `-2.5.round`, `-5.minutes`). The fix keeps the value, as clippy's
+  # does: it puts the call in parentheses, `-(1.5.abs)`; the note offers
+  # the other reading, `(-1.5).abs`, which changes the value, so `rain fix`
+  # doesn't apply it.
+  def lint_negative_literal_call!(operand : Syntax::Expr, minus : Diagnostics::Span) : Nil
+    calls = 0
+    all_odd = true
+    # The call next to the literal, as the note writes it.
+    first = ""
+    found = ops_neg_walk(operand, mut calls, mut all_odd, mut first)
+    return if calls == 0 || all_odd
+    return if found.nil?
+    literal = found[0]
+    lit = found[1]
+    file = minus.file
+    more = calls > 1 ? "..." : ""
+    d = Checker.dg("L0007", "the minus applies to the method call's result, not to `#{literal}`", Diagnostics::Span.new(file: file, start: minus.start, finish: operand.span.finish))
+    d.label = "this is `-(...)` of the call, not `(-#{literal})...`"
+    d.note!("if `-#{literal}` was meant as the number, write `(-#{literal}).#{first}#{more}` instead (it changes the value)")
+    d.fix = Diagnostics::Fix.new(message: "put the call in parentheses, keeping the value: `-(#{literal}.#{first}#{more})`", edits: [Diagnostics::Edit.new(span: Diagnostics::Span.at(file, lit.start), replacement: "("), Diagnostics::Edit.new(span: Diagnostics::Span.at(file, operand.span.finish), replacement: ")")], applicability: Diagnostics::Applicability::Auto)
+    err!(d)
+  end
+
+  # Walks `lint_negative_literal_call`'s chain of calls down to what the
+  # innermost is called on, counting the calls, whether every one is odd,
+  # and the innermost call as the note writes it; that receiver's text and
+  # span when it's a number literal.
+  private def ops_neg_walk(e : Syntax::Expr, mut calls : Int64, mut all_odd : Bool, mut first : String) : {String, Diagnostics::Span}?
+    case e.kind
+    in Call(recv, name, args, _, _, _)
+      if r = recv
+        all_odd = false if !Bodies.ops_odd_method?(name.text)
+        calls += 1
+        first = args.empty? ? name.text : "#{name.text}(...)"
+        return ops_neg_walk(r.value, mut calls, mut all_odd, mut first)
+      end
+      return nil
+    in IntLit(t) then return {t, e.span}
+    in FloatLit(t) then return {t, e.span}
+    else
+      return nil
+    end
+  end
+
+  # `op a`.
+  def unary!(op : Syntax::UnOp, e : Syntax::Expr, span : Diagnostics::Span, want : Want) : Expr
+    op_text = op.text
+    case op
+    in Not
+      c = cond!(e)
+      ty = c.ty
+      t = ty == Ty::Error ? Ty::Error : @prog.prim(Prim::Bool)
+      return Bodies.ex(ExprKind::Not(Box.new(c)), t, span)
+    in Neg
+      case e.kind
+      in IntLit(text) then return int_lit!(text, negate: true, span: span, expected: want.expected)
+      in FloatLit(text) then return float_lit!(text, negate: true, span: span, expected: want.expected)
+      else
+        nil
+      end
+      lint_negative_literal_call!(e, span)
+      v = expr!(e, Want.of(want.expected))
+      n = Syntax::Name.new(text: "-", span: Diagnostics::Span.new(file: span.file, start: span.start, finish: span.start + 1))
+      return method_call!(v, n, [] of CallArg, span)
+    in Plus
+      v = expr!(e, want)
+      v.span = span
+      return v
+    in BitNot, WrapNeg
+      v = expr!(e, Want.of(want.expected))
+      n = Syntax::Name.new(text: op_text, span: Diagnostics::Span.new(file: span.file, start: span.start, finish: span.start + op_text.bytesize))
+      return method_call!(v, n, [] of CallArg, span)
+    end
+  end
+
+  # ----- branches -----
+
+  # `if`-like: condition already checked. Each branch sees what the
+  # condition proves (flow typing), and afterwards locals keep only the
+  # narrowing every branch that continues agrees on.
+  def branches!(own cond : Expr, then_body : Array(Syntax::Expr), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    construct_begin!
+    e = branches_arms!(cond, then_body, els, want, span)
+    construct_end!
+    e
+  end
+
+  # An arm of an `if` or `case`: names it gives a local of an earlier
+  # arm's name end with it (SPEC §3).
+  def arm_block!(body : Array(Syntax::Expr), want : Want, span : Diagnostics::Span) : Expr
+    arm_begin!
+    b = block!(body, want, span)
+    arm_end!
+    b
+  end
+
+  private def branches_arms!(own cond : Expr, then_body : Array(Syntax::Expr), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    nil_ty = @prog.prim(Prim::Nil)
+    f = facts!(cond)
+    before = @cx.narrow.clone
+    apply!(f[0])
+    t = arm_block!(then_body, want, span)
+    after_then : SortedMap(NarrowKey, Ty)? = nil
+    after_then = @cx.narrow.clone if t.ty != Ty::Never
+    @cx.narrow = before
+    apply!(f[1])
+    states = [] of SortedMap(NarrowKey, Ty)?
+    states << after_then
+    if want.discard?
+      if b = els
+        e = arm_block!(b, Want::Discard, span)
+        after_else : SortedMap(NarrowKey, Ty)? = nil
+        after_else = @cx.narrow.clone if e.ty != Ty::Never
+        states << after_else
+        @cx.narrow = merge!(states)
+        return Bodies.ex(ExprKind::If(Box.new(cond), Box.new(t), Box.new(e)), nil_ty, span)
+      end
+      states << @cx.narrow.clone
+      @cx.narrow = merge!(states)
+      return Bodies.ex(ExprKind::If(Box.new(cond), Box.new(t), nil), nil_ty, span)
+    end
+    expected = want.expected
+    if els.nil?
+      states << @cx.narrow.clone
+      @cx.narrow = merge!(states)
+      d = Checker.dg("E0419", "an `if` used as a value needs an `else`", span)
+      d.help = "add an `else` branch, for example `else nil` with a nilable result type"
+      err!(d)
+      return Bodies.ex(ExprKind::If(Box.new(cond), Box.new(t), nil), Ty::Error, span)
+    end
+    # A `nil` branch and a `T` one make a `T?` (SPEC §6, Q17).
+    then_nil = expected.nil? && Bodies.ends_in_nil(then_body)
+    else_nil = expected.nil? && Bodies.ends_in_nil(els)
+    target = expected
+    if target.nil?
+      if t.ty == Ty::Never || t.ty == Ty::Error || (then_nil && !else_nil)
+        target = nil
+      elsif else_nil && !then_nil
+        target = @prog.union_of!([t.ty, nil_ty])
+      else
+        target = t.ty
+      end
+    end
+    e = arm_block!(els, Want.of(target), span)
+    if then_nil && !else_nil && target.nil? && e.ty != Ty::Never && e.ty != Ty::Error
+      target = @prog.union_of!([e.ty, nil_ty])
+    end
+    after_else2 : SortedMap(NarrowKey, Ty)? = nil
+    after_else2 = @cx.narrow.clone if e.ty != Ty::Never
+    states << after_else2
+    @cx.narrow = merge!(states)
+    if tg = target
+      e = coerce!(e, tg, "the else branch (both branches must have the same type)")
+    end
+    ty = t.ty
+    if t.ty == Ty::Never
+      ty = e.ty
+    elsif tg = target
+      ty = tg
+    end
+    if tg = target
+      t = coerce!(t, tg, "the then branch")
+    end
+    Bodies.ex(ExprKind::If(Box.new(cond), Box.new(t), Box.new(e)), ty, span)
+  end
+
+  # `case ... when`.
+  def case_when!(subject : Box(Syntax::Expr)?, whens : Array(Syntax::When), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    construct_begin!
+    e = case_when_arms!(subject, whens, els, want, span)
+    construct_end!
+    e
+  end
+
+  private def case_when_arms!(subject : Box(Syntax::Expr)?, whens : Array(Syntax::When), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    bool_ty = @prog.prim(Prim::Bool)
+    setup : Expr? = nil
+    subj : {LocalId, Ty}? = nil
+    if s = subject
+      v = expr!(s.value, Want::Value)
+      ty = v.ty
+      # A place (a parameter, a field) is lent to the temporary, as `case
+      # ... in` does, rather than moved out.
+      place = is_place(v)
+      tmp = temp!(ty, s.value.span)
+      @cx.locals[tmp.index].pattern = true if place
+      setup = Bodies.ex(ExprKind::Assign(tmp, Box.new(v)), ty, s.value.span)
+      subj = {tmp, ty}
+    end
+    # Conditions for each arm.
+    conds = [] of Expr
+    whens.each do |w|
+      acc = Bodies.error(w.span)
+      have = false
+      w.values.each do |v|
+        c = Bodies.error(v.span)
+        if sj = subj
+          subject_val = Bodies.ex(ExprKind::Local(sj[0]), sj[1], v.span)
+          mode = 0
+          case v.kind
+          in Call(recv, _, _, _, _, _)
+            if r = recv
+              case r.value.kind
+              in ImplicitObj then mode = 1
+              else
+                nil
+              end
+            end
+          in RangeExpr then mode = 2
+          else
+            nil
+          end
+          if mode == 1
+            cargs = [] of CallArg
+            case v.kind
+            in Call(_, cname, args, _, _, _)
+              args.each do |a|
+                if x = call_arg!(a)
+                  cargs << x
+                end
+              end
+              c0 = method_call!(subject_val, cname, cargs, v.span)
+              c = coerce!(c0, bool_ty, "a `when .method` condition")
+            else
+              nil
+            end
+          elsif mode == 2
+            # `when 1..5`: whether the range holds it.
+            includes = Syntax::Name.new(text: "includes?", span: v.span)
+            arg = CallArg.new(value: ArgIn::Typed(subject_val), span: v.span)
+            c0 = method_call_ast!(v, includes, [arg], v.span)
+            c = coerce!(c0, bool_ty, "a `when` range")
+          else
+            eq = Syntax::Name.new(text: "==", span: v.span)
+            arg = CallArg.new(value: ArgIn::Ast(v.clone), span: v.span)
+            c = method_call!(subject_val, eq, [arg], v.span)
+          end
+        else
+          c = cond!(v)
+        end
+        if have
+          sp = acc.span
+          acc = Bodies.ex(ExprKind::Or(Box.new(acc), Box.new(c)), bool_ty, sp)
+        else
+          acc = c
+          have = true
+        end
+      end
+      conds << acc
+    end
+    # Build the if chain from the last arm backwards.
+    nil_ty = @prog.prim(Prim::Nil)
+    expected = want.expected
+    # A `nil` branch and `T` ones make a `T?` (SPEC §6, Q17).
+    nils = 0
+    whens.each { |w| nils += 1 if Bodies.ends_in_nil(w.body) }
+    if eb0 = els
+      nils += 1 if Bodies.ends_in_nil(eb0)
+    end
+    total = whens.size + (els.nil? ? 0 : 1)
+    nil_join = !want.discard? && want.expected.nil? && nils > 0 && nils < total
+    bodies = [] of Expr
+    before = @cx.narrow.clone
+    states = [] of SortedMap(NarrowKey, Ty)?
+    whens.each do |w|
+      @cx.narrow = before.clone
+      bw = want.discard? ? Want::Discard : Want.of(expected)
+      b = arm_block!(w.body, bw, w.span)
+      if !want.discard?
+        if t = expected
+          b = coerce!(b, t, "this `when` branch (all branches must have the same type)")
+        end
+      end
+      if expected.nil? && b.ty != Ty::Never && b.ty != Ty::Error && !(nil_join && Bodies.ends_in_nil(w.body))
+        if nil_join
+          tj = @prog.union_of!([b.ty, nil_ty])
+          expected = tj
+          b = coerce!(b, tj, "this `when` branch")
+        else
+          expected = b.ty
+        end
+      end
+      st : SortedMap(NarrowKey, Ty)? = nil
+      st = @cx.narrow.clone if b.ty != Ty::Never
+      states << st
+      bodies << b
+    end
+    @cx.narrow = before.clone
+    chain = Bodies.ex(ExprKind::Nil, nil_ty, span)
+    has_chain = false
+    if eb = els
+      bw = want.discard? ? Want::Discard : Want.of(expected)
+      e = arm_block!(eb, bw, span)
+      if !want.discard?
+        if t = expected
+          e = coerce!(e, t, "the else branch (all branches must have the same type)")
+        elsif nil_join && e.ty != Ty::Never && e.ty != Ty::Error
+          tj = @prog.union_of!([e.ty, nil_ty])
+          expected = tj
+          e = coerce!(e, tj, "the else branch")
+        end
+      end
+      es : SortedMap(NarrowKey, Ty)? = nil
+      es = @cx.narrow.clone if e.ty != Ty::Never
+      states << es
+      chain = e
+      has_chain = true
+    else
+      if !want.discard?
+        d = Checker.dg("E0419", "a `case` used as a value needs an `else`", span)
+        d.help = "add an `else` branch; nilable results arrive with unions in M6"
+        err!(d)
+      end
+      states << before.clone
+    end
+    @cx.narrow = before
+    @cx.narrow = merge!(states)
+    ty = nil_ty
+    if !want.discard?
+      if t = expected
+        ty = t
+      end
+    end
+    i = whens.size - 1
+    while i >= 0
+      c = conds.delete_at!(i)
+      body = bodies.delete_at!(i)
+      # `nil` branches checked before the `T` that made it `T?`.
+      if !want.discard? && nil_join && body.ty == nil_ty
+        if fin = expected
+          body = coerce!(body, fin, "this `when` branch") if fin != nil_ty
+        end
+      end
+      if has_chain
+        chain = Bodies.ex(ExprKind::If(Box.new(c), Box.new(body), Box.new(chain)), ty, whens[i].span)
+      else
+        chain = Bodies.ex(ExprKind::If(Box.new(c), Box.new(body), nil), ty, whens[i].span)
+        has_chain = true
+      end
+      i -= 1
+    end
+    result = chain
+    if st = setup
+      return Bodies.ex(ExprKind::Block([st.clone, result]), ty, span)
+    end
+    result
+  end
+
+  # The type a pattern names: for an enum subject, one of its members
+  # written unqualified (`in Circle`); otherwise a type (or a variant
+  # written in full, `Shape::Circle`).
+  def pattern_type!(path : Syntax::AstPath, enum_subject : TypeId?, members : Array(Ty), span : Diagnostics::Span) : Ty?
+    # A member of the subject's union that isn't the enum wins over a
+    # variant of the same name: `in Bool` on a `Value | Bool` is the
+    # `Bool`, since the enum stays whole inside the union.
+    if path.names.size == 1 && !path.global
+      members.each do |m|
+        enumish = false
+        case m
+        in Named(t)
+          enumish = @prog.types[t.index].kind == TypeKind::Enum || !@prog.types[t.index].variant_of.nil?
+        else
+          nil
+        end
+        return m if !enumish && @prog.ty_name(m) == path.names[0].text
+      end
+    end
+    if e = enum_subject
+      if path.names.size == 1
+        if v = variant_named(e, path.names[0].text)
+          return Ty::Named(v)
+        end
+      end
+    end
+    t = Syntax::Type.new(kind: Syntax::TypeKind::Named(path.clone, [] of Syntax::Type), span: span)
+    ty = resolve_ty!(t, @cx.sc)
+    return nil if ty == Ty::Error
+    ty
+  end
+
+  # `in Array(String)`: the parser reads `Name(...)` as a destructure, but
+  # when `Name` is a generic type, every field is unlabelled and written
+  # as a type, and the applied type is the subject or one of its members,
+  # the pattern is that type. Otherwise (`in Box(a)`, `in Box(Circle)` on
+  # a `Box(Shape)`) it stays a destructure. Errors from trying are
+  # dropped.
+  def generic_type_pattern!(path : Syntax::AstPath, fields : Array(Syntax::PatternField), members : Array(Ty), span : Diagnostics::Span) : Ty?
+    return nil if fields.empty? || fields.any? { |f| !f.label.nil? }
+    item = Item::DropNs(0)
+    case lookup(@cx.sc, path.names[0].text)
+    in Found(i) then item = i
+    else
+      return nil
+    end
+    k = 1
+    while k < path.names.size
+      case lookup_in(item, path.names[k].text, @cx.sc.drop)
+      in Found(x) then item = x
+      else
+        return nil
+      end
+      k += 1
+    end
+    id = TypeId.new(0)
+    case item
+    in Type(t) then id = t
+    else
+      return nil
+    end
+    return nil if @prog.types[id.index].params.empty? || !@prog.types[id.index].variant_of.nil?
+    args = [] of Syntax::Type
+    fields.each do |f|
+      a = Bodies.pattern_as_type(f.pattern)
+      return nil if a.nil?
+      args << a
+    end
+    written = Syntax::Type.new(kind: Syntax::TypeKind::Named(path.clone, args), span: span)
+    before = @diags.size
+    ty = resolve_ty!(written, @cx.sc)
+    if ty == Ty::Error || !members.includes?(ty)
+      while @diags.size > before
+        @diags.pop!
+      end
+      return nil
+    end
+    ty
+  end
+
+  # Whether `generic_type_pattern` reads this destructure as a type.
+  def is_generic_type_pattern!(path : Syntax::AstPath, fields : Array(Syntax::PatternField), members : Array(Ty), span : Diagnostics::Span) : Bool
+    !generic_type_pattern!(path, fields, members, span).nil?
+  end
+
+  # The one enum a `case` subject's members belong to (the enum itself,
+  # or some of its variants), if there is exactly one.
+  def enum_among(ty : Ty) : TypeId?
+    found : TypeId? = nil
+    ms = @prog.union_members(ty)
+    ms << ty
+    ms.each do |m|
+      e : TypeId? = nil
+      case m
+      in Named(t)
+        if @prog.types[t.index].kind == TypeKind::Enum
+          e = t
+        elsif vo = @prog.types[t.index].variant_of
+          e = vo[0]
+        end
+      else
+        nil
+      end
+      if x = e
+        if f = found
+          return nil if f != x
+        end
+        found = x
+      end
+    end
+    found
+  end
+
+  # A type as a pattern writes it: a variant unqualified (`Circle`).
+  def pattern_name(t : Ty) : String
+    case t
+    in Named(id)
+      if !@prog.types[id.index].variant_of.nil?
+        parts = @prog.types[id.index].name.split_str("::")
+        return parts[parts.size - 1].clone
+      end
+    else
+      nil
+    end
+    @prog.ty_name(t)
+  end
+
+  # The members of the subject's current type a pattern's type covers.
+  def pattern_members!(target : Ty, members : Array(Ty), current : Ty, span : Diagnostics::Span) : Array(Int64)
+    wanted = @prog.union_members(target)
+    found = [] of Int64
+    i = 0
+    while i < members.size
+      found << i if wanted.includes?(members[i]) || members[i] == target
+      i += 1
+    end
+    if found.empty?
+      tn = @prog.ty_name(target)
+      useless_pattern!(span, current, tn)
+    end
+    found
+  end
+
+  # The subject of a `case`, or its field `fi`, as currently narrowed.
+  def subject_part!(id : LocalId, fi : Int64?, span : Diagnostics::Span) : Expr
+    whole = read_local!(id, span)
+    return whole if fi.nil?
+    # An enum with one variant is that variant once narrowed, though its
+    # type stays the enum's (every variant of an enum is the enum).
+    if e = @prog.enum_of(whole.ty)
+      if @prog.types[e.index].variants.size == 1
+        v = Ty::Named(@prog.types[e.index].variants[0])
+        whole = view!(whole, v)
+      end
+    end
+    h = @prog.head(whole.ty)
+    return Bodies.error(span) if h.nil?
+    ty = field_ty!(whole.ty, h[0], fi)
+    Bodies.ex(ExprKind::Field(Box.new(whole), fi), ty, span)
+  end
+
+  # Reports a pattern that can't match.
+  def useless_pattern!(span : Diagnostics::Span, subject : Ty, what : String) : Nil
+    msg = "this arm can't match: the arms above already handle every type"
+    if subject != Ty::Never
+      sn = @prog.ty_name(subject)
+      msg = "this arm can't match: the value is #{sn} here, never #{what}"
+    end
+    d = Checker.dg("E0502", msg, span)
+    d.help = "remove the arm, or fix the type (arms above may already handle it)"
+    err!(d)
+  end
+
+  # `return v`.
+  def ret!(v : Box(Syntax::Expr)?, span : Diagnostics::Span) : Expr
+    if in_scope_body
+      if x = v
+        expr!(x.value, Want::Value)
+      end
+      d = Checker.dg("E0704", "`return` can't leave a scope's block", span)
+      d.help = "a scope waits for its fibers before it has a value; make this the block's value instead (SPEC §9)"
+      err!(d)
+      return Bodies.error(span)
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    value : Box(Expr)? = nil
+    # `return nil` in a method returning Nil is a plain `return`.
+    plain = false
+    if x0 = v
+      plain = @cx.ret == nil_ty && Bodies.ops_nil_lit?(x0.value)
+    end
+    if (x = v) && !plain
+      e = expr!(x.value, Want.of(@cx.ret))
+      if t = @cx.ret
+        if t == nil_ty
+          d = Checker.dg("E0403", "this method returns Nil, so `return` can't have a value", e.span)
+          d.help = "give the method a return type, or write a plain `return` (or `return nil`)"
+          err!(d)
+          value = Box.new(Bodies.error(e.span))
+        else
+          value = Box.new(coerce!(e, t, "the method's return type"))
+        end
+      else
+        @cx.returns << e.ty
+        value = Box.new(e)
+      end
+    else
+      if t = @cx.ret
+        if t != nil_ty && t != Ty::Error
+          tn = @prog.ty_name(t)
+          err_at!("E0403", "`return` needs a #{tn} value here", span)
+        end
+      else
+        @cx.returns << nil_ty
+      end
+    end
+    Bodies.ex(ExprKind::Return(value), Ty::Never, span)
+  end
+
+  # ----- assignment -----
+
+  # `name = ->(...) { ... }`: the proc's messages name the variable, and
+  # the call it's passed to once that's known (`link_proc_vars`).
+  def proc_var_hint!(name : String, value : Syntax::Expr) : Nil
+    if Bodies.ops_proc_lit?(value)
+      @cx.kept_hint = KeptBy.new(var: name.clone)
+    end
+  end
+
+  # Once a body is checked: a proc put in a variable that was then passed
+  # to a call (`handler = ->(...) { ... }`, then
+  # `Http::Server.new(handler)`) is named in messages as kept by that
+  # call. The first such call wins.
+  def link_proc_vars!(mut body : Expr) : Nil
+    vars = replace(mut @cx.proc_vars, [] of {LocalId, String, String})
+    return if vars.empty?
+    Bodies.ops_link_walk(mut body, vars)
+  end
+
+  # `target = value`.
+  def assign!(target : Syntax::Expr, value : Syntax::Expr, span : Diagnostics::Span) : Expr
+    # `_ = value` evaluates the value and drops it, even where a block
+    # parameter is named `_`: each `_ =` may hold any type, and it's how
+    # an error result is dropped on purpose (E0510).
+    underscore = false
+    case target.kind
+    in Ident(n) then underscore = n == "_"
+    else
+      nil
+    end
+    if underscore
+      nil_ty = @prog.prim(Prim::Nil)
+      e = expr!(value, Want::Discard)
+      return e if e.ty == Ty::Never
+      return Bodies.ex(ExprKind::Block([e]), nil_ty, span)
+    end
+    case target.kind
+    in Ident(name) then return ops_assign_local!(target, name, value, span)
+    in FieldRead(name)
+      ft = field_target!(nil, name, target.span)
+      if f = ft
+        return set_field!(f[0].clone, f[1], name, value, target.span, span)
+      end
+      expr!(value, Want::Value)
+      return Bodies.error(target.span)
+    in OtherField(recv, name)
+      ft = field_target!(recv, name.text, target.span)
+      if f = ft
+        return set_field!(f[0].clone, f[1], name.text, value, target.span, span)
+      end
+      expr!(value, Want::Value)
+      return Bodies.error(target.span)
+    in Call(recv, name, _, _, _, _)
+      if r = recv
+        setter = Syntax::Name.new(text: "#{name.text}=", span: name.span)
+        arg = CallArg.new(value: ArgIn::Ast(value.clone), span: value.span)
+        return method_call_ast!(r.value, setter, [arg], span)
+      end
+      return Bodies.error(span)
+    in PathExpr(p)
+      d = Checker.dg("E0417", "constant `#{p.text}` can't be assigned", target.span)
+      d.help = "constants are assigned once, at the top level or in a type"
+      err!(d)
+      return Bodies.error(span)
+    in Index(recv, args, nilable)
+      return Bodies.error(span) if nilable
+      iname = Syntax::Name.new(text: "[]=", span: target.span)
+      call_args = [] of CallArg
+      args.each do |a|
+        x = call_arg!(a)
+        return Bodies.error(span) if x.nil?
+        call_args << x
+      end
+      call_args << CallArg.new(value: ArgIn::Ast(value.clone), span: value.span)
+      e = method_call_ast!(recv.value, iname, call_args, span)
+      return check_static_index!(e)
+    else
+      return Bodies.error(span)
+    end
+  end
+
+  # `name = value` (Rust's `assign`'s `AK::Ident` arm).
+  private def ops_assign_local!(target : Syntax::Expr, name : String, value : Syntax::Expr, span : Diagnostics::Span) : Expr
+    found = local!(name)
+    if id = found
+      last_proc = !@cx.procs.empty? && @cx.procs[@cx.procs.size - 1].what == "a proc"
+      if captured(id) && last_proc
+        expr!(value, Want::Value)
+        kept = KeptBy.new
+        if k = @cx.procs[@cx.procs.size - 1].kept_by
+          kept = k.clone
+        end
+        tn = @prog.ty_name(@cx.locals[id.index].ty)
+        d = Checker.dg("E0307", "can't change `#{name}`: #{kept.phrase} can't change what it captured", target.span)
+        d.note!(kept.why_reads_only)
+        d.help = Program.shared_capture_help(name, tn, kept)
+        err!(d)
+        return Bodies.error(span)
+      end
+      if captured(id)
+        expr!(value, Want::Value)
+        what = "a proc"
+        what = @cx.procs[@cx.procs.size - 1].what if !@cx.procs.empty?
+        short = what
+        while short.starts_with_str?("a ")
+          short = short.byte_slice(2, short.bytesize - 2)
+        end
+        d = Checker.dg("E0307", "can't assign to `#{name}`: #{what} only reads what it captures", target.span)
+        d.help = "use a new local inside the #{short}, or change it outside (SPEC §8, §9)"
+        err!(d)
+        return Bodies.error(span)
+      end
+      if @cx.locals[id.index].pattern
+        expr!(value, Want::Value)
+        decl = @cx.locals[id.index].span
+        d = Checker.dg("E0307", "can't assign to `#{name}`: it names part of the matched value, lent by the pattern", target.span)
+        d.secondary!(decl, "`#{name}` is bound here")
+        d.help = "use a new name for the new value"
+        err!(d)
+        return Bodies.error(span)
+      end
+      ty = @cx.locals[id.index].ty
+      proc_var_hint!(name, value)
+      v = expr!(value, Want::Typed(ty))
+      @cx.kept_hint = nil
+      vt = v.ty
+      decl = @cx.locals[id.index].span
+      if v.ty != ty && v.ty != Ty::Error && v.ty != Ty::Never && ty != Ty::Error && !@prog.is_subtype(v.ty, ty) && dyn_target!(v.ty, ty).nil?
+        got = @prog.ty_name(v.ty)
+        want = @prog.ty_name(ty)
+        numeric = ops_numeric(v.ty) && ops_numeric(ty)
+        if numeric
+          v = coerce!(v, ty, "`#{name}`")
+        elsif bound_in_earlier_arm(name)
+          # `when 1` made `repo` a String; in `when 2` it's a new local of
+          # the new type (SPEC §3).
+          nid = declare_local!(name, vt, target.span)
+          @cx.arm_locals << nid
+          @cx.untyped << nid
+          narrow_after_assign!(nid, vt)
+          return Bodies.ex(ExprKind::Assign(nid, Box.new(v)), vt, span)
+        else
+          d = Checker.dg("E0403", "`#{name}` is #{want}, so it can't hold #{got}", v.span)
+          d.label = "this is #{got}"
+          d.secondary!(decl, "`#{name}` first gets its type here")
+          # `handed = "old"` then `handed = land(x)`, where land returns
+          # `String | Answer`: the first assignment can say the wider type.
+          widens = @cx.untyped.includes?(id) && !@cx.locals[id.index].binding && @prog.is_subtype(ty, v.ty)
+          if widens
+            d.help = "a local keeps the type of its first assignment; to hold both, declare it there as `#{name} : #{got} = ...`"
+            d.fix!("declare `#{name} : #{got}`", Diagnostics::Span.at(decl.file, decl.finish), " : #{got}", Diagnostics::Applicability::Auto)
+          else
+            d.help = "a local keeps the type of its first assignment; use a new name"
+          end
+          err!(d)
+          # The assignment's own type is unknown now: no second error where
+          # it's used (`if x = y`).
+          return Bodies.error(span)
+        end
+      else
+        v = coerce!(v, ty, "`#{name}`")
+      end
+      narrow_after_assign!(id, vt)
+      return Bodies.ex(ExprKind::Assign(id, Box.new(v)), ty, span)
+    end
+    proc_var_hint!(name, value)
+    v = expr!(value, Want::Value)
+    @cx.kept_hint = nil
+    ty = v.ty
+    ty = Ty::Error if ty == Ty::Never
+    nid = declare_local!(name, ty, target.span)
+    @cx.untyped << nid
+    Bodies.ex(ExprKind::Assign(nid, Box.new(v)), ty, span)
+  end
+
+  # Whether `t` is a number type (Rust's `num` closure in `assign`).
+  private def ops_numeric(t : Ty) : Bool
+    if p = @prog.prim_of(t)
+      return !p.int_range.nil? || p.float?
+    end
+    false
+  end
+
+  # `recv.name = value` on a field.
+  def set_field!(own recv : Expr, t : TypeId, name : String, value : Syntax::Expr, target_span : Diagnostics::Span, span : Diagnostics::Span) : Expr
+    if i = field_index(t, name)
+      ty = field_ty!(recv.ty, t, i)
+      v = expr!(value, Want::Typed(ty))
+      vt = v.ty
+      v = coerce!(v, ty, "this value")
+      place = Bodies.ex(ExprKind::Field(Box.new(recv.clone), i), ty, target_span)
+      narrow_after_assign_place!(place, vt)
+      return Bodies.ex(ExprKind::SetField(Box.new(recv), i, Box.new(v)), ty, span)
+    end
+    expr!(value, Want::Value)
+    unknown_field!(t, name, target_span)
+  end
+
+  # `target op= value`.
+  def op_assign!(target : Syntax::Expr, op : String, value : Syntax::Expr, span : Diagnostics::Span) : Expr
+    if op == "&&" || op == "||"
+      binop = op == "&&" ? Syntax::BinOp::And : Syntax::BinOp::Or
+      combined = Syntax::Expr.new(kind: Syntax::ExprKind::Binary(binop, Box.new(target.clone), Box.new(value.clone)), span: span)
+      return assign!(target, combined, span)
+    end
+    found = Syntax::BinOp.from_text(op)
+    return unsupported_expr!(span, "`#{op}=`", "a later milestone") if found.nil?
+    ok = false
+    case target.kind
+    in Ident, FieldRead, Index then ok = true
+    in OtherField(recv, _) then ok = Bodies.ops_simple_receiver?(recv.value)
+    in Call(recv, _, _, _, _, _)
+      if r = recv
+        ok = Bodies.ops_simple_receiver?(r.value)
+      end
+    else
+      nil
+    end
+    if ok
+      combined = Syntax::Expr.new(kind: Syntax::ExprKind::Binary(found, Box.new(target.clone), Box.new(value.clone)), span: span)
+      return assign!(target, combined, span)
+    end
+    d = Checker.dg("E0417", "`#{op}=` needs a variable, field or simple receiver", target.span)
+    d.help = "assign the receiver to a local first"
+    err!(d)
+    Bodies.error(span)
+  end
+
+  # `a, b = x, y`.
+  def multi_assign!(targets : Array(Syntax::Expr), values : Array(Syntax::Expr), span : Diagnostics::Span) : Expr
+    if values.size == 1 && targets.size > 1
+      return unpack_tuple!(targets, values[0], span)
+    end
+    if values.size != targets.size
+      err_at!("E0403", "#{targets.size} names but #{values.size} values", span)
+      return Bodies.error(span)
+    end
+    # Evaluate every value first, so `a, b = b, a` swaps.
+    out = [] of Expr
+    temps = [] of TypedRead
+    values.each do |v|
+      x = expr!(v, Want::Value)
+      ty = x.ty
+      tmp = temp!(ty, v.span)
+      out << Bodies.ex(ExprKind::Assign(tmp, Box.new(x)), ty, v.span)
+      temps << TypedRead.new(local: tmp, ty: ty, span: v.span)
+    end
+    i = 0
+    while i < targets.size && i < temps.size
+      out << assign_typed!(targets[i], temps[i])
+      i += 1
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    out << Bodies.ex(ExprKind::Nil, nil_ty, span)
+    Bodies.ex(ExprKind::Block(out), nil_ty, span)
+  end
+
+  # `a, b = t`: each name gets its value of the tuple `t`, which is moved
+  # into a temporary first.
+  def unpack_tuple!(targets : Array(Syntax::Expr), value : Syntax::Expr, span : Diagnostics::Span) : Expr
+    x = expr!(value, Want::Value)
+    ty = x.ty
+    if ty == Ty::Error
+      # The names still exist, so their uses don't add errors.
+      targets.each do |t|
+        case t.kind
+        in Ident(name)
+          if local!(name).nil?
+            declare_local!(name, Ty::Error, t.span)
+          end
+        else
+          nil
+        end
+      end
+      return Bodies.error(span)
+    end
+    n = targets.size
+    if tuple_arity(ty) != n
+      shown = @prog.ty_name(ty)
+      err_at!("E0403", "can't unpack #{shown} into #{n} names: it isn't a tuple of #{n} values", value.span)
+      return Bodies.error(span)
+    end
+    elems = [] of Ty
+    if h = @prog.head(ty)
+      elems = h[1].clone
+    end
+    tuple = temp!(ty, value.span)
+    out = [Bodies.ex(ExprKind::Assign(tuple, Box.new(x)), ty, value.span)]
+    i = 0
+    while i < targets.size && i < elems.size
+      ety = elems[i]
+      tspan = targets[i].span
+      tmp = temp!(ety, tspan)
+      field = Bodies.ex(ExprKind::Field(Box.new(Bodies.ex(ExprKind::Local(tuple), ty, value.span)), i), ety, tspan)
+      out << Bodies.ex(ExprKind::Assign(tmp, Box.new(field)), ety, tspan)
+      read = TypedRead.new(local: tmp, ty: ety, span: tspan)
+      out << assign_typed!(targets[i], read)
+      i += 1
+    end
+    nil_ty = @prog.prim(Prim::Nil)
+    out << Bodies.ex(ExprKind::Nil, nil_ty, span)
+    Bodies.ex(ExprKind::Block(out), nil_ty, span)
+  end
+
+  # Assigns an already-checked temporary to a target (for multiple
+  # assignment).
+  def assign_typed!(target : Syntax::Expr, read : TypedRead) : Expr
+    value = Bodies.ex(ExprKind::Local(read.local), read.ty, read.span)
+    case target.kind
+    in Ident(name)
+      if id = local!(name)
+        ty = @cx.locals[id.index].ty
+        v = coerce!(value, ty, "`#{name}`")
+        return Bodies.ex(ExprKind::Assign(id, Box.new(v)), ty, target.span)
+      end
+      nid = declare_local!(name, read.ty, target.span)
+      return Bodies.ex(ExprKind::Assign(nid, Box.new(value)), read.ty, target.span)
+    in FieldRead(name)
+      ft = field_target!(nil, name, target.span)
+      if f = ft
+        recv = f[0].clone
+        t = f[1]
+        if i = field_index(t, name)
+          fty = field_ty!(recv.ty, t, i)
+          v = coerce!(value, fty, "`@#{name}`")
+          return Bodies.ex(ExprKind::SetField(Box.new(recv), i, Box.new(v)), fty, target.span)
+        end
+        return unknown_field!(t, name, target.span)
+      end
+      return Bodies.error(target.span)
+    else
+      return unsupported_expr!(target.span, "this kind of target in a multiple assignment", "M6")
+    end
+  end
+
+  # Resolves a path used as a value or receiver; like `resolve_path` but
+  # reports unknown names as E0401-style "unknown name" when the path is a
+  # single lowercase-free constant.
+  def resolve_path_value!(path : Syntax::AstPath, sc : CheckScope) : Item?
+    resolve_path_as!(path, sc, as_value: true)
+  end
+end
+
+module Bodies
+  # Whether a branch's value is the literal `nil` (SPEC §6, Q17).
+  def self.ends_in_nil(block : Array(Syntax::Expr)) : Bool
+    return false if block.empty?
+    case block[block.size - 1].kind
+    in NilLit then true
+    else
+      false
+    end
+  end
+
+  # Whether `e` is `nil` as written.
+  def self.ops_nil_lit?(e : Syntax::Expr) : Bool
+    case e.kind
+    in NilLit then true
+    else
+      false
+    end
+  end
+
+  # Methods `m` with `-(x.m) == (-x).m` for every number `x` (Rust's
+  # `ODD` in `lint_negative_literal_call`).
+  def self.ops_odd_method?(name : String) : Bool
+    ["sin", "tan", "asin", "atan", "sinh", "tanh", "asinh", "atanh", "cbrt", "erf", "trunc", "round", "round_even", "round_away", "ldexp", "scalbn", "scalbln", "to_f32", "to_f64", "clone", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"].includes?(name)
+  end
+
+  # Whether `e` is a `->` proc, perhaps in parentheses.
+  def self.ops_proc_lit?(e : Syntax::Expr) : Bool
+    case e.kind
+    in Paren(x) then Bodies.ops_proc_lit?(x.value)
+    in ProcLit then true
+    else
+      false
+    end
+  end
+
+  # Whether `op=` can read and write through receiver `r` (a variable,
+  # `self`, a field, an element, or `borrow`, `borrow_mut` or `value` of
+  # one).
+  def self.ops_simple_receiver?(r : Syntax::Expr) : Bool
+    case r.kind
+    in Ident, SelfValue, FieldRead, Index then true
+    in Call(_, name, args, _, _, _)
+      args.empty? && (name.text == "borrow" || name.text == "borrow_mut" || name.text == "value")
+    else
+      false
+    end
+  end
+
+  # The variable `vars` names for `l` (Rust's `vars.iter().find`): the
+  # call and the parameter.
+  def self.ops_proc_var(l : LocalId, vars : Array({LocalId, String, String})) : {String, String}?
+    vars.each do |v|
+      return {v[1], v[2]} if v[0] == l
+    end
+    nil
+  end
+
+  # Whether `e` is an assignment `link_proc_vars` changes.
+  def self.ops_link_here?(e : Expr, vars : Array({LocalId, String, String})) : Bool
+    case e.kind
+    in Assign(l, v)
+      case v.value.kind
+      in Proc(_, _, _, _, _, kept_by, _)
+        if k = kept_by
+          return k.call.nil? && !Bodies.ops_proc_var(l, vars).nil?
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+    false
+  end
+
+  # Whether `e` or anything inside it is an assignment `link_proc_vars`
+  # changes.
+  def self.ops_link_needed(e : Expr, vars : Array({LocalId, String, String})) : Bool
+    return true if Bodies.ops_link_here?(e, vars)
+    found = false
+    e.each_child do |c|
+      found = true if !found && Bodies.ops_link_needed(c, vars)
+    end
+    found
+  end
+
+  # `link_proc_vars`'s `walk`.
+  def self.ops_link_walk(mut e : Expr, vars : Array({LocalId, String, String})) : Nil
+    return if !Bodies.ops_link_needed(e, vars)
+    if Bodies.ops_link_here?(e, vars)
+      nk : ExprKind? = nil
+      case e.kind
+      in Assign(l, v)
+        case v.value.kind
+        in Proc(params, uses, captures, locals, body, kept_by, copy_fix)
+          if k = kept_by
+            if pv = Bodies.ops_proc_var(l, vars)
+              kb = k.clone
+              kb.call = pv
+              p = Expr.new(kind: ExprKind::Proc(params.clone, uses.clone, captures.clone, locals, body.clone, kb, copy_fix.clone), ty: v.value.ty, span: v.value.span)
+              nk = ExprKind::Assign(l, Box.new(p))
+            end
+          end
+        else
+          nil
+        end
+      else
+        nil
+      end
+      if k2 = nk
+        e.kind = k2.clone
+      end
+    end
+    e.map_children! do |c|
+      x = c.clone
+      Bodies.ops_link_walk(mut x, vars)
+      x
+    end
+  end
+
+  # A type written where the parser saw a value: a name (`Int64`), a
+  # generic (`Array(Int64)`) or a tuple of them (`{Char, Char}`).
+  def self.expr_as_type(e : Syntax::Expr) : Syntax::Type?
+    case e.kind
+    in PathExpr(p)
+      return Syntax::Type.new(kind: Syntax::TypeKind::Named(p.clone, [] of Syntax::Type), span: e.span)
+    in TupleLit(elems)
+      ts = [] of Syntax::Type
+      elems.each do |x|
+        t = Bodies.expr_as_type(x)
+        return nil if t.nil?
+        ts << t
+      end
+      return Syntax::Type.new(kind: Syntax::TypeKind::TupleType(ts), span: e.span)
+    in IntLit(text)
+      return Syntax::Type.new(kind: Syntax::TypeKind::IntArg(text), span: e.span)
+    in Call(recv, name, args, _, block, _)
+      # `StaticArray(UInt8, 16)` as an argument, read as a call.
+      return nil if !block.nil? || !Bodies.ops_starts_upper?(name.text)
+      names = [] of Syntax::Name
+      global = false
+      pspan = name.span
+      if r = recv
+        case r.value.kind
+        in PathExpr(p)
+          names = p.names.clone
+          global = p.global
+          pspan = p.span
+        else
+          return nil
+        end
+      end
+      names << name.clone
+      path = Syntax::AstPath.new(global: global, names: names, span: pspan)
+      targs = [] of Syntax::Type
+      args.each do |a|
+        case a
+        in Pos(x)
+          t = Bodies.expr_as_type(x)
+          return nil if t.nil?
+          targs << t
+        in TypeArg(t) then targs << t.clone
+        else
+          return nil
+        end
+      end
+      return Syntax::Type.new(kind: Syntax::TypeKind::Named(path, targs), span: e.span)
+    in Unary(op, x)
+      return nil if op != Syntax::UnOp::Neg
+      case x.value.kind
+      in IntLit(text)
+        return Syntax::Type.new(kind: Syntax::TypeKind::IntArg("-#{text}"), span: e.span)
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+  end
+
+  # Whether `s` starts with an ASCII capital letter.
+  def self.ops_starts_upper?(s : String) : Bool
+    if c = s.char_at_byte(0)
+      return c.ascii_uppercase?
+    end
+    false
+  end
+
+  # A pattern written as a type, as in `in Array(String)`'s arguments:
+  # `String`, `Hash(String, Int64)`, `{Int32, Int32}`.
+  def self.pattern_as_type(p : Syntax::AstPattern) : Syntax::Type?
+    case p.kind
+    in PathPat(path)
+      return Syntax::Type.new(kind: Syntax::TypeKind::Named(path.clone, [] of Syntax::Type), span: p.span)
+    in Destructure(path, fields)
+      return nil if fields.any? { |f| !f.label.nil? }
+      args = [] of Syntax::Type
+      fields.each do |f|
+        t = Bodies.pattern_as_type(f.pattern)
+        return nil if t.nil?
+        args << t
+      end
+      return Syntax::Type.new(kind: Syntax::TypeKind::Named(path.clone, args), span: p.span)
+    in TuplePat(ps)
+      ts = [] of Syntax::Type
+      ps.each do |x|
+        t = Bodies.pattern_as_type(x)
+        return nil if t.nil?
+        ts << t
+      end
+      return Syntax::Type.new(kind: Syntax::TypeKind::TupleType(ts), span: p.span)
+    else
+      return nil
+    end
+  end
+end

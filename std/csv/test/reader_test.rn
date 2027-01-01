@@ -1,0 +1,243 @@
+# The reader `from` makes: moving through rows, columns by name, and what
+# is left when the text runs out or goes wrong.
+
+require "csv"
+require "./drip"
+require "./panic_of"
+
+private def cells_of(own csv : Csv) : Array(Array(String))
+  rows = [] of Array(String)
+  while csv.next! == true
+    rows << csv.row
+  end
+  rows
+end
+
+private def message(value : Bool | IoError | Csv::MalformedCsvError) : String
+  case value
+  in Bool then value.to_s
+  in IoError then "IoError: #{value.message}"
+  in Csv::MalformedCsvError then value.message.clone
+  end
+end
+
+test "rows without headers" do
+  csv = Csv.from("a,b\n\nc")
+  assert(!csv.headers?)
+  assert(!csv.strip?)
+  assert_eq(csv.headers, [] of String)
+  assert(csv.indices.empty?)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.cell(1), "b")
+  assert_eq(csv.cell(2), nil)
+  assert_eq(csv.cell(-2), "a")
+  assert_eq(csv.cell(-3), nil)
+  assert_eq(csv.cell(Int64::MIN), nil)
+  assert_eq(csv.cell(Int64::MAX), nil)
+  assert_eq(csv["a"]?, nil)
+  assert(csv.to_h.empty?)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.row, [] of String)
+  assert_eq(csv.cell(0), nil)
+  assert_eq(csv.cell(-1), nil)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.next!, false)
+  assert_eq(csv.next!, false)
+end
+
+test "columns by name" do
+  csv = Csv.from(" id ,name,\"two words\",id\n1,Ada,x,2\n3", headers: true)
+  assert(csv.headers?)
+  assert_eq(csv.headers, ["id", "name", "two words", "id"])
+  assert_eq(csv.indices.to_a, [{"id", 0}, {"name", 1}, {"two words", 2}])
+  assert_eq(csv.next!, true)
+  assert_eq(csv["id"], "1")
+  assert_eq(csv["two words"], "x")
+  assert_eq(csv.cell(3), "2")
+  assert_eq(csv.values_at(["name", "id"]), ["Ada", "1"])
+  assert_eq(csv.to_h.to_a, [{"id", "1"}, {"name", "Ada"}, {"two words", "x"}])
+  assert_eq(csv.next!, true)
+  assert_eq(csv.row, ["3"])
+  assert_eq(csv["name"], "")
+  assert_eq(csv["name"]?, "")
+  assert_eq(csv["other"]?, nil)
+  assert_eq(csv.cell(3), "")
+  assert_eq(csv.cell(4), nil)
+  assert_eq(csv.cell(-1), "")
+  assert_eq(csv.cell(-4), "3")
+  assert_eq(csv.cell(-5), nil)
+  assert_eq(csv.to_h["two words"], "")
+  assert_eq(csv.next!, false)
+end
+
+test "a negative index counts from the last header's column" do
+  csv = Csv.from("one,two,three\n4,5\n\n6,7,8,9", headers: true)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.cell(-1), "")
+  assert_eq(csv.cell(-2), "5")
+  assert_eq(csv.cell(-3), "4")
+  assert_eq(csv.cell(-4), nil)
+  assert_eq(csv.cell(Int64::MIN), nil)
+  assert_eq(csv.cell(2), "")
+  assert_eq(csv.next!, true)
+  assert_eq(csv.cell(-3), "")
+  assert_eq(csv.cell(-4), nil)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.cell(-1), "8")
+  assert_eq(csv.cell(-3), "6")
+end
+
+test "a row longer than the headers" do
+  csv = Csv.from("a\n1,2", headers: true)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.cell(1), "2")
+  assert_eq(csv.to_h.size, 1)
+end
+
+test "headers of nothing" do
+  csv = Csv.from("", headers: true)
+  assert(csv.headers?)
+  assert_eq(csv.headers, [] of String)
+  assert_eq(csv.next!, false)
+  csv = Csv.from("a,b\n", headers: true)
+  assert_eq(csv.headers, ["a", "b"])
+  assert_eq(csv.next!, false)
+  csv = Csv.from("\n1", headers: true)
+  assert_eq(csv.headers, [] of String)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.row, ["1"])
+end
+
+test "strip" do
+  text = " a , b\n 1 ,\" 2 \"\n,\u{3000}x\t"
+  assert_eq(cells_of(Csv.from(text, headers: true, strip: true)), [["1", "2"], ["", "x"]])
+  assert_eq(cells_of(Csv.from(text, headers: true)), [[" 1 ", " 2 "], ["", "\u{3000}x\t"]])
+end
+
+test "problems" do
+  csv = Csv.from("a\nb\nc\"\nd")
+  assert_eq(csv.next!, true)
+  assert_eq(csv.next!, true)
+  assert_eq(message(csv.next!), "Unexpected quote at line 3, column 2")
+  assert_eq(csv.next!, false)
+  assert_eq(csv.next!, false)
+  # One in the headers is what the first `next!` gives.
+  csv = Csv.from("a,\"b", headers: true)
+  assert_eq(message(csv.next!), "Unclosed quote at line 1, column 5")
+  assert_eq(csv.next!, false)
+end
+
+test "a problem's parts" do
+  e = Csv.parse("x\n\u{e9},\"y\"\u{e9}")
+  assert(e.is_a?(Csv::MalformedCsvError))
+  if e.is_a?(Csv::MalformedCsvError)
+    assert_eq(e.message, "Expecting comma, newline or end, not '\u{e9}' at line 2, column 6")
+    assert_eq(e.line_number, 2)
+    assert_eq(e.column_number, 6)
+  end
+end
+
+test "a failed read comes after the rows before it, once" do
+  csv = Csv.from_io(Drip.of("a,b\n1,2\n3,".bytes, 3, fails: true), headers: true)
+  assert_eq(csv.next!, true)
+  assert_eq(csv["b"], "2")
+  assert_eq(message(csv.next!), "IoError: the line went dead")
+  assert_eq(csv.next!, false)
+  # A problem in the text before it is what's returned.
+  rows = 0
+  e = Csv.each_row_io(Drip.of("a\nb\"\nc".bytes, 2, fails: true)) { |row| rows += row.size }
+  assert_eq(rows, 1)
+  assert(e.is_a?(Csv::MalformedCsvError))
+  assert(Csv.parse_io(Drip.of("a\nb".bytes, 1, fails: true)).is_a?(IoError))
+  assert(Csv::Lexer.from_io(Drip.of([] of UInt8, 1, fails: true)).next_token!.is_a?(IoError))
+end
+
+test "rewind" do
+  csv = Csv.from("a,b\r\n\"1\"\"\",2\n3,4", headers: true)
+  assert_eq(csv.next!, true)
+  assert_eq(csv.next!, true)
+  csv.rewind!
+  assert_eq(csv.headers, ["a", "b"])
+  assert_eq(csv.next!, true)
+  assert_eq(csv["a"], "1\"")
+  # After the end, and after a problem.
+  csv = Csv.from("a\n\"")
+  assert_eq(csv.next!, true)
+  assert(csv.next!.is_a?(Csv::MalformedCsvError))
+  assert_eq(csv.next!, false)
+  csv.rewind!
+  assert_eq(csv.next!, true)
+  assert(csv.next!.is_a?(Csv::MalformedCsvError))
+  csv = Csv.from("a\n\"", headers: true)
+  assert(csv.next!.is_a?(Csv::MalformedCsvError))
+  csv.rewind!
+  assert_eq(csv.headers, ["a"])
+  assert(csv.next!.is_a?(Csv::MalformedCsvError))
+end
+
+test "what panics" do
+  no_row = "there's no CSV row to read: `next!` hasn't been called, or didn't return true"
+  assert_eq(panic_of(->{ Csv.from("a").row.empty? ? nil : nil }), no_row)
+  assert_eq(
+    panic_of(->{
+      csv = Csv.from("")
+      _ = csv.next!
+      _ = csv.cell(0)
+      nil
+    }),
+    no_row,
+  )
+  assert_eq(
+    panic_of(->{
+      csv = Csv.from("a\n1", headers: true)
+      _ = csv.next!
+      _ = csv["b"]
+      nil
+    }),
+    "there's no CSV column named \"b\"",
+  )
+  # After a problem, and once `next!` gives false.
+  assert_eq(
+    panic_of(->{
+      csv = Csv.from("\"")
+      _ = csv.next!
+      _ = csv.row
+      nil
+    }),
+    no_row,
+  )
+  assert_eq(
+    panic_of(->{
+      csv = Csv.from("\"")
+      _ = csv.next!
+      _ = csv.next!
+      _ = csv.row
+      nil
+    }),
+    no_row,
+  )
+  over_io = "can't rewind CSV read from an Io"
+  assert_eq(
+    panic_of(->{
+      csv = Csv.from_io(Io::Memory.from("a"))
+      csv.rewind!
+      nil
+    }),
+    over_io,
+  )
+end
+
+test "bytes that aren't UTF-8 read the same whole and in pieces" do
+  # A character cut short, one never finished, a stray byte, an overlong
+  # form, half a surrogate pair and a value too large.
+  bytes = [0xE2_u8, 0x82_u8, 0x2C_u8, 0xE2_u8, 0x82_u8, 0xAC_u8, 0x0A_u8, 0x80_u8, 0xC0_u8, 0xAF_u8, 0xED_u8, 0xA0_u8, 0x80_u8, 0x2C_u8, 0xF4_u8, 0x90_u8, 0x80_u8, 0x80_u8, 0xF0_u8, 0x9F_u8, 0x98_u8]
+  expected = Csv.parse(String.from_bytes(bytes))
+  assert(expected.is_a?(Array(Array(String))))
+  if expected.is_a?(Array(Array(String)))
+    assert_eq(expected[0], ["\u{fffd}", "\u{20ac}"])
+    [1, 2, 3, 4, 7, 100].each do |most|
+      rows = Csv.parse_io(Drip.of(bytes, most))
+      assert(rows.is_a?(Array(Array(String))) && rows == expected)
+    end
+  end
+end

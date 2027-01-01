@@ -1,0 +1,804 @@
+# crates/driver/src/macho.rs: loading `rain dev`'s patches into a running
+# program on macOS (arm64) without `dlopen` (docs/dev.md, "Native dev
+# mode"): a small static linker for the objects LLVM writes for Rain code.
+# It lays out a patch's sections in memory the program reserved (code and
+# constants in a `MAP_JIT` region, writable data in another), resolves
+# symbols against the patch itself, earlier patches, the program's own
+# symbol table and, for the system's libraries, the program's `dlsym`,
+# applies the relocations the backend uses, and turns compact unwind
+# entries into DWARF FDEs for the unwinder. Anything it doesn't know is an
+# error, and the driver falls back to linking a library and `dlopen`.
+#
+# How the port differs: addresses are `Int64`s (user-space addresses fit),
+# with Rust's `wrapping_add` and `wrapping_sub` where it uses them; Rust's
+# `Result<Result<Image, Vec<String>>, String>` is `MachoImage |
+# Array(String) | String`; the patch's bytes are `Array(UInt8)`s written
+# with `Macho.put32`/`put64`.
+require "./native_inspect"
+
+# What the loader knows of the running program (Rust's `macho::Program`):
+# its defined symbols at their addresses in the file, and the file's base.
+@[Derive(Clone)]
+struct MachoProgram
+  property symbols : Hash(String, Int64) = {} of String => Int64
+  # The `__TEXT` segment's address in the file.
+  property base : Int64 = 0
+end
+
+# The state of loading into the running program (native_dev.rs's
+# `Loader`).
+@[Derive(Clone)]
+struct MachoLoader
+  property program : MachoProgram
+  # Where the program's Mach-O header is.
+  property base : Int64
+  # The next free addresses of the program's patch regions.
+  property text : Int64
+  property data : Int64
+  # What earlier patches defined.
+  property defined : Hash(String, Int64) = {} of String => Int64
+  # What `dlsym` found in the program, for the system's libraries.
+  property system : Hash(String, Int64) = {} of String => Int64
+end
+
+# A patch laid out and relocated (Rust's `Image`).
+struct MachoImage
+  # Bytes for the text region (code, constants, GOT, stubs).
+  property text : Array(UInt8) = [] of UInt8
+  # Bytes for the data region.
+  property data : Array(UInt8) = [] of UInt8
+  # The patch's global symbols, at their loaded addresses.
+  property defined : Hash(String, Int64) = {} of String => Int64
+  # Constructors to call, in order, after copying.
+  property inits : Array(Int64) = [] of Int64
+  # The FDEs to register before the constructors run.
+  property frames : Array(Int64) = [] of Int64
+end
+
+# A section of a Mach-O file.
+@[Derive(Clone)]
+struct MachSection
+  property seg : String
+  property name : String
+  property addr : Int64
+  property size : Int64
+  property offset : Int64
+  property align : Int64
+  property reloff : Int64
+  property nreloc : Int64
+  property kind : Int64
+end
+
+# A symbol table entry.
+@[Derive(Clone)]
+struct MachSymbol
+  property name : String
+  # Its section (1-based), or 0 if undefined.
+  property sect : Int64
+  property value : Int64
+  # Visible to other files (`N_EXT`).
+  property external : Bool
+  # A weak definition (`N_WEAK_DEF`): the program's copy wins.
+  property weak : Bool
+end
+
+# A Mach-O file's sections and symbols.
+struct MachFile
+  property sections : Array(MachSection) = [] of MachSection
+  property symbols : Array(MachSymbol) = [] of MachSymbol
+end
+
+# Where a loaded section goes: its region (0 text, 1 data) and address.
+@[Derive(Clone)]
+struct MachPlace
+  property region : Int64
+  property at : Int64
+end
+
+# macho.rs's functions.
+module Macho
+  MH_MAGIC_64 = 0xfeedfacf_i64
+  LC_SEGMENT_64 = 0x19_i64
+  LC_SYMTAB = 0x2_i64
+  S_ZEROFILL = 1_i64
+  S_MOD_INIT_FUNC_POINTERS = 9_i64
+  S_THREAD_LOCAL_ZEROFILL = 0x12_i64
+  UNSIGNED = 0_i64
+  SUBTRACTOR = 1_i64
+  BRANCH26 = 2_i64
+  PAGE21 = 3_i64
+  PAGEOFF12 = 4_i64
+  GOT_LOAD_PAGE21 = 5_i64
+  GOT_LOAD_PAGEOFF12 = 6_i64
+  POINTER_TO_GOT = 7_i64
+  TLVP_LOAD_PAGE21 = 8_i64
+  TLVP_LOAD_PAGEOFF12 = 9_i64
+  ADDEND = 10_i64
+
+  # The little-endian `u32` at `at`, or nil past the end.
+  #
+  # ```rain
+  # Macho.u32_at([1_u8, 1_u8, 0_u8, 0_u8], 0) # => 257
+  # ```
+  def self.u32_at(b : Array(UInt8), at : Int64) : Int64?
+    return nil if at < 0 || at + 4 > b.size
+    b[at].to_i64 | (b[at + 1].to_i64 << 8) | (b[at + 2].to_i64 << 16) | (b[at + 3].to_i64 << 24)
+  end
+
+  # `u32_at`, 0 past the end.
+  def self.u32_or0(b : Array(UInt8), at : Int64) : Int64
+    if v = Macho.u32_at(b, at)
+      return v
+    end
+    0
+  end
+
+  # The little-endian `u64` at `at` (its bits as an `Int64`), or nil.
+  def self.u64_at(b : Array(UInt8), at : Int64) : Int64?
+    return nil if at < 0 || at + 8 > b.size
+    NativeInspect.word(b, at)
+  end
+
+  # Writes the low 32 bits of `v` at `at`.
+  def self.put32(mut b : Array(UInt8), at : Int64, v : Int64) : Nil
+    k = 0
+    while k < 4
+      b[at + k] = ((v >> (8 * k)) & 0xff).to_u8
+      k += 1
+    end
+  end
+
+  # Writes `v`'s 64 bits at `at`.
+  def self.put64(mut b : Array(UInt8), at : Int64, v : Int64) : Nil
+    k = 0
+    while k < 8
+      b[at + k] = ((v >> (8 * k)) & 0xff).to_u8
+      k += 1
+    end
+  end
+
+  # `v`'s 64 bits, as bytes.
+  def self.bytes64(v : Int64) : Array(UInt8)
+    out = [] of UInt8
+    8.times { out << 0_u8 }
+    Macho.put64(mut out, 0, v)
+    out
+  end
+
+  # A NUL-padded 16-byte name.
+  private def self.name16(b : Array(UInt8), at : Int64) : String?
+    return nil if at + 16 > b.size
+    n = 0
+    while n < 16 && b[at + n] != 0_u8
+      n += 1
+    end
+    String.from_bytes(b, at, n)
+  end
+
+  # Parses a Mach-O file's sections and symbols.
+  def self.parse(bytes : Array(UInt8)) : MachFile | String
+    magic = Macho.u32_at(bytes, 0)
+    return "truncated object" if magic.nil?
+    return "not a 64-bit Mach-O file" if magic != Macho::MH_MAGIC_64
+    ncmds = Macho.u32_at(bytes, 16)
+    return "truncated object" if ncmds.nil?
+    at = 32_i64
+    out = MachFile.new
+    c = 0
+    while c < ncmds
+      cmd = Macho.u32_at(bytes, at)
+      size = Macho.u32_at(bytes, at + 4)
+      return "truncated object" if cmd.nil? || size.nil?
+      if cmd == Macho::LC_SEGMENT_64
+        nsects = Macho.u32_at(bytes, at + 64)
+        return "truncated object" if nsects.nil?
+        k = 0
+        while k < nsects
+          s = at + 72 + k * 80
+          sec = Macho.section_at(bytes, s)
+          return sec if sec.is_a?(String)
+          out.sections << sec
+          k += 1
+        end
+      elsif cmd == Macho::LC_SYMTAB
+        r = Macho.symbols(bytes, at, mut out)
+        return r if r.is_a?(String)
+      end
+      at += size
+      c += 1
+    end
+    out
+  end
+
+  private def self.section_at(bytes : Array(UInt8), s : Int64) : MachSection | String
+    name = Macho.name16(bytes, s)
+    seg = Macho.name16(bytes, s + 16)
+    addr = Macho.u64_at(bytes, s + 32)
+    size = Macho.u64_at(bytes, s + 40)
+    offset = Macho.u32_at(bytes, s + 48)
+    align = Macho.u32_at(bytes, s + 52)
+    reloff = Macho.u32_at(bytes, s + 56)
+    nreloc = Macho.u32_at(bytes, s + 60)
+    kind = Macho.u32_at(bytes, s + 64)
+    if name.nil? || seg.nil? || addr.nil? || size.nil? || offset.nil? || align.nil? || reloff.nil? || nreloc.nil? || kind.nil?
+      return "truncated object"
+    end
+    MachSection.new(seg: seg, name: name, addr: addr, size: size, offset: offset, align: align, reloff: reloff, nreloc: nreloc, kind: kind & 0xff)
+  end
+
+  private def self.symbols(bytes : Array(UInt8), at : Int64, mut out : MachFile) : Nil | String
+    symoff = Macho.u32_at(bytes, at + 8)
+    nsyms = Macho.u32_at(bytes, at + 12)
+    stroff = Macho.u32_at(bytes, at + 16)
+    return "truncated object" if symoff.nil? || nsyms.nil? || stroff.nil?
+    k = 0
+    while k < nsyms
+      e = symoff + k * 16
+      strx = Macho.u32_at(bytes, e)
+      value = Macho.u64_at(bytes, e + 8)
+      return "truncated object" if strx.nil? || value.nil? || e + 8 > bytes.size
+      ty = bytes[e + 4].to_i64
+      sect = bytes[e + 5].to_i64
+      desc = bytes[e + 6].to_i64 | (bytes[e + 7].to_i64 << 8)
+      start = stroff + strx
+      return "truncated object" if start >= bytes.size
+      fin = start
+      while fin < bytes.size && bytes[fin] != 0_u8
+        fin += 1
+      end
+      return "truncated object" if fin >= bytes.size
+      name = String.from_bytes(bytes, start, fin - start)
+      defined = (ty & 0xe0) == 0 && (ty & 0x0e) == 0x0e
+      out.symbols << MachSymbol.new(name: name, sect: defined ? sect : 0, value: value, external: (ty & 0x01) != 0, weak: (desc & 0x0080) != 0)
+      k += 1
+    end
+    nil
+  end
+
+  # Reads a program's symbol table.
+  def self.program(bytes : Array(UInt8)) : MachoProgram | String
+    m = Macho.parse(bytes)
+    return m if m.is_a?(String)
+    symbols = {} of String => Int64
+    m.symbols.each do |s|
+      if s.sect != 0 && !symbols.has_key?(s.name)
+        symbols[s.name] = s.value
+      end
+    end
+    base = symbols["__mh_execute_header"]?
+    return "the program has no `__mh_execute_header`" if base.nil?
+    MachoProgram.new(symbols: symbols, base: base)
+  end
+
+  # Which region a section goes in (0 text, 1 data), or -1 if it isn't
+  # loaded.
+  def self.region(s : MachSection) : Int64
+    # Read after relocating, to make FDEs from.
+    return 1 if s.seg == "__LD" && s.name == "__compact_unwind"
+    return 1 if s.name == "__eh_frame"
+    return -1 if s.seg == "__DWARF"
+    return -1 if s.kind == Macho::S_MOD_INIT_FUNC_POINTERS || s.kind == Macho::S_THREAD_LOCAL_ZEROFILL
+    return 0 if s.seg == "__TEXT"
+    if s.seg == "__DATA" || s.seg == "__DATA_CONST"
+      return 0 if s.name == "__const"
+      return 1
+    end
+    -1
+  end
+
+  # `v` rounded up to a multiple of `a`.
+  #
+  # ```rain
+  # Macho.align_up(17, 16) # => 32
+  # ```
+  def self.align_up(v : Int64, a : Int64) : Int64 = (v + a - 1) // a * a
+
+  # Lays out and relocates the object `obj` for the loader's program:
+  # the image, the symbols it can't find (to look up with `dlsym` and try
+  # again), or why it can't.
+  def self.link(obj : Array(UInt8), l : MachoLoader) : MachoImage | Array(String) | String
+    parsed = Macho.parse(obj)
+    return parsed if parsed.is_a?(String)
+    m = parsed
+    slide = l.base - l.program.base
+    # Where each loaded section goes.
+    placed = [] of MachPlace?
+    text_len = 0_i64
+    data_len = 0_i64
+    m.sections.each do |s|
+      r = Macho.region(s)
+      if r < 0
+        placed << nil
+      else
+        al = 1_i64 << (s.align < 12 ? s.align : 12)
+        if r == 0
+          text_len = Macho.align_up(text_len, al)
+          placed << MachPlace.new(region: 0, at: l.text + text_len)
+          text_len += s.size
+        else
+          data_len = Macho.align_up(data_len, al)
+          placed << MachPlace.new(region: 1, at: l.data + data_len)
+          data_len += s.size
+        end
+      end
+    end
+    # The patch's own definitions; a weak one is the program's if it has
+    # one.
+    defined = {} of String => Int64
+    globals = {} of String => Int64
+    sym_addr = [] of Int64?
+    m.symbols.each do |s|
+      if s.sect == 0
+        sym_addr << nil
+      else
+        a : Int64? = nil
+        there = Macho.elsewhere(l, slide, s.name)
+        if s.weak && !there.nil?
+          a = there
+        else
+          a = Macho.at_of(m, placed, s.sect, s.value)
+          if x = a
+            globals[s.name] = x if s.external
+          end
+        end
+        if x = a
+          defined[s.name] = x if s.external
+        end
+        sym_addr << a
+      end
+    end
+    missing = [] of String
+    i = 0
+    while i < m.symbols.size
+      if m.symbols[i].sect == 0 && !m.symbols[i].name.empty?
+        nm = m.symbols[i].name
+        found : Int64? = defined[nm]?
+        found = Macho.elsewhere(l, slide, nm) if found.nil?
+        found = l.system[nm]? if found.nil?
+        if v = found
+          sym_addr[i] = v
+        else
+          missing << nm if !missing.includes?(nm)
+        end
+      end
+      i += 1
+    end
+    if !missing.empty?
+      missing.sort!
+      return missing
+    end
+    # Copy the sections in.
+    text = [] of UInt8
+    text_len.times { text << 0_u8 }
+    data = [] of UInt8
+    data_len.times { data << 0_u8 }
+    k = 0
+    while k < m.sections.size
+      if p = placed[k]
+        if m.sections[k].kind != Macho::S_ZEROFILL
+          off = m.sections[k].offset
+          size = m.sections[k].size
+          return "truncated section" if off + size > obj.size
+          if p.region == 0
+            Macho.copy(obj, off, size, mut text, p.at - l.text)
+          else
+            Macho.copy(obj, off, size, mut data, p.at - l.data)
+          end
+        end
+      end
+      k += 1
+    end
+    lk = MachLink.new(text_at: l.text, tail: Macho.align_up(text_len, 16))
+    k = 0
+    while k < m.sections.size
+      r = Macho.relocate(m, obj, k, placed, sym_addr, l, mut lk, mut text, mut data)
+      return r if r.is_a?(String)
+      k += 1
+    end
+    # GOT entries and stubs live after the sections.
+    if !lk.extra.empty?
+      while text.size < lk.tail
+        text << 0_u8
+      end
+      lk.extra.each { |b| text << b }
+    end
+    # FDEs for the unwinder: the object's own (relocated), and ones made
+    # from its compact unwind entries, after the data.
+    frames = [] of Int64
+    k = 0
+    while k < m.sections.size
+      if p = placed[k]
+        if p.region == 1 && m.sections[k].name == "__eh_frame"
+          at = p.at - l.data
+          j = 0_i64
+          while j + 8 <= m.sections[k].size
+            len = Macho.u32_at(data, at + j)
+            return "truncated object" if len.nil?
+            break if len == 0 || len == 0xffffffff_i64
+            id = Macho.u32_at(data, at + j + 4)
+            return "truncated object" if id.nil?
+            frames << p.at + j if id != 0
+            j += 4 + len
+          end
+        end
+      end
+      k += 1
+    end
+    k = 0
+    while k < m.sections.size
+      if p = placed[k]
+        if p.region == 1 && m.sections[k].name == "__compact_unwind"
+          at = p.at - l.data
+          entries = [] of UInt8
+          j = 0
+          while j < m.sections[k].size
+            entries << data[at + j]
+            j += 1
+          end
+          u = Macho.unwind_frames(entries, mut data, l.data, mut frames)
+          return u if u.is_a?(String)
+        end
+      end
+      k += 1
+    end
+    MachoImage.new(text: text, data: data, defined: globals, inits: lk.inits.clone, frames: frames)
+  end
+
+  private def self.copy(src : Array(UInt8), off : Int64, size : Int64, mut dst : Array(UInt8), at : Int64) : Nil
+    j = 0
+    while j < size
+      dst[at + j] = src[off + j]
+      j += 1
+    end
+  end
+
+  # Where a defined symbol is now: section `sect` (1-based) moved.
+  private def self.at_of(m : MachFile, placed : Array(MachPlace?), sect : Int64, value : Int64) : Int64?
+    i = sect - 1
+    return nil if i < 0 || i >= placed.size
+    if p = placed[i]
+      return p.at + (value - m.sections[i].addr)
+    end
+    nil
+  end
+
+  # A symbol earlier patches or the program define, at its address now.
+  private def self.elsewhere(l : MachoLoader, slide : Int64, name : String) : Int64?
+    if a = l.defined[name]?
+      return a
+    end
+    if v = l.program.symbols[name]?
+      return v + slide
+    end
+    nil
+  end
+
+  # Applies section `si`'s relocations.
+  private def self.relocate(m : MachFile, obj : Array(UInt8), si : Int64, placed : Array(MachPlace?), sym_addr : Array(Int64?), l : MachoLoader, mut lk : MachLink, mut text : Array(UInt8), mut data : Array(UInt8)) : Nil | String
+    loaded = placed[si]
+    is_init = m.sections[si].kind == Macho::S_MOD_INIT_FUNC_POINTERS
+    return nil if loaded.nil? && !is_init
+    addend = 0_i64
+    subtrahend : Int64? = nil
+    k = 0
+    while k < m.sections[si].nreloc
+      e = m.sections[si].reloff + k * 8
+      r_address = Macho.u32_at(obj, e)
+      word = Macho.u32_at(obj, e + 4)
+      return "truncated object" if r_address.nil? || word.nil?
+      symnum = word & 0xffffff
+      length = (word >> 25) & 3
+      external = ((word >> 27) & 1) == 1
+      ty = word >> 28
+      if ty == Macho::ADDEND
+        # A 24-bit signed addend for the next relocation.
+        addend = symnum >= 0x800000 ? symnum - 0x1000000 : symnum
+        k += 1
+        next
+      end
+      tgt : Int64? = nil
+      tgt_err = ""
+      if external
+        if symnum < sym_addr.size
+          tgt = sym_addr[symnum]
+        end
+        tgt_err = "symbol #{symnum} of the patch isn't loaded" if tgt.nil?
+      else
+        tgt_err = "a section-relative relocation where a symbol was expected"
+      end
+      off_in = m.sections[si].offset + r_address
+      width = length == 3 ? 8 : 4
+      return "relocation outside its section" if off_in + width > obj.size
+      if is_init
+        # A constructor pointer: what it points at.
+        return "unexpected relocation in __mod_init_func" if ty != Macho::UNSIGNED || length != 3
+        if external
+          return tgt_err if tgt.nil?
+          lk.inits << tgt
+        else
+          content = NativeInspect.word(obj, off_in)
+          a = Macho.section_relative(m, placed, symnum, content)
+          return a if a.is_a?(String)
+          lk.inits << a
+        end
+        k += 1
+        next
+      end
+      p = MachPlace.new(region: 0, at: 0)
+      if lp = loaded
+        p = lp
+      end
+      place = p.at + r_address
+      at = place - (p.region == 0 ? l.text : l.data)
+      if ty == Macho::SUBTRACTOR
+        return tgt_err if tgt.nil?
+        subtrahend = tgt
+        k += 1
+        next
+      end
+      r = Macho.fixup(ty, length, external, tgt, tgt_err, addend, subtrahend, place, at, p.region, m, obj, off_in, symnum, placed, mut lk, mut text, mut data)
+      return r if r.is_a?(String)
+      subtrahend = nil
+      addend = 0
+      k += 1
+    end
+    nil
+  end
+
+  # One relocation other than an addend or a subtractor's first half.
+  private def self.fixup(ty : Int64, length : Int64, external : Bool, tgt : Int64?, tgt_err : String, addend : Int64, subtrahend : Int64?, place : Int64, at : Int64, region : Int64, m : MachFile, obj : Array(UInt8), off_in : Int64, symnum : Int64, placed : Array(MachPlace?), mut lk : MachLink, mut text : Array(UInt8), mut data : Array(UInt8)) : Nil | String
+    if ty == Macho::UNSIGNED
+      content = length == 3 ? NativeInspect.word(obj, off_in) : Macho.u32_or0(obj, off_in)
+      v = 0_i64
+      if external
+        return tgt_err.clone if tgt.nil?
+        v = tgt.wrapping_add(content)
+      else
+        a = Macho.section_relative(m, placed, symnum, content)
+        return a if a.is_a?(String)
+        v = a
+      end
+      if sub = subtrahend
+        v = v.wrapping_sub(sub)
+        return "a subtractor pair with a section-relative half" if !external
+      end
+      if length == 3
+        region == 0 ? Macho.put64(mut text, at, v) : Macho.put64(mut data, at, v)
+      elsif length == 2
+        region == 0 ? Macho.put32(mut text, at, v) : Macho.put32(mut data, at, v)
+      else
+        return "an unsigned relocation of an odd size"
+      end
+      return nil
+    end
+    return tgt_err.clone if tgt.nil?
+    dest = tgt + addend
+    insn = region == 0 ? Macho.u32_or0(text, at) : Macho.u32_or0(data, at)
+    if ty == Macho::BRANCH26
+      delta = dest - place
+      if delta < -(1_i64 << 27) || delta >= (1_i64 << 27)
+        # Too far (code in the program): through a stub that jumps
+        # anywhere.
+        if s = lk.stubs[dest]?
+          dest = s
+        else
+          b = [] of UInt8
+          4.times { b << 0_u8 }
+          Macho.put32(mut b, 0, 0x58000050_i64)
+          4.times { b << 0_u8 }
+          Macho.put32(mut b, 4, 0xd61f0200_i64)
+          Macho.bytes64(dest).each { |x| b << x }
+          slot = lk.new_slot!(b)
+          lk.stubs[dest] = slot
+          dest = slot
+        end
+        delta = dest - place
+      end
+      insn = (insn & 0xfc000000_i64) | ((delta >> 2) & 0x03ffffff)
+    elsif ty == Macho::PAGE21 || ty == Macho::GOT_LOAD_PAGE21 || ty == Macho::TLVP_LOAD_PAGE21
+      # A pointer to the symbol (a thread-local's descriptor for TLVP),
+      # loaded from a GOT entry.
+      dest = lk.got_slot!(dest) if ty != Macho::PAGE21
+      pages = ((dest & ~0xfff_i64) - (place & ~0xfff_i64)) >> 12
+      return "a page reference out of range (over 4 GB away)" if pages < -(1_i64 << 20) || pages >= (1_i64 << 20)
+      lo = (pages & 3) << 29
+      hi = ((pages >> 2) & 0x7ffff) << 5
+      insn = (insn & 0x9f00001f_i64) | lo | hi
+    elsif ty == Macho::PAGEOFF12 || ty == Macho::GOT_LOAD_PAGEOFF12 || ty == Macho::TLVP_LOAD_PAGEOFF12
+      dest = lk.got_slot!(dest) if ty != Macho::PAGEOFF12
+      # Loads and stores scale the offset by their size.
+      scale = 0_i64
+      if (insn & 0x3b000000_i64) == 0x39000000_i64
+        scale = insn >> 30
+        scale = 4 if scale == 0 && (insn & 0x04800000_i64) == 0x04800000_i64
+      end
+      off = dest & 0xfff
+      return "a misaligned page offset" if (off & ((1_i64 << scale) - 1)) != 0
+      insn = (insn & 0xffc003ff_i64) | (((off >> scale) & 0xfff) << 10)
+    elsif ty == Macho::POINTER_TO_GOT
+      # A CIE's personality: a 32-bit offset to a GOT entry holding its
+      # address.
+      return "a pointer-to-GOT relocation of an odd size" if length != 2
+      slot = lk.got_slot!(tgt)
+      v = slot - place
+      return "a GOT entry out of range" if v < -2147483648_i64 || v > 2147483647_i64
+      insn = v
+    else
+      return "relocation type #{ty} isn't supported"
+    end
+    region == 0 ? Macho.put32(mut text, at, insn) : Macho.put32(mut data, at, insn)
+    nil
+  end
+
+  # Where a section-relative pointer (`content`, an address in the
+  # object) points once loaded: `sect` is the 1-based section it's in.
+  private def self.section_relative(m : MachFile, placed : Array(MachPlace?), sect : Int64, content : Int64) : Int64 | String
+    i = sect - 1
+    return "bad section number" if i < 0 || i >= m.sections.size
+    if p = placed[i]
+      return p.at + (content - m.sections[i].addr)
+    end
+    "a pointer into #{m.sections[i].seg},#{m.sections[i].name}, which isn't loaded"
+  end
+
+  # An unsigned LEB128 number.
+  private def self.uleb(mut out : Array(UInt8), v : Int64) : Nil
+    x = v
+    while true
+      b = (x & 0x7f).to_u8
+      x = x >> 7
+      if x == 0
+        out << b
+        return
+      end
+      out << (b | 0x80_u8)
+    end
+  end
+
+  # Pads a CIE or FDE (from `start`, its length field) to 8 bytes and
+  # writes its length.
+  private def self.close_entry(mut out : Array(UInt8), start : Int64) : Nil
+    while (out.size - start) % 8 != 0
+      out << 0_u8
+    end
+    Macho.put32(mut out, start, out.size - start - 4)
+  end
+
+  private def self.push32(mut out : Array(UInt8), v : Int64) : Nil
+    at = out.size
+    4.times { out << 0_u8 }
+    Macho.put32(mut out, at, v)
+  end
+
+  private def self.push64(mut out : Array(UInt8), v : Int64) : Nil
+    Macho.bytes64(v).each { |b| out << b }
+  end
+
+  # Turns relocated compact unwind entries (32 bytes each) into DWARF
+  # CIEs and FDEs appended to `data` (loaded at `data_at`), listing each
+  # FDE's address in `frames`.
+  def self.unwind_frames(entries : Array(UInt8), mut data : Array(UInt8), data_at : Int64, mut frames : Array(Int64)) : Nil | String
+    # One CIE per personality (0: none).
+    cies = {} of Int64 => Int64
+    while data.size % 8 != 0
+      data << 0_u8
+    end
+    n = entries.size // 32
+    k = 0
+    while k < n
+      e = k * 32
+      start = NativeInspect.word(entries, e)
+      len = Macho.u32_or0(entries, e + 8)
+      enc = Macho.u32_or0(entries, e + 12)
+      personality = NativeInspect.word(entries, e + 16)
+      lsda = NativeInspect.word(entries, e + 24)
+      mode = enc & 0x0f000000_i64
+      k += 1
+      next if mode == 0 || mode == 0x02000000_i64 || mode == 0x03000000_i64
+      return "compact unwind mode 0x#{mode.to_s(16)} isn't supported" if mode != 0x04000000_i64
+      cie = 0_i64
+      if c = cies[personality]?
+        cie = c
+      else
+        cie = data.size
+        Macho.push32(mut data, 0)
+        Macho.push32(mut data, 0)
+        data << 1_u8
+        if personality != 0
+          "zPLR".bytes.each { |b| data << b }
+        else
+          "zR".bytes.each { |b| data << b }
+        end
+        data << 0_u8
+        Macho.uleb(mut data, 1)
+        data << 0x78_u8
+        data << 30_u8
+        if personality != 0
+          Macho.uleb(mut data, 11)
+          data << 0_u8
+          Macho.push64(mut data, personality)
+          data << 0_u8
+          data << 0_u8
+        else
+          Macho.uleb(mut data, 1)
+          data << 0_u8
+        end
+        # DW_CFA_def_cfa sp, 0 (overridden by each FDE).
+        data << 0x0c_u8
+        data << 31_u8
+        data << 0_u8
+        Macho.close_entry(mut data, cie)
+        cies[personality] = cie
+      end
+      f = data.size
+      Macho.push32(mut data, 0)
+      Macho.push32(mut data, f + 4 - cie)
+      Macho.push64(mut data, start)
+      Macho.push64(mut data, len)
+      if personality != 0
+        Macho.uleb(mut data, 8)
+        Macho.push64(mut data, lsda)
+      else
+        Macho.uleb(mut data, 0)
+      end
+      # The CFA is fp + 16; lr at CFA - 8, fp at CFA - 16, then each saved
+      # pair below them, first register first.
+      [0x0c_u8, 29_u8, 16_u8, (0x80 | 30).to_u8, 1_u8, (0x80 | 29).to_u8, 2_u8].each { |b| data << b }
+      slot = 3_i64
+      [{0x1_i64, 19_i64}, {0x2_i64, 21_i64}, {0x4_i64, 23_i64}, {0x8_i64, 25_i64}, {0x10_i64, 27_i64}].each do |pair|
+        if (enc & pair[0]) != 0
+          [pair[1], pair[1] + 1].each do |reg|
+            data << (0x80 | reg).to_u8
+            Macho.uleb(mut data, slot)
+            slot += 1
+          end
+        end
+      end
+      # d8..d15 are DWARF registers 72..79: DW_CFA_offset_extended.
+      [{0x100_i64, 72_i64}, {0x200_i64, 74_i64}, {0x400_i64, 76_i64}, {0x800_i64, 78_i64}].each do |pair|
+        if (enc & pair[0]) != 0
+          [pair[1], pair[1] + 1].each do |reg|
+            data << 0x05_u8
+            Macho.uleb(mut data, reg)
+            Macho.uleb(mut data, slot)
+            slot += 1
+          end
+        end
+      end
+      Macho.close_entry(mut data, f)
+      frames << data_at + f
+    end
+    # A zero length ends the section, for unwinders that walk it.
+    4.times { data << 0_u8 }
+    nil
+  end
+end
+
+# A link's GOT entries, call stubs and constructors (Rust's locals in
+# `link`).
+struct MachLink
+  property text_at : Int64
+  # Where the GOT and stubs start in the text (after the sections).
+  property tail : Int64
+  property extra : Array(UInt8) = [] of UInt8
+  property got : Hash(Int64, Int64) = {} of Int64 => Int64
+  property stubs : Hash(Int64, Int64) = {} of Int64 => Int64
+  property inits : Array(Int64) = [] of Int64
+
+  # Appends `bytes` after the text: their address.
+  def new_slot!(bytes : Array(UInt8)) : Int64
+    at = @text_at + @tail + @extra.size
+    bytes.each { |b| @extra << b }
+    at
+  end
+
+  # The GOT entry holding `dest`, made if new.
+  def got_slot!(dest : Int64) : Int64
+    if s = @got[dest]?
+      return s
+    end
+    s2 = new_slot!(Macho.bytes64(dest))
+    @got[dest] = s2
+    s2
+  end
+end

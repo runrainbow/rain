@@ -1,0 +1,204 @@
+# Source files, byte spans and line/column lookup (crates/diagnostics/src/source.rs).
+
+# A byte range `start...finish` in one source file (the Rust compiler's
+# `Span`, whose `end` is `finish` here since `end` is a keyword).
+#
+# ```rain
+# s = Span.new(file: 0, start: 3, finish: 7)
+# s.size # => 4
+# Span.at(0, 5).empty? # => true
+# ```
+@[Derive(Clone, Eq)]
+struct Span
+  # The file's id in its `SourceMap`.
+  getter file : Int64
+  # First byte, inclusive.
+  getter start : Int64
+  # Last byte, exclusive; `start` for an empty span.
+  getter finish : Int64
+
+  # An empty span at `offset`, for insertions.
+  def self.at(file : Int64, offset : Int64) : Span = Span.new(file: file, start: offset, finish: offset)
+
+  # How many bytes it covers.
+  def size : Int64 = @finish - @start
+
+  # Whether it covers nothing.
+  def empty? : Bool = @finish == @start
+
+  # `@START-END`, as `rain dump` prints a span within its file.
+  def to_s : String = "@#{@start}-#{@finish}"
+end
+
+# A 1-based line and column; columns count characters, not bytes.
+#
+# ```rain
+# LineCol.new(line: 2, col: 1).line # => 2
+# ```
+@[Derive(Clone)]
+struct LineCol
+  # Line, from 1.
+  getter line : Int64
+  # Column in characters, from 1.
+  getter col : Int64
+end
+
+# One loaded source file.
+#
+# ```rain
+# f = SourceFile.make("a.rn", "ab\ncd")
+# f.line_text(2) # => "cd"
+# f.line_count # => 2
+# ```
+@[Derive(Clone)]
+struct SourceFile
+  # Its path as shown to people (relative where it can be).
+  getter name : String
+  # Its whole text.
+  getter text : String
+  # The byte where each line starts.
+  getter line_starts : Array(Int64)
+
+  # A file with this name and text.
+  def self.make(name : String, text : String) : SourceFile
+    starts = [0]
+    i = 0
+    n = text.bytesize
+    while i < n
+      starts << i + 1 if text.byte_at(i) == 10_u8
+      i += 1
+    end
+    SourceFile.new(name: name.clone, text: text.clone, line_starts: starts)
+  end
+
+  # The line and column of a byte offset; offsets past the end clamp to
+  # the end.
+  #
+  # ```rain
+  # f = SourceFile.make("a.rn", "ab\nçd\n\nx")
+  # f.line_col(5).col # => 2
+  # f.line_col(8).line # => 4
+  # ```
+  def line_col(offset : Int64) : LineCol
+    at = offset < @text.bytesize ? offset : @text.bytesize
+    # The last line starting at or before `at`.
+    lo = 0
+    hi = @line_starts.size
+    while lo < hi
+      mid = (lo + hi) // 2
+      if @line_starts[mid] <= at
+        lo = mid + 1
+      else
+        hi = mid
+      end
+    end
+    line = lo - 1
+    col = SourceFile.chars_between(@text, @line_starts[line], at)
+    LineCol.new(line: line + 1, col: col + 1)
+  end
+
+  # How many characters the bytes `from...upto` of `text` hold: the bytes
+  # that don't continue a character.
+  #
+  # ```rain
+  # SourceFile.chars_between("çd", 0, 3) # => 2
+  # ```
+  def self.chars_between(text : String, from : Int64, upto : Int64) : Int64
+    n = 0
+    i = from
+    while i < upto
+      n += 1 if (text.byte_at(i) & 0xC0_u8) != 0x80_u8
+      i += 1
+    end
+    n
+  end
+
+  # The byte where 1-based `line` starts.
+  def line_start(line : Int64) : Int64 = @line_starts[line - 1]
+
+  # The text of a 1-based line, without its line ending.
+  #
+  # ```rain
+  # SourceFile.make("a.rn", "x\r\ny").line_text(1) # => "x"
+  # ```
+  def line_text(line : Int64) : String
+    start = @line_starts[line - 1]
+    finish = line < @line_starts.size ? @line_starts[line] : @text.bytesize
+    while finish > start && (@text.byte_at(finish - 1) == 10_u8 || @text.byte_at(finish - 1) == 13_u8)
+      finish -= 1
+    end
+    @text.byte_slice(start, finish - start)
+  end
+
+  # How many lines it has, counting a last line without a newline.
+  def line_count : Int64 = @line_starts.size
+end
+
+# Every source file of one compilation, by id.
+#
+# ```rain
+# map = SourceMap.new
+# id = map.add!("a.rn", "puts 1\n")
+# map.file(id).name # => "a.rn"
+# map.snippet(Span.new(file: id, start: 0, finish: 4)) # => "puts"
+# ```
+struct SourceMap
+  @files : Array(SourceFile) = [] of SourceFile
+
+  # Adds a file; its id.
+  def add!(name : String, text : String) : Int64
+    @files << SourceFile.make(name, text)
+    @files.size - 1
+  end
+
+  # Every file, in the order they were added.
+  def files : Array(SourceFile) = @files.clone
+
+  # How many files it holds.
+  def size : Int64 = @files.size
+
+  # The file with this id.
+  def file(id : Int64) : SourceFile = @files[id].clone
+
+  # The name of the file with this id.
+  def name(id : Int64) : String = @files[id].name.clone
+
+  # The line and column of an offset in file `id`.
+  def line_col(id : Int64, offset : Int64) : LineCol = @files[id].line_col(offset)
+
+  # The text a span covers.
+  def snippet(span : Span) : String = @files[span.file].text.byte_slice(span.start, span.size)
+
+  # Replaces file `id`'s text, keeping its name and id (`rain dev`, after
+  # an edit).
+  #
+  # ```rain
+  # map = SourceMap.new
+  # id = map.add!("a.rn", "puts 1\n")
+  # map.replace!(id, "puts 22\n")
+  # map.text(id) # => "puts 22\n"
+  # ```
+  def replace!(id : Int64, text : String) : Nil
+    @files[id] = SourceFile.make(@files[id].name, text)
+  end
+
+  # The id of the file named `name`, if there's one.
+  #
+  # ```rain
+  # map = SourceMap.new
+  # id = map.add!("a.rn", "")
+  # map.find("a.rn") == id # => true
+  # map.find("b.rn").nil? # => true
+  # ```
+  def find(name : String) : Int64?
+    i = 0
+    while i < @files.size
+      return i if @files[i].name == name
+      i += 1
+    end
+    nil
+  end
+
+  # File `id`'s text.
+  def text(id : Int64) : String = @files[id].text.clone
+end

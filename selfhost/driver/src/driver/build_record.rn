@@ -1,0 +1,160 @@
+# crates/driver/src/build_record.rs: the no-op fast path for native
+# builds: when nothing that goes into a build has changed since the last
+# build of the same output, and the output is still the file that build
+# wrote, `rain build` and `rain run --release` keep it instead of checking
+# and generating code again.
+#
+# What goes into a build: every loaded file's name and text (`rain.yml`
+# files included), the project's structure (drops, requires, capabilities:
+# check_cache.rs's `project_print`, which the caller passes), the
+# compiler, the kind of output and the code generation options (see
+# `Native.key`). A build that reported anything, warnings included, isn't
+# recorded.
+#
+# One record per output, `builds/<hash of the output's path>.json` in the
+# cache folder. The port's records are its own: their names and inputs
+# are `Native.key`s, which differ from the Rust compiler's.
+
+require "json"
+require "digest"
+require "diagnostics"
+require "hir"
+require "codegen"
+require "./cache"
+require "./native"
+
+# A unit as a build's `--format=json` report lists it (Rust's
+# `build_record::Unit`).
+@[Derive(Clone, Eq)]
+struct RecordUnit
+  property name : String
+  property drop : String
+  property from_library : Bool = false
+end
+
+# The record for building an output, and the key of today's inputs.
+@[Derive(Clone)]
+struct BuildRecord
+  # Bump when what a record holds, or what counts as an input, changes.
+  VERSION = 2_i64
+
+  property file : String
+  property inputs : String
+
+  # The record for building into `output` as `kind` (`program`, `wasm`,
+  # `run`, `run-wasm`) with `opts`: `print` is the project's fingerprint
+  # (check_cache.rs's `project_print`), `map` every loaded file, `drops`
+  # the checker's input drops (their embed calls) and `embedded` the files
+  # those matched. Nil when the fast path can't apply: the project already
+  # has diagnostics (`has_diagnostics`, from loading), or the IR is being
+  # dumped for debugging.
+  def self.make(has_diagnostics : Bool, print : String, map : Diagnostics::SourceMap, drops : Array(Hir::InputDrop), embedded : Array(Hir::Embedded), output : String, kind : String, opts : Codegen::Options) : BuildRecord?
+    return nil if has_diagnostics || !ENV["RAIN_DUMP_IR"]?.nil?
+    lld = ""
+    if l = Native.lld_flag
+      lld = l
+    end
+    content = "#{kind}\u0000#{Cache.compiler_id}\u0000#{print}\u0000#{lld}\u0000"
+    i = 0
+    while i < map.size
+      f = map.file(i)
+      content << "#{f.name}\u0000#{f.text.bytesize}\u0000"
+      content << f.text
+      content << "\u0000"
+      i += 1
+    end
+    drops.each do |d|
+      d.files.each do |f|
+        f.embeds.each do |call|
+          content << "embed #{call.pattern}\u0000#{call.text}\u0000"
+          call.files.each do |x|
+            sum = ""
+            embedded.each do |e|
+              sum = Digest::Sha256.hexdigest_bytes(e.bytes) if sum.empty? && e.id == x.id
+            end
+            content << "#{x.id}\u0000#{x.key}\u0000#{sum}\u0000"
+          end
+        end
+      end
+    end
+    inputs = Native.key("build-inputs", content, opts)
+    name = Native.key("build-output", Native.absolute(output), opts)
+    file = Cache.join(Cache.join(Native.cache_dir, "builds"), "#{name}.json")
+    BuildRecord.new(file: file, inputs: inputs)
+  end
+
+  # The units of the last build, if it had exactly today's inputs and
+  # `output` is still the file it wrote.
+  def unchanged(output : String) : Array(RecordUnit)?
+    text = File.read(@file)
+    return nil if text.is_a?(IoError)
+    v = Json.parse(text)
+    return nil if v.is_a?(Json::ParseError)
+    version = v["version"]?
+    return nil if version.nil? || version.as_i_or_nil != BuildRecord::VERSION
+    return nil if Native.json_text(v, "inputs") != @inputs
+    hash = Native.file_hash(output)
+    return nil if hash.nil? || Native.json_text(v, "output") != hash
+    Cache.used(@file)
+    list = Native.json_list(v, "units")
+    return nil if list.nil?
+    found = [] of RecordUnit
+    list.each do |u|
+      name = Native.json_text(u, "name")
+      drop = Native.json_text(u, "drop")
+      lib_flag = u["from_library"]?
+      return nil if name.nil? || drop.nil? || lib_flag.nil?
+      from_library = lib_flag.as_bool_or_nil
+      return nil if from_library.nil?
+      found << RecordUnit.new(name: name, drop: drop, from_library: from_library)
+    end
+    found
+  end
+
+  # Records a build that reported nothing and left a binary hashing to
+  # `output_hash`. Failing to write it only costs the next build its fast
+  # path.
+  def save(output_hash : String?, units : Array(RecordUnit)) : Nil
+    if output_hash.nil?
+      forget
+      return
+    end
+    list = ""
+    i = 0
+    units.each do |u|
+      list << "," if i > 0
+      list << "{\"drop\":#{Diagnostics::Render.json_string(u.drop)},\"from_library\":#{u.from_library},\"name\":#{Diagnostics::Render.json_string(u.name)}}"
+      i += 1
+    end
+    text = "{\"inputs\":#{Diagnostics::Render.json_string(@inputs)},\"output\":#{Diagnostics::Render.json_string(output_hash)},\"units\":[#{list}],\"version\":#{BuildRecord::VERSION}}"
+    dir = Cache.parent(@file)
+    _ = Dir.mkdir_p(dir) if !dir.empty?
+    tmp = "#{BuildRecord.without_extension(@file)}.tmp#{Process.pid}"
+    if File.write(tmp, text).is_a?(Nil)
+      _ = File.rename(tmp, @file)
+    end
+    nil
+  end
+
+  # Forgets the record (a build that failed or reported something).
+  def forget : Nil
+    _ = File.delete(@file)
+    nil
+  end
+
+  # `path` without its last extension (Rust's `with_extension` takes it
+  # off first).
+  #
+  # ```rain
+  # BuildRecord.without_extension("a/b.json") # => "a/b"
+  # ```
+  def self.without_extension(path : String) : String
+    name = Cache.file_name(path)
+    if k = name.byte_rindex(".")
+      if k > 0
+        return path.byte_slice(0, path.bytesize - (name.bytesize - k))
+      end
+    end
+    path.clone
+  end
+end

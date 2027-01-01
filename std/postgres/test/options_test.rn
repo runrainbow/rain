@@ -1,0 +1,117 @@
+# Options and URLs, without a server.
+require "postgres"
+require "./helper"
+
+def parsed(url : String) : Options
+  o = Options.parse(url)
+  case o
+  in Options then o
+  in PostgresError then panic("#{url}: #{o}")
+  end
+end
+
+def refusal(url : String) : String
+  o = Options.parse(url)
+  case o
+  in Options then "taken: #{o}"
+  in PostgresError then o.to_s
+  end
+end
+
+test "a whole URL" do
+  o = parsed("postgres://ada:s%3Acr%40t%2F@db.example.com:6543/shop%20one?sslmode=verify-ca&sslrootcert=%2Fetc%2Fca.pem&sslcert=c.pem&sslkey=k.pem&application_name=till&connect_timeout=3")
+  assert_eq(o.user, "ada")
+  assert_eq(o.password, "s:cr@t/")
+  assert_eq(o.host, "db.example.com")
+  assert_eq(o.port, 6543)
+  assert(o.database == "shop one" && o.ssl_mode == SslMode::VerifyCa && o.ssl_ca == "/etc/ca.pem")
+  assert(o.ssl_cert == "c.pem" && o.ssl_key == "k.pem" && o.application_name == "till" && o.connect_timeout == 3.seconds)
+end
+
+test "what's left out" do
+  o = parsed("postgresql://localhost")
+  assert(o.user == "postgres" && o.password.empty? && o.port == 5432 && o.database.nil? && !o.unix?)
+  assert_eq(o.tls_mode, SslMode::VerifyIdentity)
+  assert(parsed("postgres://").host == "localhost")
+  assert(parsed("postgres://a@[::1]:7/").host == "::1")
+end
+
+test "Unix sockets" do
+  ["postgres:///shop?host=/tmp", "postgres:///shop?host=%2Ftmp", "postgres://%2Ftmp/shop"].each do |url|
+    o = parsed(url)
+    assert(o.unix? && o.socket == "/tmp" && o.database == "shop")
+  end
+end
+
+test "the modes" do
+  modes = {"disable" => SslMode::Disabled, "prefer" => SslMode::Preferred, "require" => SslMode::Required, "verify-ca" => SslMode::VerifyCa, "verify-full" => SslMode::VerifyIdentity}
+  modes.each { |name, mode| assert_eq(parsed("postgres://h?sslmode=#{name}").tls_mode, mode) }
+  # "allow" would try without TLS first.
+  ["allow", "", "Require", "verify_full", "x"].each do |name|
+    assert(refusal("postgres://h?sslmode=#{name}").starts_with?("Postgres usage error: "))
+  end
+end
+
+test "URLs that can't be used say why, and not the password" do
+  [
+    "",
+    "nonsense",
+    "http://h",
+    "mysql://ada:hunter2@h",
+    "postgres:",
+    "postgres://ada:hunter2@h:port/",
+    "postgres://ada:hunter2@h:0",
+    "postgres://ada:hunter2@h:65536",
+    "postgres://ada:hunter2@h:-1",
+    "postgres://ada:hunter2%@h",
+    "postgres://ada:hunter2%zz@h",
+    "postgres://ada:hunter2%00@h",
+    "postgres://ada:hunter2@h/db?unknown=1",
+    "postgres://ada:hunter2@h/a%00b",
+    "postgres://ada:hunter2@h?connect_timeout=soon",
+    "postgres://ada:hunter2@h?sslmode=no&password=hunter2",
+    "postgres://ada:hunter2@h1,h2/db",
+    "postgres://ada:hunter2@h?host",
+    "postgres://ada:hunter2@[::1/db",
+    "postgres://ada:hunter2@h/db?gssencmode=disable",
+    "postgres://ada:hunter2%ff@h",
+  ].each do |url|
+    said = refusal(url)
+    assert_eq("#{url} #{said.starts_with?("Postgres usage error: the Postgres URL can't be used: ")}", "#{url} true")
+    assert(!said.includes?("hunter"))
+  end
+end
+
+test "the password shows nowhere" do
+  o = parsed("postgres://ada:hunter2@h/db?sslmode=require&application_name=x")
+  assert(!o.to_s.includes?("hunter2") && !o.inspect.includes?("hunter2") && !"#{o}".includes?("hunter2"))
+  # What it shows can be read again, all but that.
+  p = parsed(o.to_s)
+  assert(p.host == "h" && p.user == "ada" && p.database == "db" && p.ssl_mode == SslMode::Required && p.application_name == "x")
+  o.host = "nowhere.invalid"
+  o.connect_timeout = 2.seconds
+  c = Postgres.connect(o)
+  assert(c.is_a?(PostgresError) && !c.to_s.includes?("hunter2"))
+end
+
+test "options that can't be right" do
+  o = Options.new(host: "localhost", port: 1)
+  [0, 1, 2, 3].each do |i|
+    p = o.clone
+    p.user = "" if i == 0
+    p.port = 0 if i == 1
+    p.port = 65_536 if i == 2
+    p.max_message = 0 if i == 3
+    c = Postgres.connect(p)
+    assert(c.is_a?(PostgresError) && c.kind == PostgresError::Kind::Usage)
+  end
+end
+
+test "nobody there" do
+  c = Postgres.connect(Options.new(host: "127.0.0.1", port: 1, connect_timeout: 5.seconds))
+  assert(c.is_a?(PostgresError) && c.kind == PostgresError::Kind::Connect)
+  c = Postgres.connect(Options.new(socket: "/nonexistent"))
+  assert(c.is_a?(PostgresError) && c.kind == PostgresError::Kind::Connect)
+  c = Postgres.connect(Options.new(socket: "/" + "x" * 300))
+  assert(c.is_a?(PostgresError) && c.kind == PostgresError::Kind::Connect)
+end

@@ -1,0 +1,261 @@
+# SQLite through the system's libsqlite3: what the self-hosted compiler's
+# definition index needs of rusqlite (crates/driver/src/index.rs,
+# index_query.rs, ripple.rs, test_cache.rs): a connection opened read-write
+# or read-only, statements with `?N` parameters, rows of text and
+# integers, and `sqlite3_exec` for several statements.
+#
+# Not here: `sqlite3_db_config`, which is variadic, and Rain can't call a
+# variadic C function yet (E0904). Calling it as if it weren't would pass
+# its arguments in the wrong places on arm64 macOS, where variadic ones go
+# on the stack.
+#
+# Provenance: started from Reflect's binding
+# (reflect-framework/src/reflect/sqlite.rn, 2026-11-21): the `lib` block,
+# result codes and the prepare/bind/step loop. Changed here: read-only
+# opening, `exec_batch`, text read with its length (so a NUL
+# inside stays), no float columns, and nothing opened with Reflect's
+# pragmas.
+
+@[Link("sqlite3")]
+lib LibSqlite
+  fun open_v2 = sqlite3_open_v2(path : String, db : Void**, flags : Int32, vfs : Void*) : Int32
+  fun close_v2 = sqlite3_close_v2(db : Void*) : Int32
+  fun errmsg = sqlite3_errmsg(db : Void*) : UInt8*
+  fun busy_timeout = sqlite3_busy_timeout(db : Void*, ms : Int32) : Int32
+  fun prepare_v2 = sqlite3_prepare_v2(db : Void*, sql : String, bytes : Int32, stmt : Void**, tail : Void**) : Int32
+  fun finalize = sqlite3_finalize(stmt : Void*) : Int32
+  fun step = sqlite3_step(stmt : Void*) : Int32
+  # The last argument is a destructor; -1 is SQLITE_TRANSIENT (SQLite copies).
+  fun bind_text = sqlite3_bind_text(stmt : Void*, i : Int32, text : String, bytes : Int32, destructor : Int64) : Int32
+  fun bind_int64 = sqlite3_bind_int64(stmt : Void*, i : Int32, value : Int64) : Int32
+  fun bind_null = sqlite3_bind_null(stmt : Void*, i : Int32) : Int32
+  fun column_count = sqlite3_column_count(stmt : Void*) : Int32
+  fun column_type = sqlite3_column_type(stmt : Void*, i : Int32) : Int32
+  fun column_int64 = sqlite3_column_int64(stmt : Void*, i : Int32) : Int64
+  fun column_text = sqlite3_column_text(stmt : Void*, i : Int32) : UInt8*
+  fun column_bytes = sqlite3_column_bytes(stmt : Void*, i : Int32) : Int32
+  fun changes = sqlite3_changes(db : Void*) : Int32
+  fun file_control = sqlite3_file_control(db : Void*, name : String, op : Int32, arg : Int32*) : Int32
+  fun exec = sqlite3_exec(db : Void*, sql : String, callback : Void*, arg : Void*, errmsg : Void*) : Int32
+end
+
+# A value bound to a `?`: text, an integer or NULL.
+alias SqlValue = String | Int64 | Nil
+
+# What SQLite said went wrong.
+#
+# ```rain
+# db = Sqlite::Db.open(":memory:", read_only: false)
+# db.is_a?(Sqlite::Db) && db.exec_batch("SELEKT 1").is_a?(Sqlite::SqlError) # => true
+# ```
+struct SqlError
+  include Error
+
+  getter message : String
+end
+
+# One row of a query's result, its columns in order, each read as text
+# and as an integer (SQLite converts, as its `sqlite3_column_*` functions
+# do).
+#
+# ```rain
+# r = Sqlite::Row.new(texts: ["7"], ints: [7_i64], nulls: [false])
+# r.text(0) == "7" && r.int(0) == 7 && !r.null?(0) && r.size == 1 # => true
+# ```
+@[Derive(Clone)]
+struct Row
+  getter texts : Array(String)
+  getter ints : Array(Int64)
+  getter nulls : Array(Bool)
+
+  # Column `i` as text ("" for NULL).
+  def text(i : Int64) : String = @texts[i].clone
+
+  # Column `i` as an integer (0 for NULL).
+  def int(i : Int64) : Int64 = @ints[i]
+
+  # Column `i` as text, or nil for NULL.
+  def text_or_nil(i : Int64) : String? = @nulls[i] ? nil : @texts[i].clone
+
+  # Column `i` as an integer, or nil for NULL.
+  def int_or_nil(i : Int64) : Int64? = @nulls[i] ? nil : @ints[i]
+
+  # Whether column `i` is NULL.
+  def null?(i : Int64) : Bool = @nulls[i]
+
+  # How many columns it has.
+  def size : Int64 = @texts.size
+end
+
+# SQLite's result and type codes, and flags, used here.
+module Codes
+  OK = 0_i32
+  ROW = 100_i32
+  DONE = 101_i32
+  NULL = 5_i32
+  # SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI |
+  # SQLITE_OPEN_NOMUTEX (rusqlite's default).
+  OPEN_WRITE = 0x00008046_i32
+  # SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, for
+  # reading: a read-only connection can't open a database in WAL mode
+  # whose `-shm` file is gone (macOS's SQLite says "unable to open
+  # database file"), so a reader opens it for writing, without creating
+  # it, and with `PRAGMA query_only` on.
+  OPEN_READ = 0x00008042_i32
+  # `sqlite3_file_control`'s persistent-WAL option.
+  FCNTL_PERSIST_WAL = 10_i32
+end
+
+# An open SQLite connection, closed when it's dropped.
+#
+# ```rain
+# db = Sqlite::Db.open(":memory:", read_only: false)
+# if db.is_a?(Sqlite::Db)
+#   db.exec_batch("CREATE TABLE t (x TEXT, n INTEGER)").nil? # => true
+#   db.exec("INSERT INTO t (x, n) VALUES (?1, ?2)", ["hi", 3_i64]) # => 1
+#   rows = db.query("SELECT x, n FROM t", [] of Sqlite::SqlValue)
+#   rows.is_a?(Array(Sqlite::Row)) && rows.size == 1 && rows[0].text(0) == "hi" && rows[0].int(1) == 3 # => true
+# end
+# ```
+struct Db
+  @handle : Void*
+
+  # Opens the database file at `path`: read-write (created if missing),
+  # or for reading only (it must exist; nothing can be written).
+  def self.open(path : String, read_only : Bool) : Db | SqlError
+    unsafe do
+      handle = Pointer(Void).null
+      flags = read_only ? Codes::OPEN_READ : Codes::OPEN_WRITE
+      code = LibSqlite.open_v2(path, pointerof(handle), flags, Pointer(Void).null)
+      db = Db.new(handle)
+      return SqlError.new("#{db.error_message}") if code != Codes::OK
+      if read_only
+        try db.exec_batch("PRAGMA query_only = ON")
+      end
+      # macOS's own libsqlite3 keeps a closed database's `-wal` and
+      # `-shm` files (persistent WAL is its default); rusqlite's bundled
+      # SQLite removes them, and so does this.
+      off = 0_i32
+      LibSqlite.file_control(handle, "main", Codes::FCNTL_PERSIST_WAL, pointerof(off))
+      db
+    end
+  end
+
+  def finalize
+    unsafe do
+      LibSqlite.close_v2(@handle)
+    end
+  end
+
+  # How long a statement waits for another connection's lock.
+  def busy_timeout(ms : Int64) : Nil
+    unsafe do
+      LibSqlite.busy_timeout(@handle, ms.to_i32)
+    end
+    nil
+  end
+
+  # Runs one or more statements without parameters (`sqlite3_exec`).
+  def exec_batch(sql : String) : Nil | SqlError
+    code = 0_i32
+    message = ""
+    unsafe do
+      code = LibSqlite.exec(@handle, sql, Pointer(Void).null, Pointer(Void).null, Pointer(Void).null)
+      message = String.from_c(LibSqlite.errmsg(@handle)) if code != Codes::OK
+    end
+    return SqlError.new(message) if code != Codes::OK
+    nil
+  end
+
+  # Runs a statement; how many rows it changed.
+  def exec(sql : String, args : Array(SqlValue)) : Int64 | SqlError
+    try execute(sql, args, rows: false)
+    n = 0_i64
+    unsafe do
+      n = LibSqlite.changes(@handle).to_i64
+    end
+    n
+  end
+
+  # Runs a query; every row it returns.
+  def query(sql : String, args : Array(SqlValue)) : Array(Row) | SqlError
+    execute(sql, args, rows: true)
+  end
+
+  # The first row a query returns, or nil.
+  def query_one(sql : String, args : Array(SqlValue)) : Row | Nil | SqlError
+    rows = try execute(sql, args, rows: true)
+    return nil if rows.empty?
+    rows[0].clone
+  end
+
+  # SQLite's message for the last error on this connection.
+  def error_message : String
+    text = ""
+    unsafe do
+      text = String.from_c(LibSqlite.errmsg(@handle))
+    end
+    text
+  end
+
+  # Prepares, binds and steps one statement; the rows if `rows`.
+  private def execute(sql : String, args : Array(SqlValue), rows : Bool) : Array(Row) | SqlError
+    out = [] of Row
+    failed = ""
+    unsafe do
+      stmt = Pointer(Void).null
+      tail = Pointer(Void).null
+      code = LibSqlite.prepare_v2(@handle, sql, sql.bytesize.to_i32, pointerof(stmt), pointerof(tail))
+      return SqlError.new(error_message) if code != Codes::OK
+      args.each_with_index do |a, i|
+        k = (i + 1).to_i32
+        rc = case a
+             in String then LibSqlite.bind_text(stmt, k, a, a.bytesize.to_i32, -1_i64)
+             in Int64 then LibSqlite.bind_int64(stmt, k, a)
+             in Nil then LibSqlite.bind_null(stmt, k)
+             end
+        failed = String.from_c(LibSqlite.errmsg(@handle)) if rc != Codes::OK && failed.empty?
+      end
+      while failed.empty?
+        rc = LibSqlite.step(stmt)
+        break if rc == Codes::DONE
+        if rc != Codes::ROW
+          failed = String.from_c(LibSqlite.errmsg(@handle))
+          break
+        end
+        if rows
+          texts = [] of String
+          ints = [] of Int64
+          nulls = [] of Bool
+          n = LibSqlite.column_count(stmt)
+          c = 0_i32
+          while c < n
+            null = LibSqlite.column_type(stmt, c) == Codes::NULL
+            # Read as a number first: column_text may change the value's
+            # stored form, never the other way round.
+            ints << LibSqlite.column_int64(stmt, c)
+            text = ""
+            if !null
+              p = LibSqlite.column_text(stmt, c)
+              len = LibSqlite.column_bytes(stmt, c).to_i64
+              bytes = [] of UInt8
+              j = 0_i64
+              while j < len
+                bytes << p[j]
+                j += 1
+              end
+              text = String.from_bytes(bytes)
+            end
+            texts << text
+            nulls << null
+            c += 1
+          end
+          out << Row.new(texts, ints, nulls)
+        end
+      end
+      LibSqlite.finalize(stmt)
+    end
+    return SqlError.new(failed) if !failed.empty?
+    out
+  end
+end

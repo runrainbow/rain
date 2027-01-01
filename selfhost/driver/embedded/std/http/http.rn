@@ -1,0 +1,1351 @@
+# HTTP/1.1 (SPEC §9): a server that runs a handler for each request, each
+# connection in its own fiber. `require "http"` gives the `Http` namespace.
+#
+#     require "http"
+#
+#     server = Http::Server.new { |req| Http::Response.text("Hello world") }
+#     server.listen(8080)
+#
+# WebSockets are in websocket.rn, the client in client.rn; HTTPS goes
+# over `Tls` (`listen(host, port, tls: ctx)`, `Client.new(..., tls: ctx)`).
+
+require "tls"
+require "./connection"
+require "./client/client"
+require "./websocket"
+require "./params"
+require "./gzip"
+require "./cookie/cookie"
+require "./cookie/cookies"
+require "./cookie/http_date"
+
+# A request: its method, path and headers (names in lowercase), and body.
+# A header sent on several lines arrives as one, its values joined with
+# ", " (`cookie` with "; "), as RFC 9110 says a recipient may combine
+# them, so no line is lost and a proxy's appended `x-forwarded-for` stays
+# last.
+#
+# The body is text in `body` (invalid UTF-8 as U+FFFD) and exactly as sent
+# in `bytes`: check a signature (an HMAC-signed webhook) or keep an upload
+# over `bytes`, since two different byte bodies can be the same text.
+#
+# ```rain
+# require "http"
+#
+# r = Http::Request.new("GET", "/", "HTTP/1.1", {"host" => "x"}, "")
+# r.path # => "/"
+# copy = r.clone
+# copy.headers == r.headers # => true
+# ```
+@[Derive(Clone)]
+struct Request
+  getter method : String
+  # What the request line asks for, as it came: a path with its query
+  # (`/login?next=a`), not decoded.
+  getter path : String
+  getter version : String
+  getter headers : Hash(String, String)
+  getter body : String
+  # The body's bytes as they came (the server fills it; empty for a
+  # request made without it).
+  #
+  # ```rain
+  # require "http"
+  #
+  # r = Http::Request.new("POST", "/", "HTTP/1.1", {"host" => "x"}, "", bytes: [255_u8, 254_u8])
+  # r.bytes.size # => 2
+  # ```
+  getter bytes : Array(UInt8) = [] of UInt8
+
+  # A header's value, by name in any case.
+  #
+  # ```rain
+  # require "http"
+  #
+  # r = Http::Request.new("GET", "/", "HTTP/1.1", {"host" => "x"}, "")
+  # r.header("Host") # => "x"
+  # r.header("Accept").nil? # => true
+  # ```
+  def header(name : String) : String?
+    if Request.lowercase?(name)
+      return @headers.has_key?(name) ? @headers[name].clone : nil
+    end
+    key = name.downcase
+    if @headers.has_key?(key)
+      @headers[key].clone
+    else
+      nil
+    end
+  end
+
+  # The query string's first `name` field as a whole number in `range`, or
+  # a `BadRequest` (a 400: `Http::Response.text(bad.message, 400)`) when
+  # it's missing or empty
+  # (unless there's a `default`), not a whole number or outside the range
+  # (`Params.int`; a form body's fields are `Params.int("?" + req.body, name,
+  # range)`, read as a query whatever the body begins with).
+  #
+  # ```rain
+  # require "http"
+  #
+  # r = Http::Request.new("GET", "/items?page=3", "HTTP/1.1", {"host" => "x"}, "")
+  # r.int("page", 1..1000) # => 3
+  # r.int("per", 1..100, default: 20) # => 20
+  # bad = Http::Request.new("GET", "/items?page=0", "HTTP/1.1", {"host" => "x"}, "").int("page", 1..1000)
+  # bad.is_a?(Http::BadRequest) ? Http::Response.text(bad.message, 400).status : 0 # => 400
+  # ```
+  def int(name : String, range : Range(Int64), default : Int64? = nil) : Int64 | BadRequest = Params.int("?" + query, name, range, default: default)
+
+  # The query string: what follows the path's first `?`, or "".
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::Request.new("GET", "/a?b=1", "HTTP/1.1", {"host" => "x"}, "").query # => "b=1"
+  # ```
+  def query : String
+    mark = @path.index_of("?")
+    mark < 0 ? "" : @path[mark + 1, @path.size - mark - 1]
+  end
+
+  # Whether `s` has no ASCII capitals (so looking it up needs no copy).
+  private def self.lowercase?(s : String) : Bool
+    i = 0
+    while i < s.bytesize
+      b = s.byte_at(i)
+      return false if b >= 65_u8 && b <= 90_u8
+      i += 1
+    end
+    true
+  end
+
+  # Drop-private: the server reads every request of a connection into one
+  # `Request`, so the headers' table is kept from one to the next. This
+  # starts the next: its method, path and version, no headers and no body.
+  private(drop) def restart!(own method : String, own path : String, own version : String)
+    @method = method
+    @path = path
+    @version = version
+    @headers.clear!
+    @body = ""
+    @bytes = [] of UInt8
+    nil
+  end
+
+  # Drop-private: a header the server read (`name` in lowercase), its
+  # value joined to an earlier line's of the same name with ", " (`cookie`
+  # with "; ").
+  private(drop) def add_header!(own name : String, own value : String)
+    if old = @headers[name]?
+      @headers[name] = old + (name == "cookie" ? "; " : ", ") + value
+    else
+      @headers[name] = value
+    end
+  end
+
+  # Drop-private: the body the server read, as bytes and as text.
+  private(drop) def body!(own bytes : Array(UInt8))
+    @body = bytes.empty? ? "" : String.from_bytes(bytes)
+    @bytes = bytes
+    nil
+  end
+
+  # The cookies the `cookie` header holds, by name: `Http::Cookies`, the
+  # first of a repeated name kept. Pairs that aren't valid cookies are
+  # left out; nothing is decoded.
+  #
+  # ```rain
+  # require "http"
+  #
+  # r = Http::Request.new("GET", "/", "HTTP/1.1", {"cookie" => "theme=dark; __Host-session=abc"}, "")
+  # c = r.cookies["__Host-session"]?
+  # !c.nil? && c.value == "abc" # => true
+  # ```
+  def cookies : Cookies = Cookies.from_client_headers(@headers)
+
+  # Whether a request asks to become a WebSocket: a GET with `upgrade:
+  # websocket`, `connection: upgrade`, version 13 and a key.
+  #
+  # ```rain
+  # require "http"
+  #
+  # h = {"upgrade" => "websocket", "connection" => "keep-alive, Upgrade", "sec-websocket-version" => "13", "sec-websocket-key" => "dGhlIHNhbXBsZSBub25jZQ=="}
+  # Http::Request.new("GET", "/ws", "HTTP/1.1", h, "").websocket? # => true
+  # Http::Request.new("GET", "/", "HTTP/1.1", {} of String => String, "").websocket? # => false
+  # ```
+  def websocket? : Bool
+    return false unless @method == "GET"
+    upgrade = header("upgrade")
+    connection = header("connection")
+    version = header("sec-websocket-version")
+    key = header("sec-websocket-key")
+    return false if upgrade.nil? || connection.nil? || version.nil? || key.nil?
+    wants = false
+    connection.split(",").each { |part| wants = true if part.strip.downcase == "upgrade" }
+    wants && upgrade.downcase == "websocket" && version.strip == "13" && !key.strip.empty?
+  end
+end
+
+# A response: its status, headers and body. `content-length` and
+# `connection` are added when it's sent. `cookies` are `Http::Cookies`,
+# one per name, each sent as a `set-cookie` header of its own (the one
+# header that can't be joined with commas); an `Http::Client` response
+# has the server's there. `bytes`, when not empty, is sent instead of
+# `body`, for binary files.
+#
+# ```rain
+# require "http"
+#
+# r = Http::Response.text("hi")
+# c = Http::Cookie.create("__Host-session", "abc", http_only: true)
+# r.cookies << c if c.is_a?(Http::Cookie)
+# r.cookies["theme"] = "dark"
+# r.body # => "hi"
+# r.cookies["__Host-session"].to_set_cookie_header # => "__Host-session=abc; path=/; Secure; HttpOnly"
+# ```
+@[Derive(Clone)]
+struct Response
+  property status : Int64
+  property headers : Hash(String, String)
+  property body : String
+  property cookies : Cookies = Cookies.new
+  property bytes : Array(UInt8) = [] of UInt8
+
+  # A `200 OK` plain-text response.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::Response.text("hi").status # => 200
+  # ```
+  def self.text(body : String) : Response = Response.text(body, 200)
+
+  # A plain-text response with this status.
+  #
+  # ```rain
+  # require "http"
+  #
+  # Http::Response.text("no", 404).status # => 404
+  # ```
+  def self.text(body : String, status : Int64) : Response
+    h = {} of String => String
+    h["content-type"] = "text/plain; charset=utf-8"
+    Response.new(status, h, body.clone)
+  end
+
+  # A response of bytes with this content type.
+  #
+  # ```rain
+  # require "http"
+  #
+  # r = Http::Response.binary([137_u8, 80_u8], "image/png")
+  # r.headers["content-type"] # => "image/png"
+  # ```
+  def self.binary(data : Array(UInt8), content_type : String) : Response
+    h = {} of String => String
+    h["content-type"] = content_type.clone
+    r = Response.new(200, h, "")
+    r.bytes = data.clone
+    r
+  end
+end
+
+# What a server allows each connection: its body size and timeouts (a
+# copy of `Server`'s settings, given to each connection's fiber).
+private struct Limits
+  getter max_body : Int64
+  getter head_timeout : Duration
+  getter body_timeout : Duration
+  getter idle_timeout : Duration
+  getter write_timeout : Duration
+  getter max_connections : Int64
+  getter max_buffered : Int64
+  getter websocket_origins : Array(String)
+end
+
+# A server that answers each request with its handler, a proc from request
+# to response, usually given as a block: `Server.new` keeps the block as
+# its `handler` (SPEC §8), so the block moves in what it captures.
+# Each connection runs in its own fiber, and the fibers are
+# spread over the program's threads (a parallel scope, SPEC §9), so a
+# server uses every core: `RAIN_THREADS` sets how many threads there are
+# (one per CPU by default). The handler only reads what it captures
+# (SPEC §8), so it can run in many fibers at once, on several threads;
+# shared state must be thread-safe: `Shared(Atomic(...))`, a `Channel`, or
+# a `Shared` value changed with `borrow_mut` (which waits for a borrow held
+# on another thread).
+#
+# ```rain
+# require "http"
+#
+# server = Http::Server.new { |req| Http::Response.text("Hello world") }
+# # Serves until the fiber is cancelled (here only with many arguments).
+# _ = server.listen(8080) if Os.args.size > 1000
+# ```
+struct Server
+  @handler : Request -> Response
+  # The largest request body it reads; a larger one gets a 413 and the
+  # connection closes (16 MiB unless given: `Server.new(max_body: n) { |req| ... }`).
+  getter max_body : Int64 = 16_777_216
+  # What runs a WebSocket: a request that asks to upgrade (`Request#websocket?`)
+  # gets a 101 and comes here instead of to the handler, with the socket,
+  # until the proc returns. Without one, such requests go to the handler.
+  getter websocket : ((Request, WebSocket) -> Nil)? = nil
+  # How long a client has to send a request's head (the request line and
+  # headers): from when the connection is accepted for its first request
+  # (a TLS handshake included), and from the first byte for later ones.
+  # Past it the connection closes without an answer, so a client sending a
+  # byte at a time (slowloris) can't hold it. Security review 2026-10-30,
+  # finding 23.
+  getter head_timeout : Duration = 10.seconds
+  # How long a client has to send a request's whole body, from the end of
+  # its head; past it the connection closes.
+  getter body_timeout : Duration = 60.seconds
+  # How long a kept-alive connection may wait for its next request's first
+  # byte before it closes.
+  getter idle_timeout : Duration = 30.seconds
+  # How long writing one response may take (a client that doesn't read
+  # holds it); past it the connection closes.
+  getter write_timeout : Duration = 30.seconds
+  # The most connections served at once. Past it a new connection gets a
+  # 503 (if it can be written at once) and is closed.
+  getter max_connections : Int64 = 10_000
+  # The most bytes of request bodies still arriving that all connections
+  # may hold at once (256 MiB unless given). A body that would take it
+  # past that gets a 503 before it's read, and the connection closes; so
+  # clients sending bodies slowly can't fill memory with `max_body` each.
+  getter max_buffered : Int64 = 268_435_456
+  # Pages on other sites whose WebSockets it takes. A browser sends its
+  # page's `origin` with every WebSocket request, and a page on any site
+  # can open one to this server with the user's cookies (cross-site
+  # WebSocket hijacking), so an upgrade whose `origin` isn't this server's
+  # own (`https://` and its `host`; `http://` too on a plain connection)
+  # or one of these gets a 403. A request without `origin` doesn't come
+  # from a browser page and is taken. `["*"]` takes every origin. HTTP
+  # security review 2026-11-04.
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new(websocket_origins: ["https://app.example"]) { |req| Http::Response.text("hi") }
+  # server.websocket_origins # => ["https://app.example"]
+  # ```
+  getter websocket_origins : Array(String) = [] of String
+
+  # Serves on 127.0.0.1 at `port`, so only this machine can connect, until
+  # the fiber is cancelled. Give the address to serve others:
+  # `listen("0.0.0.0", port)` (every IPv4 address). Go binds
+  # every address here; Rain doesn't, so an app under `rain dev`, or one
+  # started to try something, isn't on the network by accident. HTTP
+  # security review 2026-11-04.
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # _ = server.listen(8080) if Os.args.size > 1000
+  # ```
+  def listen(port : Int64) : Nil | IoError = listen("127.0.0.1", port)
+
+  # Serves on `host:port` until the fiber is cancelled.
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # _ = server.listen("127.0.0.1", 8080) if Os.args.size > 1000
+  # ```
+  def listen(host : String, port : Int64) : Nil | IoError
+    listener = TcpListener.bind(host, port)
+    case listener
+    in IoError then listener
+    in TcpListener
+      Server.serve(listener, @handler, limits, @websocket, nil)
+      nil
+    end
+  end
+
+  # The settings each connection's fiber gets.
+  private def limits : Limits
+    Limits.new(@max_body, @head_timeout, @body_timeout, @idle_timeout, @write_timeout, @max_connections, @max_buffered, @websocket_origins.clone)
+  end
+
+  # Serves HTTPS on `host:port` until the fiber is cancelled, each
+  # connection's TLS handshake in its fiber. The context's server-name
+  # proc (`Tls::Context#on_server_name!`) can pick a certificate per name.
+  #
+  # ```rain
+  # require "http"
+  # require "tls"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # ctx = Tls::Context.server("cert.pem", "key.pem")
+  # if ctx.is_a?(Tls::Context) && Os.args.size > 1000
+  #   _ = server.listen("0.0.0.0", 8443, tls: ctx)
+  # end
+  # ```
+  def listen(host : String, port : Int64, tls : Tls::Context) : Nil | IoError
+    listener = TcpListener.bind(host, port)
+    case listener
+    in IoError then listener
+    in TcpListener
+      Server.serve(listener, @handler, limits, @websocket, tls.share)
+      nil
+    end
+  end
+
+  # Serves on a listener already bound (for a port picked with 0, say),
+  # until the fiber is cancelled.
+  #
+  # To stop on a signal (TERM from a service manager, INT from Ctrl-C),
+  # serve in a fiber of a scope and wait for the signal in another
+  # (`Signal.watch`): when it comes, that fiber returns an error, which
+  # ends the scope and cancels the server's fiber. Connections still open
+  # are cancelled at their next blocking point; waiting for requests in
+  # flight to finish first isn't there yet.
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # signals = Signal.watch([Signal::TERM, Signal::INT])
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # if signals.is_a?(Signal::Watcher) && listener.is_a?(TcpListener)
+  #   r = scope do |s|
+  #     s.spawn { server.serve(listener) }
+  #     s.spawn do
+  #       _ = signals.wait
+  #       IoError.other("stopping")
+  #     end
+  #     # As `kill PID` would, from outside.
+  #     _ = Process.signal(Signal::TERM, Process.pid)
+  #     nil
+  #   end
+  #   r.is_a?(IoError) # => true
+  # end
+  # ```
+  def serve(listener : TcpListener)
+    Server.serve(listener, @handler, limits, @websocket, nil)
+  end
+
+  # Serves HTTPS on a listener already bound.
+  #
+  # ```rain
+  # require "http"
+  # require "tls"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # listener = TcpListener.bind("127.0.0.1", 0)
+  # ctx = Tls::Context.server("cert.pem", "key.pem")
+  # if listener.is_a?(TcpListener) && ctx.is_a?(Tls::Context) && Os.args.size > 1000
+  #   server.serve(listener, tls: ctx)
+  # end
+  # ```
+  def serve(listener : TcpListener, tls : Tls::Context)
+    Server.serve(listener, @handler, limits, @websocket, tls.share)
+  end
+
+  # Serves on a Unix domain socket at `path` until the fiber is cancelled,
+  # its file given permissions `mode` if set (`0o600`: only this user can
+  # connect). The file is deleted when serving ends; one left by a server
+  # that's gone is replaced (`UnixListener.bind`).
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # _ = server.listen_unix("/run/app.sock", mode: 0o600) if Os.args.size > 1000
+  # ```
+  def listen_unix(path : String, mode : Int64? = nil) : Nil | IoError
+    listener = try UnixListener.bind(path, mode: mode)
+    Server.serve_unix(listener, @handler, limits, @websocket)
+    nil
+  end
+
+  # Serves on a Unix listener already bound.
+  #
+  # ```rain
+  # require "http"
+  #
+  # server = Http::Server.new { |req| Http::Response.text("Hello world") }
+  # listener = UnixListener.bind(File.tempname(".sock"))
+  # if listener.is_a?(UnixListener) && Os.args.size > 1000
+  #   server.serve_unix(listener)
+  # end
+  # ```
+  def serve_unix(listener : UnixListener)
+    Server.serve_unix(listener, @handler, limits, @websocket)
+  end
+
+  # Accepts Unix connections until the fiber is cancelled; each in a fiber,
+  # on whichever thread has the fewest.
+  private def self.serve_unix(listener : UnixListener, handler : Request -> Response, limits : Limits, websocket : ((Request, WebSocket) -> Nil)?)
+    live = Shared.new(Atomic.new(0_i64))
+    buffered = Shared.new(Atomic.new(0_i64))
+    scope(parallel: true) do |s|
+      while true
+        conn = listener.accept
+        case conn
+        in UnixStream
+          if Server.admit(live, conn.fd, limits, plain: true)
+            s.spawn(conn) do |c|
+              Server.converse(Connection.unix(c), handler, limits, websocket, Time.monotonic, buffered, nil)
+              live.borrow.sub(1)
+            end
+          else
+            Server.refuse_unix(conn)
+          end
+        in IoError then nil
+        in Cancelled then break
+        end
+      end
+    end
+  end
+
+  # Closes a connection `admit` turned away (dropping it closes it).
+  private def self.refuse(own conn : TcpStream) : Nil = nil
+
+  private def self.refuse_unix(own conn : UnixStream) : Nil = nil
+
+  # Whether a connection just accepted is served: not when `max_connections`
+  # are already, and then it's closed (`refuse`), with a 503 first if it's
+  # `plain` (not TLS, whose handshake hasn't happened) and the answer can
+  # be written without waiting.
+  private def self.admit(live : Shared(Atomic(Int64)), fd : Int64, limits : Limits, plain : Bool) : Bool
+    if live.borrow.get >= limits.max_connections
+      _ = Net.write(fd, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", 0) if plain
+      return false
+    end
+    live.borrow.add(1)
+    true
+  end
+
+  # Accepts connections until the fiber is cancelled; each in a fiber, on
+  # whichever thread has the fewest.
+  private def self.serve(listener : TcpListener, handler : Request -> Response, limits : Limits, websocket : ((Request, WebSocket) -> Nil)?, tls : Tls::Context?)
+    live = Shared.new(Atomic.new(0_i64))
+    buffered = Shared.new(Atomic.new(0_i64))
+    scope(parallel: true) do |s|
+      while true
+        conn = listener.accept
+        case conn
+        in TcpStream
+          if Server.admit(live, conn.fd, limits, plain: tls.nil?)
+            s.spawn(conn) do |c|
+              Server.start(c, handler, limits, websocket, tls, buffered)
+              live.borrow.sub(1)
+            end
+          else
+            Server.refuse(conn)
+          end
+        in IoError then nil
+        in Cancelled then break
+        end
+      end
+    end
+  end
+
+  # The TLS handshake, if serving HTTPS, then the conversation; a client
+  # whose handshake fails is let go.
+  private def self.start(own tcp : TcpStream, handler : Request -> Response, limits : Limits, websocket : ((Request, WebSocket) -> Nil)?, tls : Tls::Context?, buffered : Shared(Atomic(Int64))) : Nil
+    accepted = Time.monotonic
+    if ctx = tls
+      # The handshake counts towards the first request's head.
+      socket = Tls::Socket.server(tcp, ctx, deadline: accepted + limits.head_timeout)
+      if socket.is_a?(Tls::Socket)
+        Server.converse(Connection.tls(socket), handler, limits, websocket, accepted, buffered, ctx)
+      end
+    else
+      Server.converse(Connection.tcp(tcp), handler, limits, websocket, accepted, buffered, nil)
+    end
+  end
+
+  # Requests and responses on one connection, until either side closes it
+  # (or a timeout does; `accepted` is when the connection was, `tls` the
+  # listener's context on HTTPS).
+  private def self.converse(own conn : Connection, handler : Request -> Response, limits : Limits, websocket : ((Request, WebSocket) -> Nil)?, accepted : Duration, buffered : Shared(Atomic(Int64)), tls : Tls::Context?)
+    # What's been read and not yet used: `buffer`'s bytes from `start` on.
+    buffer = [] of UInt8
+    start = 0
+    # Each response is built here; its buffer is kept for the next one.
+    out = ""
+    # Each request is read into this one (`read_request`).
+    req = Request.new("", "", "", {} of String => String, "")
+    # The first request's head is due `head_timeout` after the connection
+    # was accepted; later ones may wait `idle_timeout` for their first byte.
+    first : Duration? = accepted + limits.head_timeout
+    while true
+      got = Server.read_request(conn, mut buffer, mut start, limits, first, buffered, mut req)
+      first = nil
+      return if got < 0
+      if got > 1
+        # A request the server answers itself (413, 503, 400, 405, 505);
+        # the connection closes either way.
+        Server.answer(conn, mut out, got, limits)
+        return
+      end
+      # Over HTTPS, a request for a host whose certificate the handshake
+      # didn't pick (SNI `a.test`, then `host: b.test`) would get past
+      # what b.test's context asks of clients, such as a certificate.
+      if !tls.nil? && Server.misdirected?(conn, tls, req)
+        Server.answer(conn, mut out, 421, limits)
+        return
+      end
+      if ws = websocket
+        # A client sends no frames before the 101, so nothing is left in
+        # `buffer` to hand over; an upgrade with a body isn't taken.
+        key = req.header("sec-websocket-key")
+        if key && req.websocket? && start >= buffer.size && req.bytes.empty?
+          unless Server.origin_allowed?(req, limits.websocket_origins, conn.tls?)
+            Server.answer(conn, mut out, 403, limits)
+            return
+          end
+          answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: #{WebSocket.accept_key(key.strip)}\r\n\r\n"
+          sent = conn.write(answer, deadline: Time.monotonic + limits.write_timeout)
+          return if sent.is_a?(IoError) || sent.is_a?(Cancelled)
+          # A panic in the WebSocket's proc ends only this connection
+          # (SPEC §7): its report goes to stderr and the socket closes.
+          done = ws.call_catching(req, WebSocket.new(conn))
+          Server.log_panic(done, req, "WebSocket proc", "its socket closed") if done.is_a?(Panic)
+          return
+        end
+      end
+      # A panic in the handler ends only this request (SPEC §7): it's
+      # answered with a 500, the report goes to stderr, and the
+      # connection closes (the handler may have left it half used).
+      # Every other connection goes on. The response is built whole
+      # before any of it is sent, so a panic never comes mid-response.
+      resp = handler.call_catching(req)
+      if resp.is_a?(Panic)
+        Server.log_panic(resp, req, "handler", "it got a 500 and its connection closed")
+        Server.answer(conn, mut out, 500, limits)
+        return
+      end
+      keep = got == 1
+      if Server.head(mut out, resp, keep)
+        # A HEAD response has the headers a GET's would, and no body: one
+        # sent anyway would be read as the next response.
+        return unless Server.send(conn, mut out, resp, Time.monotonic + limits.write_timeout, head_only: req.method == "HEAD")
+        return unless keep
+      else
+        # A header that would end its line early would let what follows
+        # be read as more headers or another response.
+        Server.answer(conn, mut out, 500, limits)
+        return
+      end
+    end
+  end
+
+  # Answers with `status` (its reason as the body) and a `connection:
+  # close`: for requests the server refuses itself, and a handler's panic.
+  private def self.answer(conn : Connection, mut out : String, status : Int64, limits : Limits) : Nil
+    resp = Response.text(Server.reason(status), status)
+    _ = Server.head(mut out, resp, keep: false)
+    _ = Server.send(conn, mut out, resp, Time.monotonic + limits.write_timeout, head_only: false)
+  end
+
+  # A handler's (or WebSocket proc's) panic, on stderr: a line naming the
+  # request, then the report. Control characters in them (but newlines and
+  # tabs) are written as escapes, so a client's text in a panic's message
+  # can't rewrite the terminal or forge log lines (H-56).
+  private def self.log_panic(p : Panic, req : Request, what : String, outcome : String)
+    STDERR.print(Server.log_safe("http: the #{what} panicked serving #{req.method} #{req.path}; #{outcome}\n#{p.report}"))
+  end
+
+  # `text` with control characters other than newline and tab escaped.
+  private def self.log_safe(text : String) : String
+    plain = true
+    text.each_char { |c| plain = false if Server.escaped_in_log?(c) }
+    return text.clone if plain
+    out = ""
+    text.each_char do |c|
+      if Server.escaped_in_log?(c)
+        out << "\\u" + c.ord.to_i64.to_s(16, precision: 4, upcase: true)
+      else
+        out << c.to_s
+      end
+    end
+    out
+  end
+
+  private def self.escaped_in_log?(c : Char) : Bool
+    o = c.ord
+    (o < 0x20 && c != '\t' && c != '\n') || (o >= 0x7F && o <= 0x9F)
+  end
+
+  # Whether a WebSocket upgrade comes from a page this server takes them
+  # from: no `origin` (not a browser), its own origin, or one listed.
+  private def self.origin_allowed?(req : Request, origins : Array(String), tls : Bool) : Bool
+    origin = req.header("origin")
+    return true if origin.nil?
+    o = origin.strip.downcase
+    allowed = false
+    origins.each { |x| allowed = true if x == "*" || x.strip.downcase == o }
+    return true if allowed
+    host = req.header("host")
+    return false if host.nil?
+    h = host.strip.downcase
+    o == "https://" + h || (!tls && o == "http://" + h)
+  end
+
+  # Whether an HTTPS request's `host` would pick another context than the
+  # handshake ended on (the server-name proc's pick for it, or the
+  # listener's own).
+  private def self.misdirected?(conn : Connection, tls : Tls::Context?, req : Request) : Bool
+    return false if tls.nil?
+    used = conn.tls_context_handle
+    return false if used.nil?
+    name = ""
+    if h = req.header("host")
+      t = h.strip.downcase
+      if t.starts_with?("[")
+        close = t.index_of("]")
+        name = close > 0 ? t[1, close - 1] : t.clone
+      else
+        colon = t.index_of(":")
+        name = colon >= 0 ? t[0, colon] : t.clone
+      end
+    end
+    name = name[0, name.size - 1] if name.ends_with?(".")
+    want = tls.handle
+    unless name.empty?
+      # The handshake was for this name, so its context is this one's.
+      return false if conn.tls_asked_name == name
+      listener = tls.share
+      picked = ->(asked : String) : Tls::Context? { listener.context_for(asked) }.call_catching(name)
+      case picked
+      in Tls::Context then want = picked.handle
+      in Nil then nil
+      in Panic
+        # As a handler's: it ends this connection, not the server.
+        Server.log_panic(picked, req, "server-name proc", "it got a 421 and its connection closed")
+        return true
+      end
+    end
+    want != used
+  end
+
+  # Whether `s` is `lit` (lowercase), ignoring ASCII case.
+  private def self.equal_ci?(s : String, lit : String) : Bool = Server.same_ci?(s, 0, s.bytesize, lit)
+
+  # Reads the next request into `req` (one `Request` serves a whole
+  # connection, so its headers' table is kept), reading more into `buffer`
+  # as needed. Returns what to do with it:
+  #
+  # - 1: answer it and keep the connection open;
+  # - 0: answer it and close;
+  # - -1: close without an answer: the connection closed or failed, a
+  #   timeout passed, or it sent something this server doesn't take as
+  #   HTTP/1.1;
+  # - a status (400, 405, 413, 503, 505): answer with it, then close.
+  #
+  # The request is framed and checked on the bytes read, so
+  # `content-length` counts bytes whatever they are, and only the parts a
+  # `Request` holds are made text, each in one copy. `start` moves past
+  # what each request used, so the buffer isn't copied for each one.
+  #
+  # Refused, so that a proxy in front can't read the stream as other
+  # requests than this server does (request smuggling): `transfer-encoding`
+  # (chunked bodies aren't read), a repeated or malformed `content-length`,
+  # a header name that isn't a token (`content-length :`, a folded line),
+  # control characters but tab in a line (a lone CR or LF), a request line
+  # that isn't three parts with one space between each, and more than 100
+  # headers. Security review 2026-10-30. Also refused (HTTP security review
+  # 2026-11-04): a method that isn't a token, a repeated `host`; answered
+  # and closed: CONNECT (405: this server tunnels nothing, and a 2xx would
+  # let a proxy read a tunnel's bytes as requests), an HTTP/1.1 request
+  # without `host` (400, RFC 9112 §3.2), and a version other than HTTP/1.0
+  # and 1.1 (505; a version that isn't `HTTP/D.D` closes, so HTTP/2's
+  # `PRI * HTTP/2.0` preface gets a 505).
+  #
+  # The head is due by `first` (the first request's deadline) or, for a
+  # later request, `idle_timeout` after this call while nothing of it has
+  # come and then `head_timeout` after its first byte; the body is due
+  # `body_timeout` after the head. A read past its deadline is an `IoError`
+  # (kind `TimedOut`), and the connection closes.
+  #
+  # A body that isn't all here yet is counted in `buffered` (shared by the
+  # server's connections) while the rest comes, and refused (503) before
+  # it's read if that would pass `max_buffered`.
+  #
+  # Everything it returns is a number, and its few locals are numbers or
+  # small: what each request costs is mostly the bytes it looks at.
+  #
+  private def self.read_request(conn : Connection, mut buffer : Array(UInt8), mut start : Int64, limits : Limits, first : Duration?, buffered : Shared(Atomic(Int64)), mut req : Request) : Int64
+    head_end = Server.head_end(buffer, start)
+    if head_end == -1
+      head_end = Server.read_head(conn, mut buffer, mut start, limits, first)
+    end
+    # A control character, or a lone CR or LF, in the head.
+    return -1 if head_end < 0 || head_end - start > 65536
+    # Each byte of the head is looked at once more below: `head_end` has
+    # checked them all, so every CR is followed by its LF, and the one at
+    # `head_end` ends every search.
+    #
+    # The request line: three parts, one space between each: a method (a
+    # token), a path, and a version.
+    sp1 = Server.token_end(buffer, start, head_end)
+    return -1 if sp1 == start || buffer[sp1] != 32_u8
+    sp2 = Server.space_or_cr(buffer, sp1 + 1, head_end)
+    return -1 if sp2 == sp1 + 1 || buffer[sp2] != 32_u8
+    line_end = Server.space_or_cr(buffer, sp2 + 1, head_end)
+    return -1 if line_end == sp2 + 1 || buffer[line_end] != 13_u8
+    version = Server.version_at(buffer, sp2 + 1, line_end)
+    if version.empty?
+      return Server.http_version?(buffer, sp2 + 1, line_end) ? 505 : -1
+    end
+    eleven = version == "HTTP/1.1"
+    req.restart!(Server.method_at(buffer, start, sp1), String.from_bytes(buffer, sp1 + 1, sp2 - sp1 - 1), version)
+    count = 0
+    lengths = 0
+    length_at = 0
+    length_end = 0
+    host = false
+    connection = false
+    pos = line_end + 2
+    while pos < head_end
+      count += 1
+      return -1 if count > 100
+      # A name (a token), a colon, and the value with the spaces and tabs
+      # around it left out.
+      colon = Server.token_end(buffer, pos, head_end)
+      return -1 if colon == pos || buffer[colon] != 58_u8
+      name = Server.header_name(buffer, pos, colon)
+      return -1 if name == "transfer-encoding"
+      vs = Server.trim_start(buffer, colon + 1, head_end)
+      e = Server.line_end(buffer, vs, head_end)
+      ve = Server.trim_end(buffer, vs, e)
+      if name == "content-length"
+        lengths += 1
+        length_at = vs
+        length_end = ve
+      elsif name == "host"
+        # Two hosts could each be the one a proxy and this server go by.
+        return -1 if host
+        host = true
+      elsif name == "connection"
+        connection = true
+      end
+      req.add_header!(name, String.from_bytes(buffer, vs, ve - vs))
+      pos = e + 2
+    end
+    return -1 if lengths > 1
+    length = 0
+    if lengths == 1
+      length = Server.digits_value(buffer, length_at, length_end)
+      return -1 if length < 0
+      # Before reading it: the connection closes after the 413.
+      return 413 if length > limits.max_body
+    end
+    body_start = head_end + 4
+    if buffer.size - body_start < length
+      got = Server.read_body(conn, mut buffer, body_start + length, limits, buffered, length)
+      return got if got != 0
+    end
+    req.body!(length == 0 ? [] of UInt8 : buffer[body_start, length])
+    Server.consume(mut buffer, mut start, body_start + length)
+    return 400 if eleven && !host
+    return 405 if req.method == "CONNECT"
+    keep = eleven
+    if connection
+      if value = req.headers["connection"]?
+        keep = eleven ? !Server.equal_ci?(value, "close") : Server.equal_ci?(value, "keep-alive")
+      end
+    end
+    keep ? 1 : 0
+  end
+
+  # Reads until `buffer` holds a whole head from `start` on; where its
+  # blank line starts (`head_end`), or -1 if the connection closed, failed
+  # or timed out first, or the head grew past 64 KiB, or -2 for a control
+  # character in it.
+  private def self.read_head(conn : Connection, mut buffer : Array(UInt8), mut start : Int64, limits : Limits, first : Duration?) : Int64
+    waiting = start >= buffer.size
+    deadline = if f = first
+                 f
+               elsif waiting
+                 Time.monotonic + limits.idle_timeout
+               else
+                 Time.monotonic + limits.head_timeout
+               end
+    head_end = -1
+    while head_end == -1
+      return -1 if buffer.size - start > 65536
+      chunk = conn.read_bytes(16384, deadline: deadline)
+      return -1 unless chunk.is_a?(Array(UInt8))
+      return -1 if chunk.empty?
+      Server.append(mut buffer, mut start, chunk)
+      head_end = Server.head_end(buffer, start)
+      if waiting && head_end == -1 && first.nil?
+        # The request has started and its head isn't all here: it's due
+        # `head_timeout` from now (the clock is read only then).
+        deadline = Time.monotonic + limits.head_timeout
+      end
+      waiting = false
+    end
+    head_end
+  end
+
+  # Reads until `buffer` holds `upto` bytes (a body of `length` that
+  # wasn't all here): 0 then, -1 if the connection closed, failed or timed
+  # out first, or 503 (and nothing read) if the body would take the bytes
+  # still arriving on all connections past `max_buffered`.
+  private def self.read_body(conn : Connection, mut buffer : Array(UInt8), upto : Int64, limits : Limits, buffered : Shared(Atomic(Int64)), length : Int64) : Int64
+    if buffered.borrow.add(length) + length > limits.max_buffered
+      buffered.borrow.sub(length)
+      return 503
+    end
+    deadline = Time.monotonic + limits.body_timeout
+    ended = false
+    while !ended && buffer.size < upto
+      more = conn.read_bytes(16384, deadline: deadline)
+      if more.is_a?(Array(UInt8)) && !more.empty?
+        buffer.concat!(more)
+      else
+        ended = true
+      end
+    end
+    buffered.borrow.sub(length)
+    ended ? -1 : 0
+  end
+
+  # Where the line from `from` ends: its CR (or `upto`).
+  private def self.line_end(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    i = from
+    while i < upto && b[i] != 13_u8
+      i += 1
+    end
+    i
+  end
+
+  # The first space or CR at or after `from` (or `upto`).
+  private def self.space_or_cr(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    i = from
+    while i < upto
+      c = b[i]
+      return i if c == 32_u8 || c == 13_u8
+      i += 1
+    end
+    i
+  end
+
+  # The first byte at or after `from` that isn't a token's (or `upto`).
+  private def self.token_end(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    i = from
+    while i < upto
+      c = b[i]
+      # Letters and `-`, most of a method or a name, without a call.
+      unless c >= 97_u8 && c <= 122_u8 || c >= 65_u8 && c <= 90_u8 || c == 45_u8
+        return i unless Server.token_byte?(c)
+      end
+      i += 1
+    end
+    i
+  end
+
+  # Whether bytes `from` to `upto` of `b` are `HTTP/` and a digit, a dot
+  # and a digit.
+  private def self.http_version?(b : Array(UInt8), from : Int64, upto : Int64) : Bool
+    return false unless upto - from == 8 && Server.bytes_are?(b, from, from + 5, "HTTP/") && b[from + 6] == 46_u8
+    Server.digit?(b[from + 5]) && Server.digit?(b[from + 7])
+  end
+
+  private def self.digit?(c : UInt8) : Bool = c >= 48_u8 && c <= 57_u8
+
+  # Where the blank line ending a request's head starts in `bytes` (looking
+  # from `from`); -1 if it hasn't come yet, -2 if a control character other
+  # than tab, or a CR or LF not in a CRLF pair, comes first.
+  private def self.head_end(bytes : Array(UInt8), from : Int64) : Int64
+    i = from
+    n = bytes.size
+    while i < n
+      b = bytes[i]
+      if b >= 32_u8 && b != 127_u8
+        i += 1
+      elsif b == 13_u8
+        return -1 if i + 1 >= n
+        return -2 if bytes[i + 1] != 10_u8
+        return -1 if i + 2 >= n
+        if bytes[i + 2] == 13_u8
+          return -1 if i + 3 >= n
+          return bytes[i + 3] == 10_u8 ? i : -2
+        end
+        i += 2
+      elsif b == 9_u8
+        i += 1
+      else
+        return -2
+      end
+    end
+    -1
+  end
+
+  # Whether bytes `from` to `upto` of `s` are `lit`, ignoring ASCII case
+  # (`lit` is lowercase).
+  private def self.same_ci?(s : String, from : Int64, upto : Int64, lit : String) : Bool
+    upto - from == lit.bytesize && s.bytes_at?(from, lit, ignore_case: true)
+  end
+
+  # Whether bytes `from` to `upto` of `b` are exactly `lit`'s.
+  private def self.bytes_are?(b : Array(UInt8), from : Int64, upto : Int64, lit : String) : Bool
+    return false unless upto - from == lit.bytesize
+    same = true
+    i = from
+    lit.each_byte do |c|
+      same = false if b[i] != c
+      i += 1
+    end
+    same
+  end
+
+  # Whether bytes `from` to `upto` of `b` are `lit`, ignoring ASCII case
+  # (`lit` is lowercase).
+  private def self.bytes_ci?(b : Array(UInt8), from : Int64, upto : Int64, lit : String) : Bool
+    return false unless upto - from == lit.bytesize
+    same = true
+    i = from
+    lit.each_byte do |c|
+      d = b[i]
+      d += 32_u8 if d >= 65_u8 && d <= 90_u8
+      same = false if d != c
+      i += 1
+    end
+    same
+  end
+
+  # The request method (a token): a literal for the usual ones, so it costs
+  # no allocation, as hyper does with its standard methods.
+  private def self.method_at(b : Array(UInt8), from : Int64, upto : Int64) : String
+    return "GET" if Server.bytes_are?(b, from, upto, "GET")
+    return "POST" if Server.bytes_are?(b, from, upto, "POST")
+    return "HEAD" if Server.bytes_are?(b, from, upto, "HEAD")
+    return "PUT" if Server.bytes_are?(b, from, upto, "PUT")
+    return "DELETE" if Server.bytes_are?(b, from, upto, "DELETE")
+    return "PATCH" if Server.bytes_are?(b, from, upto, "PATCH")
+    return "OPTIONS" if Server.bytes_are?(b, from, upto, "OPTIONS")
+    String.from_bytes(b, from, upto - from)
+  end
+
+  # The HTTP version, as a literal, if it's 1.1 or 1.0; else "".
+  private def self.version_at(b : Array(UInt8), from : Int64, upto : Int64) : String
+    return "" unless upto - from == 8 && Server.bytes_are?(b, from, from + 7, "HTTP/1.")
+    case b[from + 7]
+    when 49_u8 then "HTTP/1.1"
+    when 48_u8 then "HTTP/1.0"
+    else
+      ""
+    end
+  end
+
+  # A header's name (bytes `from` to `upto` of `b`, a token) in lowercase:
+  # a literal for the common ones (no allocation), otherwise a copy.
+  private def self.header_name(b : Array(UInt8), from : Int64, upto : Int64) : String
+    name = Server.common_name(b, from, upto)
+    return name unless name.empty?
+    # A token is ASCII: no byte of it is replaced.
+    name = String.from_bytes(b, from, upto - from)
+    i = from
+    while i < upto
+      return name.downcase if b[i] >= 65_u8 && b[i] <= 90_u8
+      i += 1
+    end
+    name
+  end
+
+  # The literal for a common header's name, in lowercase, if bytes `from`
+  # to `upto` of `b` are one (ASCII case ignored), else "".
+  private def self.common_name(b : Array(UInt8), from : Int64, upto : Int64) : String
+    case upto - from
+    when 4
+      return "host" if Server.bytes_ci?(b, from, upto, "host")
+      return "date" if Server.bytes_ci?(b, from, upto, "date")
+      return "etag" if Server.bytes_ci?(b, from, upto, "etag")
+      return "vary" if Server.bytes_ci?(b, from, upto, "vary")
+    when 6
+      return "accept" if Server.bytes_ci?(b, from, upto, "accept")
+      return "cookie" if Server.bytes_ci?(b, from, upto, "cookie")
+      return "origin" if Server.bytes_ci?(b, from, upto, "origin")
+      return "server" if Server.bytes_ci?(b, from, upto, "server")
+    when 7
+      return "upgrade" if Server.bytes_ci?(b, from, upto, "upgrade")
+      return "referer" if Server.bytes_ci?(b, from, upto, "referer")
+      return "expires" if Server.bytes_ci?(b, from, upto, "expires")
+    when 8
+      return "location" if Server.bytes_ci?(b, from, upto, "location")
+    when 10
+      return "connection" if Server.bytes_ci?(b, from, upto, "connection")
+      return "user-agent" if Server.bytes_ci?(b, from, upto, "user-agent")
+      return "set-cookie" if Server.bytes_ci?(b, from, upto, "set-cookie")
+    when 12
+      return "content-type" if Server.bytes_ci?(b, from, upto, "content-type")
+    when 13
+      return "authorization" if Server.bytes_ci?(b, from, upto, "authorization")
+      return "cache-control" if Server.bytes_ci?(b, from, upto, "cache-control")
+      return "if-none-match" if Server.bytes_ci?(b, from, upto, "if-none-match")
+      return "last-modified" if Server.bytes_ci?(b, from, upto, "last-modified")
+    when 14
+      return "content-length" if Server.bytes_ci?(b, from, upto, "content-length")
+    when 15
+      return "accept-encoding" if Server.bytes_ci?(b, from, upto, "accept-encoding")
+      return "accept-language" if Server.bytes_ci?(b, from, upto, "accept-language")
+      return "x-forwarded-for" if Server.bytes_ci?(b, from, upto, "x-forwarded-for")
+    when 16
+      return "content-encoding" if Server.bytes_ci?(b, from, upto, "content-encoding")
+    when 17
+      return "transfer-encoding" if Server.bytes_ci?(b, from, upto, "transfer-encoding")
+      return "sec-websocket-key" if Server.bytes_ci?(b, from, upto, "sec-websocket-key")
+      return "if-modified-since" if Server.bytes_ci?(b, from, upto, "if-modified-since")
+    when 21
+      return "sec-websocket-version" if Server.bytes_ci?(b, from, upto, "sec-websocket-version")
+    else
+      nil
+    end
+    ""
+  end
+
+  # Adds a read to the unused part of the buffer: the read itself when
+  # nothing is left over (the common case, with no copy), or appended.
+  private def self.append(mut buffer : Array(UInt8), mut start : Int64, own chunk : Array(UInt8)) : Nil
+    if start >= buffer.size
+      buffer = chunk
+      start = 0
+    elsif start > 0
+      buffer = buffer[start, buffer.size - start]
+      buffer.concat!(chunk)
+      start = 0
+    else
+      buffer.concat!(chunk)
+    end
+  end
+
+  # Marks the buffer used up to byte `upto`; empties it once all of it is.
+  private def self.consume(mut buffer : Array(UInt8), mut start : Int64, upto : Int64) : Nil
+    if upto >= buffer.size
+      buffer = [] of UInt8
+      start = 0
+    else
+      start = upto
+    end
+  end
+
+  # The first byte at or after `from` (and before `upto`) that isn't a
+  # space or tab.
+  private def self.trim_start(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    i = from
+    while i < upto && (b[i] == 32_u8 || b[i] == 9_u8)
+      i += 1
+    end
+    i
+  end
+
+  # Just past the last byte before `upto` (and from `from` on) that isn't
+  # a space or tab.
+  private def self.trim_end(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    i = upto
+    while i > from && (b[i - 1] == 32_u8 || b[i - 1] == 9_u8)
+      i -= 1
+    end
+    i
+  end
+
+  # Bytes `from` to `upto` of `b` as a number, if they're one or more ASCII
+  # digits and it fits an `Int64`; else -1.
+  private def self.digits_value(b : Array(UInt8), from : Int64, upto : Int64) : Int64
+    return -1 if upto <= from
+    n = 0
+    i = from
+    while i < upto
+      c = b[i]
+      return -1 unless Server.digit?(c)
+      d = (c - 48_u8).to_i64
+      return -1 if n > (9_223_372_036_854_775_807_i64 - d) // 10
+      n = n * 10 + d
+      i += 1
+    end
+    n
+  end
+
+  # Whether `s` is an HTTP token (RFC 9110), as header names must be:
+  # letters, digits and ``!#$%&'*+-.^_`|~``.
+  private def self.token?(s : String) : Bool
+    ok = !s.empty?
+    s.each_byte { |b| ok = false unless Server.token_byte?(b) }
+    ok
+  end
+
+  private def self.token_byte?(b : UInt8) : Bool
+    return true if b >= 97_u8 && b <= 122_u8 || b >= 65_u8 && b <= 90_u8 || b >= 48_u8 && b <= 57_u8
+    case b
+    when 33_u8, 35_u8, 36_u8, 37_u8, 38_u8, 39_u8, 42_u8, 43_u8, 45_u8, 46_u8, 94_u8, 95_u8, 96_u8, 124_u8, 126_u8
+      true
+    else
+      false
+    end
+  end
+
+  # Whether `line` (part of a response's head) has no control characters
+  # but tab: no CR or LF that would end it early.
+  private def self.plain?(line : String) : Bool
+    ok = true
+    line.each_byte { |b| ok = false if b < 32_u8 && b != 9_u8 || b == 127_u8 }
+    ok
+  end
+
+  # Whether a handler's header is one the server writes itself, to frame
+  # the response: a handler's own length, transfer coding or connection
+  # header would contradict it.
+  private def self.framing?(name : String) : Bool
+    n = name.bytesize
+    case n
+    when 10 then Server.same_ci?(name, 0, n, "connection")
+    when 14 then Server.same_ci?(name, 0, n, "content-length")
+    when 17 then Server.same_ci?(name, 0, n, "transfer-encoding")
+    else
+      false
+    end
+  end
+
+  # Builds the status line and headers in `out`, whose buffer the
+  # connection reuses; false if the response can't be sent as it is: a
+  # header name that isn't a token, or a header value or cookie with a
+  # control character that would end its line (header injection, response
+  # splitting; security review 2026-10-30), or a status that isn't 200 to
+  # 999 (a 1xx from a handler would tell the client another response
+  # follows, and none has a body or length; HTTP security review
+  # 2026-11-04). A handler's own
+  # `content-length`, `transfer-encoding` and `connection` are left out:
+  # the server frames the response itself.
+  private def self.head(mut out : String, resp : Response, keep : Bool) : Bool
+    out.clear!
+    ok = resp.status >= 200 && resp.status <= 999
+    out << Server.status_line(ok ? resp.status : 500)
+    resp.headers.each do |k, v|
+      if !Server.token?(k) || !Server.plain?(v)
+        ok = false
+      elsif !Server.framing?(k)
+        out << k
+        out << ": "
+        out << v
+        out << "\r\n"
+      end
+    end
+    # A `Cookie` always holds what a header can carry; checked again all
+    # the same.
+    resp.cookies.each do |c|
+      line = c.to_set_cookie_header
+      ok = false unless Server.plain?(line)
+      out << "set-cookie: "
+      out << line
+      out << "\r\n"
+    end
+    binary = !resp.bytes.empty?
+    length = binary ? resp.bytes.size : resp.body.bytesize
+    # A 304 has the length of the response it stands for, or none; 204 and
+    # 1xx responses have no body (RFC 9110).
+    # The last lines in one piece each: the length's end, `connection`
+    # and the blank line.
+    if Server.bodiless?(resp)
+      out << (keep ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n")
+    else
+      out << "content-length: "
+      Server.append_int(mut out, length)
+      out << (keep ? "\r\nconnection: keep-alive\r\n\r\n" : "\r\nconnection: close\r\n\r\n")
+    end
+    ok
+  end
+
+  private def self.bodiless?(resp : Response) : Bool = resp.status == 304 || resp.status == 204 || resp.status < 200
+
+  # Sends the head built in `out` and the body: one write (two for bytes
+  # or a large body), due by `deadline`; only the head if `head_only` (the
+  # answer to a HEAD). Whether it was all written.
+  private def self.send(conn : Connection, mut out : String, resp : Response, deadline : Duration, head_only : Bool) : Bool
+    bodiless = head_only || Server.bodiless?(resp)
+    # A large body goes in a write of its own rather than being copied,
+    # and isn't kept in the buffer.
+    apart = !bodiless && (!resp.bytes.empty? || resp.body.bytesize > 65536)
+    out << resp.body unless bodiless || apart
+    sent = conn.write(out, deadline: deadline).nil?
+    out = "" if out.bytesize > 8192
+    return sent if !sent || !apart
+    Server.send_body(conn, resp, deadline)
+  end
+
+  # Sends a body `send` writes apart from its head: the bytes, or a large
+  # body.
+  private def self.send_body(conn : Connection, resp : Response, deadline : Duration) : Bool
+    return conn.write_bytes(resp.bytes, deadline: deadline).nil? unless resp.bytes.empty?
+    conn.write(resp.body, deadline: deadline).nil?
+  end
+
+  # Appends `n` (not negative) in decimal, with no string made for it.
+  private def self.append_int(mut out : String, n : Int64) : Nil
+    Server.append_int(mut out, n // 10) if n >= 10
+    out << Server.digit(n % 10)
+  end
+
+  # A decimal digit, as a literal.
+  private def self.digit(d : Int64) : String
+    case d
+    when 0 then "0"
+    when 1 then "1"
+    when 2 then "2"
+    when 3 then "3"
+    when 4 then "4"
+    when 5 then "5"
+    when 6 then "6"
+    when 7 then "7"
+    when 8 then "8"
+    else
+      "9"
+    end
+  end
+
+  # The status line, a literal for the usual codes.
+  private def self.status_line(status : Int64) : String
+    case status
+    when 200 then "HTTP/1.1 200 OK\r\n"
+    when 201 then "HTTP/1.1 201 Created\r\n"
+    when 204 then "HTTP/1.1 204 No Content\r\n"
+    when 301 then "HTTP/1.1 301 Moved Permanently\r\n"
+    when 302 then "HTTP/1.1 302 Found\r\n"
+    when 304 then "HTTP/1.1 304 Not Modified\r\n"
+    when 400 then "HTTP/1.1 400 Bad Request\r\n"
+    when 404 then "HTTP/1.1 404 Not Found\r\n"
+    when 500 then "HTTP/1.1 500 Internal Server Error\r\n"
+    else
+      "HTTP/1.1 #{status} #{Server.reason(status)}\r\n"
+    end
+  end
+
+  # The reason phrase for a status code.
+  private def self.reason(status : Int64) : String
+    case status
+    when 200 then "OK"
+    when 201 then "Created"
+    when 204 then "No Content"
+    when 301 then "Moved Permanently"
+    when 302 then "Found"
+    when 303 then "See Other"
+    when 304 then "Not Modified"
+    when 307 then "Temporary Redirect"
+    when 308 then "Permanent Redirect"
+    when 400 then "Bad Request"
+    when 401 then "Unauthorized"
+    when 403 then "Forbidden"
+    when 404 then "Not Found"
+    when 405 then "Method Not Allowed"
+    when 409 then "Conflict"
+    when 413 then "Content Too Large"
+    when 415 then "Unsupported Media Type"
+    when 421 then "Misdirected Request"
+    when 422 then "Unprocessable Content"
+    when 429 then "Too Many Requests"
+    when 500 then "Internal Server Error"
+    when 503 then "Service Unavailable"
+    when 505 then "HTTP Version Not Supported"
+    else
+      "Unknown"
+    end
+  end
+end

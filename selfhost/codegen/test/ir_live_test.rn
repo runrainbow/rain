@@ -1,0 +1,76 @@
+# ir.rs's analyses on MIR built by hand: reachable blocks, the locals a
+# landing pad may drop (`live_sets`), and sum_loop.rs's summing loops.
+require "diagnostics"
+require "hir"
+require "mir"
+
+private def lv_span : Diagnostics::Span = Diagnostics::Span.new(file: 0, start: 0, finish: 1)
+
+private def lv_prim(p : Mir::Prim) : Mir::Ty = Mir::Ty::Prim(p)
+
+private def lv_local(own ty : Mir::Ty, kind : Mir::LocalKind) : Mir::LocalDecl = Mir::LocalDecl.new(ty: ty, kind: kind)
+
+private def lv_place(i : Int64) : Mir::Place = Mir::Place.local(Mir::Local.new(i))
+
+private def lv_stmt(own s : Mir::Statement) : Mir::Stmt = Mir::Stmt.new(s: s, span: lv_span)
+
+private def lv_block(own stmts : Array(Mir::Stmt), own term : Mir::Terminator) : Mir::Block = Mir::Block.new(stmts: stmts, term: term, term_span: lv_span)
+
+private def lv_goto(b : Int64) : Mir::Terminator = Mir::Terminator::Goto(Mir::BlockId.new(b))
+
+private def lv_nil_op : Mir::Operand = Mir::Operand::Const(Mir::Const::Nil)
+
+private def lv_ret : Mir::Terminator = Mir::Terminator::Return(lv_nil_op)
+
+private def lv_fn(own locals : Array(Mir::LocalDecl), params : Int64, own blocks : Array(Mir::Block)) : Mir::Function
+  Mir::Function.new(name: "f", symbol: "rn.app.f.0", params: params, ret: lv_prim(Mir::Prim::Nil), drop: 0, locals: locals, blocks: blocks, span: lv_span)
+end
+
+private def lv_copy(i : Int64) : Mir::Operand = Mir::Operand::Copy(lv_place(i))
+
+private def lv_int_call(op : String, own args : Array(Mir::Operand)) : Mir::Rvalue = Mir::Rvalue::Call(Mir::Callee::Intrinsic(Mir::Prim::Int64, op.clone), args)
+
+test "reachable follows jumps from the entry" do
+  locals = [lv_local(lv_prim(Mir::Prim::Bool), Mir::LocalKind::Var)]
+  blocks = [lv_block([] of Mir::Stmt, Mir::Terminator::If(lv_copy(0), Mir::BlockId.new(2), Mir::BlockId.new(2))), lv_block([] of Mir::Stmt, lv_ret), lv_block([] of Mir::Stmt, lv_ret)]
+  assert_eq(Codegen::Ir.reachable(lv_fn(locals, 1, blocks)), [true, false, true])
+end
+
+test "a string is live from its assignment until it's dropped" do
+  str = Mir::Const::Str("x")
+  locals = [lv_local(lv_prim(Mir::Prim::String), Mir::LocalKind::Var)]
+  b0 = lv_block([lv_stmt(Mir::Statement::Assign(lv_place(0), Mir::Rvalue::Use(Mir::Operand::Const(str))))], lv_goto(1))
+  b1 = lv_block([lv_stmt(Mir::Statement::Drop(lv_place(0), lv_prim(Mir::Prim::String), Mir::DropReason::Exit))], lv_ret)
+  f = lv_fn(locals, 0, [b0, b1])
+  p = Mir::Program.new
+  sets = Codegen::Ir.live_sets(p, f, [{0_i64, 0_i64}, {1_i64, 0_i64}, {1_i64, 1_i64}])
+  assert_eq(sets, [[1_u64], [1_u64], [0_u64]])
+  assert_eq(Codegen::Ir.live_at(p, f, [{1_i64, 1_i64}]), [false])
+  assert_eq(Codegen::Ir.owned_drops(p, f), [0_i64])
+  assert Codegen::Ir.needs_cleanup(p, f)
+end
+
+test "a summing loop is found by its header" do
+  int = lv_prim(Mir::Prim::Int64)
+  # a, i, t, len, c, x, t2
+  locals = [lv_local(Mir::Ty::Array(Box.new(int.clone)), Mir::LocalKind::Var), lv_local(int.clone, Mir::LocalKind::Var), lv_local(int.clone, Mir::LocalKind::Var), lv_local(int.clone, Mir::LocalKind::Temp), lv_local(lv_prim(Mir::Prim::Bool), Mir::LocalKind::Temp), lv_local(int.clone, Mir::LocalKind::Temp), lv_local(int.clone, Mir::LocalKind::Temp)]
+  size = Mir::Rvalue::Call(Mir::Callee::Array("size"), [Mir::Operand::Ref(lv_place(0))])
+  head = lv_block([lv_stmt(Mir::Statement::Assign(lv_place(3), size)), lv_stmt(Mir::Statement::Assign(lv_place(4), lv_int_call("<", [lv_copy(1), lv_copy(3)])))], Mir::Terminator::If(lv_copy(4), Mir::BlockId.new(2), Mir::BlockId.new(3)))
+  one = Mir::Operand::Const(Mir::Const::Int(Hir::I128.from_i64(1), Mir::Prim::Int64))
+  body = lv_block(
+    [
+      lv_stmt(Mir::Statement::CheckIndex(Mir::Operand::Ref(lv_place(0)), lv_copy(1))),
+      lv_stmt(Mir::Statement::Assign(lv_place(5), Mir::Rvalue::Index(Mir::Operand::Ref(lv_place(0)), lv_copy(1), nilable: false, field: nil))),
+      lv_stmt(Mir::Statement::Assign(lv_place(6), lv_int_call("+", [lv_copy(2), lv_copy(5)]))),
+      lv_stmt(Mir::Statement::Assign(lv_place(2), Mir::Rvalue::Use(lv_copy(6)))),
+      lv_stmt(Mir::Statement::Assign(lv_place(1), lv_int_call("+", [lv_copy(1), one]))),
+    ],
+    lv_goto(1),
+  )
+  f = lv_fn(locals, 0, [lv_block([] of Mir::Stmt, lv_goto(1)), head, body, lv_block([] of Mir::Stmt, lv_ret)])
+  found = Codegen::SumLoops.find(Mir::Program.new, f)
+  assert_eq(found.size, 1)
+  assert_eq(found[0].header, 1)
+  assert_eq(found[0].index.index, 1)
+  assert_eq(found[0].total.index, 2)
+end

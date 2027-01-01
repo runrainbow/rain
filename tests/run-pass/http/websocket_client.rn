@@ -1,0 +1,90 @@
+# The WebSocket client (`Http::WebSocket.connect`) against std's own
+# server: the handshake with an extra header, text both ways (masked from
+# the client), a ping, messages of each length form (7-bit, 16-bit and
+# 64-bit), the closing handshake, and the refusals: a server that doesn't
+# upgrade, a URL that isn't ws:// or wss://, and `deny_private`.
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def text(m : String?) : String
+  if s = m
+    return s.clone
+  end
+  "(closed)"
+end
+
+def outcome(r : Http::WebSocket | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::WebSocket then "connected"
+  in Http::ClientError then r.message.clone
+  in Tls::TlsError then r.message.clone
+  in IoError then r.message.clone
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def client(port : Int64, plain_port : Int64) : Stop | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError
+  ws = try Http::WebSocket.connect("ws://127.0.0.1:#{port}/ws?x=1", headers: {"authorization" => "Bearer t0k"})
+  puts text(try ws.receive)
+  try ws.send("hello")
+  puts text(try ws.receive)
+  try ws.ping
+  try ws.send("x" * 300)
+  puts "#{text(try ws.receive).size} chars back"
+  try ws.send("y" * 70_000)
+  puts "#{text(try ws.receive).size} chars back"
+  try ws.close
+  puts text(try ws.receive)
+
+  puts outcome(Http::WebSocket.connect("ws://127.0.0.1:#{plain_port}/ws"))
+  puts outcome(Http::WebSocket.connect("http://127.0.0.1:1/ws"))
+  puts outcome(Http::WebSocket.connect("ws://127.0.0.1:#{port}/ws", deny_private: true))
+  Stop.new
+end
+
+sockets = ->(req : Http::Request, ws : Http::WebSocket) {
+  auth = req.header("authorization")
+  sent = ws.send("welcome to #{req.path} (#{auth.nil? ? "no auth" : auth})")
+  while sent.nil?
+    m = ws.receive
+    break unless m.is_a?(String)
+    sent = m.size > 100 ? ws.send(m) : ws.send("echo " + m)
+  end
+  nil
+}
+server = Http::Server.new(websocket: sockets) { |req| Http::Response.text("plain #{req.path}") }
+plain = Http::Server.new { |req| Http::Response.text("no sockets here") }
+listener = TcpListener.bind("127.0.0.1", 0)
+plain_listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  case plain_listener
+  in IoError then puts plain_listener.message
+  in TcpListener
+    port = listener.port
+    plain_port = plain_listener.port
+    r = scope(timeout: 20.seconds) do |s|
+      s.spawn { server.serve(listener) }
+      s.spawn { plain.serve(plain_listener) }
+      s.spawn { client(port, plain_port) }
+      nil
+    end
+    case r
+    in Stop then puts "stopped"
+    in Nil then puts "server ended?"
+    in Http::ClientError then puts r.message
+    in Tls::TlsError then puts r.message
+    in IoError then puts r.message
+    in Cancelled then puts "cancelled"
+    in TimeoutError then puts "timed out"
+    end
+  end
+end

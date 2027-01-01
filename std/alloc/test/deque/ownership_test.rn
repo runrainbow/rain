@@ -1,0 +1,149 @@
+# Every element is dropped exactly once, whatever happens to the deque.
+require "./helpers"
+
+# How many of the tracked values there are, and how many have been dropped:
+# each test runs in a process of its own.
+private MADE = Atomic.new(0)
+private DROPPED = Atomic.new(0)
+# Set when a value is dropped a second time.
+private TWICE = Atomic.new(0)
+# What a deque held when a panic unwound past it.
+private HELD = Atomic.new(-1)
+
+# A value with a finalizer, so it can't be copied: only moved or dropped.
+struct Tracked
+  getter id : Int64
+  @live : Array(Bool) = [true]
+
+  def self.make(id : Int64) : Tracked
+    MADE.add(1)
+    Tracked.new(id: id)
+  end
+
+  def finalize
+    TWICE.add(1) unless @live[0]
+    @live[0] = false
+    DROPPED.add(1)
+    nil
+  end
+end
+
+private def tracked(count : Int64, capacity : Int64, start : Int64) : Deque(Tracked)
+  d = Deque(Tracked).with_capacity(capacity)
+  start.times do |_i|
+    d.push!(Tracked.make(-1))
+    d.shift!
+  end
+  count.times { |i| d.push!(Tracked.make(i)) }
+  d
+end
+
+private def ids(d : Deque(Tracked)) : Array(Int64)
+  d.map { |x| x.id }
+end
+
+private def assert_all_dropped
+  assert_eq(TWICE.get, 0)
+  assert_eq(DROPPED.get, MADE.get)
+end
+
+private def live : Int64 = MADE.get - DROPPED.get
+
+test "leaving scope drops every element" do
+  start = 0
+  while start < 6
+    d = tracked(5, 6, start)
+    assert_eq(live, 5)
+    d.clear!
+    assert_eq(live, 0)
+    e = tracked(5, 6, start)
+    _ = e.into_a
+    assert_eq(live, 0)
+    f = tracked(5, 6, start)
+    _ = f.into_iter
+    assert_eq(live, 0)
+    start += 1
+  end
+  assert_all_dropped
+end
+
+test "each operation drops what it removes and nothing else" do
+  start = 0
+  while start < 8
+    d = tracked(7, 8, start)
+    d.pop!(2)
+    assert_eq(live, 5)
+    d.shift!(1)
+    assert_eq(live, 4)
+    d.reserve!(20)
+    d.rotate!(3)
+    d.insert!(2, Tracked.make(9))
+    assert_eq(live, 5)
+    assert_eq(ids(d), [4, 1, 9, 2, 3])
+    _ = d.delete_at!(1)
+    assert_eq(live, 4)
+    d[0] = Tracked.make(8)
+    assert_eq(live, 4)
+    d.select! { |x| x.id != 9 }
+    assert_eq(live, 3)
+    d.concat!([Tracked.make(5), Tracked.make(6)])
+    assert_eq(ids(d), [8, 2, 3, 5, 6])
+    d.clear!
+    assert_eq(live, 0)
+    start += 1
+  end
+  assert_all_dropped
+end
+
+# Holds a deque while something panics, and looks at it when the panic
+# unwinds past: it must be whole then, and still work.
+struct Holder
+  @deque : Deque(Tracked)
+
+  def keep_even_until!(last : Int64)
+    @deque.select! do |x|
+      panic("enough") if x.id == last
+      x.id.even?
+    end
+  end
+
+  def finalize
+    seen = 0
+    @deque.each { |x| seen += x.id >= 0 ? 1 : 0 }
+    @deque.push!(Tracked.make(100))
+    @deque.unshift!(Tracked.make(101))
+    @deque.rotate!
+    whole = seen == @deque.size - 2 && seen == live - 2
+    HELD.set(whole ? seen : -2)
+  end
+end
+
+test "a block that panics leaves a whole deque" do
+  start = 0
+  while start < 6
+    last = 0
+    while last < 5
+      code = ->(from : Int64, stop : Int64) {
+        h = Holder.new(deque: tracked(5, 6, from))
+        h.keep_even_until!(stop)
+        nil
+      }
+      assert(code.call_catching(start, last).is_a?(Panic))
+      assert_eq(HELD.get, 5)
+      assert_eq(live, 0)
+      last += 1
+    end
+    start += 1
+  end
+  assert_all_dropped
+end
+
+test "a block that panics while building drops what was built" do
+  code = ->{
+    Deque(Tracked).build(5) { |i| i == 3 ? panic("enough") : Tracked.make(i) }
+    nil
+  }
+  assert_eq(panic_of(code), "enough")
+  assert_eq(MADE.get, 3)
+  assert_all_dropped
+end

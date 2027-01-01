@@ -1,0 +1,348 @@
+require "../cookie/grammar"
+require "../http"
+require "./errors"
+require "./text"
+require "./request"
+require "./inbound"
+require "./url"
+
+# The most bytes a response's head may have, and all of a chunked body's
+# trailer.
+private MAX_HEAD = 65_536
+# The most bytes in the line before a chunk.
+private MAX_CHUNK_LINE = 4_096
+# The largest chunk size read so far that another digit can follow without
+# overflowing an `Int64`: 2 to the power of 58. No body comes near.
+private MAX_CHUNK_SIZE = 288_230_376_151_711_744
+
+# What can end a response early.
+private alias Failure = ClientError | IoError | Cancelled | TimeoutError
+
+# How a response's body ends (RFC 9112 §6.3).
+private enum Ending
+  # There's no body.
+  Nothing
+  # After this many bytes.
+  Length(count : Int64)
+  # With a chunk of size 0.
+  Chunked
+  # With the connection.
+  Closed
+end
+
+# A response's head.
+private struct Heading
+  getter status : Int64
+  # Whether it's HTTP/1.1, not 1.0.
+  @newer : Bool
+  @headers : Hash(String, String) = {} of String => String
+  @cookies : Array(String) = [] of String
+
+  # Adds a header. Names are in lowercase.
+  def add!(own name : String, own value : String)
+    if name == "set-cookie"
+      # The one header whose values can't be joined: they have commas.
+      @cookies << value
+    elsif !@headers.has_key?(name)
+      @headers[name] = value
+    elsif name != "content-length" || @headers[name] != value
+      # The same length twice is that length (RFC 9110 §8.6); another one
+      # joins it here, and isn't a number any more.
+      @headers[name] << ", "
+      @headers[name] << value
+    end
+  end
+
+  # How the body of this answer to a `method` request ends.
+  def ending(method : String) : Ending | ClientError
+    # What follows isn't HTTP any more, so neither header means anything.
+    return Ending::Nothing if @status == 101 || method == "CONNECT" && @status < 300
+    result = Ending::Closed
+    if codings = @headers["transfer-encoding"]?
+      # Either could be the one another program goes by.
+      return ClientError.new("The response has both a content-length and a transfer-encoding") if @headers.has_key?("content-length")
+      return ClientError.new("The response's transfer-encoding isn't `chunked`: #{quoted(codings)}") if !same_word?(codings, "chunked")
+      result = Ending::Chunked
+    elsif length = @headers["content-length"]?
+      count = read_length(length) || return ClientError.new("The response's content-length isn't a number: #{quoted(length)}")
+      result = Ending::Length(count)
+    end
+    method == "HEAD" || @status < 200 || @status == 204 || @status == 304 ? Ending::Nothing : result
+  end
+
+  # Whether the connection can take another request after this response.
+  def keeps?(method : String, ending : Ending) : Bool
+    return false if @status == 101 || method == "CONNECT"
+    case ending
+    in Closed then return false
+    in Chunked
+      # HTTP/1.0 has no chunks, so what sent these may have only passed
+      # them on, without knowing where they end (RFC 9112 §6.1).
+      return false if !@newer
+    in Nothing, Length then nil
+    end
+    if options = @headers["connection"]?
+      return false if lists?(options, "close")
+      @newer || lists?(options, "keep-alive")
+    else
+      @newer
+    end
+  end
+
+  def into_response(own bytes : Array(UInt8)) : Http::Response
+    body = bytes.empty? ? "" : String.from_bytes(bytes)
+    if @cookies.empty?
+      Http::Response.new(@status, @headers, body, bytes: bytes)
+    else
+      Http::Response.new(@status, @headers, body, cookies: Http::Cookies.from_server_headers(@cookies), bytes: bytes)
+    end
+  end
+end
+
+# A length in plain digits, or nil when it isn't one or an `Int64` can't
+# hold it.
+private def read_length(text : String) : Int64?
+  return nil if text.empty? || text.bytesize > 18
+  n = 0
+  plain = true
+  text.each_byte do |b|
+    if digit?(b)
+      n = n * 10 + (b - 48_u8).to_i64
+    else
+      plain = false
+    end
+  end
+  plain ? n : nil
+end
+
+# The head of the response that answers a request, past the informational
+# ones (1xx) before it.
+private def read_heading!(mut from : Inbound) : Heading | Failure
+  passed = 0
+  while true
+    heading = try read_one_heading!(mut from)
+    return heading if heading.status >= 200 || heading.status == 101
+    passed += 1
+    break if passed > MAX_INTERIM
+  end
+  ClientError.new("The server sent more than #{MAX_INTERIM} informational responses")
+end
+
+private def read_one_heading!(mut from : Inbound) : Heading | Failure
+  left = MAX_HEAD
+  line = try head_line!(mut from, left, first: true)
+  heading = try read_status(from.data, line)
+  while true
+    left -= from.at - line.from
+    line = try head_line!(mut from, left, first: false)
+    break if line.empty? && line.clean
+    colon = try name_end(from.data, line)
+    value_from = colon + 1
+    value_stop = line.stop
+    while value_from < value_stop && space_or_tab?(from.data[value_from])
+      value_from += 1
+    end
+    while value_stop > value_from && space_or_tab?(from.data[value_stop - 1])
+      value_stop -= 1
+    end
+    name = String.from_bytes(from.data, line.from, colon - line.from)
+    heading.add!(name.downcase, String.from_bytes(from.data, value_from, value_stop - value_from))
+  end
+  heading
+end
+
+# The next line of a head that may have `left` more bytes.
+private def head_line!(mut from : Inbound, left : Int64, first : Bool) : Line | Failure
+  line = try from.line!(left)
+  case line
+  in Line then line
+  in NoLine
+    ended = line == NoLine::Ended
+    if first && from.unread? && !http?(from.data, from.at, from.data.size)
+      not_http(from.data, from.at, from.data.size)
+    elsif ended
+      ClientError.new("The connection ended before the response's head did")
+    else
+      ClientError.new("The response's head is longer than #{MAX_HEAD} bytes")
+    end
+  end
+end
+
+private def not_http(data : Array(UInt8), from : Int64, stop : Int64) : ClientError
+  # A server that isn't one may say what it was sent.
+  ClientError.new("Not an HTTP response: #{quoted_url(String.from_bytes(data, from, stop - from))}")
+end
+
+# Whether bytes `from` up to `stop` start as a status line does, as far as
+# they go.
+private def http?(data : Array(UInt8), from : Int64, stop : Int64) : Bool
+  same = true
+  i = from
+  "HTTP/1.".each_byte do |b|
+    same = false if i < stop && data[i] != b
+    i += 1
+  end
+  same
+end
+
+# The status line (RFC 9112 §4): the version, a space, three digits, and
+# after another space a reason, which says nothing a program can use.
+private def read_status(data : Array(UInt8), line : Line) : Heading | ClientError
+  from = line.from
+  if line.stop - from < 9 || !http?(data, from, line.stop) || data[from + 8] != 32_u8 || data[from + 7] != 48_u8 && data[from + 7] != 49_u8
+    return not_http(data, from, line.stop)
+  end
+  stop = from + 9
+  while stop < line.stop && data[stop] != 32_u8
+    stop += 1
+  end
+  status = 0
+  if stop - from == 12
+    i = from + 9
+    while i < stop && digit?(data[i])
+      status = status * 10 + (data[i] - 48_u8).to_i64
+      i += 1
+    end
+  end
+  return ClientError.new("Not an HTTP status: #{quoted_bytes(data, from + 9, stop)}") if status < 100
+  return stray(data, line) if !line.clean
+  Heading.new(status, data[from + 7] == 49_u8)
+end
+
+# The start of a line in quotes, up to its value: that may be a session's
+# cookie.
+private def quoted_start(data : Array(UInt8), line : Line) : String
+  quoted_token(String.from_bytes(data, line.from, line.stop - line.from))
+end
+
+private def stray(data : Array(UInt8), line : Line) : ClientError
+  ClientError.new("A line of the response has a control character in it, or doesn't end in CR LF: #{quoted_start(data, line)}")
+end
+
+# Where the name ends in a line that has to be a header: at a colon with
+# nothing before it but a token. So a line that starts with a space (which
+# once went on with the line before), one with a space before its colon
+# and one without a colon are errors, since programs differ on what they
+# mean.
+private def name_end(data : Array(UInt8), line : Line) : Int64 | ClientError
+  return stray(data, line) if !line.clean
+  i = line.from
+  while i < line.stop && token_byte?(data[i])
+    i += 1
+  end
+  return i if i > line.from && i < line.stop && data[i] == 58_u8
+  ClientError.new("Not a header line: #{quoted_start(data, line)}")
+end
+
+# Reads the body that `ending` tells the end of, at most `max` bytes.
+private def read_body!(mut from : Inbound, ending : Ending, max : Int64?) : Array(UInt8) | Failure
+  case ending
+  in Nothing then [] of UInt8
+  in Length(count)
+    return too_long(max) if over?(count, max)
+    body = Blocks.of(count)
+    whole = try from.move!(count, mut body)
+    return cut_short("#{body.size} of its #{count} bytes came") if !whole
+    body.finish!
+  in Chunked then read_chunks!(mut from, max)
+  in Closed
+    body = Blocks.new
+    while try from.move_some!(mut body)
+      return too_long(max) if over?(body.size, max)
+    end
+    body.finish!
+  end
+end
+
+private def over?(size : Int64, max : Int64?) : Bool
+  if limit = max
+    size > limit
+  else
+    false
+  end
+end
+
+private def too_long(max : Int64?) : ClientError
+  ClientError.new("The response's body is longer than the client's max_body (#{max || 0} bytes)")
+end
+
+private def cut_short(what : String) : ClientError
+  ClientError.new("The connection ended before the response's body did: #{what}")
+end
+
+# A chunked body (RFC 9112 §7.1): chunks of bytes, each after a line with
+# its size, up to one of size 0, and then a trailer.
+private def read_chunks!(mut from : Inbound, max : Int64?) : Array(UInt8) | Failure
+  body = Blocks.new
+  extra = 0
+  while true
+    line = try chunk_line!(mut from, MAX_CHUNK_LINE, "The line before a chunk is longer than #{MAX_CHUNK_LINE} bytes")
+    return stray(from.data, line) if !line.clean
+    digits_stop = line.from
+    zeros = 0
+    size = 0
+    while digits_stop < line.stop && size < MAX_CHUNK_SIZE
+      digit = hex_value(from.data[digits_stop])
+      break if digit < 0
+      size = size * 16 + digit
+      zeros += 1 if size == 0
+      digits_stop += 1
+    end
+    if digits_stop == line.from || digits_stop < line.stop && from.data[digits_stop] != 59_u8
+      return ClientError.new("A chunk's size isn't a number: #{quoted_bytes(from.data, line.from, semicolon(from.data, line))}")
+    end
+    # Extensions, and zeros before a size, mean nothing here. A few are
+    # fine, but they mustn't be what most of a response is made of: nothing
+    # else limits those.
+    extra += zeros + line.stop - digits_stop
+    return ClientError.new("The lines before the response's chunks are longer than its body") if extra > MAX_HEAD && extra > body.size
+    break if size == 0
+    return too_long(max) if over?(body.size + size, max)
+    return cut_short("the last of its chunks isn't whole") if !try from.move!(size, mut body)
+    return ClientError.new("A chunk of the response is longer than its size says, or cut short") if !try from.line_break!
+  end
+  try skip_trailer!(mut from)
+  body.finish!
+end
+
+# The next line of a chunked body, or an error, `message` when the line has
+# more than `limit` bytes.
+private def chunk_line!(mut from : Inbound, limit : Int64, own message : String) : Line | Failure
+  line = try from.line!(limit)
+  case line
+  in Line then line
+  in NoLine then line == NoLine::Ended ? cut_short("the chunk that ends it didn't come") : ClientError.new(message)
+  end
+end
+
+private def hex_value(b : UInt8) : Int64
+  return (b - 48_u8).to_i64 if digit?(b)
+  letter = b | 32_u8
+  letter >= 97_u8 && letter <= 102_u8 ? (letter - 87_u8).to_i64 : -1
+end
+
+private def semicolon(data : Array(UInt8), line : Line) : Int64
+  i = line.from
+  while i < line.stop && data[i] != 59_u8
+    i += 1
+  end
+  i
+end
+
+# Reads the trailer, which has header lines, up to its empty line. A
+# program that looks for headers only in the head must not find them here,
+# so they're dropped.
+private def skip_trailer!(mut from : Inbound) : Nil | Failure
+  message = "The response's trailer fields are too long"
+  left = MAX_HEAD
+  count = 0
+  while true
+    line = try chunk_line!(mut from, left, message)
+    return nil if line.empty? && line.clean
+    _ = try name_end(from.data, line)
+    count += 1
+    break if count > MAX_TRAILERS
+    left -= from.at - line.from
+  end
+  ClientError.new(message)
+end

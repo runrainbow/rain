@@ -1,0 +1,1126 @@
+# crates/codegen_llvm/src/ir.rs, part 1 of 7: MIR to LLVM IR text, one
+# module per codegen unit. Rust lines 1-894: the constants, `os_decls`,
+# `call_nounwind`, `libm_name`, `callee_of`, `Abi`, `patch_constructor`,
+# `unit_ir`, `mark_nounwind`, `Module` (here `Gen`) and `escape_bytes`.
+#
+# The IR was written to mirror the MIR interpreter step for step (dev
+# mode until 2026-11-01, tag `interpreter-final`), so dev and release
+# builds print the same output and the same panic reports:
+#
+# - Every local is an `alloca`; LLVM's `mem2reg` turns them into
+#   registers. Parameters borrowed by pointer (`mut`, and read-only
+#   parameters of types that aren't copied) are used through that pointer.
+# - Moving a value that needs dropping zeroes its old place, and every
+#   such local starts zeroed, so a zeroed place is "moved out or never
+#   assigned" and dropping it does nothing (the interpreter's drop flag).
+#   Structs with `finalize` carry a hidden "alive" byte for this.
+# - Each function pushes a frame on the running fiber's call stack
+#   (`rain_stack_base`), and each statement that can call or panic
+#   records its site there first, which is what panic reports print.
+# - Fibers (SPEC §9) are the runtime's: a spawn passes a thunk that reads
+#   the fiber's arguments and calls its function, and blocking calls
+#   switch stacks inside the runtime.
+# - Checked integer arithmetic panics through `rain_fail_*` in the
+#   runtime (runtime/rain_rt.c), with the same messages as the
+#   interpreter.
+#
+# The other parts:
+#
+# - ir_module.rn (part 2): `Module`'s methods, types, constants, sites,
+#   the ABI, declarations, every helper (drops, frees, vtables, thunks,
+#   spawns) and `function` (895-2508);
+# - ir_live.rn (part 3): `plain_memory`, `may_finalize`, `owned_drops`,
+#   `needs_cleanup`, `live_at`, `live_sets`, `reachable`, and the exit
+#   plan's and fail groups' types (2509-2879);
+# - ir_fn.rn (part 4): `FnGen`'s methods: names, the landing pad, the
+#   body, exit plans and shared drops, places and operands, sites, panic
+#   paths, statements (2880-3957);
+# - ir_assign.rn (part 5): `assign` (3958-4989);
+# - ir_ops.rn (part 6): `call_catching`, atomics, `Shared`, array helpers
+#   and `array_op` (4990-5695);
+# - ir_num.rn (part 7): `intrinsic`, stores, `int_op`, `float_op`,
+#   `string_op`, `safe_point`, `terminator`, `jumps_back`, `icmp_pred`
+#   (5696-6710).
+#
+# sum_loop.rs is sum_loop.rn (`SumLoops`, and `Gen#sum_fast_path!`).
+#
+# How the port is shaped:
+#
+# - Rust's `Module` borrows the program and the source map, and its
+#   `FnGen` borrows the function being generated; neither can be kept in
+#   a Rain value. The port has one struct, `Gen`, holding the state of
+#   both (the unit's, reset by `start_unit!`, and the function's, reset
+#   by `start_fn!`) and the source map (`@map`, which only sites read).
+#   The program and the function are parameters: every `Module` method
+#   takes `p : Mir::Program` first (`m.ty(t)` is `ty(p, t)`), and every
+#   `FnGen` method that takes Rust's `m` takes `p` and then
+#   `f : Mir::Function` (Rust's `self.f`): `self.value(m, op)` is
+#   `value!(p, f, op)`. `FnGen` methods without `m` take neither (but
+#   `by_pointer(f, l)` and `mark_assigned!(f, s)`, which read `self.f`).
+#   Rust's local or parameter `p` (a place, or a pointer's IR name) is
+#   renamed (`pl`, `ap`), since `p` is the program.
+# - A method that changes the state ends in `!` (Rust's `&mut self`).
+# - Fields renamed where they would meet a method: `Module::body` is
+#   `defs`, `FnGen::site` is `cur_site`, `FnGen::abi` is `fabi`,
+#   `FnGen::global_locals` is `glocals`.
+# - Rust's `u32` and `usize` are `Int64`; sizes and alignments stay
+#   `UInt64`, as `Mir::Layout` gives them.
+# - Rust's `BTreeMap`s and `BTreeSet`s that are iterated (`decls`,
+#   `helpers`) are `Hir::SortedMap`s; those only looked up are `Hash`es
+#   and `Set`s.
+# - `crate::keep_checks()` reads `RAIN_KEEP_CHECKS`; the port's caller
+#   reads it and passes it in (`Gen#keep_checks`), so this drop needs no
+#   capability.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./lib"
+require "./fold"
+
+# The free functions and constants of ir.rs.
+module Ir
+  # Functions with at most this many statements from other drops (the
+  # standard library above all), and generic instances, are copied into
+  # the units that call them as `available_externally` definitions, so
+  # LLVM can inline them; the linker still uses the one real definition.
+  # Functions from other files of the same drop aren't, so editing one
+  # file still rebuilds only its unit.
+  INLINE_STATEMENTS = 40_i64
+
+  # Calls nested deeper than this panic (the interpreter's limit).
+  MAX_DEPTH = 10000_i64
+  # How many calls a `finalize` may still nest past the limit while a panic
+  # unwinds: the runtime's `RAIN_CLEANUP_FRAMES`, the room its call stacks
+  # have past it.
+  CLEANUP_FRAMES = 256_i64
+
+  # The LLVM type of a `String`, matching `RainStr` in the runtime.
+  STR = "{ ptr, i64, i64 }"
+
+  # Type-based alias tags, defined at the end of every unit (`METADATA`):
+  # loads and stores of a string's or array's buffer pointer, length or
+  # capacity carry `HEADER`, those of an array element that is a number,
+  # `Bool` or `Char` carry `ELEMENT`. Accesses without a tag may alias
+  # anything.
+  HEADER = ", !tbaa !9003"
+  ELEMENT = ", !tbaa !9004"
+
+  # Metadata every unit ends with: the alias tags, and `!9005`, the
+  # vectorizer's hints for a summing loop's block of elements (sum_loop.rn).
+  METADATA = <<-'METADATA_END' + "\n"
+    !9000 = !{!"rain"}
+    !9001 = !{!"rain header", !9000, i64 0}
+    !9002 = !{!"rain element", !9000, i64 0}
+    !9003 = !{!9001, !9001, i64 0}
+    !9004 = !{!9002, !9002, i64 0}
+    !9005 = distinct !{!9005, !9006, !9007}
+    !9006 = !{!"llvm.loop.vectorize.width", i32 2}
+    !9007 = !{!"llvm.loop.interleave.count", i32 4}
+    METADATA_END
+
+  # Runtime functions and LLVM intrinsics every module may use (Rust's
+  # `DECLS`, which starts and ends with a newline).
+  DECLS = "\n" + <<-'DECLS_END' + "\n"
+    @rain_stack_base = external thread_local global ptr
+    @rain_depth = external thread_local global i64
+    @rain_barrier = external thread_local global i64
+    declare void @rain_str_drop(ptr)
+    declare void @rain_str_clone(ptr, ptr)
+    declare void @rain_str_concat(ptr, ptr, i64)
+    declare void @rain_str_add(ptr, ptr, ptr)
+    declare i64 @rain_str_size(ptr)
+    declare i32 @rain_str_eq(ptr, ptr)
+    declare i32 @rain_str_cmp(ptr, ptr)
+    declare void @rain_str_repeat(ptr, ptr, i64)
+    declare void @rain_char_to_s(ptr, i32)
+    declare void @rain_int_to_s(ptr, i64, i32)
+    declare void @rain_float32_to_s(ptr, float)
+    declare ptr @rain_str_cstr(ptr)
+    declare void @rain_cstr_free(ptr)
+    declare void @rain_str_from_c(ptr, ptr)
+    declare void @rain_fail_convert(i64, i64, i32, ptr, ptr) cold noreturn
+    declare void @rain_fail_float32_cmp(i64, float, float) cold noreturn
+    declare void @rain_float_to_s(ptr, double)
+    declare i64 @rain_float_to_i64(double, ptr)
+    declare i32 @rain_float_to_i32(double, ptr)
+    declare i64 @rain_int_pow(i64, i64, i32, ptr)
+    declare i64 @rain_int_shift(i64, i64, i32, i32)
+    declare void @rain_puts(ptr)
+    declare void @rain_at_exit(ptr)
+    declare void @rain_fail_int(i64, i32, i32, ptr, i64, i64, ptr, ptr) cold noreturn
+    declare void @rain_fail_neg(i64, i32, i64, ptr) cold noreturn
+    declare void @rain_fail_float_to_int(i64, double, i32, ptr) cold noreturn
+    declare void @rain_fail_float_cmp(i64, double, double) cold noreturn
+    declare void @rain_fail_str_repeat(i64, ptr, i64, ptr, ptr) cold noreturn
+    declare void @rain_fail_assert(i64) cold noreturn
+    declare void @rain_doc_expect_text(ptr, ptr)
+    declare void @rain_export_enter()
+    declare void @rain_doc_expect_value(ptr)
+    declare void @rain_fail_assert_eq(i64, ptr, ptr, i32) cold noreturn
+    declare void @rain_fail_depth(i64, i32) cold noreturn
+    declare void @rain_fail_index(i64, i64, i64) cold noreturn
+    declare void @rain_fail_key(i64) cold noreturn
+    declare void @rain_fail_borrow(i32) cold noreturn
+    declare ptr @rain_borrow(ptr, i32, i64)
+    declare void @rain_unborrow(ptr)
+    declare ptr @rain_arena_new()
+    declare void @rain_arena_free(ptr)
+    declare void @rain_arena_enter(ptr)
+    declare void @rain_arena_leave()
+    declare void @rain_alloc_at(i64, i64, i64)
+    declare i64 @rain_arena_top()
+    declare i64 @rain_alloc_level()
+    declare void @rain_array_reserve(ptr, i64, i64)
+    declare i1 @llvm.expect.i1(i1, i1)
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+    declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+    declare void @rain_array_resize(ptr, i64, i64, ptr)
+    declare void @rain_str_bytes(ptr, ptr)
+    declare void @rain_str_from_bytes(ptr, ptr)
+    declare void @rain_array_open_gap(ptr, i64, i64)
+    declare void @rain_array_close_gap(ptr, i64, i64)
+    declare void @rain_array_append(ptr, i64, ptr, i64)
+    declare void @rain_array_concat(ptr, i64, ptr)
+    declare void @rain_array_free(ptr, i64)
+    declare void @rain_array_drop_strs(ptr)
+    declare void @rain_str_slice(ptr, ptr, i64, i64, ptr, ptr, ptr)
+    declare void @rain_str_split_ws(ptr, ptr)
+    declare void @rain_str_split(ptr, ptr, ptr)
+    declare void @rain_str_lines(ptr, ptr)
+    declare void @rain_str_chars(ptr, ptr)
+    declare i32 @rain_str_includes(ptr, ptr)
+    declare i64 @rain_str_index(ptr, ptr)
+    declare i32 @rain_str_starts_with(ptr, ptr)
+    declare i32 @rain_str_ends_with(ptr, ptr)
+    declare void @rain_str_strip(ptr, ptr)
+    declare void @rain_str_case(ptr, ptr, i32)
+    declare i32 @rain_char_case(i32, i32)
+    declare i32 @rain_char_prop(i32, i32)
+    declare i64 @rain_str_hash(ptr)
+    declare i64 @rain_str_hash_seeded(ptr, i64)
+    @rain_hash_key = external global i64
+    declare void @rain_str_append(ptr, ptr)
+    declare void @rain_str_clear(ptr)
+    declare noalias ptr @rain_box_alloc(i64) allocsize(0)
+    declare void @rain_box_free(ptr, i64)
+    declare ptr @rain_spawn_args(i64)
+    declare void @rain_spawn_args_free(ptr, i64)
+    declare ptr @rain_spawn(ptr, ptr, ptr, i64, ptr, i64)
+    declare void @rain_detach(ptr, ptr, i64, ptr)
+    declare void @rain_par_map(i64, ptr, ptr, ptr, i64, ptr)
+    declare void @rain_const_lock()
+    declare ptr @rain_lock_new()
+    declare void @rain_lock_acquire(ptr)
+    declare void @rain_lock_release(ptr)
+    declare void @rain_lock_free(ptr)
+    declare void @rain_const_unlock()
+    declare ptr @rain_scope_enter(i64, i64, i64)
+    declare void @rain_scope_cancel(ptr)
+    declare i64 @rain_scope_leave(ptr, ptr, ptr)
+    declare void @rain_fiber_fail()
+    declare void @rain_fiber_wait(ptr, ptr)
+    declare i32 @rain_fiber_join(ptr)
+    declare void @rain_fiber_release(ptr)
+    declare i32 @rain_sched_sleep(i64)
+    declare i32 @rain_sched_park()
+    declare void @rain_sched_unpark(i64)
+    declare i64 @rain_sched_current()
+    declare i32 @rain_sched_cancelled()
+    declare i64 @rain_net_listen(ptr, i64)
+    declare i64 @rain_net_local_port(i64)
+    declare i64 @rain_net_accept(i64)
+    declare i64 @rain_net_connect(ptr, i64)
+    declare i64 @rain_net_connect_ip(ptr, i64)
+    declare void @rain_net_resolve(ptr, ptr)
+    declare i64 @rain_net_connect_result(i64)
+    declare void @rain_net_read(ptr, i64, i64)
+    declare void @rain_net_read_bytes(ptr, i64, i64)
+    declare i64 @rain_net_status()
+    declare i64 @rain_net_write(i64, ptr, i64)
+    declare i64 @rain_net_write_bytes(i64, ptr, i64)
+    declare void @rain_net_close(i64)
+    declare void @rain_net_error_message(ptr, i64)
+    declare i32 @rain_net_wait(i64, i32)
+    declare i32 @rain_net_wait_until(i64, i32, i64)
+    declare i64 @rain_net_listen_unix(ptr, i64)
+    declare i64 @rain_net_connect_unix(ptr)
+    declare i64 @rain_net_unix_pair()
+    declare i64 @rain_net_socket_file_id(ptr)
+    declare i64 @rain_net_remove_socket_file(ptr, i64)
+    declare i64 @rain_net_listen_reuse_port(ptr, i64)
+    declare void @rain_net_peer_address(ptr, i64)
+    declare i64 @rain_net_peek_state(i64)
+    declare i64 @rain_net_bind_udp(ptr, i64)
+    declare i64 @rain_net_bind_udp_reuse_port(ptr, i64)
+    declare i64 @rain_net_receive_from(i64, ptr, ptr)
+    declare i64 @rain_net_send_to(i64, ptr, i64, ptr)
+    declare i64 @rain_net_duplicate(i64)
+    declare void @rain_fail_panic(i64, ptr)
+    declare void @rain_fail_contract(i64, ptr)
+    declare i32 @rain_personality(...)
+    declare ptr @rain_scope_mark()
+    declare void @rain_scope_unwind(ptr)
+    declare void @rain_arena_unwind(i64, i64)
+    declare void @rain_unborrow_unwind(ptr)
+    declare void @rain_fiber_caught(ptr)
+    declare void @rain_catch_enter(ptr)
+    declare void @rain_catch_leave(ptr)
+    declare void @rain_catch_panic(ptr, ptr, ptr)
+    declare i32 @rain_shared_poisoned(ptr)
+    declare void @rain_shared_clear_poison(ptr)
+    declare i32 @rain_lock_poisoned(ptr)
+    declare void @rain_lock_clear_poison(ptr)
+    declare { i8, i1 } @llvm.sadd.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.sadd.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+    declare { i8, i1 } @llvm.ssub.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.ssub.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+    declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+    declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.uadd.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
+    declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.usub.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.usub.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)
+    declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)
+    declare { i16, i1 } @llvm.umul.with.overflow.i16(i16, i16)
+    declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)
+    declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
+    declare double @llvm.pow.f64(double, double)
+    declare double @llvm.floor.f64(double)
+    declare double @llvm.ceil.f64(double)
+    declare double @llvm.round.f64(double)
+    declare double @llvm.roundeven.f64(double)
+    declare double @llvm.sqrt.f64(double)
+    declare float @llvm.pow.f32(float, float)
+    declare float @llvm.floor.f32(float)
+    declare float @llvm.ceil.f32(float)
+    declare float @llvm.round.f32(float)
+    declare float @llvm.roundeven.f32(float)
+    declare float @llvm.sqrt.f32(float)
+    declare double @llvm.sin.f64(double)
+    declare double @llvm.cos.f64(double)
+    declare double @llvm.tan.f64(double)
+    declare double @llvm.asin.f64(double)
+    declare double @llvm.acos.f64(double)
+    declare double @llvm.atan.f64(double)
+    declare double @llvm.sinh.f64(double)
+    declare double @llvm.cosh.f64(double)
+    declare double @llvm.tanh.f64(double)
+    declare double @llvm.exp.f64(double)
+    declare double @llvm.exp2.f64(double)
+    declare double @llvm.log.f64(double)
+    declare double @llvm.log2.f64(double)
+    declare double @llvm.log10.f64(double)
+    declare double @llvm.trunc.f64(double)
+    declare double @llvm.fabs.f64(double)
+    declare double @llvm.atan2.f64(double, double)
+    declare double @llvm.copysign.f64(double, double)
+    declare double @llvm.fma.f64(double, double, double)
+    declare double @llvm.ldexp.f64.i32(double, i32)
+    declare float @llvm.sin.f32(float)
+    declare float @llvm.cos.f32(float)
+    declare float @llvm.tan.f32(float)
+    declare float @llvm.asin.f32(float)
+    declare float @llvm.acos.f32(float)
+    declare float @llvm.atan.f32(float)
+    declare float @llvm.sinh.f32(float)
+    declare float @llvm.cosh.f32(float)
+    declare float @llvm.tanh.f32(float)
+    declare float @llvm.exp.f32(float)
+    declare float @llvm.exp2.f32(float)
+    declare float @llvm.log.f32(float)
+    declare float @llvm.log2.f32(float)
+    declare float @llvm.log10.f32(float)
+    declare float @llvm.trunc.f32(float)
+    declare float @llvm.fabs.f32(float)
+    declare float @llvm.atan2.f32(float, float)
+    declare float @llvm.copysign.f32(float, float)
+    declare float @llvm.fma.f32(float, float, float)
+    declare float @llvm.ldexp.f32.i32(float, i32)
+    DECLS_END
+
+  # The tag for a load or store of a place of type `t`: `ELEMENT` for an
+  # array element itself (the place's last step), if `t` gets one.
+  def self.place_tag(pl : Mir::Place, t : Mir::Ty) : String
+    if !pl.fields.empty? && pl.fields[pl.fields.size - 1] == Mir::INDEX
+      return Ir.element_tag(t)
+    end
+    ""
+  end
+
+  # The tag for loads and stores of an array element of this type.
+  def self.element_tag(t : Mir::Ty) : String
+    case t
+    in Mir::Ty::Prim(pr)
+      return Ir::ELEMENT if !pr.int_bits.nil?
+      case pr
+      in Mir::Prim::Float32, Mir::Prim::Float64, Mir::Prim::Bool, Mir::Prim::Char then return Ir::ELEMENT
+      else
+      end
+    else
+    end
+    ""
+  end
+
+  # Declarations of the runtime's `Os` operations (`Mir.os_ops`): a
+  # `String` or array result is written through a first pointer, `Bool`s
+  # pass as `i32`, and `String` and array arguments by pointer.
+  def self.os_decls : String
+    out = ""
+    Mir.os_ops.each do |o|
+      params = [] of String
+      ret = "void"
+      if o.ret == 'I'
+        ret = "i64"
+      elsif o.ret == 'B' || o.ret == 'i' || o.ret == 'C'
+        ret = "i32"
+      elsif o.ret == 'F'
+        ret = "double"
+      elsif o.ret == 'N'
+        ret = "void"
+      else
+        params << "ptr"
+      end
+      o.params.each_char do |k|
+        if k == 'I'
+          params << "i64"
+        elsif k == 'B' || k == 'i' || k == 'C'
+          params << "i32"
+        elsif k == 'F'
+          params << "double"
+        else
+          params << "ptr"
+        end
+      end
+      out << "declare #{ret} @rain_os_#{o.name}(#{params.join(", ")})\n"
+    end
+    out
+  end
+
+  # Runtime functions that never panic and never call Rain code, so a
+  # call to one can't unwind: it stays a `call` in a function with a
+  # landing pad, and its declaration is `nounwind`. Every other runtime
+  # function, and every Rain function, may unwind (SPEC §7). Helpers that
+  # drop values (`drop.T`, `free.T`) don't either: a panic inside
+  # `finalize` ends the program (`panic_unwinds` in the runtime).
+  def self.nounwind_list : Array(String)
+    [
+      "rain_str_drop",
+      "rain_str_clone",
+      "rain_str_concat",
+      "rain_str_add",
+      "rain_str_size",
+      "rain_str_eq",
+      "rain_str_cmp",
+      "rain_str_repeat",
+      "rain_char_to_s",
+      "rain_int_to_s",
+      "rain_float32_to_s",
+      "rain_str_cstr",
+      "rain_cstr_free",
+      "rain_str_from_c",
+      "rain_float_to_s",
+      "rain_float_to_i64",
+      "rain_float_to_i32",
+      "rain_int_pow",
+      "rain_int_shift",
+      "rain_puts",
+      "rain_at_exit",
+      "rain_arena_new",
+      "rain_arena_free",
+      "rain_arena_enter",
+      "rain_arena_leave",
+      "rain_alloc_at",
+      "rain_arena_top",
+      "rain_alloc_level",
+      "rain_array_reserve",
+      "rain_str_bytes",
+      "rain_str_from_bytes",
+      "rain_array_open_gap",
+      "rain_array_close_gap",
+      "rain_array_free",
+      "rain_array_drop_strs",
+      "rain_str_split_ws",
+      "rain_str_split",
+      "rain_str_lines",
+      "rain_str_chars",
+      "rain_str_includes",
+      "rain_str_index",
+      "rain_str_starts_with",
+      "rain_str_ends_with",
+      "rain_str_strip",
+      "rain_str_case",
+      "rain_char_case",
+      "rain_char_prop",
+      "rain_str_hash",
+      "rain_str_hash_seeded",
+      "rain_str_append",
+      "rain_str_clear",
+      "rain_box_alloc",
+      "rain_box_free",
+      "rain_spawn_args",
+      "rain_spawn_args_free",
+      "rain_const_lock",
+      "rain_const_unlock",
+      "rain_lock_new",
+      "rain_lock_release",
+      "rain_scope_enter",
+      "rain_scope_cancel",
+      "rain_unborrow",
+      "rain_sched_current",
+      "rain_sched_cancelled",
+      "rain_sched_unpark",
+      "rain_net_listen",
+      "rain_net_local_port",
+      "rain_net_accept",
+      "rain_net_connect",
+      "rain_net_connect_ip",
+      "rain_net_connect_result",
+      "rain_net_status",
+      "rain_net_close",
+      "rain_net_error_message",
+      "rain_net_listen_unix",
+      "rain_net_connect_unix",
+      "rain_net_unix_pair",
+      "rain_net_socket_file_id",
+      "rain_net_remove_socket_file",
+      "rain_net_listen_reuse_port",
+      "rain_net_peek_state",
+      "rain_net_bind_udp",
+      "rain_net_bind_udp_reuse_port",
+      "rain_net_receive_from",
+      "rain_net_send_to",
+      "rain_net_duplicate",
+      "rain_scope_mark",
+      "rain_arena_unwind",
+      "rain_unborrow_unwind",
+      "rain_fiber_caught",
+      "rain_catch_enter",
+      "rain_catch_leave",
+      "rain_catch_panic",
+      "rain_shared_poisoned",
+      "rain_shared_clear_poison",
+      "rain_lock_poisoned",
+      "rain_lock_clear_poison",
+    ]
+  end
+  def self.libm_list : Array(String)
+    [
+      "asinh",
+      "asinhf",
+      "acosh",
+      "acoshf",
+      "atanh",
+      "atanhf",
+      "expm1",
+      "expm1f",
+      "log1p",
+      "log1pf",
+      "cbrt",
+      "cbrtf",
+      "erf",
+      "erff",
+      "erfc",
+      "erfcf",
+      "tgamma",
+      "tgammaf",
+      "hypot",
+      "hypotf",
+      "lgamma_r",
+      "lgammaf_r",
+      "j0",
+      "j1",
+      "jn",
+      "y0",
+      "y1",
+      "yn",
+    ]
+  end
+
+  # Rust's `NOUNWIND` and `LIBM` together, as a set.
+  def self.no_unwind_set : Set(String)
+    s = Set(String).new
+    Ir.nounwind_list.each { |n| s << n }
+    Ir.libm_list.each { |n| s << n }
+    s
+  end
+
+  # Whether a call to `callee` (a symbol as the IR names it, quotes
+  # removed) can't unwind, so it needn't be an `invoke`. Rust takes the
+  # module; here its two sets: `NOUNWIND` and `LIBM` (`Ir.no_unwind_set`)
+  # and the C functions of `lib` blocks.
+  def self.call_nounwind(known : Set(String), c_functions : Set(String), callee : String) : Bool
+    callee.starts_with?("llvm.") || callee.starts_with?("drop.") || callee.starts_with?("free.") || known.includes?(callee) || c_functions.includes?(callee)
+  end
+
+  # The C math library's name for intrinsic `name` of float type `t`
+  # (C's `float` versions end in `f`).
+  def self.libm_name(name : String, t : Mir::Prim) : String
+    base = name.clone
+    if name == "gamma"
+      base = "tgamma"
+    elsif name == "lgamma"
+      base = "lgamma_r"
+    elsif name == "bessel_j0"
+      base = "j0"
+    elsif name == "bessel_j1"
+      base = "j1"
+    elsif name == "bessel_jn"
+      base = "jn"
+    elsif name == "bessel_y0"
+      base = "y0"
+    elsif name == "bessel_y1"
+      base = "y1"
+    elsif name == "bessel_yn"
+      base = "yn"
+    end
+    if t == Mir::Prim::Float32
+      return "lgammaf_r" if base == "lgamma_r"
+      return "#{base}f"
+    end
+    base
+  end
+
+  # The callee of an IR `call` instruction's text after `call `: a
+  # global's name without `@` and quotes, or nil for a call through a
+  # pointer.
+  def self.callee_of(rest : String) : String?
+    at = -1_i64
+    i = 0
+    while i < rest.bytesize
+      b = rest.byte_at(i)
+      if b == 64_u8 || b == 37_u8
+        at = i
+        break
+      end
+      i += 1
+    end
+    return nil if at < 0
+    return nil if rest.byte_at(at) != 64_u8
+    if at + 1 < rest.bytesize && rest.byte_at(at + 1) == 34_u8
+      q = at + 2
+      if e = rest.byte_index("\"", q)
+        return rest.byte_slice(q, e - q)
+      end
+      return nil
+    end
+    if e = rest.byte_index("(", at + 1)
+      return rest.byte_slice(at + 1, e - at - 1)
+    end
+    nil
+  end
+
+  # How a patch registers `@rain_dev_patch` to run when it's loaded.
+  # Patches are only built for the machine `rain dev` runs on, so the host
+  # decides. On ELF, LLVM puts `llvm.global_ctors` in `.ctors`, which
+  # glibc's loader on aarch64 never runs: there the pointer goes straight
+  # into `.init_array`, kept by `llvm.used`.
+  # Rust decides by the compiler's own target (`cfg!`); Rain can't ask,
+  # so the caller says (`Gen#host_macos`).
+  def self.patch_constructor(macos : Bool) : String
+    if macos
+      return "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @rain_dev_patch, ptr null }]"
+    end
+    "@rain_dev_patch.init = internal constant ptr @rain_dev_patch, section \".init_array\", align 8\n@llvm.used = appending global [1 x ptr] [ptr @rain_dev_patch.init], section \"llvm.metadata\""
+  end
+
+  # Marks declarations that can't unwind `nounwind` (`NOUNWIND`, `LIBM`,
+  # C functions); with `panic: abort` (`Unit#panic_abort`), every
+  # declaration and definition, so no function gets unwind tables.
+  def self.mark_nounwind(ir : String, unwind : Bool, known : Set(String), c : Set(String)) : String
+    out = ""
+    Ir.each_line(ir) do |line|
+      if line.starts_with?("declare ")
+        out << line
+        name = ""
+        if c_name = Ir.callee_of(line.byte_slice(8, line.bytesize - 8))
+          name = c_name
+        end
+        if !unwind || known.includes?(name) || c.includes?(name)
+          out << " nounwind"
+        end
+      elsif !unwind && line.starts_with?("define ") && line.ends_with?(" {")
+        out << line.byte_slice(0, line.bytesize - 2)
+        out << " nounwind {"
+      else
+        out << line
+      end
+      out << "\n"
+    end
+    out
+  end
+
+  # Rust's `str::lines`: each line without its `\n` (or `\r\n`); a last
+  # line without a newline counts, an empty text has none.
+  def self.each_line(text : String, & : String -> Nil)
+    start = 0_i64
+    n = text.bytesize
+    while start < n
+      e = n
+      if nl = text.byte_index("\n", start)
+        e = nl
+      end
+      stop = e
+      stop -= 1 if stop > start && text.byte_at(stop - 1) == 13_u8
+      yield text.byte_slice(start, stop - start)
+      start = e + 1
+    end
+  end
+
+  # `escape_bytes` of a string's bytes: printable ASCII but `"` and `\`
+  # as it is, everything else `\XX`.
+  def self.escape_str(s : String) : String
+    o = ""
+    i = 0
+    while i < s.bytesize
+      Ir.escape_byte(mut o, s.byte_at(i))
+      i += 1
+    end
+    o
+  end
+
+  # Rust's `escape_bytes`.
+  def self.escape_bytes(s : Array(UInt8)) : String
+    o = ""
+    s.each { |b| Ir.escape_byte(mut o, b) }
+    o
+  end
+
+  # One byte of `escape_bytes`.
+  def self.escape_byte(mut o : String, b : UInt8) : Nil
+    if (b >= 33_u8 && b <= 126_u8 && b != 34_u8 && b != 92_u8) || b == 32_u8
+      o << b.to_i64.chr.to_s
+    else
+      o << "\\"
+      o << b.to_s(16, precision: 2, upcase: true)
+    end
+  end
+end
+
+# How a parameter is passed.
+@[Derive(Eq, Clone)]
+enum Abi
+  # The value itself.
+  Value
+  # A pointer to the caller's place (a borrow).
+  Pointer
+  # A pointer to a copy the caller made for the call, which the callee
+  # owns: a big inline array passed by value (see `Gen#big`), which LLVM
+  # would otherwise pass element by element.
+  Owned
+end
+
+# One module being generated (Rust's `Module`) and the function being
+# generated in it (Rust's `FnGen`): see this file's header.
+struct Gen
+  # The source map (Rust's `Module::map`); sites read it.
+  property map : Diagnostics::SourceMap
+  # `RAIN_KEEP_CHECKS=1`: keep every check the MIR proves can't fail
+  # (Rust's `crate::keep_checks()`).
+  property keep_checks : Bool = false
+  # `NOUNWIND` and `LIBM` (`Ir.no_unwind_set`).
+  property known : Set(String) = Ir.no_unwind_set
+  # Whether the compiler runs on macOS (Rust's `cfg!(target_os =
+  # "macos")`), which decides how a patch registers its constructor.
+  property host_macos : Bool = true
+
+  # ----- the unit (Rust's `Module`) -----
+
+  # Functions defined in this unit.
+  property here : Set(Int64) = Set(Int64).new
+  # The symbols this unit defines or copies in: two functions may share
+  # one (the same generic instance reached twice), and a unit defines
+  # each symbol once.
+  property symbols : Set(String) = Set(String).new
+  # C strings by text: their global's name.
+  property cstrs : Hash(String, String) = {} of String => String
+  # Global constant definitions.
+  property consts : String = ""
+  # String literals by text: their global's name.
+  property lits : Hash(String, String) = {} of String => String
+  # Sites made so far.
+  property sites : Int64 = 0
+  # Counter for `@.exitsites` tables (`exit_sites!`).
+  property exit_tables : Int64 = 0
+  # Declarations of functions and constants defined elsewhere.
+  property decls : Hir::SortedMap(String, String) = Hir::SortedMap(String, String).new
+  # Drop and clone helpers, by name.
+  property helpers : Hir::SortedMap(String, String) = Hir::SortedMap(String, String).new
+  # Functions from other units copied in for inlining, and those still
+  # to generate.
+  property copies : Set(Int64) = Set(Int64).new
+  property pending : Array(Mir::FnId) = [] of Mir::FnId
+  # The dev flavor (`Unit#dev`).
+  property dev : Bool = false
+  # Panic sites relative to their functions (`Unit#relative_sites`).
+  property relative : Bool = false
+  # Frame tables and safe points for `rain dev --api` (`Unit#inspect`).
+  property inspect : Bool = false
+  # For a patch, what it replaces (`Unit#patch`).
+  property patch : Patch? = nil
+  # A patch's replaced bodies and the symbols whose slots they take.
+  property patch_inits : Array({String, String}) = [] of {String, String}
+  # Constants whose values are known when compiling (fold.rn).
+  property folded : Hash(Int64, Mir::Const?) = {} of Int64 => Mir::Const?
+  # Linkage of the function being generated (`available_externally `
+  # for a copy).
+  property linkage : String = ""
+  # The drop this unit belongs to.
+  property drop : Int64 = 0
+  # The target's pointer size in bytes.
+  property ptr : UInt64 = 8_u64
+  # Function definitions (Rust's `Module::body`).
+  property defs : String = ""
+  # A panic unwinds (`Unit#panic_abort` is off): functions that own
+  # something get landing pads (SPEC §7).
+  property unwind : Bool = true
+  # The C functions of `lib` blocks: C doesn't unwind.
+  property c_functions : Set(String) = Set(String).new
+
+  # ----- the function being generated (Rust's `FnGen`) -----
+
+  # How each parameter is passed (Rust's `FnGen::abi`).
+  property fabi : Array(Abi) = [] of Abi
+  # Instructions after the entry block.
+  property out : String = ""
+  # `alloca`s (and parameter stores), placed in the entry block.
+  property allocas : String = ""
+  # Counter for value and label names.
+  property n : Int64 = 0
+  property reachable : Array(Bool) = [] of Bool
+  # The site of the statement being generated (Rust's `FnGen::site`).
+  # It's written to the frame's stack slot only where it can matter:
+  # before a call (the caller's line in a stack trace) and in a panic's
+  # cold path.
+  property cur_site : String? = nil
+  # It has a `call_catching`, whose `invoke` needs the personality.
+  property catches : Bool = false
+  # The cold block `fail_branch!` started last.
+  property cold : String = ""
+  # Whether the function gets a landing pad: the body then marks where
+  # each MIR statement's code starts (`; @pos B I` lines, which
+  # `landing_pad!` takes out), so it can tell which statements may
+  # unwind.
+  property marks : Bool = false
+  # The MIR statement being generated: (block, index; the block's length
+  # for its terminator).
+  property pos : {Int64, Int64} = {0_i64, 0_i64}
+  # The statements that may unwind: a call that may unwind, or a check
+  # that may panic.
+  property unwinds : Array({Int64, Int64}) = [] of {Int64, Int64}
+  # The checks the MIR proves can't fail, per block and statement
+  # (`Mir::Proven.find`).
+  property proof : Array(Array(UInt8))? = nil
+  # Lent locals that only ever read one constant holding a big inline
+  # array (`big`): they are the constant's global itself (Rust's
+  # `FnGen::global_locals`).
+  property glocals : Hash(Int64, String) = {} of Int64 => String
+  # In a function with a landing pad, its panic paths, merged: one block
+  # per runtime function that each check's cold block branches to
+  # (`fail_blocks!`).
+  property fails : Array(FailGroup) = [] of FailGroup
+
+  # A generator for units of a program whose sources are `map`.
+  def self.make(own map : Diagnostics::SourceMap, keep_checks : Bool) : Gen
+    Gen.new(map: map, keep_checks: keep_checks)
+  end
+
+  # Rust's `Module` literal in `unit_ir`: a fresh unit.
+  def start_unit!(p : Mir::Program, unit : Unit) : Nil
+    @here = Set(Int64).new
+    unit.funcs.each { |id| @here << id.index }
+    @symbols = Set(String).new
+    unit.funcs.each { |id| @symbols << p.funcs[id.index].symbol }
+    @cstrs = {} of String => String
+    @consts = ""
+    @lits = {} of String => String
+    @sites = 0
+    @exit_tables = 0
+    @decls = Hir::SortedMap(String, String).new
+    @helpers = Hir::SortedMap(String, String).new
+    @copies = Set(Int64).new
+    @pending = [] of Mir::FnId
+    @linkage = ""
+    @drop = unit.drop
+    @ptr = unit.ptr_size
+    @dev = unit.dev
+    @relative = unit.relative_sites
+    @inspect = unit.inspect
+    @patch = unit.patch.clone
+    @patch_inits = [] of {String, String}
+    @folded = {} of Int64 => Mir::Const?
+    @defs = ""
+    @unwind = !unit.panic_abort
+    @c_functions = Set(String).new
+    p.externs.each { |e| @c_functions << e.c_name }
+  end
+
+  # Rust's `FnGen` literal in `function`: a fresh function.
+  def start_fn!(own abi : Array(Abi), own reachable : Array(Bool), own glocals : Hash(Int64, String), own proof : Array(Array(UInt8))?) : Nil
+    @fabi = abi
+    @out = ""
+    @allocas = ""
+    @n = 0
+    @reachable = reachable
+    @cur_site = nil
+    @catches = false
+    @cold = ""
+    @fails = [] of FailGroup
+    @marks = false
+    @pos = {0_i64, 0_i64}
+    @unwinds = [] of {Int64, Int64}
+    @glocals = glocals
+    @proof = proof
+  end
+
+  # The IR of one unit (Rust's `unit_ir`; its `all` isn't used).
+  def unit_ir!(p : Mir::Program, unit : Unit) : String
+    start_unit!(p, unit)
+    # A patch's replacements aren't the program's definitions of their
+    # symbols: calls to them (recursion too) go to the trampolines.
+    if pt = unit.patch
+      pt.replaces.each do |id, sym|
+        @here.delete!(id)
+        @symbols.delete!(sym)
+      end
+    end
+    ids = unit.funcs.map { |x| x.index }
+    ids.sort!
+    ids.each { |id| function!(p, Mir::FnId.new(id)) }
+    if !unit.tests.empty?
+      # `rain_run_test(i)` runs test i on this thread's call stack, as
+      # `rain_main` runs main.
+      cases = ""
+      arms = ""
+      i = 0
+      while i < unit.tests.size
+        if t = unit.tests[i]
+          use_fn!(p, t)
+          cases << " i64 #{i}, label %t#{i}"
+          arms << "t#{i}:\n  call #{ty(p, p.funcs[t.index].ret)} @\"#{p.funcs[t.index].symbol}\"(i64 0, ptr %stack)\n  ret void\n"
+        end
+        i += 1
+      end
+      @defs << "define void @rain_run_test(i64 %i) {\n  %stack = load ptr, ptr @rain_stack_base\n  switch i64 %i, label %none [#{cases} ]\n#{arms}none:\n  ret void\n}\n\n"
+    end
+    # `@[Export]`: a C-ABI function for each exported function here, and
+    # the library's `NAME_free_string` with the first one (SPEC §12).
+    k = 0
+    while k < p.exports.size
+      id = p.exports[k][0]
+      if @here.includes?(id.index) && @patch.nil?
+        export_wrapper!(p, id, p.exports[k][1])
+        if k == 0
+          @defs << "define void @\"#{p.drops[0].name}_free_string\"(ptr %p) {\n  call void @rain_cstr_free(ptr %p)\n  ret void\n}\n\n"
+        end
+      end
+      k += 1
+    end
+    # Small functions from other units this one calls, for inlining.
+    while !@pending.empty?
+      pid = @pending[@pending.size - 1]
+      @pending.pop!
+      @linkage = "available_externally "
+      function!(p, pid)
+      @linkage = ""
+    end
+    # Constants whose initializer is in this unit own their storage.
+    g = 0
+    while g < p.globals.size
+      init = p.globals[g][1]
+      lty = ty(p, p.funcs[init.index].ret)
+      sym = p.funcs[init.index].symbol
+      if @here.includes?(init.index) && @patch.nil?
+        @consts << "@\"#{sym}.value\" = global #{lty} zeroinitializer\n"
+        @consts << "@\"#{sym}.init\" = global i8 0\n"
+      elsif @decls.has_key?("global #{g}")
+        @consts << "@\"#{sym}.value\" = external global #{lty}\n"
+        @consts << "@\"#{sym}.init\" = external global i8\n"
+      end
+      g += 1
+    end
+    if main = p.main
+      if @here.includes?(main.index) && @patch.nil?
+        @defs << "define void @rain_main() {\n  %stack = load ptr, ptr @rain_stack_base\n  call #{ty(p, p.funcs[main.index].ret)} @\"#{p.funcs[main.index].symbol}\"(i64 0, ptr %stack)\n  ret void\n}\n\n"
+      end
+    end
+    # An eval snippet's entry: its parameters from a stopped frame's
+    # table.
+    if e = unit.eval_entry
+      eval_entry!(p, e, p.funcs[e.func.index])
+    end
+    # The embedded files (SPEC §11), sorted by id as the runtime's search
+    # expects: their contents, or in a dev build the path to read.
+    if unit.embeds
+      embed_table!(p, dev: unit.dev)
+    end
+    # A patch's constructor points the slots at the new bodies when the
+    # running program loads it.
+    if !@patch_inits.empty?
+      stores = ""
+      @patch_inits.each do |pi|
+        @consts << "@\"#{pi[1]}.slot\" = external global ptr\n"
+        stores << "  store atomic ptr @\"#{pi[0]}\", ptr @\"#{pi[1]}.slot\" release, align 8\n"
+      end
+      @defs << "define internal void @rain_dev_patch() {\nentry:\n#{stores}  ret void\n}\n\n#{Ir.patch_constructor(@host_macos)}\n\n"
+    end
+    out = "; Rain unit #{unit.name}\n"
+    # WASM has one thread: the runtime's per-thread globals are plain.
+    if @ptr == 4_u64
+      out << Ir::DECLS.gsub_str(" thread_local global", " global")
+    else
+      out << Ir::DECLS
+    end
+    out << Ir.os_decls
+    if @inspect
+      out << "@rain_dev_pause = external global i8\ndeclare void @rain_dev_park(i64, ptr)\ndeclare void @rain_dev_seen(ptr)\n"
+    end
+    out << "\n"
+    out << @consts
+    @decls.values.each do |d|
+      if !d.empty?
+        out << d
+        out << "\n"
+      end
+    end
+    out << "\n"
+    out << @defs
+    @helpers.values.each { |h| out << h }
+    out << Ir::METADATA
+    Ir.mark_nounwind(out, @unwind, @known, @c_functions)
+  end
+
+  # `unit_ir`'s eval snippet entry (`Unit#eval_entry`): a C function
+  # calling `f` with its parameters read from a stopped frame's table.
+  private def eval_entry!(p : Mir::Program, e : EvalEntry, f : Mir::Function) : Nil
+    # A snippet that replaces an earlier one is called through its
+    # trampoline, in the program.
+    use_fn!(p, e.func)
+    sig = signature(p, f)
+    abi = abi(p, f)
+    body = ""
+    args = ["i64 0", "ptr %stack"]
+    i = 0
+    while i < sig[1].size && i < abi.size
+      t = sig[1][i]
+      k = i < e.slots.size ? e.slots[i] : 0_i64
+      body << "  %e#{i}a = getelementptr inbounds ptr, ptr %table, i64 #{k}\n  %e#{i}p = load ptr, ptr %e#{i}a\n"
+      case abi[i]
+      in Abi::Pointer
+        args << "ptr %e#{i}p"
+      in Abi::Value
+        body << "  %e#{i} = load #{t}, ptr %e#{i}p\n"
+        args << "#{t} %e#{i}"
+      in Abi::Owned
+        # The snippet owns a copy of the frame's value.
+        lt = ty(p, f.locals[i].ty)
+        size = size_align(p, f.locals[i].ty)[0]
+        body << "  %e#{i} = alloca #{lt}\n  call void @llvm.memcpy.p0.p0.i64(ptr %e#{i}, ptr %e#{i}p, i64 #{size}, i1 false)\n"
+        args << "ptr %e#{i}"
+      end
+      i += 1
+    end
+    call = "%r = call #{sig[0]}"
+    if ret_out(p, f)
+      rt = ty(p, f.ret)
+      body << "  %out = alloca #{rt}\n"
+      args << "ptr %out"
+      call = "call void"
+    end
+    @defs << "define void @\"#{e.name}\"(ptr %table) {\nentry:\n  call void @rain_export_enter()\n  %stack = load ptr, ptr @rain_stack_base\n#{body}  #{call} @\"#{f.symbol}\"(#{args.join(", ")})\n  ret void\n}\n\n"
+  end
+
+  # `unit_ir`'s table of embedded files.
+  private def embed_table!(p : Mir::Program, dev : Bool) : Nil
+    rows = [] of String
+    i = 0
+    while i < p.embeds.size
+      id = p.embeds[i].id
+      @consts << "@rain_embed_id.#{i} = private unnamed_addr constant [#{id.bytesize} x i8] c\"#{Ir.escape_str(id)}\"\n"
+      data = "null"
+      len = 0_i64
+      disk = "null"
+      if dev
+        path = p.embeds[i].path
+        @consts << "@rain_embed_disk.#{i} = private unnamed_addr constant [#{path.bytesize + 1} x i8] c\"#{Ir.escape_str(path)}\\00\"\n"
+        disk = "@rain_embed_disk.#{i}"
+      else
+        @consts << "@rain_embed_data.#{i} = private unnamed_addr constant [#{p.embeds[i].bytes.size} x i8] c\"#{Ir.escape_bytes(p.embeds[i].bytes)}\"\n"
+        data = "@rain_embed_data.#{i}"
+        len = p.embeds[i].bytes.size
+      end
+      rows << "%RainEmbed { ptr @rain_embed_id.#{i}, i64 #{id.bytesize}, ptr #{data}, i64 #{len}, ptr #{disk} }"
+      i += 1
+    end
+    @consts << "%RainEmbed = type { ptr, i64, ptr, i64, ptr }\n@rain_embed_table = constant [#{rows.size} x %RainEmbed] [#{rows.join(", ")}]\n@rain_embed_count = constant i64 #{rows.size}\n"
+  end
+end
+
+# The returns of a function and their drops (`Gen#exit_plan`; ir.rs
+# lines 2824-2879, with `ExitBlock`, `ExitNode` and `FailGroup`).
+@[Derive(Clone)]
+struct ExitPlan
+  # Each returning block that ends with drops, by index (Rust's
+  # `BTreeMap`, only looked up).
+  property blocks : Hash(Int64, ExitBlock) = {} of Int64 => ExitBlock
+  # The shared drops: each drops one local, then goes on.
+  property nodes : Array(ExitNode) = [] of ExitNode
+  # How many returns jump to them.
+  property count : Int64 = 0
+  # Whether the returns share their drops (two or more drop something);
+  # otherwise each drops its own `kept` in place.
+  property shared : Bool = false
+  # Whether a shared drop may run `finalize`, whose panic reports the
+  # return it came from, at a node returns at different places come
+  # through: each return then records its number.
+  property indexed : Bool = false
+end
+
+# A returning block of an `ExitPlan`.
+@[Derive(Clone)]
+struct ExitBlock
+  # Its drops start at this statement.
+  property tail : Int64 = 0
+  # Those that may have something to drop.
+  property kept : Array(Int64) = [] of Int64
+  # Its first shared drop, if the drops are shared and it has any.
+  property entry : Int64? = nil
+  # Its number among the returns that jump to shared drops.
+  property index : Int64 = 0
+end
+
+# One shared drop of an `ExitPlan`.
+@[Derive(Clone)]
+struct ExitNode
+  property local : Mir::Local
+  property ty : Mir::Ty
+  # The next drop, or nil for the return.
+  property next_node : Int64? = nil
+  # The returns that come through here, and the span of each one's drop
+  # of this local.
+  property sites : Array({Int64, Diagnostics::Span}) = [] of {Int64, Diagnostics::Span}
+
+  # Whether the returns through here drop it at different places.
+  def many_sites : Bool = @sites.any? { |s| s[1] != @sites[0][1] }
+end
+
+# The cold blocks that panic through one `rain_fail_*` function: the
+# block that calls it takes the site and the values as phis.
+@[Derive(Clone)]
+struct FailGroup
+  property callee : String
+  # The arguments' types (after the depth).
+  property tys : Array(String) = [] of String
+  # Each cold block: its label and its arguments.
+  property from : Array({String, Array(String)}) = [] of {String, Array(String)}
+end

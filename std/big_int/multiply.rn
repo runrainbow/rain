@@ -1,0 +1,170 @@
+# Products of long numbers.
+
+require "./limbs"
+require "./rows"
+
+private module Multiply
+  # From this many limbs in the shorter factor, splitting saves more than
+  # it costs (measured; bench/thresholds.py). A square's rows are half as
+  # long, so there it's later.
+  private SPLIT = 32_i64
+  private SQUARE_SPLIT = 48_i64
+
+  # The product of two magnitudes.
+  def self.product(a : Array(UInt64), b : Array(UInt64)) : Array(UInt64)
+    return square(a) if a.size == b.size && Limbs.compare(a, b) == 0
+    r = Limbs.zeros(a.size + b.size)
+    product!(mut r, 0, a, 0, a.size, b, 0, b.size)
+    Limbs.trim!(mut r)
+    r
+  end
+
+  # A magnitude times itself.
+  def self.square(a : Array(UInt64)) : Array(UInt64)
+    r = Limbs.zeros(a.size * 2)
+    spare = [] of Array(UInt64)
+    square!(mut r, 0, a, 0, a.size, mut spare)
+    Limbs.trim!(mut r)
+    r
+  end
+
+  # Writes the product of `a_count` limbs of `a` and `b_count` of `b` to as
+  # many limbs of `r` from `at` as both have together.
+  def self.product!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, a_count : Int64, b : Array(UInt64), b_at : Int64, b_count : Int64)
+    spare = [] of Array(UInt64)
+    multiply!(mut r, at, a, a_at, a_count, b, b_at, b_count, mut spare)
+  end
+
+  # An array of at least `count` limbs: the last of `spare`, where whoever
+  # took it before put it back, or a new one. Splitting needs one at each
+  # depth: this way that's one allocation each, not one for every product.
+  private def self.take!(mut spare : Array(Array(UInt64)), count : Int64) : Array(UInt64)
+    used = spare.pop!
+    used && used.size >= count ? used : Limbs.zeros(count)
+  end
+
+  # `product!` with arrays to work with.
+  private def self.multiply!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, a_count : Int64, b : Array(UInt64), b_at : Int64, b_count : Int64, mut spare : Array(Array(UInt64))) : Nil
+    if a_count < b_count
+      multiply!(mut r, at, b, b_at, b_count, a, a_at, a_count, mut spare)
+    elsif b_count < SPLIT
+      Rows.product!(mut r, at, a, a_at, a_count, b, b_at, b_count)
+    elsif b_count <= (a_count + 1) // 2
+      # Pieces of the long one, each as long as the short one, so that each
+      # product can be cut in halves.
+      Limbs.clear!(mut r, at, a_count + b_count)
+      part = take!(mut spare, b_count * 2)
+      done = 0
+      while done < a_count
+        count = Math.min(b_count, a_count - done)
+        multiply!(mut part, 0, a, a_at + done, count, b, b_at, b_count, mut spare)
+        Limbs.add!(mut r, at + done, part, 0, count + b_count)
+        done += count
+      end
+      spare << part
+    else
+      # Karatsuba's way: with both factors cut after `half` limbs,
+      #
+      #     (a1 X + a0) (b1 X + b0) = a1 b1 X² + (a1 b1 + a0 b0 - (a0 - a1) (b0 - b1)) X + a0 b0
+      #
+      # which takes three products of half the length, not four.
+      half = (a_count + 1) // 2
+      both = half * 2
+      a_less = gap!(mut r, at, a, a_at, a_count, half)
+      b_less = gap!(mut r, at + half, b, b_at, b_count, half)
+      cross = take!(mut spare, both)
+      multiply!(mut cross, 0, r, at, half, r, at + half, half, mut spare)
+      multiply!(mut r, at, a, a_at, half, b, b_at, half, mut spare)
+      multiply!(mut r, at + both, a, a_at + half, a_count - half, b, b_at + half, b_count - half, mut spare)
+      join!(mut r, at, half, a_count + b_count, cross, minus: a_less == b_less)
+      spare << cross
+    end
+  end
+
+  # `multiply!` for `count` limbs times themselves.
+  private def self.square!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, count : Int64, mut spare : Array(Array(UInt64))) : Nil
+    if count < SQUARE_SPLIT
+      Rows.square!(mut r, at, a, a_at, count)
+      return
+    end
+    half = (count + 1) // 2
+    both = half * 2
+    gap!(mut r, at, a, a_at, count, half)
+    cross = take!(mut spare, both)
+    square!(mut cross, 0, r, at, half, mut spare)
+    square!(mut r, at, a, a_at, half, mut spare)
+    square!(mut r, at + both, a, a_at + half, count - half, mut spare)
+    join!(mut r, at, half, count * 2, cross, minus: true)
+    spare << cross
+  end
+
+  # Writes how far the first `half` of `count` limbs and the rest are apart,
+  # `half` limbs. Whether the first ones are less.
+  private def self.gap!(mut r : Array(UInt64), at : Int64, a : Array(UInt64), a_at : Int64, count : Int64, half : Int64) : Bool
+    borrow = 0_u64
+    i = 0
+    while i < half
+      x = a[a_at + i]
+      y = half + i < count ? a[a_at + half + i] : 0_u64
+      part = x &- y
+      r[at + i] = part &- borrow
+      borrow = part < borrow ? 1_u64 : 0_u64
+      borrow = 1 if x < y
+      i += 1
+    end
+    # Below zero: turn it round.
+    Limbs.negate!(mut r, at, half) if borrow != 0
+    borrow != 0
+  end
+
+  # The end of Karatsuba's way. The `count` limbs of `r` from `at` hold
+  # a0 b0 in the first two halves and a1 b1 in the rest; the product of the
+  # gaps, in `cross`, is taken from the middle or added to it.
+  #
+  # The middle's lower half goes to the second half of `r` and its upper half
+  # to the third, and both have the second and third of now in them: so both
+  # are worked out in one pass, each with a carry of its own.
+  private def self.join!(mut r : Array(UInt64), at : Int64, half : Int64, count : Int64, cross : Array(UInt64), minus : Bool)
+    second = at + half
+    third = second + half
+    fourth = third + half
+    stop = at + count
+    # Taking a number away is adding it with all its bits turned, and 1; and
+    # then the carry is 1 too many.
+    turn = minus ? UInt64::MAX : 0_u64
+    shared_carry = 0_u64
+    low_carry = turn & 1
+    high_carry = turn & 1
+    i = 0
+    while i < half
+      Limbs.sum(r[second + i], r[third + i], shared_carry) do |shared, carry|
+        shared_carry = carry
+        Limbs.sum(shared, r[at + i], low_carry) do |part, first|
+          Limbs.sum(part, cross[i] ^ turn, 0) do |total, more|
+            r[second + i] = total
+            low_carry = first &+ more
+          end
+        end
+        top = fourth + i < stop ? r[fourth + i] : 0_u64
+        Limbs.sum(shared, top, high_carry) do |part, first|
+          Limbs.sum(part, cross[half + i] ^ turn, 0) do |total, more|
+            r[third + i] = total
+            high_carry = first &+ more
+          end
+        end
+      end
+      i += 1
+    end
+    settle!(mut r, third, stop - third, shared_carry &+ low_carry, minus)
+    settle!(mut r, fourth, stop - fourth, shared_carry &+ high_carry, minus)
+  end
+
+  # Adds a carry to `count` limbs, less 1 with `minus`.
+  private def self.settle!(mut r : Array(UInt64), at : Int64, count : Int64, carry : UInt64, minus : Bool)
+    if minus && carry == 0
+      Limbs.borrow!(mut r, at, count, 1)
+    else
+      Limbs.carry!(mut r, at, count, minus ? carry - 1 : carry)
+    end
+  end
+end

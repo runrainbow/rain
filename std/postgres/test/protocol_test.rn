@@ -1,0 +1,285 @@
+# What comes after the login, against a fake server that lies.
+require "postgres"
+require "./helper"
+require "./fake"
+
+BAD_ANSWER = "Postgres protocol error: "
+
+test "the fake server's plain answer is what the driver reads" do
+  t = answered([rows_of(["a", "b"])])
+  assert_eq(t.said, "a,b")
+  assert_eq(t.letters, "-PBDES")
+  assert_eq(t.messages[0].body, number(196_608, 4) + ended("user") + ended("ada") + ended("client_encoding") + ended("UTF8") + [0_u8])
+  # Any letter case of the same: rows in pieces, notices between.
+  whole = all([msg("1"), notice("x"), msg("2"), setting("a", "b"), columns([column("c", 25)]), row(["a"]), msg("A", number(1, 4) + ended("ch") + ended("p")), row(["b"]), done("SELECT 2"), notice("y"), ready])
+  steps = welcome + [Step::Command]
+  whole.each { |b| steps << Step::Send([b]) }
+  steps << Step::Wait
+  assert_eq(talk(steps) { |o| asked(o) }.said, "a,b")
+end
+
+# ----- 5. lengths and counts -----
+
+test "lengths that can't be end the connection" do
+  cases = {
+    "length 0" => "D".bytes + number(0, 4),
+    "length 3" => "D".bytes + number(3, 4),
+    "row without a count" => msg("D"),
+    "too few values" => msg("D", number(0, 2)),
+    "too many values" => msg("D", number(2, 2) + number(4_294_967_295, 4) + number(4_294_967_295, 4)),
+    "a count of 65535" => msg("D", number(65_535, 2) + number(1, 4) + "a".bytes),
+    "a value longer than the message" => msg("D", number(1, 2) + number(2, 4) + "a".bytes),
+    "a value of 2 GB" => msg("D", number(1, 2) + number(2_147_483_647, 4) + "a".bytes),
+    "a value of -2 bytes" => msg("D", number(1, 2) + number(4_294_967_294, 4)),
+    "a value of -2^31 bytes" => msg("D", number(1, 2) + number(2_147_483_648, 4)),
+    "bytes left over" => msg("D", number(1, 2) + number(1, 4) + "ab".bytes),
+    "half a length" => msg("D", number(1, 2) + number(0, 2)),
+  }
+  cases.each do |name, bytes|
+    before = peak_memory
+    t = answered([all([opened, row(["fine"]), bytes.clone, done("SELECT 2"), ready])])
+    assert_eq("#{name}: #{t.said.starts_with?(BAD_ANSWER)}, #{t.said.ends_with?(" (closed)")}", "#{name}: true, true")
+    assert(peak_memory - before < 16_000_000)
+  end
+end
+
+test "columns' descriptions that can't be end the connection" do
+  cases = {
+    "no count" => msg("T"),
+    "more than there are" => msg("T", number(2, 2) + column("c", 25)),
+    "65535 of none" => msg("T", number(65_535, 2)),
+    "65535 with a little" => msg("T", number(65_535, 2) + ("\0" * 4000).bytes),
+    "fewer than there are" => msg("T", number(1, 2) + column("c", 25) + column("d", 25)),
+    "a name without an end" => msg("T", number(1, 2) + ("n" * 30).bytes),
+    "binary values" => columns([column("c", 25, 1)]),
+  }
+  cases.each do |name, bytes|
+    t = answered([all([msg("1"), msg("2"), bytes.clone, row(["a"]), done("SELECT 1"), ready])])
+    assert_eq("#{name}: #{t.said}", "#{name}: Postgres protocol error: the columns' description can't be read (closed)")
+  end
+end
+
+test "a length that only claims to be large costs little" do
+  before = peak_memory
+  # 60 MB is under max_message, so it's waited for.
+  steps = welcome + [Step::Command, Step::Send(opened + lying("D", 60_000_000, number(1, 2)))]
+  t = talk(steps) { |o| asked(o) }
+  assert(t.said.starts_with?("Postgres connection error: "))
+  assert(peak_memory - before < 16_000_000)
+  # Past it, it isn't.
+  t = answered([opened + lying("D", 67_108_865, number(1, 2))])
+  assert_eq(t.said, "Postgres size limit: the server sent a message larger than max_message (67108864 bytes) (closed)")
+  t = answered([opened + lying("D", 4_294_967_291, number(1, 2))])
+  assert(t.said.starts_with?("Postgres size limit: "))
+end
+
+test "no setting allows a message over 1 GiB" do
+  # Far from where a length's four bytes would wrap around.
+  t = talk(welcome + [Step::Command, Step::Send(opened + lying("D", 1_073_741_825, number(1, 2))), Step::Wait]) do |o|
+    p = o.clone
+    p.max_message = 9_223_372_036_854_775_807
+    asked(p)
+  end
+  assert_eq(t.said, "Postgres size limit: the server sent a message larger than max_message (1073741824 bytes) (closed)")
+end
+
+test "a large row is taken, and no more than its size" do
+  size = 40_000_000
+  steps = welcome + [Step::Command, Step::Send(opened + lying("D", size + 6, number(1, 2) + number(size, 4))), Step::Flood(size), Step::Send(done("SELECT 1") + ready), Step::Wait]
+  before = peak_memory
+  t = talk(steps) do |o|
+    c = Postgres.connect(o)
+    if c.is_a?(Connection)
+      _ = c.query!("select")
+      row = c.next_row!
+      n = row.is_a?(Row) ? row.string(0) : ""
+      last = c.next_row!
+      "#{n.is_a?(String) ? n.bytesize : -1} #{last.nil?} #{c.usable?}"
+    else
+      "no"
+    end
+  end
+  assert_eq(t.said, "40000000 true true")
+  assert(peak_memory - before < 260_000_000)
+end
+
+# ----- 6. what's sent -----
+
+test "nothing is sent of a statement that can't be" do
+  t = talk(welcome + [Step::Wait]) do |o|
+    o2 = o.clone
+    o2.max_message = 1000
+    made = Postgres.connect(o2)
+    if made.is_a?(Connection)
+      c = made
+      said = [] of String
+      ["select 1\0; drop table x", "y" * 1001].each { |sql| said << ask!(mut c, sql) }
+      [["a\0b"] of Value, ["z" * 990, 1, 2, 3] of Value, [("w" * 1001).bytes] of Value].each do |params|
+        r = c.exec!("select", params)
+        said << (r.is_a?(PostgresError) ? r.kind.to_s : "sent")
+      end
+      p = c.prepare!("a\0")
+      said << (p.is_a?(PostgresError) ? p.kind.to_s : "sent")
+      said << c.usable?.to_s
+      said.join("; ")
+    else
+      "no"
+    end
+  end
+  assert_eq(t.said, "Postgres usage error: a statement can't have a zero byte in it; Postgres size limit: the statement and its values are larger than max_message (1000 bytes); Usage; TooLarge; TooLarge; Usage; true")
+  assert_eq(t.letters, "-")
+end
+
+test "values are sent apart from the statement, with their lengths" do
+  t = talk(welcome + [Step::Command, Step::Send(rows_of(["x"])), Step::Wait]) do |o|
+    c = Postgres.connect(o)
+    if c.is_a?(Connection)
+      r = c.query_all!("select $1, $2, $3, $4, $5, $6", ["it's", nil, -5, true, [0_u8, 1_u8], 1.5] of Value)
+      r.is_a?(Array(Row)) ? "ok" : "no"
+    else
+      "no"
+    end
+  end
+  assert_eq(t.said, "ok")
+  assert_eq(t.messages[1].body, [0_u8] + ended("select $1, $2, $3, $4, $5, $6") + number(0, 2))
+  forms = all([number(6, 2), number(0, 2), number(0, 2), number(0, 2), number(0, 2), number(1, 2), number(0, 2)])
+  values = all([number(6, 2), number(4, 4), "it's".bytes, number(4_294_967_295, 4), number(2, 4), "-5".bytes, number(1, 4), "t".bytes, number(2, 4), [0_u8, 1_u8], number(3, 4), "1.5".bytes])
+  assert_eq(t.messages[2].body, [0_u8, 0_u8] + forms + values + number(0, 2))
+end
+
+# ----- 7. messages out of turn -----
+
+test "answers out of turn end the connection" do
+  cases = {
+    "a row before the columns" => all([msg("1"), msg("2"), row(["x"]), ready]),
+    "a row for a statement without rows" => all([msg("1"), msg("2"), msg("n"), row(["x"]), done("SELECT 1"), ready]),
+    "columns twice" => all([opened, columns([column("c", 25)]), done("SELECT 0"), ready]),
+    "no word that it was read" => all([msg("2"), columns([column("c", 25)]), done("SELECT 0"), ready]),
+    "ready too soon" => all([msg("1"), ready]),
+    "ready in the middle of rows" => all([opened, row(["x"]), ready]),
+    "no end of the rows" => all([opened, row(["x"]), msg("n"), ready]),
+    "an end twice" => all([opened, row(["x"]), done("SELECT 1"), done("SELECT 1"), ready]),
+    "a login again" => all([msg("1"), login_step(3)]),
+    "a suspended portal" => all([opened, row(["x"]), msg("s"), ready]),
+    "both ways of COPY" => all([msg("1"), msg("2"), msg("n"), msg("W", [0_u8, 0_u8, 0_u8]), ready]),
+    "COPY where rows are due" => all([opened, msg("H", [0_u8, 0_u8, 0_u8]), ready]),
+    "an unknown letter" => all([msg("1"), msg("?"), ready]),
+    "a letter with something in it" => all([msg("1", [0_u8]), msg("2"), ready]),
+    "a state that isn't one" => all([opened, done("SELECT 0"), ready("X")]),
+    "a tag without an end" => all([opened, msg("C", "SELECT 0".bytes), ready]),
+    "a changed encoding" => all([msg("1"), setting("client_encoding", "SQL_ASCII"), msg("2"), ready]),
+    "a second error" => all([failure("42601", "one"), failure("42601", "two"), ready]),
+    "an answer after an error" => all([failure("42601", "one"), row(["x"]), ready]),
+  }
+  cases.each do |name, bytes|
+    t = answered([bytes.clone + rows_of(["forged"]), rows_of(["next"])])
+    assert_eq("#{name}: #{t.said.starts_with?(BAD_ANSWER)}", "#{name}: true")
+    # Nothing that came is taken for the next statement's answer.
+    assert_eq("#{name}: #{t.said.split(" | ")[1]}", "#{name}: Postgres usage error: the connection is closed: it was closed, or an earlier error ended it (closed)")
+  end
+end
+
+test "what comes unasked is never the next answer" do
+  # With the first answer, or after it.
+  [rows_of(["forged"]), ready, failure("00000", "x"), msg("1")].each do |extra|
+    t = answered([rows_of(["a"]) + extra, rows_of(["b"])])
+    assert_eq(t.said, "a | Postgres protocol error: the server sent more than was asked for (closed)")
+    late = welcome + [Step::Command, Step::Send(rows_of(["a"])), Step::Command, Step::Send(extra + rows_of(["b"])), Step::Wait]
+    said = talk(late) { |o| asked(o, 2) }.said
+    # Late, it can only be told by its not fitting; whole answers can't be
+    # told from the real one, which TLS is for.
+    assert(said.starts_with?("a | ") && (said.ends_with?(" (closed)") || said == "a | forged")) if extra != msg("1")
+  end
+  # Settings, notices and notifications may come at any time.
+  t = answered([rows_of(["a"]) + notice("x") + setting("a", "b") + msg("A", number(1, 4) + ended("c") + ended("p")), rows_of(["b"])])
+  assert_eq(t.said, "a | b")
+end
+
+test "after an error everything up to ready is read" do
+  t = answered([failure("42601", "no") + notice("x") + setting("a", "b") + ready("E"), rows_of(["b"])])
+  assert_eq(t.said, "Postgres server error 42601: no | b")
+  t = answered([opened + row(["x"]) + failure("22012", "division") + ready, rows_of(["b"])])
+  assert_eq(t.said, "Postgres server error 22012: division | b")
+  t = answered([opened + done("SELECT 0") + failure("23503", "late") + ready, rows_of(["b"])])
+  assert_eq(t.said, "Postgres server error 23503: late | b")
+end
+
+test "COPY started by the server is ended" do
+  into = all([msg("1"), msg("2"), msg("n"), msg("G", [0_u8, 0_u8, 0_u8])])
+  steps = welcome + [Step::Command, Step::Send(into), Step::Command, Step::Send(failure("57014", "COPY from stdin failed") + ready), Step::Command, Step::Send(rows_of(["b"])), Step::Wait]
+  t = talk(steps) { |o| asked(o, 2) }
+  assert_eq(t.said, "Postgres usage error: COPY to or from the client isn't supported | b")
+  assert_eq(t.letters, "-PBDESfSPBDES")
+  from = all([msg("1"), msg("2"), msg("n"), msg("H", [0_u8, 0_u8, 0_u8]), msg("d", "x\n".bytes), msg("d", "y\n".bytes), msg("c"), done("COPY 2"), ready])
+  assert_eq(answered([from, rows_of(["b"])]).said, "Postgres usage error: COPY to or from the client isn't supported | b")
+end
+
+test "the server's last words are given" do
+  t = answered([failure("57P01", "terminating", "FATAL"), rows_of(["b"])])
+  assert(t.said.starts_with?("Postgres connection error 57P01: the server ended the connection: terminating (closed) | Postgres usage error: "))
+  steps = welcome + [Step::Command, Step::Send(rows_of(["a"]) + failure("57P01", "terminating", "FATAL"))]
+  t = talk(steps) { |o| asked(o, 2) }
+  assert_eq(t.said, "a | Postgres connection error 57P01: the server ended the connection: terminating (closed)")
+end
+
+test "a server that goes quiet runs into the time limit" do
+  t = talk(welcome + [Step::Command, Step::Send(opened), Step::Wait]) do |o|
+    p = o.clone
+    p.io_timeout = 200.milliseconds
+    asked(p)
+  end
+  assert_eq(t.said, "Postgres timeout: waiting for the server: timed out (closed)")
+end
+
+# ----- values -----
+
+# What each reader makes of a value of a type.
+def read_as(type_oid : Int64, value : String, own how : Row -> String) : String
+  t = talk(welcome + [Step::Command, Step::Send(opened(type_oid) + row([value.clone]) + done("SELECT 1") + ready), Step::Wait]) do |o|
+    c = Postgres.connect(o)
+    if c.is_a?(Connection)
+      _ = c.query!("select")
+      row = c.next_row!
+      row.is_a?(Row) ? how.call(row) : "no row"
+    else
+      "no"
+    end
+  end
+  t.said.clone
+end
+
+def shown_int(row : Row) : String
+  n = row.int64(0)
+  n.is_a?(Int64) ? n.to_s : "error"
+end
+
+def shown_float(row : Row) : String
+  x = row.float64(0)
+  x.is_a?(Float64) ? x.to_s : "error"
+end
+
+def shown_bool(row : Row) : String
+  b = row.bool(0)
+  b.is_a?(Bool) ? b.to_s : "error"
+end
+
+def shown_bytes(row : Row) : String
+  b = row.bytes(0)
+  b.is_a?(Array(UInt8)) ? b.join(" ") : "error"
+end
+
+test "values that don't fit are errors" do
+  ints = {"9223372036854775807" => "9223372036854775807", "-9223372036854775808" => "-9223372036854775808", "9223372036854775808" => "error", "-9223372036854775809" => "error", "99999999999999999999" => "error", "" => "error", "-" => "error", "+1" => "error", "1.0" => "error", " 1" => "error", "1e3" => "error", "007" => "7", "--1" => "error"}
+  ints.each { |text, wanted| assert_eq("#{text}: #{read_as(20, text) { |row| shown_int(row) }}", "#{text}: #{wanted}") }
+  floats = {"1.5" => "1.5", "1e400" => "error", "" => "error", "." => "error", "-" => "error", "inf" => "error", "1e" => "error", "1e+" => "error", "1.2.3" => "error", "0x10" => "error", "1_000" => "error", "NaNa" => "error", "-0.25" => "-0.25"}
+  floats.each { |text, wanted| assert_eq("#{text}: #{read_as(701, text) { |row| shown_float(row) }}", "#{text}: #{wanted}") }
+  bools = {"t" => "true", "f" => "false", "true" => "error", "" => "error", "1" => "error"}
+  bools.each { |text, wanted| assert_eq("#{text}: #{read_as(16, text) { |row| shown_bool(row) }}", "#{text}: #{wanted}") }
+  bytes = {"\\x00ff" => "0 255", "\\x" => "", "\\x0" => "error", "\\xzz" => "error", "\\xFF" => "error", "a\\\\b" => "97 92 98", "\\001\\377" => "1 255", "\\400" => "error", "\\00" => "error", "\\" => "error", "\\8" => "error", "" => ""}
+  bytes.each { |text, wanted| assert_eq("#{text}: #{read_as(17, text) { |row| shown_bytes(row) }}", "#{text}: #{wanted}") }
+end
+
+test "text that isn't UTF-8 is an error, and bytes give it" do
+  t = answered([opened + msg("D", number(1, 2) + number(2, 4) + [255_u8, 254_u8]) + done("SELECT 1") + ready])
+  assert(t.said.includes?("isn't UTF-8 text; read it with `bytes`") && !t.said.includes?("closed"))
+end

@@ -1,0 +1,108 @@
+require "./bytes"
+require "./type_names"
+
+# The types whose values `Row` reads in their own way; the others are text.
+private TYPE_BOOL = 16
+private TYPE_BYTEA = 17
+private TYPE_INT8 = 20
+private TYPE_INT2 = 21
+private TYPE_INT4 = 23
+private TYPE_OID = 26
+private TYPE_FLOAT4 = 700
+private TYPE_FLOAT8 = 701
+
+# The fewest bytes a column's description takes: a name of no letters, its
+# end, and six numbers.
+private COLUMN_MIN = 19
+
+# One column of a result, as the server describes it.
+#
+# ```rain
+# require "postgres"
+#
+# c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Postgres::Connection)
+#   r = c.query!("select 1 as one")
+#   if r.is_a?(Postgres::Result)
+#     r.columns[0].name # => "one"
+#   end
+# end
+# ```
+@[Derive(Clone, Eq, Debug)]
+struct Column
+  private(drop) new
+
+  # The name the query gives the column: its alias, if it has one.
+  getter name : String
+  # The server's number for its type; `type_name` is the type's name.
+  getter type_oid : Int64
+  # The number of the table it comes from (`pg_class.oid`); 0 for an
+  # expression.
+  getter table_oid : Int64
+
+  # The type's name in `pg_type`, such as "int8" for BIGINT, "varchar" or
+  # "timestamptz", and "_text" for an array of TEXT. For a type that isn't
+  # built in (an enum, one from an extension) it's the number.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # c = Postgres.connect(Postgres::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Postgres::Connection)
+  #   r = c.query!("select 1.5")
+  #   if r.is_a?(Postgres::Result)
+  #     r.columns[0].type_name # => "numeric"
+  #   end
+  # end
+  # ```
+  def type_name : String = built_in_type(@type_oid) || @type_oid.to_s
+end
+
+# The columns a RowDescription lists; nil when it isn't one, or has values
+# in another form than text, which nobody asked for.
+private def read_columns(data : Array(UInt8), own scan : Scan) : Array(Column)?
+  walk = scan
+  count = walk.int!(data, 2)
+  return nil if walk.failed || count * COLUMN_MIN > walk.rest
+  columns = [] of Column
+  while columns.size < count
+    name = walk.text!(data)
+    table_oid = walk.int!(data, 4)
+    # Its place in that table.
+    walk.skip!(2)
+    type_oid = walk.int!(data, 4)
+    # The type's size, and what's particular to the column's.
+    walk.skip!(6)
+    form = walk.int!(data, 2)
+    return nil if walk.failed || form != 0
+    columns << Column.new(name: name, type_oid: type_oid, table_oid: table_oid)
+  end
+  walk.rest == 0 ? columns : nil
+end
+
+# A result's columns, shared by the result and all its rows.
+private struct Heading
+  getter columns : Array(Column)
+  # Where each name is, made only when there are many: looking through a
+  # few is quicker.
+  @places : Hash(String, Int64)
+
+  def self.of(own columns : Array(Column)) : Heading
+    places = {} of String => Int64
+    if columns.size > 12
+      columns.each_with_index { |c, i| places[c.name] = i unless places.has_key?(c.name) }
+    end
+    Heading.new(columns, places)
+  end
+
+  # The number of the first column named `name`.
+  def index(name : String) : Int64?
+    return @places[name]? if !@places.empty?
+    i = 0
+    while i < @columns.size
+      return i if @columns[i].name == name
+      i += 1
+    end
+    nil
+  end
+end

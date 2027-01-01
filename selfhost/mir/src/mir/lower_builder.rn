@@ -1,0 +1,719 @@
+# crates/mir/src/lower.rs, part 4 of 10: the builder (Rust lines
+# 1716-2510: `Use` through `arg_region`): how a value is used, lowered
+# values, the bodies being lowered (Rust's `Scope`, here `LowerScope`:
+# `Scope` is a core type), the block an inlined method yields to, a run
+# of a block, the builder's state; then blocks, locals, assignment,
+# operands, `scope` blocks, spawning, the thread checks, arenas and
+# regions. See lower.rn for how the port is shaped: the builder's state
+# is `Lowerer#b` and its methods are `Lowerer` methods (`ty` is `bty!`,
+# `lty` is `blty`).
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_call"
+require "./stored"
+
+# How an expression's value is used.
+@[Derive(Eq, Clone)]
+enum Use
+  # Moved (or copied) into a new owner.
+  Consume
+  # Read for the statement.
+  Borrow
+  # Lent for writing for the statement.
+  Mutate
+end
+
+# A lowered value: a place or a constant.
+@[Derive(Clone)]
+enum Val
+  Place(place : ::Place)
+  Const(value : ::Const)
+end
+
+# The block an inlined method yields to.
+@[Derive(Clone)]
+struct Yieldee
+  # The block (Rust borrows it from the caller's body).
+  property arg : Hir::BlockArg
+  # The scope the block was written in.
+  property home : Int64
+  # The call's result and the block after it (for `break`), and the
+  # scope of the inlined method.
+  property call : {Local, BlockId, Int64}
+  # The caller's places the method has lent `mut`: the block can't change
+  # them while it runs (E0313).
+  property lent_mut : Array(Place) = [] of Place
+  # The method's name, for messages.
+  property method : String = ""
+end
+
+# A body being lowered: the function's own (scope 0), or a method body
+# inlined at a call that passes it a block (Rust's `Scope`).
+@[Derive(Clone)]
+struct LowerScope
+  # The MIR place of each of the body's locals.
+  property map : Array(Place) = [] of Place
+  # The body's checked locals (Rust borrows them).
+  property hir_locals : Array(Hir::LocalDef) = [] of Hir::LocalDef
+  # Which of them keep a lent value as a view of it (`LowerLent.views`).
+  property views : Array(Bool) = [] of Bool
+  # The storage of those that name a lent value now, for one given a value
+  # of its own later (in another branch).
+  property storage : Hash(Int64, Place) = {} of Int64 => Place
+  # How the function takes its parameters and `self`; no parameters for a
+  # proc or a fiber, whose captures the checker knows as borrowed. An
+  # inlined method's parameters are the caller's places, so their MIR
+  # locals don't tell.
+  property params : Array(ParamKind) = [] of ParamKind
+  property self_kind : ParamKind? = nil
+  # `self`, in a method.
+  property self_place : Place? = nil
+  # What the body's generic parameters stand for.
+  property env : Hir::SortedMap(Hir::ParamId, Lty) = Hir::SortedMap(Hir::ParamId, Lty).new
+  # The block its `yield`s run, for an inlined method.
+  property block : Yieldee? = nil
+  # Where `return` goes in an inlined method: the call's result and the
+  # block after the call. Nil for the function itself.
+  property ret : {Local, BlockId}? = nil
+  # Enclosing `while` loops: (condition, exit, how many of
+  # `Builder#extended` were live when its body started, so `break` and
+  # `next` drop the ones made since).
+  property loops : Array({BlockId, BlockId, Int64}) = [] of {BlockId, BlockId, Int64}
+  # How many arena blocks were open when this body started.
+  property arena_base : Int64 = 0
+end
+
+# A run of a block, while its body is lowered: where `next` goes.
+@[Derive(Clone)]
+struct Run
+  # What the `yield` returns (nil when the block's value is ignored), and
+  # the block after the `yield`.
+  property next_to : {Local?, BlockId}
+  # The call the block was passed to: its result, the block after it, and
+  # its scope (for `break`).
+  property call : {Local, BlockId, Int64}
+  # How many of `Builder#extended` were live when the run started: `next`
+  # drops the ones made since.
+  property extended : Int64 = 0
+  # The `Statement::HandOut` it started with, if it has `mut` parameters.
+  property hand : Int64? = nil
+end
+
+# The state of the function being lowered (Rust's `Builder`, without its
+# `l`: the lowerer holds this as `b`).
+struct Builder
+  # Lowering the check-only copy of generic code.
+  property check : Bool = false
+  property locals : Array(LocalDecl) = [] of LocalDecl
+  # For each local: the depth of the scope stack when it was made.
+  property depth : Array(Int64) = [] of Int64
+  property blocks : Array(Block) = [] of Block
+  property cur : Int64 = 0
+  # Bodies being lowered: the function's and inlined methods', outermost
+  # first.
+  property scopes : Array(LowerScope) = [] of LowerScope
+  # The scope whose code is being lowered.
+  property lex : Int64 = 0
+  property runs : Array(Run) = [] of Run
+  # The function's contract (SPEC §3, "Contracts"): `expects` checked on
+  # entry, `ensures` and the type's invariant at every return.
+  property contracts : Hir::Contracts? = nil
+  # How many `Statement::HandOut`s there are so far.
+  property hands : Int64 = 0
+  # The caller's places lent to the read-only parameters of the inlined
+  # methods being lowered, each with its anchor.
+  property inline_lent : Array({Local, Place, Diagnostics::Span}) = [] of {Local, Place, Diagnostics::Span}
+  # Temporaries created by each enclosing statement, innermost last.
+  property frames : Array(Array(Local)) = [] of Array(Local)
+  # The temporaries a condition binding is lent from (SPEC §4, Q23a), as
+  # the bindings are lowered: a condition takes the ones made since it
+  # started.
+  property binding_roots : Array(Local) = [] of Local
+  # The frame (its index in `frames`) of the condition being lowered, if
+  # a statement lowered directly in it should hand such temporaries to it
+  # rather than drop them.
+  property cond_frame : Int64? = nil
+  # Temporaries of `if` and `while` conditions kept alive until the end of
+  # their statement because a binding is lent from them, innermost last:
+  # `break` and `next` drop the ones made inside their loop.
+  property extended : Array(Local) = [] of Local
+  # The expressions whose value a function or proc returns (`LowerLent.key`
+  # of each; see `returned!`).
+  property returns : Set(String) = Set(String).new
+  # `Lent` locals that name a whole borrowed parameter: a `String` one
+  # isn't copied where it's kept, as the parameter isn't.
+  property param_names : Set(Int64) = Set(Int64).new
+  # Owned `String`s moved to a new owner, to copy instead where they're
+  # used again.
+  property stored : Array(Stored) = [] of Stored
+  # Borrow guards and the `Shared` handle each borrows.
+  property guards : Hir::SortedMap(Int64, Place) = Hir::SortedMap(Int64, Place).new
+  # Arena blocks around the code being lowered (SPEC §10).
+  property arena_depth : Int64 = 0
+  # The arena depth new values are allocated at.
+  property window : Int64 = 0
+  # For each local, the arena depth its value lives at.
+  property regions : Array(Int64) = [] of Int64
+  # Named variables assigned so far.
+  property assigned : Hir::SortedSet(Int64) = Hir::SortedSet(Int64).new
+  # The function being lowered, and how many procs and spawned blocks it
+  # has made so far.
+  property self_id : FnId? = nil
+  property children : Int64 = 0
+  # In a spawned fiber's function: its value's type and `Error` members.
+  property fiber_errs : {Hir::Ty, Array(Int64)}? = nil
+  # Iterator chains being lowered, outermost first: what each borrows.
+  property chains : Array(Array(Operand)) = [] of Array(Operand)
+  # Blocks kept by an iterator chain that's used up in its expression
+  # (`Lowerer.proc_key` of each).
+  property borrowing : Set(String) = Set(String).new
+
+  # Rust's `Builder::new`.
+  def self.make(span : Diagnostics::Span, own env : Hir::SortedMap(Hir::ParamId, Lty), check : Bool) : Builder
+    first = Block.new(term: Terminator::Unreachable, term_span: span)
+    Builder.new(check: check, blocks: [first], scopes: [LowerScope.new(env: env)])
+  end
+end
+
+struct Lowerer
+  # The next child's place in this function (`Function#parent`).
+  def next_child! : {FnId, Int64}?
+    id = @b.self_id
+    return nil if id.nil?
+    n = @b.children
+    @b.children += 1
+    {id, n}
+  end
+
+  def new_block!(span : Diagnostics::Span) : BlockId
+    @b.blocks << Block.new(term: Terminator::Unreachable, term_span: span)
+    BlockId.new(@b.blocks.size - 1)
+  end
+
+  def push!(own s : Statement, span : Diagnostics::Span) : Nil
+    @b.blocks[@b.cur].stmts << Stmt.new(s: s, span: span)
+  end
+
+  def set_term!(own t : Terminator, span : Diagnostics::Span) : Nil
+    @b.blocks[@b.cur].term = t
+    @b.blocks[@b.cur].term_span = span
+  end
+
+  # Ends the current block and continues in a fresh (unreachable) one.
+  def terminate!(own t : Terminator, span : Diagnostics::Span) : Nil
+    set_term!(t, span)
+    nb = new_block!(span)
+    @b.cur = nb.index
+  end
+
+  def switch_to!(b : BlockId) : Nil
+    @b.cur = b.index
+  end
+
+  # Adds a local, remembering the scope depth it belongs to.
+  def add_local!(own d : LocalDecl) : Local
+    @b.locals << d
+    @b.regions << @b.window
+    @b.depth << @b.scopes.size - 1
+    Local.new(@b.locals.size - 1)
+  end
+
+  def temp!(own ty : Ty) : Local
+    l = add_local!(LocalDecl.new(ty: ty, kind: LocalKind::Temp))
+    if !@b.frames.empty?
+      @b.frames[@b.frames.size - 1] << l
+    end
+    l
+  end
+
+  # A checked type in the code being lowered, as MIR (Rust's
+  # `Builder::ty`).
+  def bty!(t : Hir::Ty) : Ty
+    lex = @b.lex
+    env = replace(mut @b.scopes[lex].env, Hir::SortedMap(Hir::ParamId, Lty).new)
+    ty = ty!(t, env)
+    @b.scopes[lex].env = env
+    ty
+  end
+
+  # Rust's `Builder::lty`.
+  def blty(t : Hir::Ty) : Lty = lty(t, @b.scopes[@b.lex].env)
+
+  # Whether a local of the body being lowered is bound in a condition.
+  def pattern(id : Hir::LocalId) : Bool
+    id.index < @b.scopes[@b.lex].hir_locals.size && @b.scopes[@b.lex].hir_locals[id.index].pattern
+  end
+
+  # Whether a local is a borrowed parameter or `self`.
+  def borrowed(l : Local) : Bool
+    case @b.locals[l.index].kind
+    in LocalKind::Param(k) then k == ParamKind::Read || k == ParamKind::Mut
+    in LocalKind::SelfParam(k) then k == ParamKind::Read || k == ParamKind::Mut
+    else
+      false
+    end
+  end
+
+  # Whether a checked type's concrete form has several members: a union,
+  # or an enum.
+  def several(t : Hir::Ty) : Bool
+    case blty(t)
+    in Lty::Union then true
+    in Lty::Named(id) then @hir.types[id.index].kind == Hir::TypeKind::Enum
+    else
+      false
+    end
+  end
+
+  def binding(id : Hir::LocalId) : Bool
+    id.index < @b.scopes[@b.lex].hir_locals.size && @b.scopes[@b.lex].hir_locals[id.index].binding
+  end
+
+  # The place of a local of the body being lowered.
+  def local(id : Hir::LocalId) : Place = @b.scopes[@b.lex].map[id.index].clone
+
+  def place_ty(p : Place) : Ty
+    ty = @b.locals[p.local.index].ty.clone
+    p.fields.each { |i| ty = @out.field_ty(ty, i) }
+    ty
+  end
+
+  def is_copy(ty : Ty) : Bool = @out.is_copy(ty)
+
+  def needs_drop(ty : Ty) : Bool = @out.needs_drop(ty)
+
+  # `place = rvalue`, finalizing the old value first if its type needs
+  # it.
+  def assign!(own place : Place, own rv : Rvalue, span : Diagnostics::Span) : Nil
+    ty = place_ty(place)
+    if needs_drop(ty)
+      t = temp!(ty.clone)
+      push!(Statement::Assign(Place.local(t), rv), span)
+      push!(Statement::Drop(place.clone, ty, DropReason::Overwrite), span)
+      push!(Statement::Assign(place, Rvalue::Use(Operand::Move(Place.local(t), span))), span)
+    else
+      push!(Statement::Assign(place, rv), span)
+    end
+  end
+
+  # A temporary holding an rvalue.
+  def temp_of!(own rv : Rvalue, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    mty = bty!(ty)
+    t = temp!(mty)
+    push!(Statement::Assign(Place.local(t), rv), span)
+    Val::Place(Place.local(t))
+  end
+
+  def adapt(own v : Val, u : Use, span : Diagnostics::Span) : Operand
+    case v
+    in Val::Const(c) then Operand::Const(c.clone)
+    in Val::Place(p)
+      ty = place_ty(p)
+      return Operand::RefMut(p.clone) if u == Use::Mutate
+      return Operand::Copy(p.clone) if is_copy(ty)
+      return Operand::Move(p.clone, span) if u == Use::Consume
+      Operand::Ref(p.clone)
+    end
+  end
+
+  def operand!(e : Hir::Expr, u : Use) : Operand
+    case e.kind
+    in Hir::ExprKind::Dyn(inner)
+      # A value borrowed as an interface value is lent, not boxed
+      # (SPEC §5): the result points at its place.
+      if u != Use::Consume && !@b.check
+        ity = bty!(inner.value.ty)
+        dyn_check!(ity, e.span)
+        p = place_or_temp!(inner.value)
+        vt = vtable!(inner.value.ty, e.ty)
+        ty = bty!(e.ty)
+        t = add_local!(LocalDecl.new(source: p.clone, ty: ty, kind: LocalKind::Lent))
+        if u == Use::Mutate
+          push!(Statement::Assign(Place.local(t), Rvalue::Dyn(vt, Operand::RefMut(p))), e.span)
+          return Operand::RefMut(Place.local(t))
+        end
+        push!(Statement::Assign(Place.local(t), Rvalue::Dyn(vt, Operand::Ref(p))), e.span)
+        return Operand::Ref(Place.local(t))
+      end
+    in Hir::ExprKind::Convert(inner)
+      # A place passed to a borrowing parameter whose type is a union it
+      # fits in is lent, not moved (SPEC §5): the union made for the call
+      # points at the place and owns nothing.
+      if u == Use::Borrow
+        lent = lend_convert!(inner.value, e.ty, e.span)
+        return lent if !lent.nil?
+      end
+    in Hir::ExprKind::Const(c)
+      # A `String` constant, or an `Array` of `Clone` values, that's kept is
+      # copied with its `clone` (SPEC §3, Q18).
+      if u == Use::Consume && !@hir.consts[c.index].hidden
+        if keep0 = @hir.consts[c.index].keep_by
+          ltargs = [] of Lty
+          if hd = @hir.head(e.ty)
+            hd[1].each { |t| ltargs << blty(t) }
+          end
+          @out.copies << {LowerCall.value_span(e), nil}
+          v0 = call_resolved!(keep0, ltargs, Box.new(e.clone), [] of Hir::Expr?, e.ty, e.span)
+          return adapt(v0, Use::Consume, LowerCall.value_span(e))
+        end
+      end
+      # A hidden constant (a regex literal) that's kept is copied.
+      if u == Use::Consume && !@b.check
+        if keep = @hir.consts[c.index].keep_by
+          v = value!(e)
+          lent = adapt(v, Use::Borrow, LowerCall.value_span(e))
+          f = instance!(keep, [] of Lty)
+          ty = bty!(e.ty)
+          t = temp!(ty)
+          push!(Statement::Assign(Place.local(t), Rvalue::Call(Callee::Fn(f), [lent])), e.span)
+          return Operand::Move(Place.local(t), LowerCall.value_span(e))
+        end
+      end
+    else
+    end
+    v = value!(e)
+    if u == Use::Consume && copied_where_kept(e, v)
+      # `.clone`, as if it had been written (SPEC §1).
+      @out.copies << {LowerCall.value_span(e), nil}
+      v = owned_copy!(v, e.ty, e.span)
+    end
+    op = adapt(v, u, LowerCall.value_span(e))
+    check_escape!(op, LowerCall.value_span(e))
+    case op
+    in Operand::Move(p, sp)
+      if is_stored(e, p)
+        @b.stored << Stored.new(block: @b.cur, stmt: @b.blocks[@b.cur].stmts.size, place: p.clone, span: sp, window: @b.window)
+      end
+    else
+    end
+    op
+  end
+
+  # Pushes `stmt` if the value at `place` (of HIR type `ty`) is one of
+  # the members `errs`; always, if it isn't a union.
+  def when_member!(own place : Place, ty : Hir::Ty, errs : Array(Int64), own stmt : Statement, span : Diagnostics::Span) : Nil
+    if !@hir.is_union(ty)
+      push!(stmt, span)
+      return
+    end
+    ms = [] of Int64
+    i = 0
+    while i < errs.size
+      if k = member!(ty, errs[i])
+        ms << k
+      end
+      i += 1
+    end
+    bool_ty = Ty::Prim(Prim::Bool)
+    c = temp!(bool_ty)
+    push!(Statement::Assign(Place.local(c), Rvalue::IsMember(Operand::Ref(place), ms)), span)
+    yes = new_block!(span)
+    join = new_block!(span)
+    set_term!(Terminator::If(Operand::Copy(Place.local(c)), yes, join), span)
+    switch_to!(yes)
+    push!(stmt, span)
+    set_term!(Terminator::Goto(join), span)
+    switch_to!(join)
+  end
+
+  # In a spawned fiber's function: fail the scope if the value is an
+  # error.
+  def fail_if_error!(own place : Place, ty : Hir::Ty, errs : Array(Int64), span : Diagnostics::Span) : Nil
+    when_member!(place, ty, errs, Statement::FiberFail, span)
+  end
+
+  # The body of `scope do |s| ... end` (SPEC §9): starts the scope, runs
+  # the block (an error as its value cancels the fibers), then waits for
+  # the fibers and records the outcome.
+  def scope_block!(e : Hir::Expr, span : Diagnostics::Span) : Val
+    case e.kind
+    in Hir::ExprKind::Scope(timeout, parallel, scope, body, status, failed, errs)
+      t : Operand? = nil
+      if tt = timeout
+        tp = place_or_temp!(tt.value)
+        t = Operand::Copy(tp.field(0))
+      end
+      sp = local(scope)
+      push!(Statement::ScopeEnter(sp.clone, t, parallel), span)
+      rty = bty!(body.value.ty)
+      result = temp!(rty)
+      v = operand!(body.value, Use::Consume)
+      push!(Statement::Assign(Place.local(result), Rvalue::Use(v)), span)
+      if !errs.empty?
+        stmt = Statement::ScopeCancel(Operand::Copy(sp.clone))
+        when_member!(Place.local(result), body.value.ty, errs, stmt, span)
+      end
+      st = local(status)
+      fl = [] of Place?
+      failed.each do |f|
+        if l = f
+          fl << local(l)
+        else
+          fl << nil
+        end
+      end
+      # A handle left from an earlier run of this code (in a loop).
+      i = 0
+      while i < fl.size
+        lb_drop_failed!(fl[i], span)
+        i += 1
+      end
+      push!(Statement::ScopeLeave(Operand::Copy(sp), st, fl), span)
+      Val::Place(Place.local(result))
+    else
+      panic("a scope")
+    end
+  end
+
+  # `scope_block!`'s drop of a handle left in `failed` place `fp`.
+  private def lb_drop_failed!(fp : Place?, span : Diagnostics::Span) : Nil
+    if p = fp
+      ty = place_ty(p)
+      push!(Statement::Drop(p.clone, ty, DropReason::Overwrite), span)
+    end
+  end
+
+  # `s.spawn(args) { ... }`: the fiber's captures are lent to it (copied,
+  # for copy types) until the scope ends; `args` move in.
+  def spawn_value!(e : Hir::Expr, span : Diagnostics::Span) : Val
+    case e.kind
+    in Hir::ExprKind::Spawn(scope, parallel, site, args, _, captures, _, _, _)
+      # A parallel fiber's value moves to the thread that waits for it.
+      if parallel
+        ft = bty!(e.ty)
+        case ft
+        in Ty::Fiber(v)
+          thread_check!(send: true, ty: v.value, what: "a parallel scope's fiber can't return this", help: "its value moves to the thread that waits for it; return what it holds instead, or use a plain `scope`", span: span)
+        else
+        end
+      end
+      ops = [] of Operand
+      i = 0
+      while i < captures.size
+        c = captures[i]
+        place = local(c)
+        ty = place_ty(place)
+        name = @b.scopes[@b.lex].hir_locals[c.index].name
+        thread_check!(send: false, ty: ty, what: "fibers can't share `#{name}`", help: "read it before the scope, or give the fibers what it holds instead", span: span)
+        ops << adapt(Val::Place(place), Use::Borrow, span)
+        i += 1
+      end
+      # What moves into the fiber lives as long as its scope: allocated
+      # there, and nothing from an arena block inside the scope (E0701).
+      region = region_of(local(scope))
+      saved = region_enter!(region, span)
+      j = 0
+      while j < args.size
+        aty = bty!(args[j].ty)
+        thread_check!(send: true, ty: aty, what: "can't move this into a fiber", help: "make it inside the fiber instead", span: args[j].span)
+        ops << operand!(args[j], Use::Consume)
+        j += 1
+      end
+      region_leave!(saved, span)
+      id = queue_fiber_fn!(e, span)
+      s = Operand::Copy(local(scope))
+      temp_of!(Rvalue::Spawn(s, id, ops, site), e.ty, span)
+    else
+      panic("a spawn")
+    end
+  end
+
+  # An interface value may end up on any thread: what goes in must be
+  # `Send` (E0705).
+  def dyn_check!(ty : Ty, span : Diagnostics::Span) : Nil
+    name = @out.ty_name(ty)
+    thread_check!(send: true, ty: ty, what: "#{name} can't become an interface value", help: "interface values may go to any thread; keep this value concrete", span: span)
+  end
+
+  # E0705 (`send`) or E0706 unless values of `ty` may move to (or be read
+  # from) another thread; `what` starts the message.
+  def thread_check!(send : Bool, ty : Ty, what : String, help : String, span : Diagnostics::Span) : Nil
+    return if @b.check
+    inner = send ? @out.not_send(ty) : @out.not_sync(ty)
+    return if inner.nil?
+    code = send ? "E0705" : "E0706"
+    trait_name = send ? "Send" : "Sync"
+    outer = @out.ty_name(ty)
+    why = outer == inner ? "#{outer} isn't #{trait_name}" : "#{outer} isn't #{trait_name}: it holds #{inner}"
+    d = Diagnostics::Diagnostic.at(code, "#{what}: #{why}", span)
+    d.help = "#{help} (SPEC §9)"
+    @found += 1
+    dup = false
+    @out.diags.each { |x| dup = true if x.span == d.span && x.code == d.code }
+    @out.diags << d if !dup
+  end
+
+  # Queues a spawned or detached block's body to be lowered as a
+  # function; its id.
+  def queue_fiber_fn!(e : Hir::Expr, span : Diagnostics::Span) : FnId
+    id = FnId.new(@funcs.size)
+    @funcs << nil
+    drop = 0_i64
+    d = 0
+    while d < @hir.drop_files.size
+      if @hir.drop_files[d].includes?(span.file)
+        drop = d
+        break
+      end
+      d += 1
+    end
+    parent = next_child!
+    origin = @current
+    @child_origins[id.index] = origin
+    @spawn_jobs[id.index] = SpawnJob.new(expr: e.clone, hir_locals: @b.scopes[@b.lex].hir_locals.clone, env: @b.scopes[@b.lex].env.clone, drop: drop, parent: parent)
+    @queue.push!(Job.new(func: Hir::FuncId.new(0), id: id, check_only: @b.check))
+    id
+  end
+
+  # `arena do ... end` / `a.use do ... end`: the body's values are made in
+  # an arena, except its last value, kept beyond it; the body's own
+  # variables are dropped when it ends, before the arena goes.
+  def arena_block!(arena : Box(Hir::Expr)?, body : Hir::Expr, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    outer = @b.window
+    a : Operand? = nil
+    if x = arena
+      a = operand!(x.value, Use::Borrow)
+    end
+    rty = bty!(ty)
+    result = temp!(rty)
+    push!(Statement::ArenaEnter(a), span)
+    @b.arena_depth += 1
+    depth = @b.arena_depth
+    @b.window = depth
+    case body.kind
+    in Hir::ExprKind::Block(stmts)
+      i = 0
+      while i + 1 < stmts.size
+        statement!(stmts[i])
+        i += 1
+      end
+      lb_arena_last!(stmts[stmts.size - 1], result, outer, span) if !stmts.empty?
+    else
+      lb_arena_last!(body, result, outer, span)
+    end
+    i = @b.locals.size - 1
+    while i >= 0
+      if @b.regions[i] == depth && i != result.index && (@b.locals[i].kind == LocalKind::Var || @b.locals[i].kind == LocalKind::Temp) && needs_drop(@b.locals[i].ty)
+        t = @b.locals[i].ty.clone
+        push!(Statement::Drop(Place.local(Local.new(i)), t, DropReason::Arena), span)
+      end
+      i -= 1
+    end
+    push!(Statement::ArenaLeave, span)
+    @b.arena_depth -= 1
+    @b.window = outer
+    Val::Place(Place.local(result))
+  end
+
+  # `arena_block!`'s last value `l`, kept beyond the arena (made at the
+  # window `outer`) in `result`; its statement's temporaries are dropped.
+  private def lb_arena_last!(l : Hir::Expr, result : Local, outer : Int64, span : Diagnostics::Span) : Nil
+    @b.frames << [] of Local
+    saved = region_enter!(outer, span)
+    op = operand!(l, Use::Consume)
+    region_leave!(saved, span)
+    push!(Statement::Assign(Place.local(result), Rvalue::Use(op)), span)
+    drop_frame!(span)
+  end
+
+  # Ends the innermost frame of temporaries, dropping them.
+  def drop_frame!(span : Diagnostics::Span) : Nil
+    if ts = @b.frames.pop!
+      j = ts.size - 1
+      while j >= 0
+        t = ts[j]
+        tty = @b.locals[t.index].ty.clone
+        if needs_drop(tty)
+          push!(Statement::Drop(Place.local(t), tty, DropReason::Temporary), span)
+        end
+        j -= 1
+      end
+    end
+  end
+
+  # A move of a value that lives in a deeper arena than where it's going
+  # would outlive its arena (E0701).
+  def check_escape!(op : Operand, span : Diagnostics::Span) : Nil
+    case op
+    in Operand::Move(p, _)
+      # Moving a lent value is its own error (E0306).
+      return if p.lent || @b.locals[p.local.index].kind == LocalKind::Lent
+      r = @b.regions[p.local.index]
+      return if r <= @b.window || @b.check
+      what = "this value"
+      if n = @b.locals[p.local.index].name
+        what = "`#{n}`"
+      end
+      @found += 1
+      d = Diagnostics::Diagnostic.at("E0701", "#{what} was allocated in an arena block and would outlive it", span)
+      d.label = "moved out of the arena here"
+      d.fix!("keep a copy instead", Diagnostics::Span.at(span.file, span.finish), ".clone", Diagnostics::Applicability::Suggestion)
+      @out.diags << d
+    else
+    end
+  end
+
+  # Rust's `at_region`, first half: allocates at arena depth `region`
+  # from here when that's shallower than now. Returns the window to give
+  # `region_leave!` (nil when nothing changed).
+  def region_enter!(region : Int64, span : Diagnostics::Span) : Int64?
+    return nil if region >= @b.window
+    saved = @b.window
+    @b.window = region
+    push!(Statement::AllocAt(region), span)
+    saved
+  end
+
+  # Rust's `at_region`, second half.
+  def region_leave!(saved : Int64?, span : Diagnostics::Span) : Nil
+    if s = saved
+      push!(Statement::AllocAt(s), span)
+      @b.window = s
+    end
+  end
+
+  # The arena depth of the value at the root of a place. The value a
+  # `Shared` handle points at may live outside every arena block of this
+  # function whatever the handle's own depth, so what's stored through a
+  # handle is made at the function's own level, depth 0.
+  def region_of(p : Place) : Int64
+    return 0 if p.fields.includes?(DEREF)
+    return 0 if p.local.index >= @b.regions.size
+    @b.regions[p.local.index]
+  end
+
+  # The arena depth of a `mut` argument's root, worked out without
+  # lowering it; 0 (the function's own level, which outlives its arena
+  # blocks) when it isn't a variable, `self` or a part of one.
+  def arg_region(e : Hir::Expr) : Int64
+    case e.kind
+    in Hir::ExprKind::Local(id) then region_of(local(id))
+    in Hir::ExprKind::SelfRef
+      if sp = @b.scopes[@b.lex].self_place
+        return region_of(sp)
+      end
+      0
+    in Hir::ExprKind::Field(recv, _) then arg_region(recv.value)
+    in Hir::ExprKind::Call(func, recv, _, _, _)
+      if r = recv
+        return arg_region(r.value) if lb_is_getter(func) || is_index_fn(func)
+      end
+      0
+    else
+      0
+    end
+  end
+
+  # Whether `func`'s body is a generated getter.
+  private def lb_is_getter(func : Hir::FuncId) : Bool
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Getter then true
+    else
+      false
+    end
+  end
+end

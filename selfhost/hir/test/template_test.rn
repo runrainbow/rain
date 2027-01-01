@@ -1,0 +1,259 @@
+# template.rs's tests (crates/hir/src/template.rs, `mod tests`), ported
+# with the Rust tests' expected strings and contexts.
+
+require "diagnostics"
+require "syntax"
+
+private def tgen(t : String, file : Int64) : Hir::Generated = tgen_buf(t, file, "b")
+
+private def tgen_buf(t : String, file : Int64, buf : String) : Hir::Generated
+  case r = Hir::Template.generate(t, file, buf)
+  in Hir::Generated then r
+  in Hir::TemplateError then panic("doesn't generate: #{r.message}")
+  end
+end
+
+private def tsrc(t : String) : String = tgen(t, 0).src.clone
+
+private def contexts(t : String) : Array(Hir::Context) = tgen(t, 0).lints.map { |l| l.context }
+
+private def none : Array(Hir::Context) = [] of Hir::Context
+
+test "literal and tags" do
+  assert_eq(tsrc("<h1><%= t %></h1>\n"), "b = \"\"\nb << \"<h1>\"\nb << ( t ).to_s.html_escape\nb << \"</h1>\\n\"\nb\n")
+  assert_eq(tsrc("<%== x %>"), "b = \"\"\nb << ( x ).to_s\nb\n")
+  assert_eq(tsrc("a<%# note %>b"), "b = \"\"\nb << \"a\"\nb << \"b\"\nb\n")
+  assert_eq(tsrc("<%% \#{x}"), "b = \"\"\nb << \"<% \\\#{x}\"\nb\n")
+  assert_eq(tsrc("a %%> b"), "b = \"\"\nb << \"a %> b\"\nb\n")
+end
+
+test "trimming" do
+  assert_eq(tsrc("<ul>\n  <%- xs.each do |x| -%>\n<li></li>\n<%- end -%>\n</ul>"), "b = \"\"\nb << \"<ul>\\n\"\n xs.each do |x| \nb << \"<li></li>\\n\"\n end \nb << \"</ul>\"\nb\n")
+end
+
+test "unclosed" do
+  case r = Hir::Template.generate("<%= x", 0, "b")
+  in Hir::TemplateError
+    assert_eq(r.message, "this tag has no closing `%>`")
+    assert_eq(r.offset, 0)
+  in Hir::Generated then assert(false)
+  end
+end
+
+test "html contexts" do
+  assert_eq(contexts("<p><%= x %></p>"), none)
+  assert_eq(contexts("<a href=\"<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"/u/<%= x %>\" title=\"<%= x %>\">"), none)
+  assert_eq(contexts("<a href=\"<%= x.safe_url %>\">"), none)
+  assert_eq(contexts("<a href=\"<%== x %>\">"), none)
+  assert_eq(contexts("<a href=<%= x %>>"), [Hir::Context::Unquoted])
+  assert_eq(contexts("<a b <%= x %>>"), [Hir::Context::AttrName])
+  assert_eq(contexts("<a b=\"1\"<%= x %>>"), [Hir::Context::AttrName])
+  assert_eq(contexts("<h<%= x %>>"), [Hir::Context::TagName])
+  assert_eq(contexts("</h<%= x %>>"), [Hir::Context::TagName])
+  assert_eq(contexts("<a onclick=\"f('<%= x %>')\">"), [Hir::Context::EventHandler])
+  assert_eq(contexts("<a onclick=\"f('<%= x.js_escape %>')\">"), none)
+  assert_eq(contexts("<a onclick=\"f(<%= x.js_escape %>)\">"), [Hir::Context::EventHandler])
+  assert_eq(contexts("<a style='<%= x %>'>"), [Hir::Context::StyleAttr])
+  assert_eq(contexts("<iframe srcdoc='<%= x %>'>"), [Hir::Context::Srcdoc])
+  assert_eq(contexts("<iframe srcdoc='<%= x.html_escape %>'>"), none)
+  # Escaping twice only protects the frame's text.
+  assert_eq(contexts("<iframe srcdoc=\"<a href='<%= x.html_escape %>'>\">"), [Hir::Context::SrcdocMarkup])
+  assert_eq(contexts("<iframe srcdoc=\"&lt;a href=&quot;<%= x.html_escape %>&quot;&gt;\">"), [Hir::Context::SrcdocMarkup])
+  assert_eq(contexts("<iframe srcdoc=\"<script>f('<%= x.html_escape %>')</script>\">"), [Hir::Context::SrcdocMarkup])
+  assert_eq(contexts("<iframe srcdoc=\"<style>a{}</style><p><%= x.html_escape %></p>\">"), none)
+  # An error, not a warning (W-3).
+  g = tgen("<iframe srcdoc=\"<p><%= x %></p>\">", 0)
+  g.lints.each { |l| assert(l.context == Hir::Context::Srcdoc && l.error?) }
+  assert_eq(g.lints.size, 1)
+  assert_eq(contexts("<style>a{<%= x %>}</style><p><%= x %>"), [Hir::Context::Style])
+  assert_eq(contexts("<!-- <script> <%= x %> -->"), none)
+  assert_eq(contexts("<!DOCTYPE html><p class=\"<%= x %>\">"), none)
+  assert_eq(contexts("<textarea><a href=<%= x %>></textarea>"), none)
+  assert_eq(contexts("a < b <%= x %> <= c"), none)
+end
+
+test "script contexts" do
+  assert_eq(contexts("<script>f(<%= x %>)</script><%= x %>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>f(\"<%= x.js_escape %>\")</script>"), none)
+  assert_eq(contexts("<script>f(`<%= x.js_escape %>`)</script>"), none)
+  assert_eq(contexts("<script>f(\"\\\"\", <%= x.js_escape %>)</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>// it's\nf(<%= x.js_escape %>)</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>/* it's */f(<%= x.js_escape %>)</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>'a\nf(<%= x.js_escape %>)</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>\"</SCRIPT ><%= x %>"), none)
+  assert_eq(contexts("<script>\"</scripts><%= x %>"), [Hir::Context::Script])
+  assert_eq(contexts("<script type=\"\"><%= x %></script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script type=\"module\"><%= x %></script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script type=application/json><%= x %></script>"), none)
+  assert_eq(contexts("<script type=\"Application/LD+JSON\"><%= x %></script>"), none)
+end
+
+test "url starts" do
+  assert_eq(contexts("<a href=\" <%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"<%= x %><%= y %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<img srcset=\"a 1x, <%= x %> 2x\">"), [Hir::Context::Url])
+  assert_eq(contexts("<img srcset=\"a 1x, b<%= x %> 2x\">"), none)
+  assert_eq(contexts("<meta http-equiv=refresh content=\"0; URL = <%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<meta http-equiv=refresh content=\"0;url=/a?<%= x %>\">"), none)
+  assert_eq(contexts("<meta name=x content=\"<%= x %>\">"), none)
+  # The tag's attributes don't leak into the next tag.
+  assert_eq(contexts("<meta http-equiv=refresh><meta content=\"<%= x %>\">"), none)
+  assert_eq(contexts("<a <% if a %>href=\"/x\"<% end %> title=\"<%= x %>\">"), none)
+end
+
+# Places the tokenizer read as text or a started URL while a browser runs
+# the value (security audit 2026-11-14, W-2; each was run in Chromium from
+# a rendered template).
+test "audit holes" do
+  # `<!-->` and `<!--->` are whole (empty) comments.
+  assert_eq(contexts("<!--> <a href=\"<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<!---> <a href=\"<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<!-- a --> <p><%= x %>"), none)
+  # In `<script>`, `<!--<script>` hides the next `</script>`.
+  assert_eq(contexts("<script><!--<script></script>\n<%= x %>\n</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script><!-- f() --></script><p><%= x %>"), none)
+  assert_eq(contexts("<script><!--<script>--></script><p><%= x %>"), none)
+  assert_eq(contexts("<script><!-- f() </script><p><%= x %>"), none)
+  # Character references and a scheme begun in the template.
+  assert_eq(contexts("<a href=\"&#32;<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"&NewLine;&Tab;<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"java<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"JavaScript<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"&#106;<%= x %>\">"), [Hir::Context::Url])
+  assert_eq(contexts("<a href=\"page-<%= x %>\">"), none)
+  assert_eq(contexts("<a href=\"&#47;u/<%= x %>\">"), none)
+  # SVG animation that can set a link's URL.
+  assert_eq(contexts("<svg><a><animate attributeName=\"href\" values=\"<%= x %>\"/></a></svg>"), [Hir::Context::Url])
+  assert_eq(contexts("<svg><set attributeName=\"href\" to=\"<%= x %>\"/></svg>"), [Hir::Context::Url])
+  assert_eq(contexts("<svg><set attributeName=\"href\" to=\"<%= x.safe_url %>\"/></svg>"), none)
+  # `${...}` in a template literal is code.
+  assert_eq(contexts("<script>f(`a ${<%= x.js_escape %>}`)</script>"), [Hir::Context::Script])
+  assert_eq(contexts("<script>f(`a ${g({b: 1})} <%= x.js_escape %>`)</script>"), none)
+  # An event handler's text is decoded before it runs.
+  assert_eq(contexts("<a onclick=\"f('&#39;<%= x.js_escape %>')\">"), [Hir::Context::EventHandler])
+  assert_eq(contexts("<a onclick=\"f(&quot;<%= x.js_escape %>&quot;)\">"), none)
+  assert_eq(contexts("<a onclick=\"a &amp;&amp; f('<%= x.js_escape %>')\">"), none)
+end
+
+test "lint spans are the tag" do
+  g = tgen("<a href=\"<%= u %>\">", 2)
+  assert_eq(g.lints[0].span.start, 9)
+  assert_eq(g.lints[0].span.finish, 17)
+  assert_eq(g.lints[0].span.file, 2)
+  assert_eq(g.lints[0].attr, "href")
+end
+
+test "maps code back" do
+  g = tgen("ab<%= name %>", 3)
+  at = -1_i64
+  if x = g.src.byte_index("name")
+    at = x
+  end
+  sp = g.map(at, at + 4)
+  assert_eq(sp.start, 6)
+  assert_eq(sp.finish, 10)
+  assert_eq(sp.file, 3)
+end
+
+# Every context's message and help, error or warning, and span, as the
+# Rust compiler reported them (`rain check --format=json` on a program
+# calling `template("page.ecr")` with this text; `x` is a `String`).
+test "messages, helps and spans as the Rust compiler reports them" do
+  tpl = "<script>f(<%= x %>)</script>\n<style>a{<%= x %>}</style>\n<a onClick=\"f(<%= x %>)\" style=\"<%= x %>\" href=\"<%= x %>\" title=<%= x %> <%= x %>>\n<h<%= x %>>\n<iframe srcdoc=\"<%= x %>\"></iframe>\n<iframe srcdoc=\"<a href='<%= x.html_escape %>'>\"></iframe>\n"
+  want = [
+    "error 10-18 `<%= %>` inside `<script>`: HTML escaping doesn't protect JavaScript (a `\\` at its end escapes the closing quote, and outside a string it runs as code) | put it in a quoted string as `\"<%= x.js_escape %>\"`, or put the data in a `<script type=\"application/json\">` and parse it",
+    "warning 38-46 `<%= %>` inside `<style>`: HTML escaping doesn't protect CSS | choose the CSS in code from fixed values, or use a number",
+    "error 70-78 `<%= %>` in `onclick`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it) | put it in a quoted string as `'<%= x.js_escape %>'`, or put the value in a `data-` attribute and read it from a script",
+    "warning 88-96 `<%= %>` in a `style` attribute: HTML escaping doesn't protect CSS | choose the CSS in code from fixed values, use a number, or set a `class`",
+    "error 104-112 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through | write `<%= x.safe_url %>`, which keeps only relative, http, https and mailto URLs, or start the URL in the template (`/users/<%= id %>`)",
+    "warning 120-128 `<%= %>` in `title`'s value without quotes: a space in the value starts another attribute | quote the value: `title=\"<%= x %>\"`",
+    "warning 129-137 `<%= %>` where an attribute name goes: the value can add any attribute, such as `onmouseover` | write the attribute's name in the template and quote its value (`class=\"<%= x %>\"`), or build the tag in code and write it with `<%== %>`",
+    "warning 141-149 `<%= %>` in a tag name: the value can add attributes, such as `onmouseover` | write the tag name in the template, or choose it in code from fixed names",
+    "error 167-175 `<%= %>` in `srcdoc`, whose value is decoded once and parsed as the frame's HTML: escaping it once isn't enough | escape it twice: `<%= x.html_escape %>`, which shows the value as text in the frame",
+    "error 212-232 `<%= %>` inside a tag, `<script>` or `<style>` of `srcdoc`'s HTML: escaping it, even twice, doesn't protect it there | put the value in the frame's text (`<p><%= x.html_escape %></p>`), or give the frame a page of its own with `src`",
+  ]
+  g = tgen(tpl, 0)
+  got = g.lints.map do |l|
+    m = l.message
+    "#{l.error? ? "error" : "warning"} #{l.span.start}-#{l.span.finish} #{m[0]} | #{m[1]}"
+  end
+  assert_eq(got, want)
+end
+
+# The first syntax error in the generated source, mapped back into the
+# template.
+private def tparse_error(t : String) : String
+  g = tgen_buf(t, 0, "__template1")
+  src = g.src.clone
+  p = Syntax::Parser.parse_mapped(src, ->(a : Int64, b : Int64) { g.map(a, b) })
+  return "none" if p.errors.empty?
+  e = p.errors[0].clone
+  if s = e.span
+    return "#{e.code} #{s.start}-#{s.finish} #{e.message}"
+  end
+  "#{e.code} #{e.message}"
+end
+
+# Syntax errors in a template's code, with the spans the Rust compiler
+# reported for them (`rain check --format=json`, whose buffer is
+# `__template1` too).
+test "syntax errors point into the template" do
+  assert_eq(tparse_error("ab<%= x + %>cd"), "E0101 2-12 expected an expression, found `)`")
+  assert_eq(tparse_error("<p>\n<% if x %>\n<%= x ) %>\n<% end %>"), "E0101 15-25 expected the end of the statement, found `)`")
+  assert_eq(tparse_error("<% ( -%>\n"), "E0101 9-9 expected `)`, found the end of the file")
+  assert_eq(tparse_error("a <%= %> b"), "E0101 2-8 expected an expression, found `)`")
+  assert_eq(tparse_error("<% x = [1, %>\n<b><%= x %></b>"), "E0101 17-25 expected `,` or `]`, found `__template1`")
+  assert_eq(tparse_error("<% 1 +\n2 ) %>"), "E0101 9-10 expected the end of the statement, found `)`")
+  assert_eq(tparse_error("<%# a %> <%= \"q\" %>\"\\\#{"), "none")
+  assert_eq(tparse_error("<p>\n  <%- x -%>\r\nb"), "none")
+end
+
+test "an unclosed tag's offset, after others" do
+  case r = Hir::Template.generate("x <%- y %> <%= 1 +", 0, "__template1")
+  in Hir::TemplateError then assert_eq(r.offset, 11)
+  in Hir::Generated then assert(false)
+  end
+end
+
+private def tlints(t : String) : Array(String)
+  tgen_buf(t, 0, "__template1").lints.map do |l|
+    "#{l.error? ? "E0221" : "L0006"} #{l.span.start}-#{l.span.finish} #{l.message[0]}"
+  end
+end
+
+# Character references, bytes past ASCII (pushed onto names as Latin-1
+# characters, as Rust's `c as char` does), schemes and script states, with
+# what the Rust compiler reported for each (`rain check --format=json`).
+test "edge cases as the Rust compiler reports them" do
+  assert_eq(tlints("<a tïtle=<%= x %>>"), ["L0006 10-18 `<%= %>` in `tÃ¯tle`'s value without quotes: a space in the value starts another attribute"])
+  assert_eq(tlints("<a href=\"&#x6A;<%= x %>\">"), ["E0221 15-23 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<a href=\"&#+106;<%= x %>\">"), ["E0221 16-24 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<a href=\"&#x110000;<%= x %>\">"), [] of String)
+  assert_eq(tlints("<a href=\"&#55296;<%= x %>\">"), [] of String)
+  assert_eq(tlints("<a href=\"&#x;<%= x %>\">"), [] of String)
+  assert_eq(tlints("<a href=\"&#4294967296;<%= x %>\">"), [] of String)
+  assert_eq(tlints("<a href=\"&#0;java<%= x %>\">"), ["E0221 17-25 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<a href=\"K<%= x %>\">"), [] of String)
+  assert_eq(tlints("<a onclick=\"f('&#x27;é<%= x.js_escape %>')\">"), ["E0221 23-41 `<%= %>` in `onclick`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it)"])
+  assert_eq(tlints("<a onclick=\"f('&#x27<%= x.js_escape %>')\">"), [] of String)
+  assert_eq(tlints("<a onclick=\"f('&quot;&apos;<%= x.js_escape %>')\">"), ["E0221 27-45 `<%= %>` in `onclick`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it)"])
+  assert_eq(tlints("<a onclick=\"f(`${a}`+'<%= x.js_escape %>')\">"), [] of String)
+  assert_eq(tlints("<a hréf=\"<%= x %>\" oné=\"<%= x %>\">"), ["E0221 26-34 `<%= %>` in `onÃ©`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it)"])
+  assert_eq(tlints("<a href=\"data<%= x %>\">"), ["E0221 13-21 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<a href=\"datax<%= x %>\">"), [] of String)
+  assert_eq(tlints("<img srcset=\"a, &#32; <%= x %>\">"), ["E0221 22-30 `<%= %>` at the start of the URL in `srcset`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<meta http-equiv=\" Refresh \" content=\"5;<%= x %>\">"), ["E0221 40-48 `<%= %>` at the start of the URL in `content`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<meta http-equiv=refresh content=\"<%= x %>\">"), ["E0221 34-42 `<%= %>` at the start of the URL in `content`: HTML escaping lets `javascript:` URLs through"])
+  assert_eq(tlints("<script type=\"importmap\"><%= x %></script><script>a<!--<SCRIPT>b</script>--><%= x %></script>"), ["E0221 76-84 `<%= %>` inside `<script>`: HTML escaping doesn't protect JavaScript (a `\\` at its end escapes the closing quote, and outside a string it runs as code)"])
+  assert_eq(tlints("<p><!--x--!><%= x %><a href=<%= x %>>"), ["L0006 28-36 `<%= %>` in `href`'s value without quotes: a space in the value starts another attribute"])
+  assert_eq(tlints("<a onclick=\"f('&#xé;<%= x.js_escape %>')\">"), [] of String)
+  assert_eq(tlints("<a onclick=\"&#34;&#92;<%= x.js_escape %>'\">"), ["E0221 22-40 `<%= %>` in `onclick`, which is JavaScript: HTML escaping doesn't protect it (the browser decodes `&#39;` back to `'` before running it)"])
+  assert_eq(tlints("<a onclick=\"/* &#42;/ '<%= x.js_escape %>'\">"), [] of String)
+  assert_eq(tlints("<textarea></TEXTAREA\t><a href=\"<%= x %>\">"), ["E0221 31-39 `<%= %>` at the start of the URL in `href`: HTML escaping lets `javascript:` URLs through"])
+  # `trim_end` drops Unicode whitespace, as Rust's does, before looking for
+  # `.js_escape` (the Rust compiler then stops at the lexer's E0105, so
+  # these have no reported lint to compare with).
+  assert_eq(tlints("<script>f(\"<%= x.js_escape\u{a0} %>\")</script>"), [] of String)
+  assert_eq(tlints("<script>f(\"<%= x.js_escape\u{3000} %>\")</script>"), [] of String)
+end

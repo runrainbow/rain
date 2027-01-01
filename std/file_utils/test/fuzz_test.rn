@@ -1,0 +1,95 @@
+require "file_utils"
+require "./tree"
+
+# No name ends in `/`: the system refuses to make a file by such a name, but
+# a test's files in memory don't.
+NAMES = ["a", "b", "c", "a/a", "a/b", "b/a", "b/c", "a/b/c", "b/a/a", ".", "a/..", "b/.", "a//b"]
+
+# Runs a short program of commands on a small folder and checks after each
+# what must hold whatever it was. Each step is 3 bytes: a command and two
+# names. In memory, as every test's files are.
+def run_program(data : Array(UInt8))
+  _ = FileUtils.rm_r("/tmp/w")
+  write("/tmp/secret", "secret")
+  done(Dir.mkdir_p("/tmp/w"))
+  data.first(90).each_slice(3) do |step|
+    step_once(step[0].to_i64, named(step[1]), named(step[2])) if step.size == 3
+  end
+end
+
+fuzz "commands keep their promises" do |data : Array(UInt8)|
+  run_program(data)
+  nil
+end
+
+# The fuzzer's inputs are mostly short; these are all full length.
+test "long programs keep them too" do
+  x = 1_u64
+  500.times do
+    data = [] of UInt8
+    90.times do
+      x = x &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      data << (x >> 56).to_u8
+    end
+    run_program(data)
+  end
+end
+
+def named(byte : UInt8) : String = "/tmp/w/" + NAMES[byte.to_i64 % NAMES.size]
+
+def step_once(command : Int64, first : String, second : String)
+  before = snapshot("/tmp/w")
+  case command % 14
+  when 0, 1 then _ = File.write(first, "text of #{first}", mode: "a")
+  when 2, 3 then _ = Dir.mkdir(first)
+  when 4 then _ = File.symlink("/tmp/secret", first)
+  when 5 then _ = File.symlink(second, first)
+  when 6
+    failed = FileUtils.cp(first, second)
+    assert_eq(snapshot("/tmp/w"), before) if !failed.nil?
+  when 7, 8, 9 then check_cp_r(first, second)
+  when 10
+    if !FileUtils.mv(first, second).nil?
+      assert_eq(snapshot("/tmp/w"), before)
+    end
+  when 11
+    folders = before.keys.count { |name| (before[name]? || "").starts_with?("2 ") }
+    _ = FileUtils.ln_sf("x", second)
+    after = snapshot("/tmp/w")
+    assert_eq(after.keys.count { |name| (after[name]? || "").starts_with?("2 ") }, folders)
+  when 12 then _ = FileUtils.ln(first, second)
+  else
+    bare = first.rstrip("/")
+    failed = FileUtils.rm_r(first)
+    assert(!failed.nil? || Os.file_info(bare, follow: false).empty?)
+  end
+  # Only writing to a file and `cp` go through a link, as they should.
+  through_links = command % 14 < 2 || command % 14 == 6
+  through_links ? write("/tmp/secret", "secret") : assert_eq(text_of("/tmp/secret"), "secret")
+  snapshot("/tmp/w").each { |name, _| assert(!name.includes?(".copy-")) }
+end
+
+def real(path : String) : String
+  found = File.realpath(path)
+  found.is_a?(String) ? found : ""
+end
+
+def check_cp_r(from : String, to : String)
+  before = snapshot("/tmp/w")
+  # A link given as the source stands for what it points to.
+  source = real(from).empty? ? {} of String => String : snapshot(real(from))
+  name = File.basename(from)
+  target = File.directory?(to) && name != "." && name != ".." ? File.join(to.clone, name) : to.clone
+  fresh = Os.file_info(target, follow: false).empty?
+  is_folder = File.directory?(from)
+  inside = is_folder && (real(File.dirname(target)) + "/").starts_with?(real(from) + "/")
+
+  failed = FileUtils.cp_r(from, to)
+  if inside || source.empty?
+    assert(!failed.nil?)
+    assert_eq(snapshot("/tmp/w"), before)
+  elsif fresh && failed.nil?
+    assert_eq(snapshot(target), source)
+    assert_eq(snapshot(real(from)), source)
+  end
+end

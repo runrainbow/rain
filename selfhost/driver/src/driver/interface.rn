@@ -1,0 +1,209 @@
+# crates/driver/src/interface.rs: a drop's public interface, as written
+# into its library's metadata file (`libs/ID/NAME-KEY.json`, native.rn):
+# types (with every field, since layout and copying depend on them),
+# public functions and constants, with the symbols native code uses.
+#
+# How the port differs: Rust builds a `serde_json::Value`; the port builds
+# a `Json::Any` with each object's keys added in sorted order (serde_json's
+# default map is a `BTreeMap`), printed by `PublicApi.pretty` as
+# `serde_json::to_string_pretty` prints. Nothing reads this part of the
+# metadata back: it's for people.
+
+require "json"
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+
+# interface.rs's functions, and serde_json's pretty printer.
+#
+# ```rain
+# PublicApi.pretty(Json::Any::Array([] of Json::Any), 0) # => "[]"
+# ```
+module PublicApi
+  # The public interface of drop `d` of `p`.
+  def self.public_api(p : Hir::Program, d : Int64) : Json::Any
+    drop_name = p.drops[d]
+    types = [] of Json::Any
+    p.types.each do |t|
+      if t.drop == d
+        if kind = PublicApi.kind_name(t.kind)
+          fields = [] of Json::Any
+          t.fields.each do |f|
+            accessor = Json::Any::Null
+            if a = f.accessor
+              accessor = Json::Any::String(a.text)
+            end
+            o = {} of String => Json::Any
+            o["accessor"] = accessor
+            o["default"] = Json::Any::Bool(!f.default.nil?)
+            o["name"] = Json::Any::String(f.name)
+            o["type"] = Json::Any::String(p.ty_name(f.ty))
+            fields << Json::Any::Object(o)
+          end
+          o = {} of String => Json::Any
+          o["copy"] = Json::Any::Bool(t.is_copy)
+          o["fields"] = Json::Any::Array(fields)
+          o["kind"] = Json::Any::String(kind)
+          o["name"] = Json::Any::String(t.name)
+          types << Json::Any::Object(o)
+        end
+      end
+    end
+    functions = [] of Json::Any
+    i = 0
+    while i < p.funcs.size
+      if p.funcs[i].drop == d && !p.funcs[i].is_private
+        if fun_json = PublicApi.function(p, drop_name, p.funcs[i])
+          functions << fun_json
+        end
+      end
+      i += 1
+    end
+    constants = [] of Json::Any
+    p.consts.each do |c|
+      if !c.hidden && c.drop == d && !c.value.nil?
+        o = {} of String => Json::Any
+        o["name"] = Json::Any::String(c.name)
+        o["symbol"] = Json::Any::String(Mir::Lower.symbol(drop_name, "const #{c.name}", 0))
+        o["type"] = Json::Any::String(p.ty_name(c.ty))
+        constants << Json::Any::Object(o)
+      end
+    end
+    o = {} of String => Json::Any
+    o["constants"] = Json::Any::Array(constants)
+    o["functions"] = Json::Any::Array(functions)
+    o["types"] = Json::Any::Array(types)
+    Json::Any::Object(o)
+  end
+
+  # A type kind's name in the interface, or nil for one left out.
+  private def self.kind_name(k : Hir::TypeKind) : String?
+    case k
+    in Primitive then "primitive"
+    in Struct then "struct"
+    in Module then "module"
+    in Lib then "lib"
+    in Enum then "enum"
+    in Unsupported then nil
+    end
+  end
+
+  # One public function, or nil when its body is missing.
+  private def self.function(p : Hir::Program, drop_name : String, f : Hir::FuncDef) : Json::Any?
+    owner_name : String? = nil
+    instance = false
+    case f.owner
+    in Free then nil
+    in Instance(t)
+      owner_name = p.types[t.index].name
+      instance = true
+    in Class(t) then owner_name = p.types[t.index].name
+    end
+    full = f.name
+    if oname = owner_name
+      full = instance ? "#{oname}##{f.name}" : "#{oname}.#{f.name}"
+    end
+    arity = f.params.size + (instance ? 1 : 0)
+    kind = ""
+    symbol = Json::Any::Null
+    case f.body
+    in Code
+      kind = "code"
+      symbol = Json::Any::String(Mir::Lower.symbol(drop_name, full, arity))
+    in Intrinsic then kind = "intrinsic"
+    in Abstract then kind = "abstract"
+    in Constructor then kind = "constructor"
+    in Getter then kind = "getter"
+    in Setter then kind = "setter"
+    in Extern(e)
+      kind = "c"
+      symbol = Json::Any::String(p.externs[e].c_name)
+    in Missing then return nil
+    end
+    params = [] of Json::Any
+    f.params.each do |a|
+      o = {} of String => Json::Any
+      o["default"] = Json::Any::Bool(!a.default.nil?)
+      o["mode"] = Json::Any::String(PublicApi.mode_name(a.mode))
+      o["name"] = Json::Any::String(a.name)
+      o["type"] = Json::Any::String(p.ty_name(a.ty))
+      params << Json::Any::Object(o)
+    end
+    o = {} of String => Json::Any
+    o["kind"] = Json::Any::String(kind)
+    o["name"] = Json::Any::String(full)
+    o["params"] = Json::Any::Array(params)
+    o["returns"] = Json::Any::String(p.ty_name(f.ret))
+    o["symbol"] = symbol
+    Json::Any::Object(o)
+  end
+
+  # A parameter mode as Rust's lowercased `{:?}` writes it.
+  private def self.mode_name(m : Syntax::Mode) : String
+    case m
+    in Borrow then "borrow"
+    in Mut then "mut"
+    in Own then "own"
+    end
+  end
+
+  # `v` as `serde_json::to_string_pretty` prints it, at `depth` levels of
+  # two-space indentation; objects keep their keys' order.
+  #
+  # ```rain
+  # o = {} of String => Json::Any
+  # o["a"] = Json::Any::Int(1)
+  # PublicApi.pretty(Json::Any::Object(o), 0) # => "{\n  \"a\": 1\n}"
+  # ```
+  def self.pretty(v : Json::Any, depth : Int64) : String
+    out = ""
+    PublicApi.write(mut out, v, depth)
+    out
+  end
+
+  private def self.write(mut out : String, v : Json::Any, depth : Int64) : Nil
+    case v
+    in Null then out << "null"
+    in Bool(b) then out << (b ? "true" : "false")
+    in Int(n) then out << n.to_s
+    in Float(x) then out << x.to_s
+    in String(s) then out << Diagnostics::Render.json_string(s)
+    in Array(items)
+      if items.empty?
+        out << "[]"
+        return
+      end
+      out << "[\n"
+      k = 0
+      items.each do |x|
+        out << ",\n" if k > 0
+        out << "  " * (depth + 1)
+        PublicApi.write(mut out, x, depth + 1)
+        k += 1
+      end
+      out << "\n"
+      out << "  " * depth
+      out << "]"
+    in Object(h)
+      if h.empty?
+        out << "{}"
+        return
+      end
+      out << "{\n"
+      k = 0
+      h.each do |key, x|
+        out << ",\n" if k > 0
+        out << "  " * (depth + 1)
+        out << Diagnostics::Render.json_string(key)
+        out << ": "
+        PublicApi.write(mut out, x, depth + 1)
+        k += 1
+      end
+      out << "\n"
+      out << "  " * depth
+      out << "}"
+    end
+    nil
+  end
+end

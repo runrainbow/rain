@@ -1,0 +1,450 @@
+require "./defaults"
+require "./error"
+require "./lead_byte"
+require "./place"
+require "./token"
+
+# These are in this file, not one of their own, because the compiler only
+# inlines a function into the file it's in.
+
+private EVERY_BYTE = 0x0101010101010101_u64
+private LOW_BITS = 0x7F7F7F7F7F7F7F7F_u64
+private LINE_FEEDS = 0x0A0A0A0A0A0A0A0A_u64
+private CARRIAGE_RETURNS = 0x0D0D0D0D0D0D0D0D_u64
+
+# The high bit of each byte of `word` that is zero.
+private def zero_bytes(word : UInt64) : UInt64
+  # Adding carries into the high bit of a byte with any low bit set, and
+  # never out of the byte.
+  ~(((word & LOW_BITS) &+ LOW_BITS) | word | LOW_BITS)
+end
+
+# The bytes from `at` to the end, fewer than eight, as one number: the
+# first lowest, and zeros where there are none.
+private def last_word(bytes : Array(UInt8), at : Int64) : UInt64
+  word = 0_u64
+  i = bytes.size
+  while i > at
+    i -= 1
+    word = word << 8 | bytes[i].to_u64
+  end
+  word
+end
+
+# Runs the block with each byte, and where it is, from `start` on, that can
+# end a run of plain text: the first byte of the separator or of the quote,
+# `\n` or `\r`. It looks at eight bytes at a time.
+private def each_mark(bytes : Array(UInt8), start : Int64, separator : UInt8, quote : UInt8, & : (UInt8, Int64) -> Nil)
+  separators = separator.to_u64 &* EVERY_BYTE
+  quotes = quote.to_u64 &* EVERY_BYTE
+  base = start
+  while base < bytes.size
+    # Which bytes of the word are the text's.
+    there = EVERY_BYTE
+    if base >= 0 && base <= bytes.size - 8
+      # The compiler makes one load of this.
+      word = bytes[base].to_u64 | bytes[base &+ 1].to_u64 << 8 | bytes[base &+ 2].to_u64 << 16 | bytes[base &+ 3].to_u64 << 24 | bytes[base &+ 4].to_u64 << 32 | bytes[base &+ 5].to_u64 << 40 | bytes[base &+ 6].to_u64 << 48 | bytes[base &+ 7].to_u64 << 56
+    else
+      word = last_word(bytes, base)
+      there = there & ((1_u64 << ((bytes.size - base) * 8).to_u64) &- 1_u64)
+    end
+    marks = zero_bytes(word ^ separators) | zero_bytes(word ^ quotes) | zero_bytes(word ^ LINE_FEEDS) | zero_bytes(word ^ CARRIAGE_RETURNS)
+    # The lowest bit of each marked byte.
+    marks = (marks >> 7) & there
+    while marks != 0_u64
+      # One less has ones in every bit below the first mark, which leaves a
+      # 1 for each byte before it. The product's top byte is their sum,
+      # taken times eight here.
+      bits = ((((marks &- 1_u64) & ~marks & EVERY_BYTE) &* EVERY_BYTE) >> 53) & 56_u64
+      yield((word >> bits & 0xFF_u64).to_u8, base &+ (bits >> 3).to_i64)
+      marks = marks & (marks &- 1_u64)
+    end
+    base = base &+ 8
+  end
+end
+
+# Why reading stopped.
+private enum Stop
+  # At the end of a cell; only when asked to stop there.
+  Cell
+  # After a row's line end.
+  Row
+  # At the end of the text.
+  End
+  # At the end of the piece, and another comes after it.
+  Piece
+  # At one of the problems text can have.
+  StrayQuote
+  AfterQuotes
+  Unclosed
+  # The row is over the limit.
+  TooLong
+end
+
+# What the next byte belongs to.
+private enum Within
+  # A cell without quotes, or one that hasn't begun.
+  Plain
+  # A quoted cell.
+  Quotes
+  # A quoted cell whose last byte was a quote: its end, unless another
+  # follows.
+  Closing
+end
+
+# How far reading a piece of the text has come.
+private struct Spot
+  property within : Within = Within::Plain
+  # Where the part of the cell that isn't kept elsewhere yet starts; at a
+  # problem, where that is.
+  property from : Int64 = 0
+  # Where the closing quote is.
+  property close : Int64 = 0
+  # Whether a separator came last, so a cell follows, if only an empty one.
+  property cell_due : Bool = false
+  # Whether the last row ended in `\r`, so a `\n` now is part of that.
+  property after_return : Bool = false
+end
+
+# Reads cells out of a piece of the text, which is lent to it each time.
+private struct Cursor
+  getter spot : Spot = Spot.new
+  # Where the row starts: less than 0 when that was in an earlier piece.
+  getter row_from : Int64 = 0
+  # The cell so far, when it isn't one run of this piece: what came before
+  # its last doubled quote, and in earlier pieces.
+  @kept : String = ""
+
+  # Adds the row's cells to `row` up to its end, or one cell. `bytes` are
+  # those of `text`. More than `max_row` bytes of one row is a problem, and
+  # comes before any that is further on in the row, so what's found doesn't
+  # depend on how the text is cut into pieces.
+  def read!(text : String, bytes : Array(UInt8), separator : Char, quote_char : Char, last_piece : Bool, max_row : Int64, one_cell : Bool, mut row : Array(String)) : Stop
+    size = bytes.size
+    separator_byte = lead_byte(separator)
+    quote_byte = lead_byte(quote_char)
+    separator_size = separator.bytesize
+    quote_size = quote_char.bytesize
+    ascii = separator.ascii? && quote_char.ascii?
+    # The compiler can keep a copy in registers.
+    spot = @spot
+    stop = Stop::Piece
+    start = spot.within == Within::Closing ? spot.close &+ quote_size : spot.from
+    each_mark(bytes, start, separator_byte, quote_byte) do |byte, at|
+      is_quote = byte == quote_byte && (ascii || text.char_at_byte(at) == quote_char)
+      if spot.within == Within::Quotes
+        if is_quote
+          spot.within = Within::Closing
+          spot.close = at
+        end
+        next
+      end
+
+      stop_at = at
+      if spot.within == Within::Closing
+        if at != spot.close &+ quote_size
+          stop = Stop::AfterQuotes
+          break
+        end
+        if is_quote
+          # Two quotes are one: keep the first with what's before it.
+          @kept << text.byte_slice(spot.from, at &- spot.from)
+          spot.from = at &+ quote_size
+          spot.within = Within::Quotes
+          next
+        end
+        stop_at = spot.close
+      elsif is_quote
+        if at != spot.from || !@kept.empty?
+          spot.from = at
+          stop = Stop::StrayQuote
+          break
+        end
+        spot.from = at &+ quote_size
+        spot.within = Within::Quotes
+        next
+      end
+
+      separated = byte == separator_byte && (ascii || text.char_at_byte(at) == separator)
+      if !separated
+        if byte != LINE_FEED && byte != CARRIAGE_RETURN
+          # The first byte of a separator or quote, but of another
+          # character.
+          next if spot.within == Within::Plain
+          stop = Stop::AfterQuotes
+          break
+        end
+        if at == spot.from && !spot.cell_due && spot.within == Within::Plain && @kept.empty?
+          spot.from = at &+ 1
+          if byte == LINE_FEED && spot.after_return
+            spot.after_return = false
+            @row_from = spot.from
+            next
+          end
+          spot.after_return = byte == CARRIAGE_RETURN
+          stop = Stop::Row
+          break
+        end
+      end
+
+      row << (@kept.empty? ? text.byte_slice(spot.from, stop_at &- spot.from) : take_kept!(text, spot.from, stop_at))
+      spot.within = Within::Plain
+      spot.cell_due = separated
+      if separated
+        spot.from = at &+ separator_size
+        next if !one_cell
+        stop = Stop::Cell
+      elsif one_cell
+        # The line end is left for the next call.
+        spot.from = at
+        spot.after_return = false
+        stop = Stop::Cell
+      else
+        spot.from = at &+ 1
+        spot.after_return = byte == CARRIAGE_RETURN
+        stop = Stop::Row
+      end
+      break
+    end
+
+    if stop == Stop::Piece
+      if spot.within == Within::Closing && spot.close &+ quote_size < size
+        stop = Stop::AfterQuotes
+      elsif last_piece
+        if spot.within == Within::Quotes
+          stop = Stop::Unclosed
+          spot.from = size
+        elsif spot.within == Within::Plain && spot.from == size && !spot.cell_due && @kept.empty?
+          stop = Stop::End
+        else
+          row << take_kept!(text, spot.from, spot.within == Within::Closing ? spot.close : size)
+          spot = Spot.new(from: size)
+          stop = one_cell ? Stop::Cell : Stop::End
+        end
+      end
+    end
+    spot.from = spot.close &+ quote_size if stop == Stop::AfterQuotes
+    # How far the row has been read.
+    reached = case stop
+              in Piece, End then size
+              in Row then spot.from - 1
+              in Cell then spot.cell_due ? spot.from - separator_size : spot.from
+              in StrayQuote, AfterQuotes, Unclosed, TooLong then spot.from
+              end
+    if reached - @row_from > max_row
+      stop = Stop::TooLong
+    elsif stop == Stop::Row
+      @row_from = spot.from
+    end
+    @spot = spot
+    stop
+  end
+
+  # The cell whose last part, after what was kept, is from byte `from` up
+  # to `stop`.
+  private def take_kept!(text : String, from : Int64, stop : Int64) : String
+    @kept << text.byte_slice(from, stop - from)
+    # The room it grew to is worth having for the next such cell, unless
+    # this one was huge.
+    return replace(mut @kept, "") if @kept.bytesize > Lexer::CHUNK
+    cell = @kept.clone
+    @kept.clear!
+    cell
+  end
+
+  # Gets ready for the piece after this one: keeps what's read of an
+  # unfinished cell, and returns where the bytes start that the next piece
+  # must start with. Those are none, or a quote that may be the first of
+  # two.
+  def leave!(text : String) : Int64
+    stop = @spot.within == Within::Closing ? @spot.close : text.bytesize
+    @kept << text.byte_slice(@spot.from, stop - @spot.from)
+    @spot.from = 0
+    @spot.close = 0
+    @row_from -= stop
+    stop
+  end
+end
+
+# Reads CSV as tokens: each cell, each row's end, and the end of the text.
+# `Parser` puts them together into rows.
+#
+# ```rain
+# require "csv"
+#
+# lexer = Csv::Lexer.from("a,b\n")
+# kinds = [] of Csv::Token::Kind
+# while true
+#   token = lexer.next_token!
+#   break if !token.is_a?(Csv::Token)
+#   kinds << token.kind
+#   break if token.kind == Csv::Token::Kind::Eof
+# end
+# kinds # => [Cell, Cell, Newline, Eof]
+# ```
+struct Lexer
+  # How many bytes are read from an `Io` at a time.
+  CHUNK = 65_536
+
+  # The piece being read: all of the text, or what came last from the
+  # `Io`. `@bytes` has the same bytes: finding things in an array is much
+  # faster than in a `String`, and cutting text out of a `String` faster
+  # than out of an array.
+  @text : String
+  getter separator : Char
+  getter quote_char : Char
+  @io : Io? = nil
+  # The most bytes a row may have.
+  @max_row : Int64 = Int64::MAX
+  @bytes : Array(UInt8) = [] of UInt8
+  # The bytes that begin a character whose rest hasn't come yet.
+  @partial : Array(UInt8) = [] of UInt8
+  # Whether no piece comes after this one.
+  @last_piece : Bool = false
+
+  @cursor : Cursor = Cursor.new
+  # Between where the piece starts and where the cursor is.
+  @place : Place = Place.new
+  # The line the row starts on, when that was in an earlier piece.
+  @row_line : Int64 = 1
+  @malformed : MalformedCsvError? = nil
+  @io_error : IoError? = nil
+
+  # A lexer of `text`.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv::Lexer.from("a;b", separator: ';').separator # => ';'
+  # ```
+  def self.from(text : String, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR) : Lexer
+    Lexer.new(text: text.clone, separator: separator, quote_char: quote_char)
+  end
+
+  # A lexer of what `io` gives, which it reads a piece at a time. A row of
+  # more than `max_row` bytes is a problem. Panics when `max_row` isn't more
+  # than 0.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # token = Csv::Lexer.from_io(Io::Memory.from("a,b")).next_token!
+  # token.is_a?(Csv::Token) ? token.value.clone : "" # => "a"
+  # ```
+  def self.from_io(own io : Io, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, max_row : Int64 = MAX_ROW) : Lexer
+    panic("a CSV row's limit must be more than 0 bytes, not #{max_row}") if max_row <= 0
+    Lexer.new(text: "", separator: separator, quote_char: quote_char, io: io, max_row: max_row)
+  end
+
+  # Goes back to the start of the text. Panics over an `Io`, which can't
+  # be read again.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # lexer = Csv::Lexer.from("a,b")
+  # _ = lexer.next_token!
+  # lexer.rewind!
+  # token = lexer.next_token!
+  # token.is_a?(Csv::Token) ? token.value.clone : "" # => "a"
+  # ```
+  def rewind!
+    panic("can't rewind CSV read from an Io") if !@io.nil?
+    @cursor = Cursor.new
+    @place = Place.new
+    @malformed = nil
+  end
+
+  # The next token. Past the end it's `Eof` again, and after a problem the
+  # same problem again.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # token = Csv::Lexer.from("a\"b").next_token!
+  # token.is_a?(Csv::MalformedCsvError) ? token.message.clone : "" # => "Unexpected quote at line 1, column 2"
+  # ```
+  def next_token! : IoError | MalformedCsvError | Token
+    cells = [] of String
+    stop = read!(mut cells, one_cell: true)
+    return Token.new(Token::Kind::Cell, cells.pop! || "") if stop == Stop::Cell
+    return Token.new(Token::Kind::Newline, "") if stop == Stop::Row
+    e = problem
+    e.nil? ? Token.new(Token::Kind::Eof, "") : e
+  end
+
+  # What stopped the reading, if anything did.
+  private(drop) def problem : IoError | MalformedCsvError | Nil
+    if e = @io_error
+      return IoError.new(e.kind, e.message, e.path)
+    end
+    malformed
+  end
+
+  # What is wrong with the text, if anything is.
+  private(drop) def malformed : MalformedCsvError? = @malformed.clone
+
+  # Whether there's a problem.
+  private(drop) def failed? : Bool = !@malformed.nil? || !@io_error.nil?
+
+  # Adds the row's cells to `row` up to its end, or one cell. It stops at
+  # the end (`Stop::End`) when there's a problem too.
+  private(drop) def read!(mut row : Array(String), one_cell : Bool = false) : Stop
+    while !failed?
+      stop = @cursor.read!(@text, @bytes, @separator, @quote_char, @last_piece, @max_row, one_cell, mut row)
+      case stop
+      in Cell, Row, End then return stop
+      in Piece then @io_error = next_piece!
+      in StrayQuote then malformed!("Unexpected quote")
+      in AfterQuotes
+        found = @text.char_at_byte(@cursor.spot.from) || '\uFFFD'
+        malformed!("Expecting comma, newline or end, not #{found.inspect}")
+      in Unclosed then malformed!("Unclosed quote")
+      in TooLong
+        start_row!
+        @malformed = MalformedCsvError.at("Row over the limit of #{@max_row} bytes", @row_line, 1)
+      end
+    end
+    Stop::End
+  end
+
+  # Keeps the problem the cursor is at.
+  private def malformed!(what : String) : Nil
+    @place.move!(@bytes, @cursor.spot.from)
+    @malformed = MalformedCsvError.at(what, @place.line, @place.column)
+  end
+
+  # Works out the line the row starts on, if that's in this piece.
+  private def start_row! : Nil
+    from = @cursor.row_from
+    return if from < 0
+    @place.move!(@bytes, from)
+    @row_line = @place.line
+  end
+
+  # Goes on to the next piece.
+  private def next_piece! : IoError?
+    start_row!
+    io = @io
+    if io.nil?
+      @bytes = @text.bytes
+      @last_piece = true
+      return nil
+    end
+    stop = @cursor.leave!(@text)
+    @place.move!(@bytes, stop)
+    @place.next_piece!
+    piece = @text.byte_slice(stop)
+    came = try io.read_bytes(CHUNK)
+    @last_piece = came.empty?
+    bytes = replace(mut @partial, [] of UInt8)
+    bytes.concat!(came)
+    whole = bytes.size
+    whole -= Process.partial_char(bytes) if !@last_piece
+    piece << String.from_bytes(bytes, 0, whole)
+    @partial = bytes.skip(whole)
+    @bytes = piece.bytes
+    @text = piece
+    nil
+  end
+end

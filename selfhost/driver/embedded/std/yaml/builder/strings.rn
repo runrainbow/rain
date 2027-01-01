@@ -1,0 +1,215 @@
+require "../builder"
+require "../bytes"
+require "../scalar"
+require "./bytes"
+
+struct Builder
+  # Writes a string or a key, in quotes if it needs them.
+  private(drop) def text!(text : String) : Nil
+    if plain?(text, @level.flow && !@outer.empty?)
+      copy!(text)
+    else
+      quoted!(text)
+    end
+  end
+
+  private def quoted!(text : String) : Nil
+    size = text.bytesize
+    # Always enough for the text left, as it is, one escape and a quote.
+    room!(size + ESCAPE_SIZE + 2)
+    put!(QUOTE)
+    at = 0
+    while b = text.byte_at_or_nil(at)
+      at = at &+ 1
+      if b >= SPACE && b < 127_u8 && b != QUOTE && b != BACKSLASH
+        put!(b)
+        next
+      end
+      code = b < 127_u8 ? b.to_i64 : odd_code(text, at &- 1, b)
+      if code < 0
+        put!(b)
+        next
+      end
+      put!(BACKSLASH)
+      case b
+      when QUOTE, BACKSLASH then put!(b)
+      when LINE_FEED then put!(110_u8)
+      when TAB then put!(116_u8)
+      else
+        if code < 0x100
+          put!(120_u8)
+        else
+          put!(117_u8)
+          put!(hex_digit(code >> 12))
+          put!(hex_digit(code >> 8))
+        end
+        put!(hex_digit(code >> 4))
+        put!(hex_digit(code))
+        # The rest of the bytes it has in UTF-8.
+        at = at &+ (code < 0x80 ? 0 : code < 0x800 ? 1 : 2)
+      end
+      room!(size &- at &+ ESCAPE_SIZE &+ 1)
+    end
+    put!(QUOTE)
+  end
+end
+
+# The bytes of the longest escape, `\uXXXX`.
+private ESCAPE_SIZE = 6
+
+# The hexadecimal digit for the lowest four bits of `value`.
+private def hex_digit(value : Int64) : UInt8
+  digit = (value & 15).to_u8
+  digit < 10_u8 ? digit &+ ZERO : digit &+ 55_u8
+end
+
+# The character at `at`, which begins with `b`, 127 or more, if it's one
+# that is always escaped, or -1: U+007F to U+009F, which terminals obey,
+# what turns text around or breaks a line, and U+FEFF, U+FFFE and U+FFFF.
+private def odd_code(text : String, at : Int64, b : UInt8) : Int64
+  return 0x7F if b == 127_u8
+  second = byte_of(text, at &+ 1).to_i64
+  return second < 0xA0 ? second : -1 if b == 0xC2_u8
+  return second == 0x9C ? 0x61C : -1 if b == 0xD8_u8
+  return -1 if b != 0xE2_u8 && b != 0xEF_u8
+  code = (b & 15_u8).to_i64 << 12 | (second & 63) << 6 | (byte_of(text, at &+ 2) & 63_u8).to_i64
+  case code
+  when 0x200E, 0x200F, 0x2028..0x202E, 0x2066..0x2069, 0xFEFF, 0xFFFE, 0xFFFF then code
+  else
+    -1
+  end
+end
+
+# Whether `text` reads back as the same string without quotes, in any YAML
+# reader; inside a flow collection if `flow`.
+private def plain?(text : String, flow : Bool) : Bool
+  size = text.bytesize
+  return false if size == 0
+  # The high bit is set once there's a byte that needs a closer look: one
+  # less than a space, a `:` or a `#`, or 127 or more. There's no branch for
+  # each byte, so the compiler looks at many at once.
+  marks = 0_u8
+  text.each_byte do |b|
+    marks = marks | (b &- SPACE) | ((b ^ COLON) &- 1_u8) | ((b ^ HASH) &- 1_u8) | (b &+ 1_u8)
+  end
+  return false if (marks >= 128_u8 || flow) && !plain_inside?(text, flow)
+
+  case byte_of(text, 0)
+  when SPACE, EXCLAMATION, QUOTE, HASH, PERCENT, AMPERSAND, APOSTROPHE, STAR, COMMA, MINUS, COLON, GREATER, QUESTION, AT, OPEN_BRACKET, CLOSE_BRACKET, BACKTICK, OPEN_BRACE, BAR, CLOSE_BRACE
+    return false
+  when POINT, PLUS, ZERO..NINE
+    return false if like_number?(text) || like_date?(text) || text == "..." || text.starts_with?("... ")
+  when LESS
+    return false if text == "<<"
+  when EQUAL, 78_u8, 89_u8, 110_u8, 121_u8
+    # N Y n y
+    return false if size == 1
+  end
+  return false if size <= 5 && word_in_any_case?(text)
+  byte_of(text, size - 1) != SPACE && other_kind(text, 0, size).nil?
+end
+
+# Whether `text` is one of the words for a boolean, null or a float, with any
+# of its letters large: some readers take `nO` for one too.
+private def word_in_any_case?(text : String) : Bool
+  case byte_of(text, 0) | 32_u8
+  when 121_u8 then letters?(text, "yes")
+  when 110_u8 then letters?(text, "no") || letters?(text, "null")
+  when 111_u8 then letters?(text, "on") || letters?(text, "off")
+  when 116_u8 then letters?(text, "true")
+  when 102_u8 then letters?(text, "false")
+  when POINT then letters?(text, ".inf") || letters?(text, ".nan")
+  when 43_u8 then letters?(text, "+.inf")
+  else
+    false
+  end
+end
+
+# Whether `text` is `word`, which is in small letters, but for its case.
+private def letters?(text : String, word : String) : Bool
+  size = word.bytesize
+  return false if text.bytesize != size
+  i = 0
+  while i < size
+    return false if byte_of(text, i) | 32_u8 != byte_of(word, i)
+    i += 1
+  end
+  true
+end
+
+# Whether nothing inside `text` ends a plain scalar or needs an escape.
+private def plain_inside?(text : String, flow : Bool) : Bool
+  at = 0
+  before = 0_u8
+  while b = text.byte_at_or_nil(at)
+    return false if b < SPACE || flow && flow_mark?(b)
+    return false if b == COLON && blank?(byte_of(text, at &+ 1)) || b == HASH && before == SPACE
+    return false if b >= 127_u8 && odd_code(text, at, b) >= 0
+    before = b
+    at = at &+ 1
+  end
+  true
+end
+
+# Whether some reader may take it for a number, though `resolve` doesn't:
+# digits with `_`, `,`, `.` or `:` between them, which older ones read as
+# in 1:30, with an exponent, or in another base.
+private def like_number?(text : String) : Bool
+  at = byte_of(text, 0) == PLUS ? 1 : 0
+  if text.includes?(",")
+    return like_number?(text.delete(','))
+  end
+  letter = byte_of(text, at &+ 1) | 32_u8
+  if byte_of(text, at) == ZERO && (letter == 120_u8 || letter == 111_u8 || letter == 98_u8)
+    return all_from?(text, at + 2) { |b| hex_value(b) < 16 || b == UNDERSCORE }
+  end
+  digits = 0
+  points = 0
+  while at < text.bytesize
+    b = byte_of(text, at)
+    if digit?(b)
+      digits += 1
+    elsif b == POINT
+      points += 1
+    elsif b != UNDERSCORE && b != COMMA && b != COLON
+      break
+    end
+    at += 1
+  end
+  # Two points are in no number, but in a version or an address.
+  return false if digits == 0 || points > 1
+  return true if at == text.bytesize
+  return false if byte_of(text, at) | 32_u8 != 101_u8
+  sign = byte_of(text, at + 1)
+  all_from?(text, sign == PLUS || sign == MINUS ? at + 2 : at + 1) { |b| digit?(b) }
+end
+
+# Whether it begins as a date does, alone or with a time after it.
+private def like_date?(text : String) : Bool
+  at = 0
+  while digit?(byte_of(text, at))
+    at += 1
+  end
+  return false if at != 4
+  parts = 0
+  while parts < 2
+    return false if byte_of(text, at) != MINUS || !digit?(byte_of(text, at + 1))
+    at += digit?(byte_of(text, at + 2)) ? 3 : 2
+    parts += 1
+  end
+  return true if at == text.bytesize
+  after = byte_of(text, at)
+  while byte_of(text, at) == SPACE && byte_of(text, at + 1) == SPACE
+    at += 1
+  end
+  (after == SPACE || after | 32_u8 == 116_u8) && digit?(byte_of(text, at + 1))
+end
+
+private def all_from?(text : String, from : Int64, & : UInt8 -> Bool) : Bool
+  at = from
+  while at < text.bytesize
+    return false unless yield(byte_of(text, at))
+    at += 1
+  end
+  from < text.bytesize
+end

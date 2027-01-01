@@ -1,0 +1,130 @@
+# What the HTTP security review (2026-11-04) changed in the server's
+# reading and answering: HEAD answers without a body (H-01), one `host`
+# per request and HTTP/1.1 requires it (H-02), repeated headers are joined
+# (H-02, H-03), methods are tokens and versions are 1.0 or 1.1 (H-12, H-25),
+# CONNECT is refused (H-09), a handler's status is 200 to 999 (H-15), the
+# body's bytes are kept (H-76), and WebSockets are taken only from their
+# own origin or listed ones (H-26, H-07). Each exchange is printed as it
+# came over the wire, CR LF shown as `|`.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# Everything the server sends until it closes the connection (each
+# request here ends with `connection: close`, or makes it close).
+def exchange(port : Int64, request : String) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write(request)
+  got = ""
+  deadline = Time.monotonic + 5.seconds
+  while true
+    chunk = try conn.read(4096, deadline: deadline)
+    break if chunk.empty?
+    got << chunk
+  end
+  got.empty? ? "(closed without an answer)" : got.gsub("\r\n", "|")
+end
+
+# Only the head of an answer (a 101 doesn't close).
+def head_of(port : Int64, request : String) : String | IoError | Cancelled
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write(request)
+  got = ""
+  deadline = Time.monotonic + 5.seconds
+  while !got.includes?("\r\n\r\n")
+    chunk = try conn.read(4096, deadline: deadline)
+    return "(closed without an answer)" if chunk.empty?
+    got << chunk
+  end
+  got[0, got.index_of("\r\n\r\n")].split("\r\n")[0].clone
+end
+
+def upgrade(origin : String, more : String) : String
+  "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n#{origin}#{more}\r\n"
+end
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  puts "-- HEAD has the GET's headers and no body; the GET after it is read as its own"
+  puts try exchange(port, "HEAD /page HTTP/1.1\r\nHost: x\r\n\r\nGET /page HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+  puts "-- host"
+  puts try exchange(port, "GET /page HTTP/1.1\r\nHost: a.example\r\nHost: evil.example\r\n\r\n")
+  puts try exchange(port, "GET /page HTTP/1.1\r\nConnection: close\r\n\r\n")
+  puts try exchange(port, "GET /page HTTP/1.0\r\n\r\n")
+  puts "-- repeated headers are joined"
+  puts try exchange(port, "GET /headers HTTP/1.1\r\nHost: x\r\nCookie: a=1\r\nCookie: session=s\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 1.2.3.4\r\nOrigin: https://evil.example\r\nOrigin: http://x\r\nConnection: close\r\n\r\n")
+  puts "-- methods and versions"
+  puts try exchange(port, "G\u{80}T /page HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try exchange(port, "G(T /page HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts try exchange(port, "get /page HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+  puts try exchange(port, "GET /page HTTP/1.1x\r\nHost: x\r\n\r\n")
+  puts try exchange(port, "GET /page HTTP/9\r\nHost: x\r\n\r\n")
+  puts try exchange(port, "GET /page HTTP/1.2\r\nHost: x\r\n\r\n")
+  puts try exchange(port, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+  puts try exchange(port, "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\nGET /page HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts "-- a handler's status"
+  [101_i64, 100_i64, 199_i64, -1_i64, 0_i64, 1000_i64, 299_i64, 999_i64].each do |n|
+    puts try exchange(port, "GET /status/#{n} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+  end
+  puts "-- the body's bytes"
+  conn = try TcpStream.connect("127.0.0.1", port)
+  try conn.write("POST /bytes HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 4\r\n\r\n")
+  try conn.write_bytes([255_u8, 254_u8, 0_u8, 65_u8])
+  got = ""
+  while true
+    chunk = try conn.read(4096)
+    break if chunk.empty?
+    got << chunk
+  end
+  puts got.gsub("\r\n", "|")
+  puts "-- websocket origins"
+  puts try head_of(port, upgrade("", ""))
+  puts try head_of(port, upgrade("Origin: http://x\r\n", ""))
+  puts try head_of(port, upgrade("Origin: https://X\r\n", ""))
+  puts try head_of(port, upgrade("Origin: https://friend.example\r\n", ""))
+  puts try head_of(port, upgrade("Origin: https://evil.example\r\n", ""))
+  puts try head_of(port, upgrade("Origin: null\r\n", ""))
+  puts try head_of(port, upgrade("Origin: http://x.evil.example\r\n", ""))
+  # An upgrade with a body isn't taken: the handler answers it.
+  puts try head_of(port, upgrade("", "Content-Length: 4\r\n") + "abcd")
+  Stop.new
+end
+
+echo = ->(req : Http::Request, ws : Http::WebSocket) {
+  _ = ws.receive
+  nil
+}
+server = Http::Server.new(websocket: echo, websocket_origins: ["https://friend.example"]) do |req|
+  if req.path == "/headers"
+    Http::Response.text("cookie=#{req.header("cookie").inspect} xff=#{req.header("x-forwarded-for").inspect} origin=#{req.header("origin").inspect}")
+  elsif req.path.starts_with?("/status/")
+    n = req.path[8, req.path.size - 8].to_i64
+    Http::Response.text("status", n ? n : 200)
+  elsif req.path == "/bytes"
+    hex = req.bytes.map { |b| b.to_s(16) }.join(" ")
+    Http::Response.text("bytes #{hex}; text #{req.body.bytesize} bytes")
+  else
+    Http::Response.text("#{req.method} #{req.path} #{req.version}")
+  end
+end
+listener = TcpListener.bind("127.0.0.1", 0)
+case listener
+in IoError then puts listener.message
+in TcpListener
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn { server.serve(listener) }
+    s.spawn(port) { |p| client(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "server ended?"
+  in IoError then puts r.message
+  in Cancelled then puts "cancelled"
+  in TimeoutError then puts "timed out"
+  end
+end

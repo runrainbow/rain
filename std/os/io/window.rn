@@ -1,0 +1,195 @@
+require "./line_search"
+require "./loan"
+require "./utf8"
+
+# Bytes with a position in them: those before it were read, those after it
+# are still to come. It's what `Io::Memory` is, and what `File` keeps its
+# read-ahead in. The position may be past the end.
+private struct IoWindow
+  @bytes : Array(UInt8) = [] of UInt8
+  @at : Int64 = 0
+  # What a loop is going through right now, or was when it was left. The
+  # position is behind by what it used until `recall!`, which every method
+  # that needs the position calls first.
+  @loan : Shared(IoLoan)? = nil
+
+  def self.of(own bytes : Array(UInt8)) : IoWindow = IoWindow.new(bytes: bytes)
+
+  def size : Int64 = @bytes.size
+
+  def at! : Int64
+    recall!
+    @at
+  end
+
+  # Lends the next bytes, up to `most`, to a loop; nil if there are none.
+  def lend!(most : Int64) : Shared(IoLoan)?
+    recall!
+    count = Math.min(left, most)
+    return nil if count <= 0
+    loan = Shared.new(IoLoan.new(bytes: @bytes[@at, count]))
+    @loan = loan.share
+    loan
+  end
+
+  # Ends the loan, if there is one, and goes on behind what it used.
+  def recall! : Nil
+    loan = @loan.take!
+    @at += loan.borrow.recall if !loan.nil?
+  end
+
+  # How many bytes are still to come.
+  def left : Int64 = Math.max(@bytes.size - @at, 0)
+
+  def move_to!(position : Int64) : Nil
+    recall!
+    @at = position
+  end
+
+  def clear! : Nil
+    recall!
+    @bytes = [] of UInt8
+    @at = 0
+  end
+
+  # Moves to `offset` from the beginning (`whence` 0), the position (1) or
+  # the end (2). Returns where that is, and doesn't go there if it's
+  # negative; nil if an `Int64` can't hold it.
+  def seek!(offset : Int64, whence : Int64) : Int64?
+    recall!
+    base = whence == 0 ? 0 : whence == 1 ? @at : @bytes.size
+    position = base.checked_add(offset) || return nil
+    @at = position if position >= 0
+    position
+  end
+
+  # Goes back over `count` bytes, or does nothing and returns false if not
+  # that many are here.
+  def back!(count : Int64) : Bool
+    recall!
+    return false if count > @at
+    @at -= count
+    true
+  end
+
+  # Goes back over `count` bytes, or to the beginning.
+  def back_at_most!(count : Int64) : Nil
+    recall!
+    @at -= Math.min(count, @at)
+  end
+
+  # Adds what comes next, and lets go of what was read.
+  def add!(own more : Array(UInt8)) : Nil
+    if left == 0
+      @bytes = more
+    else
+      @bytes = @bytes[@at, left] if @at > 0
+      @bytes.concat!(more)
+    end
+    @at = 0
+  end
+
+  # Holds only `bytes`, all read, so that they can come again.
+  def passed!(own bytes : Array(UInt8)) : Nil
+    @bytes = bytes
+    @at = @bytes.size
+  end
+
+  # Puts `bytes` at the position, over what's there and then past the end.
+  # Room before the position that has no bytes yet gets zeros, unless
+  # that's more than `most`: then nothing is written, and how much it is
+  # comes back. 0 means it's done.
+  def put!(bytes : Array(UInt8), most : Int64) : Int64
+    recall!
+    gap = @at - @bytes.size
+    return gap if gap > most
+    @bytes.resize!(@at, 0_u8) if gap > 0
+    over = Math.min(left, bytes.size)
+    i = 0
+    while i < over
+      @bytes[@at + i] = bytes[i]
+      i += 1
+    end
+    @bytes.concat!(bytes[over, bytes.size - over]) if over < bytes.size
+    @at += bytes.size
+    0
+  end
+
+  # Up to `max` bytes.
+  def take!(max : Int64) : Array(UInt8)
+    recall!
+    count = Math.min(left, max)
+    return [] of UInt8 if count <= 0
+    taken = @bytes[@at, count]
+    @at += count
+    taken
+  end
+
+  def byte! : UInt8?
+    recall!
+    return nil if left == 0
+    byte = @bytes[@at]
+    @at += 1
+    byte
+  end
+
+  # How many bytes the next line has; -1 if more bytes are needed to tell.
+  def line_size!(mut search : IoLineSearch, delimiter : String, ended : Bool) : Int64
+    recall!
+    search.size!(@bytes, @at, delimiter, ended)
+  end
+
+  # The next line, where no more bytes will come.
+  def last_line!(delimiter : String, chomp : Bool, limit : Int64) : String?
+    search = IoLineSearch.of(delimiter, limit)
+    size = line_size!(mut search, delimiter, ended: true)
+    line!(size, search, delimiter, chomp)
+  end
+
+  # The next `size` bytes as a line, without the delimiter if it's there
+  # and `chomp`; nil for none.
+  def line!(size : Int64, search : IoLineSearch, delimiter : String, chomp : Bool) : String?
+    return nil if size == 0
+    kept = chomp ? size - search.ending(@bytes, @at, size, delimiter) : size
+    line = String.from_bytes(@bytes, @at, kept)
+    @at += size
+    line
+  end
+
+  # The next line, which has `size` bytes, and all whole lines after it.
+  def lines!(size : Int64) : String
+    stop = @bytes.size
+    while stop > @at + size && @bytes[stop - 1] != 10_u8
+      stop -= 1
+    end
+    text = String.from_bytes(@bytes, @at, stop - @at)
+    @at = stop
+    text
+  end
+
+  # Whether only more bytes can tell what the next character is.
+  def char_open? : Bool
+    return true if left == 0
+    part = char_part(@bytes, @at, @bytes.size)
+    part == left && part < char_size(@bytes[@at])
+  end
+
+  # The next character, or nil if there's nothing left. Bytes that aren't
+  # one are an error, and are used up as far as they could have been one,
+  # so reading on goes on behind them.
+  def char! : Char | IoError | Nil
+    recall!
+    return nil if left == 0
+    part = char_part(@bytes, @at, @bytes.size)
+    from = @at
+    @at += Math.max(part, 1)
+    if part == 0 || part < char_size(@bytes[from])
+      return IoError.new(IoError::Kind::InvalidInput, "Invalid byte sequence in UTF-8 string", "")
+    end
+    char_of(@bytes, from, part)
+  end
+
+  def to_s : String = String.from_bytes(@bytes)
+
+  def to_bytes : Array(UInt8) = @bytes.clone
+end

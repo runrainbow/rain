@@ -1,0 +1,326 @@
+require "json"
+require "./answer"
+require "./oauth2"
+require "./text"
+
+# The first and last times there are: what's past them stops there.
+private FIRST_TIME = Time.from_seconds(Int64::MIN, 0)
+private LAST_TIME = Time.from_seconds(Int64::MAX, 999_999_999)
+
+# `span` after `time`, or before it if it's negative.
+private def later(time : Time, span : Duration) : Time
+  if span.negative?
+    back = span < Duration::MIN ? Duration::MAX : -span
+    time < FIRST_TIME + back ? FIRST_TIME.in(time.location) : time - back
+  else
+    time > LAST_TIME - span ? LAST_TIME.in(time.location) : time + span
+  end
+end
+
+# A time for `inspect`. `Time#to_s` can't write one at the ends of `Time`.
+private def shown_time(time : Time?) : String
+  return "nil" if time.nil?
+  time < Time.utc(1, 1, 1) || time > Time.utc(9999, 12, 31) ? "off the calendar" : time.to_s
+end
+
+# An access token, and what came with it. Whoever holds one can do what it
+# allows (a bearer token, RFC 6750): send it over HTTPS only, in the
+# `authorization` header, and never in a URL.
+#
+# ```rain
+# require "oauth2"
+#
+# token = Oauth2::AccessToken.from_json("{\"access_token\":\"abc\",\"token_type\":\"bearer\",\"expires_in\":3600}")
+# if token.is_a?(Oauth2::AccessToken)
+#   token.expires_in # => 3600
+#   token.expired? # => false
+#   token.authorization_header # => "Bearer abc"
+# end
+# ```
+@[Derive(Clone)]
+struct AccessToken
+  include Inspectable
+
+  # The token itself.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc").access_token # => "abc"
+  # ```
+  getter access_token : String
+  # Its type. `Bearer` is the only one this client takes.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc").token_type # => "Bearer"
+  # ```
+  getter token_type : String = "Bearer"
+  # How many seconds it had left when it came; nil if the server didn't say.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", expires_in: 60).expires_in # => 60
+  # ```
+  getter expires_in : Int64? = nil
+  # What another token can be had with; nil if the server gave none.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", refresh_token: "r").refresh_token # => "r"
+  # ```
+  property refresh_token : String? = nil
+  # What it's for, as the server wrote it; nil if that's what was asked for.
+  # A person may allow less than a program asks.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", scope: "read").scope # => "read"
+  # ```
+  getter scope : String? = nil
+  # When it ends; nil if the server didn't say.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # now = Time.utc(2027, 1, 1)
+  # t = Oauth2::AccessToken.at(now, "abc", 60, nil, nil)
+  # if ends = t.expires_at
+  #   ends == now + 60.seconds # => true
+  # end
+  # ```
+  getter expires_at : Time? = nil
+  # What else the server sent, by name, each as JSON text: an OpenID
+  # Connect `id_token`, say. Its signature and claims are for you to check.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # t = Oauth2::AccessToken.from_json("{\"access_token\":\"abc\",\"uid\":[1, 2]}")
+  # t.is_a?(Oauth2::AccessToken) ? t.extra["uid"] : "" # => "[1,2]"
+  # ```
+  property extra : Hash(String, String) = {} of String => String
+
+  # A token from its parts, that begins now.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", expires_in: 3600).expired? # => false
+  # ```
+  def self.bearer(access_token : String, expires_in : Int64? = nil, refresh_token : String? = nil, scope : String? = nil) : AccessToken
+    AccessToken.at(Time.utc, access_token, expires_in, refresh_token, scope)
+  end
+
+  # A token from its parts, that began at `now`. An end more than about 292
+  # years away, the longest a `Duration` is, is put there.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # t = Oauth2::AccessToken.at(Time.utc(2027, 1, 1), "abc", 60, nil, nil)
+  # t.expired_at?(Time.utc(2027, 1, 2), 0.seconds) # => true
+  # ```
+  def self.at(now : Time, access_token : String, expires_in : Int64?, refresh_token : String?, scope : String?) : AccessToken
+    AccessToken.begun(now, access_token.clone, expires_in, refresh_token.clone, scope.clone, {} of String => String)
+  end
+
+  private def self.begun(now : Time, own token : String, expires_in : Int64?, own refresh_token : String?, own scope : String?, own extra : Hash(String, String)) : AccessToken
+    ends = expires_in.nil? ? nil : later(now, Duration.new(expires_in.saturating_mul(1_000_000_000)))
+    AccessToken.new(token, expires_in: expires_in, refresh_token: refresh_token, scope: scope, expires_at: ends, extra: extra)
+  end
+
+  # The token in a server's JSON (RFC 6749 section 5.1), that begins now.
+  #
+  # It's strict where a guess would be unsafe: a token with anything but
+  # visible ASCII in it, a type other than `bearer`, an `expires_in` that
+  # isn't a number, a `scope` that isn't text and a member given twice are
+  # errors. No error repeats a token. A member that's null counts as left
+  # out, and a token without a type as a bearer's.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # t = Oauth2::AccessToken.from_json("{\"access_token\":\"abc\",\"token_type\":\"mac\"}")
+  # t.is_a?(Oauth2::TokenError) ? t.message : "" # => "Unknown token_type in access token json: mac"
+  # ```
+  def self.from_json(text : String) : AccessToken | TokenError = AccessToken.from_json_at(text, Time.utc)
+
+  # `from_json` for a token that began at `now`: one you kept as `to_json`
+  # wrote it, with the time it came.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # kept = Oauth2::AccessToken.bearer("abc", expires_in: 60).to_json
+  # t = Oauth2::AccessToken.from_json_at(kept, Time.utc(2020, 1, 1))
+  # t.is_a?(Oauth2::AccessToken) && t.expired? # => true
+  # ```
+  def self.from_json_at(text : String, now : Time) : AccessToken | TokenError
+    parsed = Json.parse(text)
+    if parsed.is_a?(Json::ParseError)
+      # That message has at most one character of the text.
+      return TokenError.new("The token response isn't JSON: #{parsed.message}")
+    end
+    case parsed
+    in Object(members) then AccessToken.from_members(text, members, now)
+    in _ then TokenError.new("The token response isn't a JSON object")
+    end
+  end
+
+  # The token in `members`, which were read from `text`.
+  private(drop) def self.from_members(text : String, members : Hash(String, Json::Any), now : Time) : AccessToken | TokenError
+    return TokenError.new("The token response names a member twice") if names_twice?(text, members)
+    return TokenError.new("Missing access token") if !names_token?(members)
+    extra = {} of String => String
+    members.each do |name, value|
+      case name
+      when "access_token", "expires_in", "refresh_token", "scope" then nil
+      when "token_type"
+        type = value.as_s_or_nil || ""
+        if !value.null? && !same_word?(type, "bearer")
+          return TokenError.new("Unknown token_type in access token json: #{shown_type(value)}")
+        end
+      else
+        extra[name] = value.to_json
+      end
+    end
+    token = try text_member(members, "access_token")
+    # It goes into a header, where a line break would begin another one.
+    if token.nil? || !visible?(token)
+      return TokenError.new("The access token isn't visible ASCII")
+    end
+    refresh = try text_member(members, "refresh_token")
+    AccessToken.begun(now, token, try seconds_left(members), present(refresh), try text_member(members, "scope"), extra)
+  end
+
+  # The token as JSON that `from_json` reads. `expires_in` is what it was
+  # when the token came, so keep that time too; `extra` isn't in it. It has
+  # the secrets in it: keep it where you'd keep a password.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", scope: "s").to_json # => "{\"token_type\":\"bearer\",\"access_token\":\"abc\",\"scope\":\"s\"}"
+  # ```
+  def to_json : String
+    b = Json::Builder.new
+    b.start_object!
+    b.field!("token_type")
+    b.string!(@token_type.downcase)
+    b.field!("access_token")
+    b.string!(@access_token)
+    if seconds = @expires_in
+      b.field!("expires_in")
+      b.int!(seconds)
+    end
+    if refresh = @refresh_token
+      b.field!("refresh_token")
+      b.string!(refresh)
+    end
+    if scope = @scope
+      b.field!("scope")
+      b.string!(scope)
+    end
+    b.end_object!
+    b.to_s
+  end
+
+  # The value of the `authorization` header that shows the token. In a token
+  # your program made itself, whatever isn't visible ASCII is written `?`:
+  # it can't end the header, and no server takes it.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc").authorization_header # => "Bearer abc"
+  # Oauth2::AccessToken.bearer("a\r\nx: b").authorization_header # => "Bearer a??x:?b"
+  # ```
+  def authorization_header : String
+    return "Bearer " + @access_token if visible?(@access_token)
+    bytes = @access_token.bytes.map { |b| b < 33_u8 || b > 126_u8 ? 63_u8 : b }
+    header = "Bearer " + String.from_bytes(bytes)
+    bytes.wipe!
+    header
+  end
+
+  # Puts the token in a request's headers, in place of any `authorization`
+  # there, whatever its case.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # headers = {"Authorization" => "Bearer old", "accept" => "*/*"}
+  # Oauth2::AccessToken.bearer("abc").authenticate(mut headers)
+  # headers # => {"accept" => "*/*", "authorization" => "Bearer abc"}
+  # ```
+  def authenticate(mut headers : Hash(String, String))
+    headers.keys.each do |name|
+      _ = headers.delete!(name) if same_word?(name, "authorization")
+    end
+    headers["authorization"] = authorization_header
+  end
+
+  # Whether it has ended, or will within `margin`. False if the server
+  # didn't say when it ends: it may still refuse it.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # t = Oauth2::AccessToken.bearer("abc", expires_in: 60)
+  # t.expired? # => false
+  # t.expired?(5.minutes) # => true
+  # ```
+  def expired?(margin : Duration = 0.seconds) : Bool = expired_at?(Time.utc, margin)
+
+  # Whether at `now` it had ended, or was to within `margin`.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # t = Oauth2::AccessToken.at(Time.utc(2027, 1, 1), "abc", 60, nil, nil)
+  # t.expired_at?(Time.utc(2027, 1, 1, 0, 0, 59), 0.seconds) # => false
+  # t.expired_at?(Time.utc(2027, 1, 1, 0, 1, 0), 0.seconds) # => true
+  # ```
+  def expired_at?(now : Time, margin : Duration) : Bool
+    ends = @expires_at
+    ends.nil? ? false : later(now, margin) >= ends
+  end
+
+  # A copy with `old` as its refresh token, if it has none: a server that
+  # sends no new one means the one you have still works.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc").keeping_refresh_token("r").refresh_token # => "r"
+  # Oauth2::AccessToken.bearer("abc", refresh_token: "new").keeping_refresh_token("r").refresh_token # => "new"
+  # ```
+  def keeping_refresh_token(old : String?) : AccessToken
+    kept = clone
+    kept.refresh_token = old.clone if present(@refresh_token.clone).nil?
+    kept
+  end
+
+  # What it is, without the tokens; of `extra`, the names.
+  #
+  # ```rain
+  # require "oauth2"
+  #
+  # Oauth2::AccessToken.bearer("abc", scope: "s").inspect # => "AccessToken(access_token: [hidden], token_type: \"Bearer\", expires_in: nil, refresh_token: nil, scope: \"s\", expires_at: nil, extra: [])"
+  # ```
+  def inspect : String
+    names = @extra.keys
+    more = names.size > 10 ? ", ..." : ""
+    listed = names[0, 10].map { |name| quoted(name) }.join(", ")
+    "AccessToken(access_token: #{HIDDEN}, token_type: #{quoted(@token_type)}, expires_in: #{@expires_in.inspect}, refresh_token: #{hidden_or_nil(@refresh_token)}, scope: #{quoted_or_nil(@scope)}, expires_at: #{shown_time(@expires_at)}, extra: [#{listed}#{more}])"
+  end
+end
+
+# `text`, or nil if it's empty: RFC 6749 section 3.2 has a parameter
+# without a value mean the same as none.
+private def present(own text : String?) : String? = text.nil? || text.empty? ? nil : text

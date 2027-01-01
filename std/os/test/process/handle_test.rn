@@ -1,0 +1,222 @@
+require "./helpers"
+
+# Numbers that aren't one process: groups and "everyone" to the system, or
+# cut to those in 32 bits. Asked about with signal 0 only, which does
+# nothing to anyone.
+NOT_PROCESSES = [0_i64, -1_i64, -2_i64, -Os.pid, 2147483648_i64, 4294967295_i64, 4294967296_i64, 4294967297_i64, 4294967296_i64 + Os.pid, Int64::MAX, Int64::MIN, Int64::MIN + 1]
+
+test "numbers no process has are refused before the system is asked" do
+  NOT_PROCESSES.each do |pid|
+    assert(!Process.exists?(pid))
+    assert_eq(said(Process.signal(0, pid)), "Error sending signal 0 to process #{pid}: Invalid argument")
+  end
+  assert(Process.exists?(Os.pid))
+  assert_eq(said(Process.signal(0, Os.pid)), "ok")
+  # Another user's process is there, but not ours.
+  assert(Process.exists?(1))
+  assert_eq(said(Process.signal(0, 1)), "Error sending signal 0 to process 1: Operation not permitted")
+end
+
+test "signals the system would read as others are refused" do
+  p = started("sleep", ["30"])
+  # Cut to 32 bits, these are 9 (KILL) and 15 (TERM).
+  [4294967296_i64 + 9, 4294967296_i64 + 15, -4294967296_i64 + 9, -1_i64, 65_i64, Int64::MAX, Int64::MIN].each do |signal|
+    assert_eq(said(p.signal(signal)), "Error sending signal #{signal} to process #{p.pid}: Invalid argument")
+  end
+  assert(p.exists? && !p.terminated?)
+  assert_eq(said(p.signal(0)), "ok")
+  assert(p.exists?)
+  stop(p)
+end
+
+test "a child that has ended is never signalled" do
+  p = started("true", [] of String)
+  assert(ended(p).success?)
+  assert(!Process.exists?(p.pid))
+  assert_eq(said(p.signal(0)), "Error sending signal 0 to process #{p.pid}: No such process")
+  assert(p.signal(Signal::KILL).is_a?(IoError))
+  assert(p.terminate.is_a?(IoError))
+  assert(p.terminate(graceful: false).is_a?(IoError))
+  assert(p.terminated? && !p.exists?)
+  assert(ended(p).success?)
+end
+
+test "a child that ended is noticed without waiting for it" do
+  p = started("sh", ["-c", "exit 9"])
+  while p.exists?
+    _ = sleep(1.milliseconds)
+  end
+  assert(!Process.exists?(p.pid))
+  assert(p.signal(0).is_a?(IoError))
+  assert_eq(ended(p).exit_code, 9)
+end
+
+test "every fiber that waits gets the same end" do
+  p = started("sh", ["-c", "read x; exit 6"], input: :pipe)
+  codes = scope do |s|
+    waiting = [] of Int64
+    a = s.spawn { ended(p).exit_code }
+    b = s.spawn { ended(p).exit_code }
+    c = s.spawn { ended(p).exit_code }
+    waiting = [ended(p).exit_code]
+    {a.wait, b.wait, c.wait, waiting[0]}
+  end
+  assert_eq(codes[0], 6)
+  assert_eq(codes[1], 6)
+  assert_eq(codes[2], 6)
+  assert_eq(codes[3], 6)
+end
+
+test "waiting, looking and signalling on many threads" do
+  round = 0
+  while round < 40
+    # Ends by itself at about the time it's signalled.
+    p = started("sh", ["-c", "exit 3"])
+    ends = scope(parallel: true) do |s|
+      a = s.spawn { ended(p).inspect }
+      b = s.spawn do
+        sent = 0
+        while p.signal(Signal::TERM).nil?
+          sent += 1
+        end
+        sent
+      end
+      c = s.spawn { ended(p).inspect }
+      d = s.spawn do
+        while p.exists?
+        end
+        ended(p).inspect
+      end
+      sent = b.wait
+      {a.wait, c.wait, d.wait, sent}
+    end
+    own = ended(p).inspect
+    assert(own == "Process::Status[3]" || own == "Process::Status[signal 15]")
+    assert_eq(ends[0], own)
+    assert_eq(ends[1], own)
+    assert_eq(ends[2], own)
+    assert(p.signal(0).is_a?(IoError))
+    round += 1
+  end
+end
+
+test "many children at once" do
+  codes = (0..39).to_a.par_map do |n|
+    p = started("sh", ["-c", "exit #{n}"])
+    ended(p).exit_code
+  end
+  assert_eq(codes, (0..39).to_a)
+end
+
+test "a cancelled wait leaves the child running" do
+  p = started("sleep", ["30"])
+  r = scope(timeout: 50.milliseconds) do |s|
+    w = s.spawn { p.wait.is_a?(Cancelled) }
+    w.wait
+  end
+  assert(r.is_a?(TimeoutError) || r == true)
+  assert(p.exists?)
+  # And doesn't get in the way of the next.
+  assert_eq(said(p.terminate), "ok")
+  assert_eq(ended(p).exit_signal, Signal::TERM)
+end
+
+test "other fibers run while one waits" do
+  p = started("sleep", ["0.2"])
+  ticks = scope do |s|
+    w = s.spawn { ended(p).success? }
+    n = 0
+    while p.exists?
+      _ = sleep(5.milliseconds)
+      n += 1
+    end
+    assert(w.wait == true)
+    n
+  end
+  assert(ticks > 5)
+end
+
+test "wait closes the input, also under a fiber that's writing" do
+  p = started("cat", [] of String, input: :pipe)
+  assert(ended(p).success?)
+  assert(p.input.closed?)
+  # Doesn't read: the writer is stuck until `wait` closes.
+  p = started("sleep", ["0.3"], input: :pipe)
+  wrote = scope do |s|
+    w = s.spawn { said(p.input.write("x".rjust(1_000_000).bytes)) }
+    _ = sleep(30.milliseconds)
+    assert(ended(p).success?)
+    w.wait
+  end
+  assert(wrote == "Closed stream" || wrote == "Error writing to pipe: Broken pipe")
+end
+
+# Dropped at the end.
+def drop_ended : Int64
+  p = started("true", [] of String, output: :pipe)
+  _ = p.output.read
+  # Ended, but not yet noticed here.
+  _ = sleep(100.milliseconds)
+  p.pid
+end
+
+def drop_running(file : String)
+  p = started("sh", ["-c", "sleep 0.2; echo done > \"$0\"", file.clone])
+  assert(p.exists?)
+end
+
+def drop_reader : Int64
+  started("cat", [] of String, input: :pipe).pid
+end
+
+test "a dropped child that has ended is no zombie" do
+  assert(!Process.exists?(drop_ended))
+end
+
+test "a dropped child goes on" do
+  dir = scratch("drop")
+  drop_running(dir + "/f")
+  _ = sleep(600.milliseconds)
+  assert_eq(text(File.read(dir + "/f")), "done\n")
+  _ = File.delete(dir + "/f")
+  _ = Dir.delete(dir)
+end
+
+test "dropping closes the pipes" do
+  # `cat` sees the end of its input and ends: a zombie, which `ps` shows.
+  pid = drop_reader
+  _ = sleep(200.milliseconds)
+  state = ran(Process.run("ps", ["-o", "stat=", "-p", pid.to_s])).output
+  assert(state.empty? || state.starts_with?("Z"))
+end
+
+test "a detached child leads its own session" do
+  p = Process.start("sh", ["-c", "ps -o pgid= -p $$"], output: :pipe, detach: true)
+  if p.is_a?(Process)
+    assert_eq(text(p.output.read).strip, p.pid.to_s)
+    _ = p.wait
+    assert_eq(p.inspect, "#<Process #{p.pid}>")
+  end
+end
+
+def lowest_free : Int64
+  f = File.open("/dev/null")
+  f.is_a?(File) ? f.fd : -1
+end
+
+test "no descriptor is left behind" do
+  before = lowest_free
+  i = 0
+  while i < 200
+    p = Process.start("cat", input: :pipe, output: :pipe, error: :pipe)
+    if p.is_a?(Process)
+      _ = p.input.puts("x")
+      _ = p.wait if i % 3 > 0
+      stop(p) if i % 3 == 0
+    end
+    assert(Process.start("no-such-program", input: :pipe, output: :pipe).is_a?(IoError))
+    _ = Signal.watch([Signal::HUP])
+    i += 1
+  end
+  assert_eq(lowest_free, before)
+end

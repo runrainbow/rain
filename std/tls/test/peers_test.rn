@@ -1,0 +1,137 @@
+# Peers that don't play along: junk, silence, half a record, an end or a
+# reset at every stage, on both sides of the handshake. Each has to end in
+# an error with its reason, in time, and none may hold the fiber.
+require "tls"
+require "./support"
+
+# A real first message, as OpenSSL's client sends it.
+def first_message(name : String) : Array(UInt8)
+  listener = listening
+  ctx = trusting
+  port = listener.port
+  r = scope(timeout: 10.seconds) do |s|
+    client = s.spawn do
+      tcp = TcpStream.connect("127.0.0.1", port)
+      _ = Tls::Socket.client(tcp, ctx, name) if tcp.is_a?(TcpStream)
+      nil
+    end
+    tcp = listener.accept
+    got = [] of UInt8
+    if tcp.is_a?(TcpStream)
+      while got.size < 5 || got.size < 5 + got[3].to_i64 * 256 + got[4].to_i64
+        more = tcp.read_bytes(16_384)
+        break unless more.is_a?(Array(UInt8)) && !more.empty?
+        got.concat!(more)
+      end
+    end
+    hang_up(tcp) if tcp.is_a?(TcpStream)
+    client.wait
+    got
+  end
+  r.is_a?(Array(UInt8)) ? r : panic("no first message")
+end
+
+test "a client that sends junk is refused with OpenSSL's reason" do
+  ctx = serving("localhost")
+  assert_eq(server_meets("GET / HTTP/1.1\r\n\r\n".bytes, Finish::Wait, ctx), "TLS handshake failed: http request")
+  [[0_u8], [22_u8, 3_u8, 1_u8, 0_u8, 0_u8], [128_u8, 46_u8, 1_u8, 3_u8, 1_u8, 0_u8]].each do |junk|
+    said = server_meets(junk, Finish::Close, ctx)
+    assert said.starts_with?("TLS handshake failed: ")
+  end
+  noise = [] of UInt8
+  5000.times { |i| noise << ((i * 7919 + 13) % 256).to_u8 }
+  assert server_meets(noise, Finish::Wait, ctx).starts_with?("TLS handshake failed: ")
+end
+
+test "a client that says nothing, or stops half way, runs into the deadline" do
+  ctx = serving("localhost")
+  hello = first_message("localhost")
+  assert_eq(server_meets([] of UInt8, Finish::Wait, ctx), "TLS handshake timed out")
+  [1, 4, 5, 6, 100, hello.size - 1, hello.size].each do |count|
+    assert_eq(server_meets(hello.first(count), Finish::Wait, ctx), "TLS handshake timed out")
+  end
+end
+
+test "a client that goes away at any point has closed the connection" do
+  ctx = serving("localhost")
+  hello = first_message("localhost")
+  [0, 1, 5, 6, 100, hello.size - 1, hello.size].each do |count|
+    [Finish::Close, Finish::Reset].each do |finish|
+      assert_eq(server_meets(hello.first(count), finish, ctx), "TLS handshake failed: the connection closed")
+    end
+  end
+end
+
+test "a first message in pieces of any size is understood" do
+  ctx = serving("localhost")
+  hello = first_message("localhost")
+  # The message without its record header, cut into records of 1, 2, 3...
+  # bytes, and the first record split over reads too.
+  [1, 2, 3, 5, 7, 100].each do |size|
+    records = [] of UInt8
+    at = 5
+    while at < hello.size
+      piece = hello[at, size]
+      records.concat!([22_u8, 3_u8, 1_u8, 0_u8, piece.size.to_u8])
+      records.concat!(piece)
+      at += size
+    end
+    # The server answers, and then waits for a client that says no more.
+    assert_eq(server_meets(records, Finish::Wait, ctx), "TLS handshake timed out")
+  end
+end
+
+test "a first message with no end is given up on, with no memory to speak of" do
+  ctx = serving("localhost")
+  # Says it has 16 MiB, and sends full records for ever.
+  record = [22_u8, 3_u8, 1_u8, 0x40_u8, 0_u8, 1_u8, 0xff_u8, 0xff_u8, 0xff_u8]
+  record.resize!(16_384 + 5, 0_u8)
+  assert server_meets(record, Finish::Wait, ctx).starts_with?("TLS handshake failed: ")
+  # Says it has 65,535 bytes, and sends them in records of one byte each:
+  # six bytes to keep for one of the message.
+  tiny = [] of UInt8
+  30_000.times do |i|
+    b = i == 0 ? 1_u8 : (i == 2 || i == 3 ? 0xff_u8 : 0_u8)
+    tiny.concat!([22_u8, 3_u8, 1_u8, 0_u8, 1_u8, b])
+  end
+  assert_eq(server_meets(tiny, Finish::Wait, ctx), "TLS handshake failed: the client's first message is malformed")
+end
+
+test "a client meets a server that sends junk, nothing, or half of something" do
+  assert client_meets("220 mail.example ESMTP\r\n".bytes).starts_with?("TLS handshake failed: ")
+  assert_eq(client_meets([] of UInt8), "TLS handshake failed: the connection closed")
+  assert_eq(client_meets([22_u8, 3_u8, 3_u8, 0_u8, 50_u8, 2_u8]), "TLS handshake failed: the connection closed")
+  # An alert: "handshake failure".
+  said = client_meets([21_u8, 3_u8, 3_u8, 0_u8, 2_u8, 2_u8, 40_u8])
+  assert said.starts_with?("TLS handshake failed: ") && said.includes?("handshake failure")
+  # A server that never answers holds the client until its scope ends.
+  assert_eq(client_meets([] of UInt8, close: false, timeout: 300.milliseconds), "gave up waiting")
+end
+
+test "a client that feeds the handshake a byte at a time can't go past the deadline" do
+  ctx = serving("localhost")
+  hello = first_message("localhost")
+  listener = listening
+  port = listener.port
+  started = Time.monotonic
+  r = scope(timeout: 20.seconds) do |s|
+    served = s.spawn do
+      tcp = listener.accept
+      tcp.is_a?(TcpStream) ? say(Tls::Socket.server(tcp, ctx, deadline: Time.monotonic + 400.milliseconds)) : "no client"
+    end
+    s.spawn do
+      tcp = TcpStream.connect("127.0.0.1", port)
+      if tcp.is_a?(TcpStream)
+        hello.each do |b|
+          break if tcp.write_bytes([b]).is_a?(IoError)
+          break if sleep(5.milliseconds).is_a?(Cancelled)
+        end
+      end
+      nil
+    end
+    served.wait
+  end
+  took = Time.monotonic - started
+  assert_eq(text_of(r), "TLS handshake timed out")
+  assert took < 2.seconds
+end

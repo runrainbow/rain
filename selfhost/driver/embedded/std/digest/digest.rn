@@ -1,0 +1,756 @@
+# Message digests (`require "digest"`), written in Rain: SHA-256, SHA-384
+# and SHA-512 (FIPS 180-4) for content hashes such as cache keys and lock
+# files, and HMAC (RFC 2104) with any of them for signing; SHA-1 and MD5
+# (RFC 1321) only for protocols and formats that require them (WebSocket
+# handshakes, S3's `Content-MD5`): they're broken for anything that needs
+# collision resistance. Each gives bytes, hex or base64, in one call or
+# in pieces.
+#
+# ```rain
+# require "digest"
+#
+# Digest::Sha256.hexdigest("abc") # => "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+# ```
+
+require "base64"
+require "./hex"
+require "./sha512"
+require "./md5"
+
+# SHA-256's round constants.
+SHA256_K = [
+  0x428a2f98_u32,
+  0x71374491_u32,
+  0xb5c0fbcf_u32,
+  0xe9b5dba5_u32,
+  0x3956c25b_u32,
+  0x59f111f1_u32,
+  0x923f82a4_u32,
+  0xab1c5ed5_u32,
+  0xd807aa98_u32,
+  0x12835b01_u32,
+  0x243185be_u32,
+  0x550c7dc3_u32,
+  0x72be5d74_u32,
+  0x80deb1fe_u32,
+  0x9bdc06a7_u32,
+  0xc19bf174_u32,
+  0xe49b69c1_u32,
+  0xefbe4786_u32,
+  0x0fc19dc6_u32,
+  0x240ca1cc_u32,
+  0x2de92c6f_u32,
+  0x4a7484aa_u32,
+  0x5cb0a9dc_u32,
+  0x76f988da_u32,
+  0x983e5152_u32,
+  0xa831c66d_u32,
+  0xb00327c8_u32,
+  0xbf597fc7_u32,
+  0xc6e00bf3_u32,
+  0xd5a79147_u32,
+  0x06ca6351_u32,
+  0x14292967_u32,
+  0x27b70a85_u32,
+  0x2e1b2138_u32,
+  0x4d2c6dfc_u32,
+  0x53380d13_u32,
+  0x650a7354_u32,
+  0x766a0abb_u32,
+  0x81c2c92e_u32,
+  0x92722c85_u32,
+  0xa2bfe8a1_u32,
+  0xa81a664b_u32,
+  0xc24b8b70_u32,
+  0xc76c51a3_u32,
+  0xd192e819_u32,
+  0xd6990624_u32,
+  0xf40e3585_u32,
+  0x106aa070_u32,
+  0x19a4c116_u32,
+  0x1e376c08_u32,
+  0x2748774c_u32,
+  0x34b0bcb5_u32,
+  0x391c0cb3_u32,
+  0x4ed8aa4a_u32,
+  0x5b9cca4f_u32,
+  0x682e6ff3_u32,
+  0x748f82ee_u32,
+  0x78a5636f_u32,
+  0x84c87814_u32,
+  0x8cc70208_u32,
+  0x90befffa_u32,
+  0xa4506ceb_u32,
+  0xbef9a3f7_u32,
+  0xc67178f2_u32,
+]
+
+# A SHA-256 hash being computed: give it data with `update!` (any number of
+# times), then read the hash with `final` or `hexfinal`. For data in one
+# piece, `Sha256.digest` and `Sha256.hexdigest` do all three.
+#
+# ```rain
+# require "digest"
+#
+# h = Digest::Sha256.new
+# h.update!("ab")
+# h.update!("c")
+# h.hexfinal == Digest::Sha256.hexdigest("abc") # => true
+# ```
+@[Derive(Clone)]
+struct Sha256
+  @state : Array(UInt32) = [0x6a09e667_u32, 0xbb67ae85_u32, 0x3c6ef372_u32, 0xa54ff53a_u32, 0x510e527f_u32, 0x9b05688c_u32, 0x1f83d9ab_u32, 0x5be0cd19_u32]
+  # Bytes given since the last whole 64-byte block.
+  @pending : Array(UInt8) = [] of UInt8
+  # Bytes given in all.
+  @length : UInt64 = 0_u64
+
+  # The hash of a string's UTF-8 bytes: 32 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha256.digest("").size # => 32
+  # ```
+  def self.digest(data : String) : Array(UInt8)
+    h = Sha256.new
+    h.update!(data)
+    h.final
+  end
+
+  # The hash of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha256.digest_bytes([97_u8, 98_u8, 99_u8]) == Digest::Sha256.digest("abc") # => true
+  # ```
+  def self.digest_bytes(data : Array(UInt8)) : Array(UInt8)
+    h = Sha256.new
+    h.update_bytes!(data)
+    h.final
+  end
+
+  # The hash of a string as 64 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha256.hexdigest("") # => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  # ```
+  def self.hexdigest(data : String) : String = hex(Sha256.digest(data))
+
+  # The hash of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha256.hexdigest_bytes([] of UInt8) == Digest::Sha256.hexdigest("") # => true
+  # ```
+  def self.hexdigest_bytes(data : Array(UInt8)) : String = hex(Sha256.digest_bytes(data))
+
+  # The hash of a string in base64 (RFC 4648, with padding).
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha256.base64digest("abc") # => "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+  # ```
+  def self.base64digest(data : String) : String = Base64.strict_encode_bytes(Sha256.digest(data))
+
+  # Adds a string's UTF-8 bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha256.new
+  # h.update!("abc")
+  # h.final == Digest::Sha256.digest("abc") # => true
+  # ```
+  def update!(data : String)
+    update_bytes!(data.bytes)
+  end
+
+  # Adds bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha256.new
+  # h.update_bytes!([97_u8, 98_u8, 99_u8])
+  # h.final == Digest::Sha256.digest("abc") # => true
+  # ```
+  def update_bytes!(data : Array(UInt8))
+    @length = @length &+ data.size.to_u64
+    i = 0
+    while i < data.size
+      @pending << data[i]
+      if @pending.size == 64
+        block = replace(mut @pending, [] of UInt8)
+        compress(mut @state, block, 0)
+      end
+      i += 1
+    end
+  end
+
+  # The hash of everything given so far: 32 bytes. More can be added after.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha256.new
+  # h.final == Digest::Sha256.digest("") # => true
+  # ```
+  def final : Array(UInt8)
+    state = @state.clone
+    tail = @pending.clone
+    tail << 0x80_u8
+    while tail.size % 64 != 56
+      tail << 0_u8
+    end
+    bits = @length &* 8_u64
+    k = 0
+    while k < 8
+      shift = (56 - k * 8).to_u64
+      tail << ((bits >> shift) & 0xff_u64).to_u8
+      k += 1
+    end
+    start = 0
+    while start < tail.size
+      compress(mut state, tail, start)
+      start += 64
+    end
+    out = [] of UInt8
+    state.each do |word|
+      out << (word >> 24_u32).to_u8
+      out << ((word >> 16_u32) & 0xff_u32).to_u8
+      out << ((word >> 8_u32) & 0xff_u32).to_u8
+      out << (word & 0xff_u32).to_u8
+    end
+    out
+  end
+
+  # The hash of everything given so far as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha256.new
+  # h.update!("abc")
+  # h.hexfinal == Digest::Sha256.hexdigest("abc") # => true
+  # ```
+  def hexfinal : String = hex(final)
+
+  # The hash of everything given so far in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha256.new
+  # h.update!("abc")
+  # h.base64final == Digest::Sha256.base64digest("abc") # => true
+  # ```
+  def base64final : String = Base64.strict_encode_bytes(final)
+end
+
+# A SHA-1 hash (FIPS 180-4), for protocols that require it, such as the
+# WebSocket handshake (RFC 6455). Don't use it where collisions matter:
+# they can be made.
+#
+# ```rain
+# require "digest"
+#
+# Digest::Sha1.hexdigest("abc") # => "a9993e364706816aba3e25717850c26c9cd0d89d"
+# ```
+@[Derive(Clone)]
+struct Sha1
+  @state : Array(UInt32) = [0x67452301_u32, 0xefcdab89_u32, 0x98badcfe_u32, 0x10325476_u32, 0xc3d2e1f0_u32]
+  @pending : Array(UInt8) = [] of UInt8
+  @length : UInt64 = 0_u64
+
+  # The hash of a string's UTF-8 bytes: 20 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.digest("").size # => 20
+  # ```
+  def self.digest(data : String) : Array(UInt8) = Sha1.digest_bytes(data.bytes)
+
+  # The hash of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.digest_bytes("abc".bytes) == Digest::Sha1.digest("abc") # => true
+  # ```
+  def self.digest_bytes(data : Array(UInt8)) : Array(UInt8)
+    h = Sha1.new
+    h.update_bytes!(data)
+    h.final
+  end
+
+  # The hash as 40 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.hexdigest("") # => "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+  # ```
+  def self.hexdigest(data : String) : String = hex(Sha1.digest(data))
+
+  # The hash of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.hexdigest_bytes("abc".bytes) == Digest::Sha1.hexdigest("abc") # => true
+  # ```
+  def self.hexdigest_bytes(data : Array(UInt8)) : String = hex(Sha1.digest_bytes(data))
+
+  # The hash of a string in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.base64digest("abc") # => "qZk+NkcGgWq6PiVxeFDCbJzQ2J0="
+  # ```
+  def self.base64digest(data : String) : String = Base64.strict_encode_bytes(Sha1.digest(data))
+
+  # Adds a string's UTF-8 bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha1.new
+  # h.update!("abc")
+  # h.final == Digest::Sha1.digest("abc") # => true
+  # ```
+  def update!(data : String)
+    update_bytes!(data.bytes)
+  end
+
+  # Adds bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Sha1.new
+  # h.update_bytes!("ab".bytes)
+  # h.update_bytes!("c".bytes)
+  # h.final == Digest::Sha1.digest("abc") # => true
+  # ```
+  def update_bytes!(data : Array(UInt8))
+    @length = @length &+ data.size.to_u64
+    i = 0
+    while i < data.size
+      @pending << data[i]
+      if @pending.size == 64
+        block = replace(mut @pending, [] of UInt8)
+        sha1_compress(mut @state, block, 0)
+      end
+      i += 1
+    end
+  end
+
+  # The hash of everything given so far: 20 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.new.final == Digest::Sha1.digest("") # => true
+  # ```
+  def final : Array(UInt8)
+    state = @state.clone
+    tail = @pending.clone
+    tail << 0x80_u8
+    while tail.size % 64 != 56
+      tail << 0_u8
+    end
+    bits = @length &* 8_u64
+    k = 0
+    while k < 8
+      shift = (56 - k * 8).to_u64
+      tail << ((bits >> shift) & 0xff_u64).to_u8
+      k += 1
+    end
+    start = 0
+    while start < tail.size
+      sha1_compress(mut state, tail, start)
+      start += 64
+    end
+    out = [] of UInt8
+    state.each do |word|
+      out << (word >> 24_u32).to_u8
+      out << ((word >> 16_u32) & 0xff_u32).to_u8
+      out << ((word >> 8_u32) & 0xff_u32).to_u8
+      out << (word & 0xff_u32).to_u8
+    end
+    out
+  end
+
+  # The hash of everything given so far as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.new.hexfinal == Digest::Sha1.hexdigest("") # => true
+  # ```
+  def hexfinal : String = hex(final)
+
+  # The hash of everything given so far in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Sha1.new.base64final == Digest::Sha1.base64digest("") # => true
+  # ```
+  def base64final : String = Base64.strict_encode_bytes(final)
+end
+
+# `x` rotated left by `n` bits.
+private def rotl(x : UInt32, n : UInt32) : UInt32 = (x << n) | (x >> (32_u32 - n))
+
+# One SHA-1 block, the 64 bytes of `data` from `start`, mixed into the state.
+private def sha1_compress(mut h : Array(UInt32), data : Array(UInt8), start : Int64)
+  w = [] of UInt32
+  t = 0
+  while t < 16
+    at = start + t * 4
+    w << ((data[at].to_u32 << 24_u32) | (data[at + 1].to_u32 << 16_u32) | (data[at + 2].to_u32 << 8_u32) | data[at + 3].to_u32)
+    t += 1
+  end
+  while t < 80
+    w << rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1_u32)
+    t += 1
+  end
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  e = h[4]
+  t = 0
+  while t < 80
+    f = 0_u32
+    k = 0_u32
+    if t < 20
+      f = (b & c) | (~b & d)
+      k = 0x5a827999_u32
+    elsif t < 40
+      f = b ^ c ^ d
+      k = 0x6ed9eba1_u32
+    elsif t < 60
+      f = (b & c) | (b & d) | (c & d)
+      k = 0x8f1bbcdc_u32
+    else
+      f = b ^ c ^ d
+      k = 0xca62c1d6_u32
+    end
+    temp = rotl(a, 5_u32) &+ f &+ e &+ k &+ w[t]
+    e = d
+    d = c
+    c = rotl(b, 30_u32)
+    b = a
+    a = temp
+    t += 1
+  end
+  h[0] = h[0] &+ a
+  h[1] = h[1] &+ b
+  h[2] = h[2] &+ c
+  h[3] = h[3] &+ d
+  h[4] = h[4] &+ e
+end
+
+# A digest algorithm, for HMAC with something other than SHA-256 and for
+# code that picks its hash at run time.
+# A symbol names one where an `Algorithm` is expected: `:sha512`.
+#
+# ```rain
+# require "digest"
+#
+# Digest.hexdigest(:md5, "abc") # => "900150983cd24fb0d6963f7d28e17f72"
+# Digest::Algorithm::Sha512.digest_size # => 64
+# ```
+enum Algorithm
+  Md5
+  Sha1
+  Sha256
+  Sha384
+  Sha512
+
+  # How many bytes its hash has.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Algorithm::Sha384.digest_size # => 48
+  # ```
+  def digest_size : Int64
+    case self
+    in Md5 then 16_i64
+    in Sha1 then 20_i64
+    in Sha256 then 32_i64
+    in Sha384 then 48_i64
+    in Sha512 then 64_i64
+    end
+  end
+
+  # How many bytes it hashes at a time (what HMAC pads its key to).
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Algorithm::Sha256.block_size # => 64
+  # Digest::Algorithm::Sha512.block_size # => 128
+  # ```
+  def block_size : Int64
+    case self
+    in Md5 then 64_i64
+    in Sha1 then 64_i64
+    in Sha256 then 64_i64
+    in Sha384 then 128_i64
+    in Sha512 then 128_i64
+    end
+  end
+end
+
+# The hash of bytes with `algorithm`.
+#
+# ```rain
+# require "digest"
+#
+# Digest.digest_bytes(:sha256, "abc".bytes) == Digest::Sha256.digest("abc") # => true
+# ```
+def digest_bytes(algorithm : Algorithm, data : Array(UInt8)) : Array(UInt8)
+  case algorithm
+  in Algorithm::Md5 then Md5.digest_bytes(data)
+  in Algorithm::Sha1 then Sha1.digest_bytes(data)
+  in Algorithm::Sha256 then Sha256.digest_bytes(data)
+  in Algorithm::Sha384 then Sha384.digest_bytes(data)
+  in Algorithm::Sha512 then Sha512.digest_bytes(data)
+  end
+end
+
+# The hash of a string's UTF-8 bytes with `algorithm`.
+#
+# ```rain
+# require "digest"
+#
+# Digest.digest(:sha1, "abc") == Digest::Sha1.digest("abc") # => true
+# ```
+def digest(algorithm : Algorithm, data : String) : Array(UInt8) = digest_bytes(algorithm, data.bytes)
+
+# The hash of a string with `algorithm` as lowercase hex digits.
+#
+# ```rain
+# require "digest"
+#
+# Digest.hexdigest(:sha256, "") # => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+# ```
+def hexdigest(algorithm : Algorithm, data : String) : String = hex(digest_bytes(algorithm, data.bytes))
+
+# HMAC (RFC 2104): a signature of `data` that only someone with `key` can
+# make. Without an algorithm it's HMAC-SHA256 (32 bytes); with one
+# (`Digest::Hmac.digest(:sha512, key, data)`)
+# it uses that digest. Compare
+# signatures with `Digest.constant_time_equal?`, not `==`.
+#
+# ```rain
+# require "digest"
+#
+# Digest::Hmac.hexdigest("key", "The quick brown fox jumps over the lazy dog") # => "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+# Digest::Hmac.hexdigest(:md5, "foo", "bar") # => "0c7a250281315ab863549f66cd8a3a53"
+# ```
+struct Hmac
+  # The HMAC-SHA256 signature of a string with a string key: 32 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.digest("key", "data").size # => 32
+  # ```
+  def self.digest(key : String, data : String) : Array(UInt8) = Hmac.digest(Algorithm::Sha256, key, data)
+
+  # The HMAC-SHA256 signature of bytes with a key of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.digest_bytes("key".bytes, "data".bytes) == Digest::Hmac.digest("key", "data") # => true
+  # ```
+  def self.digest_bytes(key : Array(UInt8), data : Array(UInt8)) : Array(UInt8) = Hmac.digest_bytes(Algorithm::Sha256, key, data)
+
+  # The HMAC-SHA256 signature as 64 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.hexdigest("", "") # => "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+  # ```
+  def self.hexdigest(key : String, data : String) : String = hex(Hmac.digest(key, data))
+
+  # The HMAC-SHA256 signature of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.hexdigest_bytes([] of UInt8, [] of UInt8) == Digest::Hmac.hexdigest("", "") # => true
+  # ```
+  def self.hexdigest_bytes(key : Array(UInt8), data : Array(UInt8)) : String = hex(Hmac.digest_bytes(key, data))
+
+  # The signature with `algorithm`: as many bytes as its hash.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.digest(:sha512, "key", "data").size # => 64
+  # ```
+  def self.digest(algorithm : Algorithm, key : String, data : String) : Array(UInt8)
+    k = key.bytes
+    mac = Hmac.digest_bytes(algorithm, k, data.bytes)
+    k.wipe!
+    mac
+  end
+
+  # The signature of bytes with a key of bytes, with `algorithm`.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.digest_bytes(:sha1, "key".bytes, "data".bytes) == Digest::Hmac.digest(:sha1, "key", "data") # => true
+  # ```
+  def self.digest_bytes(algorithm : Algorithm, key : Array(UInt8), data : Array(UInt8)) : Array(UInt8)
+    # A key longer than a block is hashed first; a shorter one is padded
+    # with zeros to a block. What holds the key is made at its size (no
+    # copy left behind by growing) and wiped (`Array#wipe!`) at the end;
+    # the hashes' own state isn't.
+    block = algorithm.block_size
+    k = [] of UInt8
+    k.resize!(block, 0_u8)
+    if key.size > block
+      h = Digest.digest_bytes(algorithm, key)
+      h.each_with_index { |b, i| k[i] = b }
+      h.wipe!
+    else
+      key.each_with_index { |b, i| k[i] = b }
+    end
+    inner = [] of UInt8
+    inner.resize!(block + data.size, 0_u8)
+    k.each_with_index { |b, i| inner[i] = b ^ 0x36_u8 }
+    data.each_with_index { |b, i| inner[block + i] = b }
+    ih = Digest.digest_bytes(algorithm, inner)
+    outer = [] of UInt8
+    outer.resize!(block + ih.size, 0_u8)
+    k.each_with_index { |b, i| outer[i] = b ^ 0x5c_u8 }
+    ih.each_with_index { |b, i| outer[block + i] = b }
+    mac = Digest.digest_bytes(algorithm, outer)
+    k.wipe!
+    inner.wipe!
+    outer.wipe!
+    mac
+  end
+
+  # The signature with `algorithm` as lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.hexdigest(:sha1, "foo", "bar") # => "46b4ec586117154dacd49d664e5d63fdc88efb51"
+  # ```
+  def self.hexdigest(algorithm : Algorithm, key : String, data : String) : String = hex(Hmac.digest(algorithm, key, data))
+
+  # The signature of bytes with `algorithm` as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.hexdigest_bytes(:sha256, [] of UInt8, [] of UInt8) == Digest::Hmac.hexdigest("", "") # => true
+  # ```
+  def self.hexdigest_bytes(algorithm : Algorithm, key : Array(UInt8), data : Array(UInt8)) : String = hex(Hmac.digest_bytes(algorithm, key, data))
+
+  # The signature with `algorithm` in base64 (RFC 4648, with padding), as
+  # many signed web requests send it.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Hmac.base64digest(:sha256, "foo", "bar") # => "+TILrwJJFp5zhQzWFW3tAQbiu2rYyrAbe7vr5tEGUxc="
+  # ```
+  def self.base64digest(algorithm : Algorithm, key : String, data : String) : String = Base64.strict_encode_bytes(Hmac.digest(algorithm, key, data))
+end
+
+# Whether two byte arrays are equal, taking the same time wherever they
+# differ, so a signature can be checked without telling an attacker how
+# much of a guess was right. Arrays of different sizes are unequal at once.
+#
+# ```rain
+# require "digest"
+#
+# Digest.constant_time_equal?([1_u8, 2_u8], [1_u8, 2_u8]) # => true
+# Digest.constant_time_equal?([1_u8, 2_u8], [1_u8, 3_u8]) # => false
+# ```
+def constant_time_equal?(a : Array(UInt8), b : Array(UInt8)) : Bool
+  return false if a.size != b.size
+  diff = 0_u8
+  i = 0
+  while i < a.size
+    diff = diff | (a[i] ^ b[i])
+    i += 1
+  end
+  diff == 0_u8
+end
+
+# `x` rotated right by `n` bits.
+private def rotr(x : UInt32, n : UInt32) : UInt32 = (x >> n) | (x << (32_u32 - n))
+
+# One SHA-256 block, the 64 bytes of `data` from `start`, mixed into the
+# hash state.
+private def compress(mut h : Array(UInt32), data : Array(UInt8), start : Int64)
+  w = [] of UInt32
+  t = 0
+  while t < 16
+    at = start + t * 4
+    w << ((data[at].to_u32 << 24_u32) | (data[at + 1].to_u32 << 16_u32) | (data[at + 2].to_u32 << 8_u32) | data[at + 3].to_u32)
+    t += 1
+  end
+  while t < 64
+    s0 = rotr(w[t - 15], 7_u32) ^ rotr(w[t - 15], 18_u32) ^ (w[t - 15] >> 3_u32)
+    s1 = rotr(w[t - 2], 17_u32) ^ rotr(w[t - 2], 19_u32) ^ (w[t - 2] >> 10_u32)
+    w << (w[t - 16] &+ s0 &+ w[t - 7] &+ s1)
+    t += 1
+  end
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  e = h[4]
+  f = h[5]
+  g = h[6]
+  hh = h[7]
+  t = 0
+  while t < 64
+    big1 = rotr(e, 6_u32) ^ rotr(e, 11_u32) ^ rotr(e, 25_u32)
+    choose = (e & f) ^ (~e & g)
+    t1 = hh &+ big1 &+ choose &+ SHA256_K[t] &+ w[t]
+    big0 = rotr(a, 2_u32) ^ rotr(a, 13_u32) ^ rotr(a, 22_u32)
+    majority = (a & b) ^ (a & c) ^ (b & c)
+    t2 = big0 &+ majority
+    hh = g
+    g = f
+    f = e
+    e = d &+ t1
+    d = c
+    c = b
+    b = a
+    a = t1 &+ t2
+    t += 1
+  end
+  h[0] = h[0] &+ a
+  h[1] = h[1] &+ b
+  h[2] = h[2] &+ c
+  h[3] = h[3] &+ d
+  h[4] = h[4] &+ e
+  h[5] = h[5] &+ f
+  h[6] = h[6] &+ g
+  h[7] = h[7] &+ hh
+end

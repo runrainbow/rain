@@ -1,0 +1,283 @@
+require "./encoding"
+require "./host"
+require "./parser"
+
+# Relative references (RFC 3986 §5) and normalization (§6.2.2).
+
+# Whether a path's first segment holds a `:`, so that written on its own it
+# would read as a scheme.
+private def colon_in_first_segment?(path : String) : Bool
+  colon = path.byte_index(":")
+  return false if colon.nil?
+  slash = path.byte_index("/")
+  slash.nil? || colon < slash
+end
+
+# How many dots the segment in `from...to` is made of, each `.` or `%2e`:
+# 1 or 2, or 0 if it's anything else.
+private def dots(bytes : Array(UInt8), from : Int64, to : Int64) : Int64
+  count = 0
+  i = from
+  while i < to && count < 3
+    if bytes[i] == 46_u8
+      i += 1
+    elsif i + 2 < to && bytes[i] == 37_u8 && bytes[i + 1] == 50_u8 && (bytes[i + 2] | 32_u8) == 101_u8
+      i += 3
+    else
+      return 0
+    end
+    count += 1
+  end
+  count < 3 ? count : 0
+end
+
+# Whether a browser would take the start of `path` for the `//` before a
+# host: it reads a backslash as a slash, and skips blanks.
+private def reads_as_host?(path : String) : Bool
+  size = path.bytesize
+  first = find_byte(path, 0, size) { |b| b > 32_u8 }
+  second = find_byte(path, first + 1, size) { |b| b > 32_u8 }
+  slash?(path.byte_at_or_nil(first)) && slash?(path.byte_at_or_nil(second))
+end
+
+private def slash?(b : UInt8?) : Bool = b == 47_u8 || b == 92_u8
+
+struct Uri
+  # `path` without its `.` and `..` segments, a `..` taking the segment
+  # before it along (RFC 3986 §5.2.4). `%2e` counts as a dot, as it does
+  # for browsers. It's for a whole path: a `..` with nothing before it is
+  # dropped, so `../a` becomes `a`.
+  #
+  # The result is a path on its own too, as in a redirect's `Location`: if
+  # it would read as a host (`//evil.example`) or a scheme, `/.` or `./`
+  # goes before it.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # Uri.remove_dot_segments("/a/b/../c/./d") # => "/a/c/d"
+  # Uri.remove_dot_segments("/a/%2E%2e/../b/..") # => "/"
+  # Uri.remove_dot_segments("/.//evil.example") # => "/.//evil.example"
+  # ```
+  def self.remove_dot_segments(path : String) : String
+    plain = without_dots(path)
+    return plain unless reads_as_host?(plain)
+    (plain.starts_with?("/") ? "/." : "./") + plain
+  end
+
+  # The path for a URI's own field, where `//` can follow a host (and
+  # `to_s` guards it if none does).
+  private def self.without_dots(path : String) : String
+    plain = dots_removed(path)
+    colon_in_first_segment?(plain) ? "./" + plain : plain
+  end
+
+  private def self.dots_removed(path : String) : String
+    return path.clone unless path.starts_with?(".") || path.starts_with?("%2") || path.byte_index("/.") || path.byte_index("/%2")
+    bytes = path.bytes
+    size = bytes.size
+    # Dot segments at the start of a relative path go with the slash after
+    # them.
+    start = 0
+    while start < size && bytes[start] != 47_u8
+      stop = start
+      while stop < size && bytes[stop] != 47_u8
+        stop += 1
+      end
+      break if dots(bytes, start, stop) == 0
+      start = stop < size ? stop + 1 : size
+    end
+    # The rest from its end: there, how many `..` are waiting for a segment
+    # to take along says at once whether one stays. Those that do move up
+    # against the end of `bytes`, over what was read already.
+    kept = size
+    waiting = 0
+    stop = size
+    while stop > start
+      from = stop
+      while from > start && bytes[from - 1] != 47_u8
+        from -= 1
+      end
+      count = dots(bytes, from, stop)
+      # Its slash belongs to a segment.
+      from -= 1 if from > start
+      if count > 0
+        waiting += 1 if count == 2
+        # A path that ends in a dot segment ends in a slash without it.
+        if stop == size
+          kept -= 1
+          bytes[kept] = 47_u8
+        end
+      elsif waiting > 0
+        waiting -= 1
+      else
+        i = stop
+        while i > from
+          i -= 1
+          kept -= 1
+          bytes[kept] = bytes[i]
+        end
+      end
+      stop = from
+    end
+    String.from_bytes(bytes, kept, size - kept)
+  end
+
+  # A copy in its usual form, so that more URIs for one thing are equal:
+  # scheme and host in lowercase, no port if it's the scheme's own, no dot
+  # segments. Percent-encoded text is left alone, and so is the path of an
+  # opaque URI. A relative reference should be resolved first: see
+  # `remove_dot_segments`.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.new(scheme: "HTTP", host: "Example.com", port: 80, path: "/a/../b")
+  # u.normalize.to_s # => "http://example.com/b"
+  # ```
+  def normalize : Uri
+    copy = clone
+    copy.normalize!
+    copy
+  end
+
+  # Puts the URI in its usual form, as `normalize` does.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.new(host: "H", path: "/./a")
+  # u.normalize!
+  # u.to_s # => "//h/a"
+  # ```
+  def normalize!
+    @path = Uri.without_dots(@path) unless opaque?
+    if scheme = @scheme
+      @port = nil if @port == Uri.default_port(scheme)
+      @scheme = ascii_downcase(scheme)
+    end
+    if h = @host
+      @host = lowercase_host(h)
+    end
+  end
+
+  # The URI that `ref`, found in this one, means (RFC 3986 §5.2.2). One
+  # with a scheme comes back as it is, and so does any if this URI is
+  # opaque.
+  #
+  # The result can be on another host: `//evil.example` and
+  # `http://evil.example` are references too. `parse` leaves the capitals
+  # of a host without a scheme, so they go here if this URI's scheme is one
+  # `parse` does it for.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # base = Uri.new(scheme: "http", host: "h", path: "/a/b")
+  # base.resolve(Uri.new(path: "../c")).to_s # => "http://h/c"
+  # ```
+  def resolve(ref : Uri) : Uri = completed(ref.clone)
+
+  # `resolve` with a reference still to be parsed.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # base = Uri.new(scheme: "http", host: "h", path: "/a/b")
+  # u = base.resolve_str("c?d")
+  # u.is_a?(Uri) ? u.to_s : "" # => "http://h/a/c?d"
+  # ```
+  def resolve_str(ref : String) : Uri | ParseError = completed(try Uri.parse(ref))
+
+  # `ref` with what it lacks taken from this URI.
+  private def completed(own ref : Uri) : Uri
+    return ref if !ref.@scheme.nil? || opaque?
+    ref.scheme = @scheme.clone
+    if !ref.authority?
+      ref.host = @host.clone
+      ref.port = @port
+      ref.user = @user.clone
+      ref.password = @password.clone
+      if ref.path.empty?
+        ref.path = @path
+        ref.query = @query.clone if ref.@query.nil?
+      elsif !ref.path.starts_with?("/")
+        ref.path = folder + ref.path
+      end
+    elsif (scheme = @scheme) && web_scheme?(ascii_downcase(scheme.clone)) && (h = ref.@host)
+      # Parsed without a scheme, it kept its capitals.
+      ref.host = lowercase_host(h)
+    end
+    ref.path = Uri.without_dots(ref.path)
+    ref
+  end
+
+  # The path up to its last slash, which a relative path is added to.
+  private def folder : String
+    return "/" if @path.empty? && authority?
+    slash = @path.byte_rindex("/")
+    slash.nil? ? "" : @path.byte_slice(0, slash + 1)
+  end
+
+  # A short reference that `resolve` turns back into `ref`: the inverse,
+  # for normalized URIs. It's `ref` itself when nothing shorter will do:
+  # another scheme or authority, an opaque URI. Hosts that differ in case
+  # only are the same.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # base = Uri.new(scheme: "http", host: "h", path: "/a/b")
+  # base.relativize(Uri.new(scheme: "http", host: "h", path: "/c")).to_s # => "../c"
+  # ```
+  def relativize(ref : Uri) : Uri
+    target = ref.clone
+    # The case of a host makes no other host: the answer has this one's.
+    target.host = @host.clone if same_host?(ref)
+    return ref.clone if opaque? || ref.opaque? || @scheme != ref.@scheme || !same_authority?(target)
+    short = Uri.new(fragment: ref.fragment.clone)
+    # An empty path means this URI's path, and its query too if the
+    # reference has none.
+    if @path != ref.path || @query != ref.@query
+      short.query = ref.query.clone
+      short.path = path_to(ref.path) if @path != ref.path || ref.@query.nil?
+    end
+    # Some paths can't be reached with dots (one with dots in it, for one).
+    resolve(short) == target ? short : ref.clone
+  end
+
+  private def same_host?(other : Uri) : Bool
+    a = host
+    b = other.host
+    !a.nil? && !b.nil? && lowercase_host(a) == lowercase_host(b)
+  end
+
+  # `relativize` with a URI still to be parsed.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # base = Uri.new(scheme: "http", host: "h", path: "/a/b")
+  # u = base.relativize_str("http://h/a/c#d")
+  # u.is_a?(Uri) ? u.to_s : "" # => "c#d"
+  # ```
+  def relativize_str(ref : String) : Uri | ParseError = relativize(try Uri.parse(ref))
+
+  # `target` as a path relative to this URI's: a `../` for each folder of
+  # this one it isn't in, then the rest of it.
+  private def path_to(target : String) : String
+    folder = folder
+    shared = 0
+    i = 0
+    while i < folder.bytesize && i < target.bytesize && folder.byte_at(i) == target.byte_at(i)
+      i += 1
+      shared = i if folder.byte_at(i - 1) == 47_u8
+    end
+    rest = target.byte_slice(shared)
+    up = "../" * folder.byte_slice(shared).count("/")
+    # On its own, the rest could be empty, a path from the root or a
+    # scheme.
+    alone = up.empty? && (rest.empty? || rest.starts_with?("/") || colon_in_first_segment?(rest))
+    (alone ? "./" : up) + rest
+  end
+end

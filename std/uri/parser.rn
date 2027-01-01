@@ -1,0 +1,224 @@
+require "./encoding"
+require "./host"
+
+# Reading a URI (RFC 3986 §3 and appendix B).
+
+# Text that isn't a URI: what's wrong with it, and where. Offsets in the
+# message count bytes from 0.
+#
+# ```rain
+# require "uri"
+#
+# e = Uri.parse("http://a:99999/")
+# e.is_a?(Uri::ParseError) ? e.message : "" # => "Invalid URI: port 99999 is past 65535"
+# ```
+@[Derive(Debug)]
+struct ParseError
+  include Error
+
+  # What's wrong. It never quotes the user or password.
+  getter message : String
+end
+
+private def invalid(problem : String) : ParseError = ParseError.new("Invalid URI: " + problem)
+
+# The start of `text`, enough to know it by: an error may end up in a log.
+private def excerpt(text : String) : String
+  text.bytesize <= 60 ? text.clone : text[0, 60] + "…"
+end
+
+# Where the scheme that starts at `from` ends: at its `:`, or at `from` if
+# there's none.
+private def scheme_end(text : String, from : Int64, to : Int64) : Int64
+  stop = find_byte(text, from, to) { |b| !scheme_byte?(b) }
+  return from if stop == to || text.byte_at(stop) != 58_u8
+  # A letter comes first, so what does is one if it's past `@`.
+  text.byte_at(from) > 64_u8 ? stop : from
+end
+
+private def scheme_byte?(b : UInt8) : Bool
+  case b
+  when 65_u8..90_u8, 97_u8..122_u8, 48_u8..57_u8, 43_u8, 45_u8, 46_u8 then true
+  else
+    false
+  end
+end
+
+# Adds a scheme to `out`. One a program made up can hold anything.
+private def write_scheme(mut out : String, text : String) : Nil
+  append(mut out, text, plus: false) { |b| scheme_byte?(b) }
+end
+
+private def find_colon(text : String, from : Int64, to : Int64) : Int64 = find_byte(text, from, to) { |b| b == 58_u8 }
+
+# The last `@` in `from...to`, or -1.
+private def last_at(text : String, from : Int64, to : Int64) : Int64
+  i = to - 1
+  while i >= from
+    break if text.byte_at_or_nil(i) == 64_u8
+    i = i &- 1
+  end
+  i >= from ? i : -1
+end
+
+private def control?(b : UInt8) : Bool = b < 32_u8 || b == 127_u8
+
+# The first byte in `from...to` that can't be in a URI: a control character
+# anywhere, or a backslash before the query and the fragment. `to` if
+# there's none.
+private def find_unfit(text : String, from : Int64, to : Int64) : Int64
+  return to unless any_byte?(text) { |b| control?(b) || b == 92_u8 }
+  data = false
+  find_byte(text, from, to) do |b|
+    data = true if b == 63_u8 || b == 35_u8
+    control?(b) || (b == 92_u8 && !data)
+  end
+end
+
+private def unfit_byte(text : String, at : Int64) : ParseError
+  return invalid("control character at byte #{at}") if text.byte_at(at) != 92_u8
+  invalid("backslash at byte #{at} (some programs read it as a slash)")
+end
+
+# The host written as `raw`, decoded, or what's wrong with it.
+private def host_written(own raw : String) : String | ParseError
+  return bracketed_host(raw) if raw.starts_with?("[")
+  bytes = unescape(raw, plus: false) { |_| true }
+  host = String.from_bytes(bytes)
+  # `from_bytes` puts U+FFFD where the bytes aren't UTF-8.
+  return invalid("host #{excerpt(raw).inspect} isn't UTF-8 once decoded") if host.bytes != bytes
+  c = misplaced_in_host(host)
+  c.nil? ? host : invalid("host #{excerpt(raw).inspect} holds #{c.inspect}")
+end
+
+# The host written as `raw`, which starts with a bracket: an IPv6 address,
+# with its zone's `%25` as `%`. The `%` may be bare too, as people write
+# it; `%25` is always the encoded one, never a zone `25`.
+private def bracketed_host(own raw : String) : String | ParseError
+  inside = raw.byte_slice(1, raw.bytesize - 2)
+  zone = inside.byte_index("%")
+  if !zone.nil? && inside.bytes_at?(zone, "%25")
+    inside = inside.byte_slice(0, zone + 1) + inside.byte_slice(zone + 3)
+  end
+  return "[" + inside + "]" if ipv6_with_zone?(inside)
+  invalid("#{excerpt(raw).inspect} isn't an IPv6 address")
+end
+
+# Where the host that starts at `from` ends: at the `:` before a port, or
+# at `to`. The colons in brackets are the host's.
+private def host_end(text : String, from : Int64, to : Int64) : Int64 | ParseError
+  return find_colon(text, from, to) unless from < to && text.byte_at(from) == 91_u8
+  close = text.byte_index("]", from) || to
+  return invalid("bracket at byte #{from} isn't closed") if close >= to
+  stop = close + 1
+  return stop if stop == to || text.byte_at(stop) == 58_u8
+  invalid("something other than a port follows the address, at byte #{stop}")
+end
+
+# The port written in `from...to`; nil if nothing is. (`from` is past `to`
+# when there isn't even a colon.)
+private def port_in(text : String, from : Int64, to : Int64) : Int64? | ParseError
+  return nil if from >= to
+  stop = find_byte(text, from, to) { |b| b < 48_u8 || b > 57_u8 }
+  # It could be the start of a password with a `/` in it: say where, not
+  # what.
+  return invalid("the port has something other than a digit at byte #{stop}") if stop < to
+  port = 0
+  i = from
+  while i < to && port < 65_536
+    port = port * 10 + (text.byte_at(i) - 48_u8).to_i64
+    i += 1
+  end
+  port < 65_536 ? port : invalid("port #{excerpt(text.byte_slice(from, to - from))} is past 65535")
+end
+
+struct Uri
+  # The parts of a URI or a relative reference. Spaces and control
+  # characters below U+0020 around it are dropped, as browsers drop them.
+  #
+  # The scheme is put in lowercase, and so is the host if the scheme is
+  # `http`, `https`, `ws`, `wss` or `ftp`: `HTTP://LocalHost/A` prints as
+  # `http://localhost/A`. Every other part keeps its capitals.
+  #
+  # Refused, since programs disagree about what they mean: a control
+  # character, a backslash before the query, a host that holds a delimiter
+  # once decoded or isn't UTF-8, a port that isn't a number up to 65535,
+  # and brackets around anything but an IPv6 address. A number that some
+  # systems read as an IPv4 address (`0x7f.1`) is a name here: check
+  # addresses after resolving.
+  #
+  # ```rain
+  # require "uri"
+  #
+  # u = Uri.parse("http://user@example.com:8080/a?b#c")
+  # if u.is_a?(Uri)
+  #   u.port # => 8080
+  #   u.user # => "user"
+  #   u.query # => "b"
+  # end
+  # Uri.parse("http://evil.example\\@good.example/").is_a?(Uri::ParseError) # => true
+  # ```
+  def self.parse(text : String) : Uri | ParseError
+    from = find_byte(text, 0, text.bytesize) { |b| b > 32_u8 }
+    to = text_end(text, from)
+    unfit = find_unfit(text, from, to)
+    return unfit_byte(text, unfit) if unfit < to
+
+    # Where each part ends, from the outside in.
+    scheme : String? = nil
+    web = false
+    colon = scheme_end(text, from, to)
+    if colon > from
+      word = ascii_downcase(text.byte_slice(from, colon - from))
+      web = web_scheme?(word)
+      scheme = word
+      from = colon + 1
+    end
+    hash = text.byte_index("#", from) || to
+    mark = text.byte_index("?", from) || to
+    mark = hash if mark > hash
+
+    name : String? = nil
+    user : String? = nil
+    password : String? = nil
+    port : Int64? = nil
+    if text.byte_at_or_nil(from) == 47_u8 && text.byte_at_or_nil(from + 1) == 47_u8
+      host = from + 2
+      from = text.byte_index("/", host) || mark
+      from = mark if from > mark
+      at = last_at(text, host, from)
+      if at >= host
+        split = find_colon(text, host, at)
+        user = decoded_form(text.byte_slice(host, split - host))
+        password = decoded_form(text.byte_slice(split + 1, at - split - 1)) if split < at
+        host = at + 1
+      end
+      stop = try host_end(text, host, from)
+      port = try port_in(text, stop + 1, from) if stop < from
+      raw = text.byte_slice(host, stop - host)
+      written = unusual_host?(raw) ? try host_written(raw) : raw
+      # Once it's decoded: `%4C` is an `L` too.
+      lower = web && capitals?(written)
+      name = lower ? lowercase_host(written) : written
+    end
+    Uri.new(
+      scheme: scheme,
+      host: name,
+      port: port,
+      path: text.byte_slice(from, mark - from),
+      query: mark < hash ? text.byte_slice(mark + 1, hash - mark - 1) : nil,
+      user: user,
+      password: password,
+      fragment: hash < to ? text.byte_slice(hash + 1, to - hash - 1) : nil,
+    )
+  end
+end
+
+# Where `text` ends without the spaces and control characters after it.
+private def text_end(text : String, from : Int64) : Int64
+  to = text.bytesize
+  while to > from && text.byte_at(to - 1) < 33_u8
+    to -= 1
+  end
+  to
+end

@@ -1,0 +1,505 @@
+# What a TLS connection is made with: certificates, a key, whom to trust,
+# which versions and protocols. DESIGN.md, "The context", has the rules it
+# keeps about threads and memory.
+
+require "./lib"
+require "./error"
+require "./names"
+require "./settings"
+
+# Whether the other side's certificate is asked for and checked.
+#
+# ```rain
+# require "tls"
+#
+# ctx = Tls::Context.server
+# ctx.is_a?(Tls::Context) && ctx.verify_mode == Tls::VerifyMode::None # => true
+# ```
+enum VerifyMode
+  # No check. A client then can't know whom it's talking to, so what it
+  # sends can be read and changed on the way.
+  None
+  # A client checks the server's certificate. A server asks for one, goes
+  # on without, and refuses one that isn't good.
+  Peer
+  # As `Peer`, and a server refuses a client that has none.
+  ForcePeer
+end
+
+# The oldest protocol version to speak (`Context#min_version=`).
+#
+# ```rain
+# require "tls"
+#
+# ctx = Tls::Context.client
+# ctx.min_version = Tls::Version::Tls13 if ctx.is_a?(Tls::Context)
+# Tls::Version::Tls13.to_s # => "Tls13"
+# ```
+enum Version
+  Tls12
+  Tls13
+end
+
+# The settings TLS connections are made with, for a client or a server.
+# Make one when the program starts and use it for every connection; `share`
+# gives another handle to it. Threads may use one at the same time, and
+# change it: a change counts for connections that start after it.
+#
+# Both kinds speak TLS 1.2 and 1.3, refuse renegotiation and compression,
+# and use OpenSSL's ciphers without RSA key exchange, which has no forward
+# secrecy, at security level 2 or higher (keys of at least 112 bits'
+# strength: RSA from 2,048).
+#
+#     ctx = try Tls::Context.server("cert.pem", "key.pem")
+#     tls = try Tls::Socket.server(tcp, ctx)
+#
+# ```rain
+# require "tls"
+#
+# ctx = Tls::Context.client
+# if ctx.is_a?(Tls::Context)
+#   ctx.server? # => false
+#   ctx.verify_mode == Tls::VerifyMode::Peer # => true
+# end
+# ```
+struct Context
+  private new
+
+  @state : Shared(Settings)
+
+  # For connecting to servers: checks a server's certificate against the
+  # certificates the system trusts, for the purpose of a TLS server.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::Context.client.is_a?(Tls::Context) # => true
+  # ```
+  def self.client : Context | TlsError
+    context = Context.new(Shared.new(try Settings.open(server: false)))
+    context.verify_mode = VerifyMode::Peer
+    try context.default_verify_paths!
+    context
+  end
+
+  # For accepting clients, with no certificate yet: `certificate_chain!`
+  # and `private_key!` give it one. It asks clients for no certificate.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.server? # => true
+  # ```
+  def self.server : Context | TlsError = Context.new(Shared.new(try Settings.open(server: true)))
+
+  # For accepting clients, with the certificate and key in two PEM files:
+  # the server's certificate first in `certificate_chain`, then the ones
+  # up to (not including) the authority clients trust.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::Context.server("missing.pem", "missing.key").is_a?(IoError) # => true
+  # ```
+  def self.server(certificate_chain : String, private_key : String) : Context | TlsError | IoError
+    context = try Context.server
+    try context.certificate_chain!(certificate_chain)
+    try context.private_key!(private_key)
+    context
+  end
+
+  # Another handle to the same context: what's changed through one counts
+  # for the other.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.share.handle == ctx.handle # => true
+  # ```
+  def share : Context = Context.new(@state.share)
+
+  # The address of its `SSL_CTX`: which context this is, as in
+  # `Socket#context_handle`. To call OpenSSL with it, use `holding`.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.handle != 0 # => true
+  # ```
+  def handle : UInt64 = @state.borrow.handle
+
+  # Whether it's for accepting clients.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.server? # => false
+  # ```
+  def server? : Bool = @state.borrow.server
+
+  # Runs the block with the address of the `SSL_CTX` while nothing else
+  # changes the context, for calling OpenSSL functions this drop doesn't
+  # have (`SSL_new`, or anything that reads the context). The block mustn't
+  # wait, change the context through this drop's methods, or keep the
+  # address longer than the context lives.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # if ctx.is_a?(Tls::Context)
+  #   mode = 0_i32
+  #   ctx.holding do |handle|
+  #     unsafe do
+  #       mode = Tls::LibSsl.ctx_get_verify_mode(handle)
+  #     end
+  #   end
+  #   mode # => 1
+  # end
+  # ```
+  def holding(& : UInt64 -> Nil)
+    @state.borrow.holding { |handle| yield handle }
+  end
+
+  # The certificate this side shows, and the ones that lead from it to an
+  # authority the other side trusts, from a PEM file, this side's first. A
+  # `TlsError` if any of them can't be read or OpenSSL finds one too weak,
+  # or if it doesn't belong to the private key set before. What fails
+  # changes nothing. To renew a certificate that comes with a new key,
+  # make a new context (a server can pick it with `on_server_name!`).
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.certificate_chain!("missing.pem").is_a?(IoError) # => true
+  # ```
+  def certificate_chain!(path : String) : Nil | TlsError | IoError
+    certificate_chain_pem!(try File.read(path))
+  end
+
+  # As `certificate_chain!`, from PEM text.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # if ctx.is_a?(Tls::Context)
+  #   r = ctx.certificate_chain_pem!("not PEM")
+  #   r.is_a?(Tls::TlsError) && r.message.starts_with?("Loading the certificate chain") # => true
+  # end
+  # ```
+  def certificate_chain_pem!(pem : String) : Nil | TlsError
+    @state.borrow_mut.certificates!(try Certificates.read(pem, CHAIN))
+  end
+
+  # The certificate's private key, from a PEM file: without a password (an
+  # encrypted key is a `TlsError`; nothing ever asks on the terminal). A
+  # `TlsError` too if it isn't the key of the certificate set before.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.private_key!("missing.key").is_a?(IoError) # => true
+  # ```
+  def private_key!(path : String) : Nil | TlsError | IoError
+    bytes = try File.read_bytes(path)
+    use_key!(mut bytes)
+  end
+
+  # As `private_key!`, from PEM text. Wipes the copies it makes; the text
+  # is the caller's.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # if ctx.is_a?(Tls::Context)
+  #   r = ctx.private_key_pem!("not a key")
+  #   r.is_a?(Tls::TlsError) && r.message.starts_with?("Loading the private key failed") # => true
+  # end
+  # ```
+  def private_key_pem!(pem : String) : Nil | TlsError
+    bytes = pem.bytes
+    use_key!(mut bytes)
+  end
+
+  # Sets the key in PEM text, and wipes the text.
+  private def use_key!(mut pem : Array(UInt8)) : Nil | TlsError
+    key = Certificates.read_key(mut pem)
+    pem.wipe!
+    @state.borrow_mut.key!(try key)
+  end
+
+  # Trusts the certificates in a PEM file too, besides those trusted
+  # already: what they signed is accepted from the other side. A
+  # `TlsError` if there's none in it or one can't be read; none is added
+  # then.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.ca_certificates!("missing.pem").is_a?(IoError) # => true
+  # ```
+  def ca_certificates!(path : String) : Nil | TlsError | IoError
+    ca_certificates_pem!(try File.read(path))
+  end
+
+  # As `ca_certificates!`, from PEM text.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.ca_certificates_pem!("").is_a?(Tls::TlsError) # => true
+  # ```
+  def ca_certificates_pem!(pem : String) : Nil | TlsError
+    @state.borrow_mut.trust!(try Certificates.read(pem, TRUSTED))
+  end
+
+  # Trusts the certificates in every file of a folder that has any, read
+  # now: a file added later doesn't count. Files without certificates and
+  # folders in it are passed over. A file that can't be read, or that has
+  # a broken certificate, is an error, and none is added then.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.ca_certificates_path!("missing").is_a?(IoError) # => true
+  # ```
+  def ca_certificates_path!(dir : String) : Nil | TlsError | IoError
+    found = [] of Certificates
+    names = try Dir.children(dir)
+    names.sort!
+    names.each do |name|
+      path = "#{dir}/#{name}"
+      # Only plain files: reading a pipe could wait for ever.
+      next if Dir.exists?(path) || !File.file?(path)
+      # Not every file in the folder has to be text.
+      text = String.from_bytes(try File.read_bytes(path))
+      found << (try Certificates.read(text, TRUSTED)) if Certificates.in?(text)
+    end
+    return TlsError.new("#{TRUSTED} failed: no certificate files in '#{dir}'") if found.empty?
+    found.each { |some| try @state.borrow_mut.trust!(some) }
+    nil
+  end
+
+  # Trusts the certificates the system does (OpenSSL's default file and
+  # folder, or those `SSL_CERT_FILE` and `SSL_CERT_DIR` name). A client's
+  # context does so from the start.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.default_verify_paths!.nil? # => true
+  # ```
+  def default_verify_paths! : Nil | TlsError = @state.borrow_mut.trust_system!
+
+  # Trusts no certificate any more, the system's included: only those
+  # added after this. Handshakes already running go on with what was
+  # trusted when they started.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.is_a?(Tls::Context) && ctx.clear_ca_certificates!.nil? # => true
+  # ```
+  def clear_ca_certificates! : Nil | TlsError = @state.borrow_mut.trust_nobody!
+
+  # Changes nothing any more: a server's name is always taken only from
+  # its certificate's alternative names, never from the common name, and a
+  # `*` there stands for one whole label (RFC 9525 §6). It's kept for
+  # programs that call it.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.alternative_names_only! if ctx.is_a?(Tls::Context)
+  # ```
+  def alternative_names_only!
+  end
+
+  # Whether the other side's certificate is asked for and checked: `Peer`
+  # for a new client's context, `None` for a new server's.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.verify_mode == Tls::VerifyMode::None # => true
+  # ```
+  def verify_mode : VerifyMode = @state.borrow.verify_mode
+
+  # Sets what `verify_mode` gives. A server that checks clients trusts
+  # nobody until it's told whom (`ca_certificates!`), and gives them no
+  # tickets to come back with, so each connection is checked.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # if ctx.is_a?(Tls::Context)
+  #   ctx.verify_mode = Tls::VerifyMode::ForcePeer
+  #   ctx.verify_mode == Tls::VerifyMode::ForcePeer # => true
+  # end
+  # ```
+  def verify_mode=(mode : VerifyMode)
+    @state.borrow_mut.verify!(mode)
+  end
+
+  # The oldest version to speak: TLS 1.2 unless this says otherwise. For a
+  # name with a context of its own, the newer of its and the listening
+  # context's counts.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.min_version = Tls::Version::Tls13 if ctx.is_a?(Tls::Context)
+  # ```
+  def min_version=(version : Version)
+    @state.borrow_mut.min_version!(version)
+  end
+
+  # The protocols to speak over TLS (ALPN), the preferred first: `"h2"`,
+  # `"http/1.1"`. A client offers them, and a server picks the first of
+  # its own that the client offers, or goes on without one
+  # (`Socket#alpn_protocol`). A name has 1 to 255 bytes and a list 65,535,
+  # with a byte more for each name; what doesn't fit is left out.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.client
+  # ctx.alpn_protocols = ["h2", "http/1.1"] if ctx.is_a?(Tls::Context)
+  # ```
+  def alpn_protocols=(protocols : Array(String))
+    list = [] of UInt8
+    protocols.each do |name|
+      size = name.bytesize
+      next if size == 0 || size > 255 || list.size + 1 + size > 65_535
+      list << size.to_u8
+      list.concat!(name.bytes)
+    end
+    # In two steps, each under the lock: see `Settings#keep_protocols!`.
+    block = @state.borrow_mut.keep_protocols!(list)
+    @state.borrow_mut.use_protocols!(mut list, block)
+  end
+
+  # Picks the context for a connection by the name the client asks for
+  # (SNI): the proc gives one made with `Context.server`, or nil to stay
+  # with this one. It gets the name in lower case and without a final dot,
+  # whatever the client wrote, and isn't asked when the client names none.
+  # It runs in the fiber making the connection, which waits for it, before
+  # anything is sent back, so it may read files or wait itself.
+  #
+  # The picked context decides which certificate and key are shown, and
+  # whether and by whose word clients are checked. The rest, protocols
+  # among it, is this one's (but see `min_version=`). A picked context
+  # without a certificate is an error, not this one's certificate.
+  #
+  # `Http::Server` asks again when a request is for another host than the
+  # connection, and refuses it (421) if that host has another context. So
+  # give a `share` of one context for the names it's for, not a new one
+  # each time. A panic in the proc ends only the connection. But if it comes
+  # while the proc changes a `Shared` or a `Mutex`, that stays poisoned and
+  # every later call that needs it panics too: look the name up first, and
+  # then change what's shared.
+  #
+  # Don't capture this context in the proc: it would never be freed.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # main = Tls::Context.server
+  # other = Tls::Context.server
+  # if main.is_a?(Tls::Context) && other.is_a?(Tls::Context)
+  #   handle = other.handle
+  #   second = other.share
+  #   main.on_server_name!(->(name : String) : Tls::Context? { name == "b.test" ? second.share : nil })
+  #   picked = main.context_for("B.test.")
+  #   !picked.nil? && picked.handle == handle # => true
+  #   main.context_for("c.test").nil? # => true
+  # end
+  # ```
+  def on_server_name!(own callback : String -> Context?)
+    names = Shared.new(ServerNames.new(callback))
+    @state.borrow_mut.pick_with!(names)
+  end
+
+  # The context `on_server_name!`'s proc picks for a name, nil when it
+  # keeps this one or there's no proc. The name's case and one final dot
+  # don't matter.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # ctx = Tls::Context.server
+  # ctx.is_a?(Tls::Context) && ctx.context_for("a.test").nil? # => true
+  # ```
+  def context_for(hostname : String) : Context?
+    # The proc runs with the settings free: it may take long, or use this
+    # context.
+    names = @state.borrow.server_names
+    return nil if names.nil?
+    name = comparable_name(hostname)
+    return nil if name.nil?
+    names.borrow.pick(name)
+  end
+
+  # The same for a client that's connecting. The name is the client's to
+  # choose, so where the proc panics over one, it's that connection that
+  # ends, not the program.
+  private(drop) def context_for_client(hostname : String) : Context | TlsError | Nil
+    names = @state.borrow.server_names
+    return nil if names.nil?
+    name = comparable_name(hostname)
+    return nil if name.nil?
+    names.borrow.pick_catching(name)
+  end
+
+  # A new `SSL` with this context's settings as they are now.
+  private(drop) def connection : UInt64 | TlsError = @state.borrow.connection
+
+  # Has a connection of another context show this one's certificate and
+  # check clients as this one does.
+  private(drop) def take_over(ssl : UInt64) : Nil | TlsError = @state.borrow.take_over(ssl)
+
+  # The oldest version it speaks, as OpenSSL numbers them.
+  private(drop) def oldest_version : LibC::Long = @state.borrow.oldest
+
+  # A number no other context of this program has or had.
+  private(drop) def id : Int64 = @state.borrow.id
+end
+
+# The proc of `Context#on_server_name!`, in a type of its own so that a
+# handle to it can be taken out of the settings and called without them.
+private struct ServerNames
+  @callback : String -> Context?
+
+  def pick(name : String) : Context? = @callback.call(name)
+
+  def pick_catching(name : String) : Context | TlsError | Nil
+    picked = @callback.call_catching(name)
+    return picked unless picked.is_a?(Panic)
+    # The report may quote the name, which a stranger chose.
+    # All in one call, or two reports at once would come out mixed.
+    said = "tls: the server-name proc panicked; the connection ended\n"
+    picked.report.each_line do |line|
+      line.each_char { |c| said << (c == '"' ? "\"" : c.escaped('"')) }
+      said << "\n"
+    end
+    STDERR.print(said)
+    TlsError.new("The server-name proc panicked")
+  end
+end

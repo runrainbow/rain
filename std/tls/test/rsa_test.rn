@@ -1,0 +1,118 @@
+# Tls::PublicKey and Tls::PrivateKey (added for the
+# MySQL driver's password plugins). The key pair is
+# tests/fixtures/tls/rsa.key and rsa.pub.pem (gen.sh makes them).
+require "tls"
+
+KEYS = "../tests/fixtures/tls/"
+
+test "reads a public key from PEM" do
+  key = Tls::PublicKey.from_file(KEYS + "rsa.pub.pem")
+  assert key.is_a?(Tls::PublicKey)
+  if key.is_a?(Tls::PublicKey)
+    assert_eq(key.bits, 2048)
+    assert key.rsa?
+  end
+end
+
+test "a public key that isn't PEM is a TlsError naming what failed" do
+  r = Tls::PublicKey.from_pem("-----BEGIN PUBLIC KEY-----\nnope\n-----END PUBLIC KEY-----\n")
+  assert r.is_a?(Tls::TlsError)
+  if r.is_a?(Tls::TlsError)
+    assert r.message.starts_with?("Reading the public key failed")
+  end
+end
+
+test "a private key isn't a public key" do
+  text = File.read(KEYS + "rsa.key")
+  if text.is_a?(String)
+    assert Tls::PublicKey.from_pem(text).is_a?(Tls::TlsError)
+    assert Tls::PrivateKey.from_pem(text).is_a?(Tls::PrivateKey)
+  end
+end
+
+test "encrypts with OAEP; the private key decrypts it" do
+  key = Tls::PublicKey.from_file(KEYS + "rsa.pub.pem")
+  private_key = Tls::PrivateKey.from_file(KEYS + "rsa.key")
+  if key.is_a?(Tls::PublicKey) && private_key.is_a?(Tls::PrivateKey)
+    secret = "secret\0".bytes
+    sealed = key.encrypt_oaep(secret)
+    assert sealed.is_a?(Array(UInt8))
+    if sealed.is_a?(Array(UInt8))
+      assert_eq(sealed.size, 256)
+      assert sealed != secret
+      assert_eq(private_key.decrypt_oaep(sealed), secret)
+      # OAEP is randomized: the same secret seals differently each time.
+      again = key.encrypt_oaep(secret)
+      assert again != sealed
+    end
+  end
+end
+
+test "too much data for the key is a TlsError" do
+  key = Tls::PublicKey.from_file(KEYS + "rsa.pub.pem")
+  if key.is_a?(Tls::PublicKey)
+    big = [] of UInt8
+    big.resize!(215, 7_u8)
+    assert key.encrypt_oaep(big).is_a?(Tls::TlsError)
+    ok = [] of UInt8
+    ok.resize!(214, 7_u8)
+    assert key.encrypt_oaep(ok).is_a?(Array(UInt8))
+  end
+end
+
+test "decrypting what wasn't sealed for the key fails" do
+  private_key = Tls::PrivateKey.from_file(KEYS + "rsa.key")
+  if private_key.is_a?(Tls::PrivateKey)
+    junk = [] of UInt8
+    junk.resize!(256, 1_u8)
+    assert private_key.decrypt_oaep(junk).is_a?(Tls::TlsError)
+  end
+end
+
+test "OpenSSL decrypts what Rain encrypted" do
+  key = Tls::PublicKey.from_file(KEYS + "rsa.pub.pem")
+  if key.is_a?(Tls::PublicKey)
+    sealed = key.encrypt_oaep("hello".bytes)
+    if sealed.is_a?(Array(UInt8))
+      path = File.tempname("rsa", ".bin")
+      _ = File.write_bytes(path, sealed)
+      r = Process.run("openssl", ["pkeyutl", "-decrypt", "-inkey", KEYS + "rsa.key", "-pkeyopt", "rsa_padding_mode:oaep", "-in", path.clone])
+      _ = File.delete(path)
+      if r.is_a?(ProcessResult)
+        assert r.success?
+        assert_eq(r.output, "hello")
+      end
+    end
+  end
+end
+
+# OpenSSL asks for an encrypted PEM block's password on the terminal when
+# given no callback, which would stop the thread: std/tls gives it "" so
+# the block just fails to decrypt.
+test "an encrypted key is refused without asking for its password" do
+  r = Tls::PrivateKey.from_file(KEYS + "rsa-encrypted.key")
+  assert r.is_a?(Tls::TlsError)
+  if r.is_a?(Tls::TlsError)
+    assert r.message.includes?("bad decrypt")
+  end
+  ctx = Tls::Context.server
+  if ctx.is_a?(Tls::Context)
+    got = ctx.private_key!(KEYS + "rsa-encrypted.key")
+    assert got.is_a?(Tls::TlsError)
+    if got.is_a?(Tls::TlsError)
+      assert got.message.includes?("bad decrypt")
+    end
+  end
+end
+
+test "a certificate block with an encryption header is refused without asking" do
+  text = File.read(KEYS + "ca.pem")
+  ctx = Tls::Context.client
+  if text.is_a?(String) && ctx.is_a?(Tls::Context)
+    header = "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n"
+    sealed = text.sub("-----BEGIN CERTIFICATE-----\n", header)
+    # Read as no certificate (the block doesn't decrypt).
+    got = ctx.ca_certificates_pem!(sealed)
+    assert got.is_a?(Tls::TlsError)
+  end
+end

@@ -1,0 +1,98 @@
+# HTTPS: which servers are talked to, and what's kept of a connection. The
+# certificates are made by fixtures/make_certs.sh.
+require "http"
+require "tls"
+require "./helper"
+
+FIXTURES = "../tests/fixtures/tls/"
+
+def trusting : Tls::Context | Tls::TlsError | IoError
+  context = try Tls::Context.client
+  try context.ca_certificates!(FIXTURES + "ca.pem")
+  context
+end
+
+# Runs `ask` with a client's context and the port of a TLS server with
+# `name`'s certificate. It answers each request on a connection with
+# `raw`, in which NN is the connection's number.
+def with_tls_server(name : String, raw : String, ask : (Int64, Tls::Context) -> Nil)
+  answer = raw
+  own_name = name
+  listener = TcpListener.bind("127.0.0.1", 0)
+  panic("can't listen: #{listener.message}") if listener.is_a?(IoError)
+  port = listener.port
+  r = scope(timeout: 20.seconds) do |s|
+    s.spawn(listener) { |listener| serve_tls(listener, own_name, answer) }
+    s.spawn do
+      ask.call(port, try trusting)
+      Done.new
+    end
+    nil
+  end
+  assert(r.is_a?(Done))
+end
+
+def serve_tls(own listener : TcpListener, name : String, answer : String) : Nil | Tls::TlsError | IoError | Cancelled
+  context = try Tls::Context.server(FIXTURES + name + ".pem", FIXTURES + name + ".key")
+  n = 0
+  while true
+    tcp = try listener.accept
+    tls = Tls::Socket.server(tcp, context.share)
+    answer_all(tls, answer.gsub("NN", "0#{n}")) if tls.is_a?(Tls::Socket)
+    n += 1
+  end
+  nil
+end
+
+def answer_all(own tls : Tls::Socket, answer : String)
+  while true
+    got = tls.read!(16_384)
+    break if !got.is_a?(String) || got.empty?
+    _ = tls.write!(answer)
+  end
+end
+
+test "one TLS connection for many requests" do
+  with_tls_server("localhost", YES + "NN", ->(port : Int64, context : Tls::Context) : Nil {
+    client = Http::Client.new("localhost", port, tls: context.share, timeout: 5.seconds)
+    3.times do
+      assert_eq(show(client.get!("/")), "200 \"00\"")
+      rest(20)
+    end
+    client.close!
+    assert_eq(show(client.get!("/")), "200 \"01\"")
+    nil
+  })
+end
+
+test "bytes left on a TLS connection aren't the next answer" do
+  # In the same record as the answer, and in one after it.
+  with_tls_server("localhost", YES + "NNHTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil", ->(port : Int64, context : Tls::Context) : Nil {
+    client = Http::Client.new("localhost", port, tls: context.share, timeout: 5.seconds)
+    assert_eq(show(client.get!("/")), "200 \"00\"")
+    rest(20)
+    assert_eq(show(client.get!("/")), "200 \"01\"")
+    nil
+  })
+  with_tls_server("localhost", YES + "NN" + "x" * 30_000, ->(port : Int64, context : Tls::Context) : Nil {
+    client = Http::Client.new("localhost", port, tls: context.share, timeout: 5.seconds)
+    assert_eq(show(client.get!("/")), "200 \"00\"")
+    rest(20)
+    assert_eq(show(client.get!("/")), "200 \"01\"")
+    nil
+  })
+end
+
+test "a certificate for another name, or that nobody trusted signed" do
+  with_tls_server("a.test", YES + "NN", ->(port : Int64, context : Tls::Context) : Nil {
+    assert(show(Http::Client.new("localhost", port, tls: context.share, timeout: 5.seconds).get!("/")).starts_with?("TLS: "))
+    nil
+  })
+  with_tls_server("localhost", YES + "NN", ->(port : Int64, context : Tls::Context) : Nil {
+    # With only the system's authorities.
+    assert(show(Http::Client.get("https://localhost:#{port}/")).starts_with?("TLS: "))
+    # An address is checked against the certificate's addresses.
+    assert_eq(show(Http::Client.new("127.0.0.1", port, tls: context.share, timeout: 5.seconds).get!("/")), "200 \"01\"")
+    nil
+  })
+end

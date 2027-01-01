@@ -1,0 +1,127 @@
+# Clients that send slowly, or not at all, lose their connection: a
+# request's head and body and an idle kept-alive connection each have a
+# deadline, connections past `max_connections` get a 503, and so do bodies
+# past `max_buffered` (security review 2026-10-30, finding 23). Each check reads until the server closes
+# and says how; none waits anywhere near the default timeouts.
+require "http"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+# Everything the server sends until it closes the connection, and whether
+# that came before `limit`.
+def until_closed(conn : TcpStream, limit : Duration) : String | IoError | Cancelled
+  start = Time.monotonic
+  got = ""
+  while true
+    chunk = try conn.read(4096)
+    break if chunk.empty?
+    got << chunk
+  end
+  quick = Time.monotonic - start < limit ? "soon" : "late"
+  status = got.empty? ? "closed without an answer" : got.split("\r\n")[0].clone
+  "#{status}, #{quick}"
+end
+
+def connect(port : Int64) : TcpStream | IoError | Cancelled = TcpStream.connect("127.0.0.1", port)
+
+def client(port : Int64) : Stop | IoError | Cancelled
+  # Half a head, then nothing.
+  c = try connect(port)
+  try c.write("GET / HTTP/1.1\r\nHost: x")
+  puts "half a head: #{try until_closed(c, 10.seconds)}"
+  # A head sent a byte at a time, each well inside the timeout: the head
+  # as a whole is due, so it closes anyway (slowloris).
+  c = try connect(port)
+  start = Time.monotonic
+  answered = ""
+  "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: #{"a" * 100}\r\n\r\n".each_byte do |b|
+    if answered.empty?
+      if c.write_bytes([b]).is_a?(IoError)
+        answered = "closed while sending"
+      end
+      _ = sleep(10.milliseconds)
+    end
+  end
+  answered = "answered" if answered.empty?
+  puts "a byte at a time: #{answered}, #{Time.monotonic - start < 10.seconds ? "soon" : "late"}"
+  # A body that stops short of its length.
+  c = try connect(port)
+  try c.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+  puts "short body: #{try until_closed(c, 10.seconds)}"
+  # A kept-alive connection is answered, then closes when idle.
+  c = try connect(port)
+  try c.write("GET /one HTTP/1.1\r\nHost: x\r\n\r\n")
+  first = try c.read(4096)
+  puts "first: #{first.split("\r\n")[0]}"
+  # A second request sent in time is answered too.
+  _ = sleep(50.milliseconds)
+  try c.write("GET /two HTTP/1.1\r\nHost: x\r\n\r\n")
+  second = try c.read(4096)
+  puts "second: #{second.split("\r\n")[0]}"
+  puts "then idle: #{try until_closed(c, 10.seconds)}"
+  Stop.new
+end
+
+def crowd(port : Int64) : Stop | IoError | Cancelled
+  # Two connections are all this server takes; the third gets a 503.
+  a = try connect(port)
+  b = try connect(port)
+  try a.write("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")
+  try b.write("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")
+  puts "a: #{(try a.read(4096)).split("\r\n")[0]}"
+  puts "b: #{(try b.read(4096)).split("\r\n")[0]}"
+  c = try connect(port)
+  puts "third: #{try until_closed(c, 10.seconds)}"
+  Stop.new
+end
+
+def budget(port : Int64) : Stop | IoError | Cancelled
+  # 100 bytes of bodies may be arriving at once: the first slow upload
+  # takes 80, so the second is refused before it's read.
+  a = try connect(port)
+  try a.write("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 80\r\n\r\n" + "x" * 10)
+  _ = sleep(100.milliseconds)
+  b = try connect(port)
+  try b.write("POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 80\r\n\r\n" + "y" * 10)
+  puts "second upload: #{try until_closed(b, 10.seconds)}"
+  try a.write("x" * 70)
+  puts "first upload: #{(try a.read(4096)).split("\r\n")[0]}"
+  # Its bytes are back in the budget once it's read.
+  c = try connect(port)
+  try c.write("POST /c HTTP/1.1\r\nHost: x\r\nContent-Length: 80\r\n\r\n" + "z" * 80)
+  puts "third upload: #{(try c.read(4096)).split("\r\n")[0]}"
+  Stop.new
+end
+
+def serve_with(server : Http::Server, test : Int64 -> (Stop | IoError | Cancelled)) : Nil
+  listener = TcpListener.bind("127.0.0.1", 0)
+  case listener
+  in IoError then puts listener.message
+  in TcpListener
+    port = listener.port
+    r = scope(timeout: 20.seconds) do |s|
+      s.spawn { server.serve(listener) }
+      s.spawn(port) { |p| test.call(p) }
+      nil
+    end
+    case r
+    in Stop then puts "stopped"
+    in Nil then puts "server ended?"
+    in IoError then puts r.message
+    in Cancelled then puts "cancelled"
+    in TimeoutError then puts "timed out"
+    end
+  end
+end
+
+quick = Http::Server.new(head_timeout: 1.seconds, body_timeout: 1.seconds, idle_timeout: 1.seconds) { |req| Http::Response.text(req.path.clone) }
+serve_with(quick, ->(p : Int64) { client(p) })
+# Long timeouts, so only the limit closes anything.
+small = Http::Server.new(max_connections: 2) { |req| Http::Response.text(req.path.clone) }
+serve_with(small, ->(p : Int64) { crowd(p) })
+tight = Http::Server.new(max_buffered: 100) { |req| Http::Response.text(req.path.clone) }
+serve_with(tight, ->(p : Int64) { budget(p) })

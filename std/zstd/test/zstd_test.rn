@@ -1,0 +1,228 @@
+# Zstandard: round trips at every level, streaming, frames joined, corrupt
+# data, and the `zstd` tool reading Rain's output and the other way
+# round (those pass without checking when it isn't installed).
+
+require "zstd"
+
+def sh(script : String) : String
+  r = Process.run("sh", ["-c", script.clone])
+  return "error: #{r.message}" if r.is_a?(IoError)
+  panic("#{script} failed: #{r.error}") unless r.success?
+  r.output.clone
+end
+
+def have?(tool : String) : Bool
+  r = Process.run("sh", ["-c", "command -v #{tool}"])
+  !r.is_a?(IoError) && r.success?
+end
+
+def text_of(r : String | IoError) : String
+  r.is_a?(IoError) ? "error: #{r.message}" : r.clone
+end
+
+TEXT = "Zstandard, fast and small. " * 500
+
+test "round trips at many levels" do
+  [Zstd.min_level, -5, 1, 3, 9, 19, Zstd.max_level].each do |level|
+    packed = Zstd.compress_string(TEXT, level)
+    assert_eq(text_of(Zstd.decompress_string(packed)), TEXT.clone)
+  end
+  assert(Zstd.compress_string(TEXT, 19).size < Zstd.compress_string(TEXT, Zstd.min_level).size)
+end
+
+test "empty input" do
+  packed = Zstd.compress([] of UInt8)
+  assert_eq(packed[0, 4], [40_u8, 181_u8, 47_u8, 253_u8])
+  assert_eq(Zstd.decompress(packed), [] of UInt8)
+  assert_eq(Zstd.decompress([] of UInt8), [] of UInt8)
+end
+
+test "streaming writes in pieces, with a flush" do
+  out = Io::Memory.new
+  w = Zstd::Writer.from(out.share, level: 5)
+  i = 0
+  while i < 100
+    _ = w.print("line #{i}\n")
+    i += 1
+  end
+  _ = w.flush
+  middle = Zstd::Reader.from(Io::Memory.from_bytes(out.to_bytes))
+  assert_eq(middle.gets, "line 0")
+  _ = w.print("end")
+  _ = w.close
+  r = Zstd::Reader.from(Io::Memory.from_bytes(out.to_bytes))
+  n = 0
+  while r.gets.is_a?(String)
+    n += 1
+  end
+  assert_eq(n, 101)
+end
+
+test "frames joined read as one" do
+  joined = Zstd.compress_string("first ") + Zstd.compress_string("second")
+  assert_eq(text_of(Zstd.decompress_string(joined)), "first second")
+end
+
+test "large data across many chunks" do
+  data = [] of UInt8
+  i = 0
+  while i < 500000
+    data << ((i * 31) % 253).to_u8
+    i += 1
+  end
+  assert_eq(Zstd.decompress(Zstd.compress(data)), data)
+end
+
+test "corrupt and cut data are errors" do
+  good = Zstd.compress_string(TEXT)
+  r = Zstd.decompress(good[0, good.size - 10])
+  assert(r.is_a?(IoError))
+  if r.is_a?(IoError)
+    assert(r.kind == IoError::Kind::InvalidData)
+  end
+  bad = good.clone
+  bad[good.size // 2] = bad[good.size // 2] ^ 255_u8
+  assert(Zstd.decompress(bad).is_a?(IoError))
+  assert(Zstd.decompress("not zstd".bytes).is_a?(IoError))
+end
+
+test "a closed writer refuses writes" do
+  w = Zstd::Writer.from(Io::Memory.new)
+  _ = w.close
+  assert(w.write([1_u8]).is_a?(IoError))
+  assert(w.close.nil?)
+end
+
+test "zstd -d reads what Rain writes, and Rain reads what zstd writes" do
+  if have?("zstd")
+    dir = File.tempname("rain-zstd")
+    _ = Dir.mkdir_p(dir)
+    _ = File.write_bytes("#{dir}/a.zst", Zstd.compress_string(TEXT, 19))
+    assert_eq(sh("zstd -q -dc '#{dir}/a.zst'"), TEXT.clone)
+    _ = File.write("#{dir}/plain.txt", TEXT)
+    sh("zstd -q -19 -c '#{dir}/plain.txt' > '#{dir}/b.zst' && printf 'more' | zstd -q -c >> '#{dir}/b.zst'")
+    b = File.read_bytes("#{dir}/b.zst")
+    if b.is_a?(IoError)
+      assert(false)
+    else
+      assert_eq(text_of(Zstd.decompress_string(b)), TEXT + "more")
+    end
+    sh("rm -rf '#{dir}'")
+  end
+end
+
+test "one call records the content size in the frame header" do
+  packed = Zstd.compress_string("sized")
+  # Frame header descriptor: the top two bits give the size field's width;
+  # with a single segment (bit 5) and no dictionary, the size follows.
+  assert((packed[4] & 0x20_u8) != 0)
+  out = Io::Memory.new
+  w = Zstd::Writer.from(out.share, size: 3)
+  _ = w.write([1_u8, 2_u8])
+  assert(w.close.is_a?(IoError))
+end
+
+# An `Io` that hands out everything it has left on every read, whatever
+# `max` asked for (or, with `stuck`, nothing ever): a user `Io` may do
+# either, and the reader must stay in bounds.
+struct Greedy
+  include Io
+
+  @data : Array(UInt8)
+  @at : Shared(Array(Int64)) = Shared.new([0_i64])
+
+  def read_bytes(max : Int64) : Array(UInt8) | IoError
+    at = @at.borrow[0]
+    n = @data.size - at
+    return [] of UInt8 if n <= 0
+    @at.borrow_mut[0] = at + n
+    @data[at, n]
+  end
+
+  def write(bytes : Array(UInt8)) : Nil | IoError = nil
+
+  def unread(count : Int64) : Nil | IoError = IoError.other("no unread")
+end
+
+# `n` bytes that hardly compress (a linear congruential sequence).
+def noise(n : Int64) : Array(UInt8)
+  data = [] of UInt8
+  x = 12345_u64
+  i = 0
+  while i < n
+    x = x &* 6364136223846793005_u64 &+ 1442695040888963407_u64
+    data << (x >> 56_u64).to_u8
+    i += 1
+  end
+  data
+end
+
+test "an Io that returns more than asked for doesn't overrun the input buffer" do
+  data = noise(1_000_000)
+  packed = Zstd.compress(data, level: 1)
+  # More than one input chunk in a single read.
+  assert(packed.size > Zstd::CHUNK)
+  r = Zstd::Reader.from(Greedy.new(data: packed.clone))
+  assert_eq(r.read_rest, data)
+  # And junk after the frame, also handed over at once, is an error.
+  packed.concat!(noise(300_000))
+  assert(Zstd::Reader.from(Greedy.new(data: packed)).read_rest.is_a?(IoError))
+end
+
+test "an Io that ends at once reads as empty" do
+  assert_eq(Zstd::Reader.from(Greedy.new(data: [] of UInt8)).read_rest, [] of UInt8)
+end
+
+test "max_size bounds what decompress makes" do
+  data = noise(1_000_000)
+  packed = Zstd.compress(data)
+  assert_eq(Zstd.decompress(packed, max_size: 1_000_000), data)
+  r = Zstd.decompress(packed, max_size: 999_999)
+  assert(r.is_a?(IoError))
+  if r.is_a?(IoError)
+    assert(r.kind == IoError::Kind::InvalidData)
+    assert(r.message.includes?("max_size"))
+  end
+  # A reader with a limit: the error comes again on every later read.
+  rd = Zstd::Reader.from(Io::Memory.from_bytes(packed), max_size: 10)
+  assert(rd.read_rest.is_a?(IoError))
+  assert(rd.read_bytes(1).is_a?(IoError))
+  # A bomb: 64 MiB of zeros in a few KiB.
+  zeros = [] of UInt8
+  zeros.resize!(67_108_864, 0_u8)
+  bomb = Zstd.compress(zeros)
+  assert(bomb.size < 10_000)
+  assert(Zstd.decompress(bomb, max_size: 1_048_576).is_a?(IoError))
+end
+
+test "a frame header claiming a huge content size isn't allocated" do
+  # Magic, then a descriptor with an 8-byte content size and one segment,
+  # the size (2^62), and one raw block of 5 bytes, the last.
+  frame = [40_u8, 181_u8, 47_u8, 253_u8, 0xE0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0x40_u8, 41_u8, 0_u8, 0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8]
+  assert(Zstd.decompress(frame).is_a?(IoError))
+  # The same with a small window (no single segment): the content size
+  # doesn't match what the blocks hold.
+  small = [40_u8, 181_u8, 47_u8, 253_u8, 0xC0_u8, 0x50_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0x40_u8, 41_u8, 0_u8, 0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8]
+  assert(Zstd.decompress(small).is_a?(IoError))
+end
+
+test "after a corrupt frame later reads fail without calling libzstd" do
+  bad = Zstd.compress_string(TEXT)
+  bad[bad.size // 2] = bad[bad.size // 2] ^ 255_u8
+  r = Zstd::Reader.from(Io::Memory.from_bytes(bad))
+  assert(r.read_rest.is_a?(IoError))
+  assert(r.read_bytes(10).is_a?(IoError))
+  assert(r.read_bytes(10).is_a?(IoError))
+end
+
+test "a negative or zero max reads nothing" do
+  r = Zstd::Reader.from(Io::Memory.from_bytes(Zstd.compress_string("abc")))
+  assert_eq(r.read_bytes(-2), [] of UInt8)
+  assert_eq(r.read_bytes(0), [] of UInt8)
+  assert_eq(text_of(r.read), "abc")
+end
+
+test "the buffer structs have libzstd's layout" do
+  assert_eq(sizeof(Zstd::LibZstd::InBuffer), 24)
+  assert_eq(sizeof(Zstd::LibZstd::OutBuffer), 24)
+end

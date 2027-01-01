@@ -1,0 +1,1189 @@
+# crates/syntax/src/parser/decl.rs: statements and declarations, as methods
+# of `Parser` (parser.rn).
+#
+# Differences from the Rust file: `def`, `private`, `require`, `alias`,
+# `lib` and the others end in `!`. Where the Rust code sets `is_override`
+# or `private_drop` on the `Def` or `Field` it just parsed, `def!` and
+# `field!` take them as arguments. `method_name` and `def_params` return
+# `MethodName` and `DefParams` where the Rust ones return tuples; the
+# `redundant` closure of `private` is `redundant!`.
+
+require "diagnostics"
+require "./ast"
+require "./token"
+require "./lexer"
+require "./parser"
+require "./print"
+
+# What `method_name!` reads: the name, and the label's span when it was
+# written `name:` (missing space before the return type's colon).
+private struct MethodName
+  getter name : Name
+  getter label : Diagnostics::Span?
+end
+
+# What `def_params!` reads.
+private struct DefParams
+  getter params : Array(Param)
+  getter block : BlockParam?
+end
+
+struct Parser
+  # Statement keywords of other languages' features Rain leaves out: the
+  # message and the help, or nil.
+  private(drop) def self.excluded_statement(word : String) : Array(String)?
+    if word == "begin" || word == "rescue" || word == "ensure"
+      return ["`begin`/`rescue`/`ensure` aren't in Rain", "Rain has no exceptions; return an error in a union (`T | MyError`) and handle it with `case` or propagate it with `try`"]
+    end
+    return ["macros aren't in Rain", "derives (`@[Derive(...)]`) and built-in keywords cover what macros were used for"] if word == "macro"
+    return ["`with ... yield` isn't in Rain", "pass the object to the block as an argument"] if word == "with"
+    nil
+  end
+
+  # Whether `ctx` is a type's or an enum's body.
+  private(drop) def self.type_like?(ctx : Ctx) : Bool = ctx == Ctx::TypeCtx || ctx == Ctx::EnumCtx
+
+  # The accessor kind `word` names, if any.
+  private(drop) def self.accessor_kind(word : String) : AccessorKind?
+    return AccessorKind::Getter if word == "getter"
+    return AccessorKind::Setter if word == "setter"
+    return AccessorKind::Property if word == "property"
+    nil
+  end
+
+  # One statement or declaration.
+  private(drop) def statement!(ctx : Ctx) : Expr | Abort
+    annotations = try annotations!
+    t = peek
+    start = t.span.start
+    ident = ""
+    is_ident = false
+    is_const = false
+    is_field = false
+    case t.tok
+    in Ident(s)
+      ident = s
+      is_ident = true
+    in Const then is_const = true
+    in Field then is_field = true
+    else
+      nil
+    end
+    if !annotations.empty?
+      ok = t.kw?("def") || t.kw?("private") || t.kw?("abstract") || t.kw?("struct") || t.kw?("class") || t.kw?("module") || t.kw?("enum") || t.kw?("lib") || is_field || (ctx == Ctx::EnumCtx && is_const) || (is_ident && (ident == "getter" || ident == "setter" || ident == "property"))
+      if !ok
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "an annotation must come before a declaration", annotations[0].span, label: "annotates nothing", help: "put it directly above a `def`, type, field or enum member"))
+      end
+    end
+    # `def = ...`, `lib : String? = nil`: a keyword naming a local.
+    local_kw = ""
+    case t.tok
+    in Kw(k) then local_kw = k
+    else
+      nil
+    end
+    if !local_kw.empty? && local_kw != "self" && local_kw != "nil" && local_kw != "true" && local_kw != "false" && (@toks[at(1)].op?("=") || @toks[at(1)].op?(":"))
+      return keyword_as_name!(local_kw, "a local variable")
+    end
+    if !t.kw?("require") && ctx == Ctx::FileCtx
+      @seen_code = true
+    end
+    n1 = at(1)
+    next1_ident = ""
+    next1_is_ident = false
+    case @toks[n1].tok
+    in Ident(n)
+      next1_ident = n
+      next1_is_ident = true
+    else
+      nil
+    end
+    next1_str = false
+    case @toks[n1].tok
+    in Str then next1_str = true
+    else
+      nil
+    end
+    return def!(annotations, is_private: false, is_abstract: false, start: start, ctx: ctx) if t.kw?("def")
+    # `override def`: `override` is a keyword only here.
+    if is_ident && ident == "override" && @toks[n1].kw?("def")
+      advance!
+      return def!(annotations, is_private: false, is_abstract: false, start: start, ctx: ctx, is_override: true)
+    end
+    return private!(annotations, start, ctx) if t.kw?("private")
+    # Other languages' words for drop-wide visibility.
+    if is_ident && (ident == "protected" || ident == "internal") && (@toks[n1].kw?("def") || @toks[n1].kw?("abstract") || (next1_is_ident && (next1_ident == "getter" || next1_ident == "setter" || next1_ident == "property" || next1_ident == "new")))
+      d = Diag.at(Diagnostics::Codes::E0108, "Rain has no `#{ident}`", t.span, help: "write `private(drop)` for what any code in the drop may use, or `private` for what only the type's own methods may (SPEC §3)")
+      d.fix!("write `private(drop)`", t.span, "private(drop)", Diagnostics::Applicability::Suggestion)
+      return fatal!(d)
+    end
+    if t.kw?("abstract")
+      advance!
+      return def!(annotations, is_private: false, is_abstract: true, start: start, ctx: ctx) if at_kw("def")
+      if at_kw("struct") || at_kw("class") || at_kw("module")
+        return type_decl!(annotations, is_private: false, is_abstract: true, start: start)
+      end
+      return unexpected!("`def`, `class` or `struct` after `abstract`")
+    end
+    if t.kw?("struct") || t.kw?("class") || t.kw?("module")
+      return type_decl!(annotations, is_private: false, is_abstract: false, start: start)
+    end
+    return enum_decl!(annotations, is_private: false, start: start) if t.kw?("enum")
+    return lib!(annotations, start) if t.kw?("lib")
+    return alias!(is_private: false, start: start) if t.kw?("alias")
+    return require!(ctx, start) if t.kw?("require")
+    if t.kw?("include")
+      advance!
+      ty = try ty!
+      if !Parser.type_like?(ctx)
+        soft!(Diag.at(Diagnostics::Codes::E0101, "`include` belongs in a struct, class, module or enum body", span_from(start)))
+      end
+      return Expr.new(kind: ExprKind::Include(ty), span: span_from(start))
+    end
+    if t.kw?("fun")
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "`fun` declares C functions and belongs in a `lib` block", t.span))
+    end
+    if is_field && Parser.type_like?(ctx)
+      return field!(annotations, nil, start)
+    end
+    if is_ident && Parser.type_like?(ctx)
+      if kind = Parser.accessor_kind(ident)
+        advance!
+        return field!(annotations, kind, start)
+      end
+    end
+    if is_ident && (ident == "test" || ident == "property" || ident == "fuzz") && next1_str && @toks[n1].space_before
+      return test_block!(ctx, start)
+    end
+    if is_ident && Parser.type_like?(ctx) && ident == "delegate"
+      return delegate!(start)
+    end
+    if is_ident && ctx == Ctx::TypeCtx && at_clause(invariant: true)
+      c = try clause!
+      case c.kind
+      in Contract(cl)
+        word = cl.value.kind.text
+        if word != "invariant"
+          return fatal!(Diag.at(Diagnostics::Codes::E0101, "`#{word}` belongs right after a method's signature", c.span, help: "put it on the lines between the `def` line and the method's body (SPEC §3, \"Contracts\")"))
+        end
+      else
+      end
+      return c
+    end
+    if is_ident && ctx != Ctx::TypeCtx && at_clause(invariant: true)
+      what = at_clause(invariant: false) ? "contract clauses go right after the method's signature, before its body" : "`invariant` belongs in a struct or class body"
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, what, t.span, help: "write `expects` and `ensures` on the lines between the `def` line and the first statement, and `invariant` among a type's declarations (SPEC §3, \"Contracts\")"))
+    end
+    if is_const && ctx == Ctx::EnumCtx && @toks[cur].line_start
+      return enum_member!(start)
+    end
+    if is_ident && !local?(ident)
+      if ex = Parser.excluded_statement(ident)
+        return fatal!(Diag.at(Diagnostics::Codes::E0108, ex[0], t.span, help: ex[1]))
+      end
+    end
+    if Parser.type_like?(ctx)
+      # Constants are the only other thing allowed in a type body.
+      if is_const && @toks[n1].op?("=")
+        return expr_statement!
+      end
+      what = ctx == Ctx::EnumCtx ? "an enum" : "a type"
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "only declarations can appear in #{what} body", t.span, help: "put code inside a method"))
+    end
+    expr_statement!
+  end
+
+  # `private(drop)` where `private` already means the drop: a soft error
+  # whose fix removes `(drop)` (the closure `redundant` of the Rust
+  # `private`).
+  private(drop) def redundant!(drop : Diagnostics::Span?, what : String) : Nil
+    if d = drop
+      diag = Diag.at(Diagnostics::Codes::E0101, "`private` on #{what} already means its drop", d, label: "not needed here", help: "`private(drop)` is for methods, accessors and `new` in a type, where `private` alone means the type")
+      diag.fix!("remove `(drop)`", d, "", Diagnostics::Applicability::Auto)
+      soft!(diag)
+    end
+  end
+
+  # What follows `private` or `private(drop)` (SPEC §3): a method, an
+  # accessor, `new`, a type, an alias or a constant.
+  private(drop) def private!(own annotations : Array(Annotation), start : Int64, ctx : Ctx) : Expr | Abort
+    advance!
+    # `private(drop)`: drop-private, where `private` alone would mean the
+    # type.
+    drop : Diagnostics::Span? = nil
+    if at_op("(") && !@toks[cur].space_before
+      open = bump!
+      if !at_ident("drop")
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "`private(...)` takes only `drop`", peek_span, help: "write `private(drop)` for the drop, or `private` alone"))
+      end
+      advance!
+      close = try expect_op!(")")
+      drop = span_of(open.span.start, close.span.finish)
+    end
+    if at_ident("new")
+      nt = bump!
+      if ctx != Ctx::TypeCtx
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "`private new` belongs in a struct or class body", span_of(start, nt.span.finish)))
+      end
+      return Expr.new(kind: ExprKind::PrivateNew(!drop.nil?), span: span_from(start))
+    end
+    word = ""
+    case @toks[cur].tok
+    in Ident(s) then word = s
+    else
+      nil
+    end
+    if Parser.type_like?(ctx)
+      if kind = Parser.accessor_kind(word)
+        kw = bump!
+        if drop.nil?
+          soft!(Diag.at(Diagnostics::Codes::E0101, "`private #{word}` would hide the accessors from everyone but the type, which reads the field already", span_of(start, kw.span.finish), help: "write `private(drop)` to keep the accessors within the drop, or declare just the field: `@name : Type`"))
+        end
+        return field!(annotations, kind, start, private_drop: !drop.nil?)
+      end
+    end
+    # A constant: `private NAME = value`.
+    is_const = false
+    case @toks[cur].tok
+    in Const then is_const = true
+    else
+      nil
+    end
+    if is_const && @toks[at(1)].op?("=")
+      if ctx == Ctx::Code
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "a `private` constant belongs at the top level or in a type", peek_span))
+      end
+      redundant!(drop, "a constant")
+      if !annotations.empty?
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "an annotation must come before a declaration", annotations[0].span, label: "annotates nothing", help: "put it directly above a `def`, type, field or enum member"))
+      end
+      inner = try expr_statement!
+      return Expr.new(kind: ExprKind::PrivateConst(Box.new(inner)), span: span_from(start))
+    end
+    is_abstract = eat_kw!("abstract")
+    is_override = !is_abstract && at_ident("override") && @toks[at(1)].kw?("def")
+    advance! if is_override
+    if at_kw("def")
+      redundant!(drop, "a top-level `def`") if !Parser.type_like?(ctx)
+      return def!(annotations, is_private: true, is_abstract: is_abstract, start: start, ctx: ctx, is_override: is_override, private_drop: !drop.nil? && Parser.type_like?(ctx))
+    end
+    if (at_kw("struct") || at_kw("class") || at_kw("module")) && !is_override
+      redundant!(drop, "a type")
+      return type_decl!(annotations, is_private: true, is_abstract: is_abstract, start: start)
+    end
+    if at_kw("enum") && !is_abstract && !is_override
+      redundant!(drop, "an enum")
+      return enum_decl!(annotations, is_private: true, start: start)
+    end
+    if at_kw("alias") && !is_abstract && !is_override
+      redundant!(drop, "an alias")
+      return alias!(is_private: true, start: start)
+    end
+    unexpected!("`def`, a type declaration, `alias` or a constant after `private`")
+  end
+
+  # `test "name" do ... end`, `property "name" do |n : Int64| ... end` or
+  # `fuzz "name" do |data : Array(UInt8)| ... end`.
+  private(drop) def test_block!(ctx : Ctx, start : Int64) : Expr | Abort
+    kw = bump!
+    kind = TestKind::Test
+    case kw.tok
+    in Ident(w)
+      kind = TestKind::Property if w == "property"
+      kind = TestKind::Fuzz if w == "fuzz"
+    else
+      nil
+    end
+    if ctx != Ctx::FileCtx
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "tests go at the top level of a file", kw.span, help: "move the `test` block out of the method or type, next to it"))
+    end
+    t = bump!
+    name : String? = nil
+    case t.tok
+    in Str(parts)
+      if parts.size == 1
+        case parts[0]
+        in Text(s) then name = s
+        else
+          nil
+        end
+      end
+    else
+      nil
+    end
+    if name.nil?
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "a test's name can't use interpolation", t.span))
+    end
+    if !at_kw("do")
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "expected `do` after the test's name", peek_span, help: "write `test \"name\" do ... end`"))
+    end
+    do_tok = bump!
+    push_scope!(boundary: true)
+    params = [] of Param
+    keyword = kind.keyword
+    if kind != TestKind::Test
+      if !at_op("|")
+        pop_scope!
+        help = kind == TestKind::Fuzz ? "write `fuzz \"name\" do |data : Array(UInt8)| ... end`" : "write `property \"name\" do |n : Int64| ... end`"
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "a `#{keyword}` block takes typed inputs", peek_span, help: help))
+      end
+      advance!
+      while true
+        p_start = peek_span.start
+        t2 = peek
+        pname : Name? = nil
+        is_label = false
+        case t2.tok
+        in Ident(n)
+          advance!
+          pname = Name.new(text: n, span: t2.span)
+        in Label(n)
+          advance!
+          is_label = true
+          pname = Name.new(text: n, span: span_of(t2.span.start, t2.span.finish - 1))
+        else
+          nil
+        end
+        if pname.nil?
+          pop_scope!
+          return unexpected!("an input's name")
+        end
+        if !is_label && !eat_op!(":")
+          pop_scope!
+          return fatal!(Diag.at(Diagnostics::Codes::E0101, "each input needs a type: `|n : Int64|`", peek_span))
+        end
+        declare!(pname.text)
+        ty = try ty_single_for_constraint!
+        params << Param.new(name: pname, mode: Mode::Borrow, splat: false, type: ty, default: nil, span: span_from(p_start))
+        break if !eat_op!(",")
+      end
+      bar = expect_op!("|")
+      case bar
+      in Abort
+        pop_scope!
+        return bar
+      in Token then nil
+      end
+    end
+    body = body!(Ctx::Code)
+    pop_scope!
+    b = try body
+    try expect_end!(do_tok)
+    Expr.new(kind: ExprKind::Test(kind, name, t.span, params, b), span: span_from(start))
+  end
+
+  # `@[Name(args)]` lines.
+  private(drop) def annotations! : Array(Annotation) | Abort
+    out = [] of Annotation
+    while true
+      is_start = false
+      case @toks[cur].tok
+      in AnnotationStart then is_start = true
+      else
+        nil
+      end
+      break if !is_start
+      start = bump!.span.start
+      path = try path!
+      args : Array(Arg)? = nil
+      if at_op("(") && !@toks[cur].space_before
+        advance!
+        args = try call_args!(")")
+      end
+      try expect_op!("]")
+      out << Annotation.new(path: path, args: args, span: span_from(start))
+      if !at_newline
+        return unexpected!("a new line after the annotation")
+      end
+      skip_newlines!
+    end
+    out
+  end
+
+  private(drop) def require!(ctx : Ctx, start : Int64) : Expr | Abort
+    advance!
+    t = peek
+    path : String? = nil
+    is_str = false
+    case t.tok
+    in Str(parts)
+      is_str = true
+      if parts.size == 1
+        case parts[0]
+        in Text(s) then path = s
+        else
+          nil
+        end
+      end
+    else
+      nil
+    end
+    if !is_str
+      return unexpected!("a string naming what to require")
+    end
+    if path.nil?
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "a require path can't use interpolation", t.span))
+    end
+    advance!
+    span = span_from(start)
+    if ctx != Ctx::FileCtx
+      soft!(Diag.at(Diagnostics::Codes::E0215, "`require` must be at the top of the file", span, label: "inside a declaration", help: "move it to the top of the file, before any other code"))
+    elsif @seen_code
+      soft!(Diag.at(Diagnostics::Codes::E0215, "requires must come before any other code", span, label: "after other code", help: "move it up with the other requires, so the top of the file lists everything it depends on"))
+    end
+    Expr.new(kind: ExprKind::Require(path, t.span), span: span)
+  end
+
+  private(drop) def alias!(is_private : Bool, start : Int64) : Expr | Abort
+    advance!
+    name = try const_name!("the alias name")
+    try expect_op!("=")
+    ty = try ty!
+    Expr.new(kind: ExprKind::Alias(name, ty, is_private), span: span_from(start))
+  end
+
+  private(drop) def const_name!(what : String) : Name | Abort
+    t = peek
+    case t.tok
+    in Const(n)
+      advance!
+      return Name.new(text: n, span: t.span)
+    in Ident(n)
+      # Lowercase type name: parse it and let the naming check report it.
+      advance!
+      return Name.new(text: n, span: t.span)
+    else
+      nil
+    end
+    unexpected!(what)
+  end
+
+  # A `:` that must have a space before it. Reports a soft error and
+  # continues if the previous token was a label (`x: Int64`).
+  private(drop) def type_colon!(label_span : Diagnostics::Span?) : Nil | Abort
+    if span = label_span
+      # The `:` was part of a label token.
+      colon = span_of(span.finish - 1, span.finish)
+      d = Diag.at(Diagnostics::Codes::E0101, "missing space before `:` in a type annotation", colon)
+      d.fix!("add a space", Diagnostics::Span.at(@file, colon.start), " ", Diagnostics::Applicability::Auto)
+      soft!(d)
+      return nil
+    end
+    if at_op(":")
+      advance!
+      return nil
+    end
+    unexpected!("`:` and a type")
+  end
+
+  # ----- def -----
+
+  private(drop) def def!(own annotations : Array(Annotation), is_private : Bool, is_abstract : Bool, start : Int64, ctx : Ctx, is_override : Bool = false, private_drop : Bool = false) : Expr | Abort
+    def_tok = bump!
+    class_method = false
+    if at_kw("self") && @toks[at(1)].op?(".")
+      advance!
+      advance!
+      class_method = true
+    end
+    mn = try method_name!
+    if mn.name.text == "initialize" && !class_method
+      soft!(Diag.at(Diagnostics::Codes::E0108, "`initialize` isn't in Rain", mn.name.span, help: "structs and classes get a memberwise `new` from their fields; write custom constructors as `def self.name(...)` methods that call `new`"))
+    end
+    push_scope!(boundary: true)
+    result = def_rest!(annotations, is_private, is_abstract, start, class_method, mn.name.clone, mn.label, def_tok, ctx, is_override, private_drop)
+    pop_scope!
+    result
+  end
+
+  private(drop) def def_rest!(own annotations : Array(Annotation), is_private : Bool, is_abstract : Bool, start : Int64, class_method : Bool, own name : Name, label : Diagnostics::Span?, def_tok : Token, ctx : Ctx, is_override : Bool, private_drop : Bool) : Expr | Abort
+    params = [] of Param
+    block_param : BlockParam? = nil
+    parens = false
+    if label.nil? && at_op("(") && !@toks[cur].space_before
+      advance!
+      parens = true
+      dp = try def_params!
+      params = dp.params.clone
+      block_param = dp.block.clone
+    end
+    ret : Type? = nil
+    if !label.nil? || (at_op(":") && @toks[cur].space_before)
+      try type_colon!(label)
+      ret = try ty!
+    elsif at_op(":")
+      colon = peek_span
+      advance!
+      d = Diag.at(Diagnostics::Codes::E0101, "missing space before `:` in a return type", colon)
+      d.fix!("add a space", Diagnostics::Span.at(@file, colon.start), " ", Diagnostics::Applicability::Auto)
+      soft!(d)
+      ret = try ty!
+    end
+    forall_params = [] of TypeParam
+    if eat_kw!("forall")
+      while true
+        forall_params << try type_param!
+        break if !eat_op!(",")
+      end
+    end
+    body = [] of Expr
+    one_line = false
+    contracts = [] of Expr
+    if is_abstract
+      if at_op("=")
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "an abstract method has no body", peek_span))
+      end
+      # Its clauses, on the lines after the signature (no `end`).
+      start_pos = @pos
+      skip_newlines!
+      if at_clause(invariant: false)
+        contracts = try clauses!
+      else
+        @pos = start_pos
+      end
+    elsif at_op("=")
+      advance!
+      skip_newlines!
+      saved = @stmt_start
+      @stmt_start = nil
+      e = try expr!
+      @stmt_start = saved
+      body = [e]
+      one_line = true
+    else
+      if !at_newline && !at_eof
+        return unexpected!("a new line or `=` after the method signature")
+      end
+      skip_newlines!
+      contracts = try clauses! if at_clause(invariant: false)
+      body = try body!(Ctx::Code)
+      try expect_end!(def_tok)
+    end
+    def_node = Def.new(annotations: annotations, is_private: is_private, private_drop: private_drop, is_abstract: is_abstract, is_override: is_override, class_method: class_method, name: name, parens: parens, params: params, block_param: block_param, ret: ret, forall_params: forall_params, body: body, one_line: one_line, contracts: contracts)
+    Expr.new(kind: ExprKind::DefItem(Box.new(def_node)), span: span_from(start))
+  end
+
+  # The word a token is, when it's an identifier.
+  private(drop) def self.word(t : Token) : String?
+    case t.tok
+    in Ident(s) then return s.clone
+    else
+    end
+    nil
+  end
+
+  # Whether a contract clause starts here: `expects`, `ensures` (or, with
+  # `invariant`, also `invariant`), maybe after `dev`, followed on the same
+  # line by its condition. A local of that name, or the word used as a name
+  # (`expects = 1`, `expects.size`, `expects(x)`), isn't one.
+  private(drop) def at_clause(invariant : Bool) : Bool
+    i = 0
+    i = 1 if at_ident("dev") && !Parser.word(@toks[at(1)]).nil? && @toks[at(1)].space_before
+    if word = Parser.word(@toks[at(i)])
+      return false if word != "expects" && word != "ensures" && !(invariant && word == "invariant")
+      return false if local?(word)
+      n = at(i + 1)
+      return false if !@toks[n].space_before
+      case @toks[n].tok
+      in Newline, Eof then return false
+      in Op(o)
+        return false if o.ends_with?("=") && o != "==" && o != "!=" && o != "<=" && o != ">=" && o != "==="
+      else
+      end
+      return true
+    end
+    false
+  end
+
+  # Contract clauses, one per line, while they continue.
+  private(drop) def clauses! : Array(Expr) | Abort
+    out = [] of Expr
+    more = true
+    while more
+      out << try clause!
+      return unexpected!("the end of the clause") if !at_newline && !at_eof
+      saved = @pos
+      skip_newlines!
+      more = at_clause(invariant: false)
+      @pos = saved if !more
+    end
+    out
+  end
+
+  # One clause: `[dev] expects|ensures|invariant cond[, "message"]`.
+  private(drop) def clause! : Expr | Abort
+    start = peek_span.start
+    dev = at_ident("dev")
+    advance! if dev
+    kind = ClauseKind::Invariant
+    if at_ident("expects")
+      kind = ClauseKind::Expects
+    elsif at_ident("ensures")
+      kind = ClauseKind::Ensures
+    end
+    advance!
+    saved = @stmt_start
+    @stmt_start = nil
+    cond_or = expr!
+    @stmt_start = saved
+    cond = try cond_or
+    message : Expr? = nil
+    if eat_op!(",")
+      m = try expr!
+      plain = false
+      case m.kind
+      in StrExpr(lit)
+        plain = lit.parts.all? { |p| p.is_a?(StrPart::Text) }
+      else
+      end
+      if !plain
+        soft!(Diag.at(Diagnostics::Codes::E0101, "a contract's message is a plain string literal", m.span, help: "write the message as `\"...\"`, without interpolation"))
+      end
+      message = m
+    end
+    a = cond.span.start
+    b = cond.span.finish
+    text = ""
+    if cond.span.file == @file && b <= @src.bytesize && a < b
+      text = @src.byte_slice(a, b - a)
+    else
+      text = Print.expr(cond)
+    end
+    Expr.new(kind: ExprKind::Contract(Box.new(Clause.new(kind: kind, dev: dev, cond: cond, message: message, text: text))), span: span_from(start))
+  end
+
+  # The method name after `def`, and the label span when it was written
+  # `name:` (missing space before the return type's colon).
+  private(drop) def method_name! : MethodName | Abort
+    t = peek
+    case t.tok
+    in Ident(n)
+      advance!
+      # Setter: `def name=(value)`.
+      if at_op("=") && !@toks[cur].space_before && @toks[at(1)].op?("(")
+        eq = bump!
+        return MethodName.new(name: Name.new(text: "#{n}=", span: span_of(t.span.start, eq.span.finish)), label: nil)
+      end
+      return MethodName.new(name: Name.new(text: n, span: t.span), label: nil)
+    in Label(n)
+      advance!
+      return MethodName.new(name: Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1)), label: t.span)
+    in Op(op)
+      if op == "["
+        advance!
+        close = try expect_op!("]")
+        text = "[]"
+        finish = close.span.finish
+        if (at_op("?") || at_op("=")) && !@toks[cur].space_before
+          s = bump!
+          text << (s.op?("?") ? "?" : "=")
+          finish = s.span.finish
+        end
+        return MethodName.new(name: Name.new(text: text, span: span_of(t.span.start, finish)), label: nil)
+      end
+      if ["+", "-", "*", "/", "//", "%", "**", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=", "<=>", "===", "=~", "!~", "!", "~", "&+", "&-", "&*"].includes?(op)
+        advance!
+        return MethodName.new(name: Name.new(text: op, span: t.span), label: nil)
+      end
+    in Kw(k)
+      # Keywords are allowed as method names (`def end`), rarely useful.
+      advance!
+      return MethodName.new(name: Name.new(text: k, span: t.span), label: nil)
+    in Const(n)
+      advance!
+      return MethodName.new(name: Name.new(text: n, span: t.span), label: nil)
+    else
+      nil
+    end
+    unexpected!("a method name")
+  end
+
+  # Parameters after `(` up to and including `)`.
+  private(drop) def def_params! : DefParams | Abort
+    params = [] of Param
+    block : BlockParam? = nil
+    skip_newlines!
+    while !at_op(")")
+      if at_op("&")
+        start = bump!.span.start
+        name : Name? = nil
+        label : Diagnostics::Span? = nil
+        t = peek
+        case t.tok
+        in Ident(n)
+          s = bump!.span
+          declare!(n)
+          name = Name.new(text: n, span: s)
+        in Label(n)
+          s = bump!.span
+          declare!(n)
+          name = Name.new(text: n, span: span_of(s.start, s.finish - 1))
+          label = s
+        else
+          nil
+        end
+        ty : Type? = nil
+        if !label.nil? || at_op(":")
+          try type_colon!(label)
+          ty = try ty!
+        end
+        block = BlockParam.new(name: name, type: ty, span: span_from(start))
+        skip_newlines!
+        if !at_op(")")
+          return unexpected!("`)`: the block parameter must be last")
+        end
+        break
+      end
+      params << try param!(allow_modes: true)
+      skip_newlines!
+      break if !eat_op!(",")
+      skip_newlines!
+    end
+    skip_newlines!
+    try expect_op!(")")
+    DefParams.new(params: params, block: block)
+  end
+
+  # Parameters after `(` up to `)`, without a block parameter (procs, enum
+  # payloads).
+  private(drop) def params_until_close!(allow_modes : Bool) : Array(Param) | Abort
+    params = [] of Param
+    skip_newlines!
+    while !at_op(")")
+      params << try param!(allow_modes)
+      skip_newlines!
+      break if !eat_op!(",")
+      skip_newlines!
+    end
+    skip_newlines!
+    try expect_op!(")")
+    params
+  end
+
+  private(drop) def param!(allow_modes : Bool) : Param | Abort
+    start = peek_span.start
+    mode = Mode::Borrow
+    if allow_modes
+      word = ""
+      case @toks[cur].tok
+      in Ident(w) then word = w
+      else
+        nil
+      end
+      next_ok = @toks[at(1)].op?("*")
+      case @toks[at(1)].tok
+      in Ident, Label then next_ok = true
+      else
+        nil
+      end
+      if (word == "mut" || word == "own") && next_ok
+        mode = word == "mut" ? Mode::Mut : Mode::Own
+        advance!
+      end
+    end
+    splat = eat_op!("*")
+    t = peek
+    name : Name? = nil
+    label : Diagnostics::Span? = nil
+    case t.tok
+    in Ident(n)
+      advance!
+      name = Name.new(text: n, span: t.span)
+    in Label(n)
+      advance!
+      name = Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1))
+      label = t.span
+    in Field(n)
+      return fatal!(Diag.at(Diagnostics::Codes::E0108, "parameters can't set fields directly (`@#{n}`)", t.span, help: "Rain has no `initialize`; the generated `new` takes each field by name"))
+    else
+      nil
+    end
+    if name.nil?
+      return unexpected_name!("a parameter name", "a parameter")
+    end
+    declare!(name.text)
+    ty : Type? = nil
+    if !label.nil? || at_op(":")
+      try type_colon!(label)
+      ty = try ty!
+    end
+    default : Expr? = nil
+    if eat_op!("=")
+      saved = @stmt_start
+      @stmt_start = nil
+      e = try expr!
+      @stmt_start = saved
+      default = e
+    end
+    Param.new(name: name, mode: mode, splat: splat, type: ty, default: default, span: span_from(start))
+  end
+
+  # `T` or `T : Constraint & Other`.
+  private(drop) def type_param! : TypeParam | Abort
+    t = peek
+    name : Name? = nil
+    label : Diagnostics::Span? = nil
+    case t.tok
+    in Const(n)
+      advance!
+      name = Name.new(text: n, span: t.span)
+    in Label(n)
+      advance!
+      name = Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1))
+      label = t.span
+    else
+      nil
+    end
+    if name.nil?
+      return unexpected!("a type parameter name")
+    end
+    constraints = [] of Type
+    if !label.nil? || (at_op(":") && @toks[cur].space_before)
+      try type_colon!(label)
+      constraints << try ty_single_for_constraint!
+      while at_op("&")
+        advance!
+        constraints << try ty_single_for_constraint!
+      end
+    end
+    TypeParam.new(name: name, constraints: constraints)
+  end
+
+  # ----- types -----
+
+  private(drop) def type_decl!(own annotations : Array(Annotation), is_private : Bool, is_abstract : Bool, start : Int64) : Expr | Abort
+    kw_tok = bump!
+    keyword = TypeKeyword::Module
+    keyword = TypeKeyword::Struct if kw_tok.kw?("struct")
+    keyword = TypeKeyword::Class if kw_tok.kw?("class")
+    name = try const_name!("a type name")
+    params = [] of TypeParam
+    if at_op("(") && !@toks[cur].space_before
+      advance!
+      while true
+        params << try type_param!
+        break if !eat_op!(",")
+      end
+      try expect_op!(")")
+    end
+    parent : Type? = nil
+    if at_op("<")
+      advance!
+      parent = try ty!
+    end
+    if !at_newline
+      return unexpected!("a new line after the type's name")
+    end
+    push_scope!(boundary: true)
+    body = try body!(Ctx::TypeCtx)
+    pop_scope!
+    try expect_end!(kw_tok)
+    decl = TypeDecl.new(annotations: annotations, keyword: keyword, is_private: is_private, is_abstract: is_abstract, name: name, params: params, parent: parent, body: body)
+    Expr.new(kind: ExprKind::TypeItem(Box.new(decl)), span: span_from(start))
+  end
+
+  private(drop) def enum_decl!(own annotations : Array(Annotation), is_private : Bool, start : Int64) : Expr | Abort
+    kw_tok = bump!
+    name = try const_name!("an enum name")
+    base : Type? = nil
+    if at_op(":")
+      advance!
+      base = try ty!
+    end
+    if !at_newline
+      return unexpected!("a new line after the enum's name")
+    end
+    push_scope!(boundary: true)
+    body = try body!(Ctx::EnumCtx)
+    pop_scope!
+    try expect_end!(kw_tok)
+    decl = EnumDecl.new(annotations: annotations, is_private: is_private, name: name, base: base, body: body)
+    Expr.new(kind: ExprKind::EnumItem(Box.new(decl)), span: span_from(start))
+  end
+
+  private(drop) def enum_member!(start : Int64) : Expr | Abort
+    t = bump!
+    text = ""
+    case t.tok
+    in Const(s) then text = s
+    else
+      nil
+    end
+    name = Name.new(text: text, span: t.span)
+    fields : Array(Param)? = nil
+    value : Expr? = nil
+    if at_op("(") && !@toks[cur].space_before
+      advance!
+      fields = try params_until_close!(allow_modes: false)
+    elsif eat_op!("=")
+      saved = @stmt_start
+      @stmt_start = nil
+      value = try expr!
+      @stmt_start = saved
+    end
+    Expr.new(kind: ExprKind::MemberItem(Box.new(EnumMember.new(name: name, value: value, fields: fields))), span: span_from(start))
+  end
+
+  private(drop) def field!(own annotations : Array(Annotation), accessor : AccessorKind?, start : Int64, private_drop : Bool = false) : Expr | Abort
+    t = peek
+    name : Name? = nil
+    label : Diagnostics::Span? = nil
+    field_text : String? = nil
+    case t.tok
+    in Field(n)
+      if accessor.nil?
+        advance!
+        name = Name.new(text: n, span: t.span)
+      else
+        field_text = n
+      end
+    in Ident(n)
+      if !accessor.nil?
+        advance!
+        name = Name.new(text: n, span: t.span)
+      end
+    in Kw(k)
+      # `getter private : Bool`: a keyword can name a field (SPEC §3, Q12);
+      # `end` only when its type follows (Range's `begin` and `end`), since
+      # it may close the type.
+      if !accessor.nil? && (k != "end" || @toks[at(1)].op?(":"))
+        advance!
+        name = Name.new(text: k, span: t.span)
+      end
+    in Label(n)
+      if !accessor.nil?
+        advance!
+        name = Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1))
+        label = t.span
+      end
+    else
+      nil
+    end
+    if ft = field_text
+      if kind = accessor
+        d = Diag.at(Diagnostics::Codes::E0101, "write `#{kind.text} #{ft}`, without the `@`", t.span)
+        d.fix!("remove the `@`", span_of(t.span.start, t.span.start + 1), "", Diagnostics::Applicability::Auto)
+        return fatal!(d)
+      end
+    end
+    if name.nil?
+      return unexpected!("a field name")
+    end
+    if label.nil? && !at_op(":")
+      shown = "@#{name.text}"
+      if k = accessor
+        shown = "#{k.text} #{name.text}"
+      end
+      if at_op("=")
+        return fatal!(Diag.at(Diagnostics::Codes::E0101, "`#{shown}` needs a type", name.span, help: "declare fields with a type: `#{shown} : Type = value`"))
+      end
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "`#{shown}` needs a type", name.span, help: "write `#{shown} : Type`"))
+    end
+    if label.nil? && !@toks[cur].space_before
+      colon = peek_span
+      d = Diag.at(Diagnostics::Codes::E0101, "missing space before `:` in a type annotation", colon)
+      d.fix!("add a space", Diagnostics::Span.at(@file, colon.start), " ", Diagnostics::Applicability::Auto)
+      soft!(d)
+      advance!
+    else
+      try type_colon!(label)
+    end
+    ty = try ty!
+    default : Expr? = nil
+    if eat_op!("=")
+      skip_newlines!
+      saved = @stmt_start
+      @stmt_start = nil
+      e = try expr!
+      @stmt_start = saved
+      default = e
+    end
+    field = Field.new(annotations: annotations, accessor: accessor, private_drop: private_drop, name: name, type: ty, default: default)
+    Expr.new(kind: ExprKind::FieldDecl(Box.new(field)), span: span_from(start))
+  end
+
+  private(drop) def delegate!(start : Int64) : Expr | Abort
+    advance!
+    methods = [] of Name
+    while true
+      t = peek
+      to = false
+      case t.tok
+      in Ident(n)
+        advance!
+        methods << Name.new(text: n, span: t.span)
+        try expect_op!(",")
+        next
+      in Label(l) then to = l == "to"
+      else
+        nil
+      end
+      if to
+        advance!
+        break
+      end
+      return unexpected!("a method name or `to:`")
+    end
+    if methods.empty?
+      return fatal!(Diag.at(Diagnostics::Codes::E0101, "`delegate` needs at least one method name", span_from(start), help: "write `delegate size, empty?, to: @items`"))
+    end
+    saved = @stmt_start
+    @stmt_start = nil
+    to_expr = try expr!
+    @stmt_start = saved
+    Expr.new(kind: ExprKind::Delegate(methods, Box.new(to_expr)), span: span_from(start))
+  end
+
+  # ----- lib -----
+
+  private(drop) def lib!(own annotations : Array(Annotation), start : Int64) : Expr | Abort
+    kw_tok = bump!
+    name = try const_name!("the lib's name")
+    if !at_newline
+      return unexpected!("a new line after the lib's name")
+    end
+    funs = [] of Fun
+    items = [] of Expr
+    while true
+      skip_newlines!
+      break if at_kw("end") || at_eof
+      item_start = peek_span.start
+      if at_kw("struct")
+        items << try lib_struct!(item_start)
+        next
+      end
+      if at_kw("alias")
+        items << try alias!(is_private: false, start: item_start)
+        if !at_newline
+          return unexpected!("a new line after the alias")
+        end
+        next
+      end
+      fun_annotations = try annotations!
+      if !at_kw("fun")
+        if at_ident("type") || at_kw("enum")
+          return fatal!(Diag.at(Diagnostics::Codes::E0002, "`lib` blocks take `fun`, `struct` and `alias` declarations; C enums and `type` aren't supported yet", peek_span))
+        end
+        return unexpected!("`fun`, `struct`, `alias` or `end`")
+      end
+      advance!
+      fname = try fun_name!("a C function name")
+      # `fun context_create = LLVMContextCreate(...)`.
+      c_name : Name? = nil
+      if at_op("=")
+        advance!
+        c_name = try fun_name!("the C function's name after `=`")
+      end
+      params = [] of FunParam
+      variadic = false
+      if at_op("(")
+        advance!
+        skip_newlines!
+        while !at_op(")")
+          if at_op("...")
+            advance!
+            variadic = true
+            skip_newlines!
+            break
+          end
+          t = peek
+          case t.tok
+          in Ident(n)
+            advance!
+            try type_colon!(nil)
+            pty = try ty!
+            params << FunParam.new(name: Name.new(text: n, span: t.span), type: pty)
+          in Label(n)
+            advance!
+            try type_colon!(t.span)
+            pty = try ty!
+            params << FunParam.new(name: Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1)), type: pty)
+          else
+            pty = try ty!
+            params << FunParam.new(name: nil, type: pty)
+          end
+          skip_newlines!
+          break if !eat_op!(",")
+          skip_newlines!
+        end
+        try expect_op!(")")
+      end
+      ret : Type? = nil
+      if at_op(":")
+        advance!
+        ret = try ty!
+      end
+      funs << Fun.new(annotations: fun_annotations, name: fname, c_name: c_name, params: params, variadic: variadic, ret: ret)
+      if !at_newline
+        return unexpected!("a new line after the `fun` declaration")
+      end
+    end
+    try expect_end!(kw_tok)
+    Expr.new(kind: ExprKind::Lib(annotations, name, funs, items), span: span_from(start))
+  end
+
+  # A C function's name (`Ident` or `Const`), or `unexpected!(what)`.
+  private(drop) def fun_name!(what : String) : Name | Abort
+    t = peek
+    case t.tok
+    in Ident(n)
+      advance!
+      return Name.new(text: n, span: t.span)
+    in Const(n)
+      advance!
+      return Name.new(text: n, span: t.span)
+    else
+      nil
+    end
+    unexpected!(what)
+  end
+
+  # `struct Name NL (field : Type NL)* end` in a `lib` block: a C struct,
+  # whose fields are properties.
+  private(drop) def lib_struct!(start : Int64) : Expr | Abort
+    kw_tok = bump!
+    name = try const_name!("the struct's name")
+    if !at_newline
+      return unexpected!("a new line after the struct's name")
+    end
+    body = [] of Expr
+    while true
+      skip_newlines!
+      break if at_kw("end") || at_eof
+      t = peek
+      fstart = t.span.start
+      fname : Name? = nil
+      label : Diagnostics::Span? = nil
+      case t.tok
+      in Ident(n)
+        advance!
+        fname = Name.new(text: n, span: t.span)
+      in Label(n)
+        advance!
+        fname = Name.new(text: n, span: span_of(t.span.start, t.span.finish - 1))
+        label = t.span
+      in Kw(k)
+        # A keyword can name a C struct's field too (SPEC §3).
+        if @toks[at(1)].op?(":")
+          advance!
+          fname = Name.new(text: k, span: t.span)
+        end
+      else
+        nil
+      end
+      if fname.nil?
+        return unexpected!("a field (`name : Type`) or `end`")
+      end
+      try type_colon!(label)
+      ty = try ty!
+      field = Field.new(annotations: [] of Annotation, accessor: AccessorKind::Property, private_drop: false, name: fname, type: ty, default: nil)
+      body << Expr.new(kind: ExprKind::FieldDecl(Box.new(field)), span: span_from(fstart))
+      if !at_newline
+        return unexpected!("a new line after the field")
+      end
+    end
+    try expect_end!(kw_tok)
+    decl = TypeDecl.new(annotations: [] of Annotation, keyword: TypeKeyword::Struct, is_private: false, is_abstract: false, name: name, params: [] of TypeParam, parent: nil, body: body)
+    Expr.new(kind: ExprKind::TypeItem(Box.new(decl)), span: span_from(start))
+  end
+end

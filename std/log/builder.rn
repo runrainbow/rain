@@ -1,0 +1,184 @@
+require "./backend"
+require "./log"
+require "./severity"
+
+# One of a builder's rules: sources that match `source` send what reaches
+# `level` to `backend`.
+#
+# ```rain
+# rule = Log::Binding.new("db.*", Log::Severity::Warn, Log::Backend.memory)
+# rule.source # => "db.*"
+# ```
+struct Binding
+  # The pattern (see `Builder.matches?`).
+  #
+  # ```rain
+  # Log::Binding.new("*", Log::Severity::Warn, Log::Backend.memory).source # => "*"
+  # ```
+  getter source : String
+
+  # The least severity it lets through.
+  #
+  # ```rain
+  # Log::Binding.new("*", Log::Severity::Warn, Log::Backend.memory).level # => Warn
+  # ```
+  getter level : Severity
+
+  # Where the entries go.
+  #
+  # ```rain
+  # Log::Binding.new("*", Log::Severity::Warn, Log::Backend.memory).backend.broadcast? # => false
+  # ```
+  getter backend : Backend
+end
+
+# A setting that can't be used.
+#
+# ```rain
+# Log::ConfigError.new("no such level").message # => "no such level"
+# ```
+struct ConfigError
+  include Error
+
+  # What's wrong with it.
+  #
+  # ```rain
+  # Log::ConfigError.new("no such level").message # => "no such level"
+  # ```
+  getter message : String
+end
+
+# Makes loggers from rules about their sources, so that one place decides
+# what's logged where. Changing the rules doesn't change loggers already
+# made.
+#
+# ```rain
+# memory = Log::Backend.memory
+# builder = Log::Builder.new
+# builder.bind!("*", Log::Severity::Warn, memory.share)
+# builder.bind!("db.*", Log::Severity::Debug, memory.share)
+# builder.for("db.pool").level # => Debug
+# builder.for("web").level # => Warn
+# ```
+struct Builder
+  # The rules, in the order they were added.
+  #
+  # ```rain
+  # Log::Builder.new.bindings.size # => 0
+  # ```
+  getter bindings : Array(Binding) = [] of Binding
+
+  # Adds a rule. `source` is a pattern (see `matches?`).
+  #
+  # ```rain
+  # builder = Log::Builder.new
+  # builder.bind!("db", Log::Severity::Info, Log::Backend.memory)
+  # builder.bindings.size # => 1
+  # ```
+  def bind!(source : String, level : Severity, own backend : Backend)
+    @bindings << Binding.new(source.clone, level, backend)
+  end
+
+  # Removes every rule with this pattern, level and backend; whether there
+  # was one.
+  #
+  # ```rain
+  # memory = Log::Backend.memory
+  # builder = Log::Builder.new
+  # builder.bind!("db", Log::Severity::Info, memory.share)
+  # builder.unbind!("db", Log::Severity::Info, memory) # => true
+  # builder.unbind!("db", Log::Severity::Info, memory) # => false
+  # ```
+  def unbind!(source : String, level : Severity, backend : Backend) : Bool
+    before = @bindings.size
+    rules = replace(mut @bindings, [] of Binding).into_iter
+    while rule = rules.next!
+      @bindings << rule unless rule.source == source && rule.level == level && rule.backend.same?(backend)
+    end
+    @bindings.size < before
+  end
+
+  # Removes every rule.
+  #
+  # ```rain
+  # builder = Log::Builder.new
+  # builder.setup!
+  # builder.clear!
+  # builder.bindings.size # => 0
+  # ```
+  def clear!
+    @bindings.clear!
+  end
+
+  # Replaces the rules with one for each pattern in `sources`, separated by
+  # commas; spaces around them don't count.
+  #
+  # ```rain
+  # builder = Log::Builder.new
+  # builder.setup!("db.*, web", Log::Severity::Debug, Log::Backend.memory)
+  # builder.bindings.map { |b| b.source } # => ["db.*", "web"]
+  # ```
+  def setup!(sources : String = "*", level : Severity = Severity::Info, own backend : Backend = Backend.stdout)
+    clear!
+    sources.split(",").each { |source| bind!(source.strip, level, backend.share) }
+  end
+
+  # A builder set up with the level that the environment variable
+  # `log_level_env` names, in any letter case, or `default_level` when it's
+  # unset or blank. Any other value is a `ConfigError`.
+  #
+  # ```rain
+  # builder = Log::Builder.from_env(default_level: Log::Severity::Warn, log_level_env: "NOT_SET")
+  # if builder.is_a?(Log::Builder)
+  #   builder.for("db").level # => Warn
+  # end
+  # ```
+  def self.from_env(default_level : Severity = Severity::Info, default_sources : String = "*", log_level_env : String = "LOG_LEVEL", own backend : Backend = Backend.stdout) : ConfigError | Builder
+    level = default_level
+    text = ENV[log_level_env]? || ""
+    unless text.blank?
+      level = Severity.parse_or_nil(text) || return ConfigError.new(unknown_severity(text))
+    end
+    builder = Builder.new
+    builder.setup!(default_sources, level, backend)
+    builder
+  end
+
+  # A logger for `source` with the backend of every rule that matches it.
+  # When several do for one backend, the last one's level counts. A logger
+  # no rule matches writes nothing.
+  #
+  # ```rain
+  # Log::Builder.new.for("db").level # => None
+  # ```
+  def for(source : String) : Log
+    found = [] of Target
+    @bindings.each do |b|
+      next unless Builder.matches?(source, b.source)
+      if i = found.index { |t| t.backend.same?(b.backend) }
+        found[i].level = b.level
+      else
+        found << Target.new(b.backend.share, b.level)
+      end
+    end
+    return Log.new(source.clone, nil, Severity::None) if found.empty?
+    return Log.new(source.clone, found[0].backend.share, found[0].level) if found.size == 1
+    broadcast = Backend.broadcast
+    found.each { |t| broadcast.append(t.backend.share, t.level) }
+    Log.new(source.clone, broadcast.share, broadcast.min_level)
+  end
+
+  # Whether `source` matches `pattern`: `*` matches every source, `db.*`
+  # matches `db` and all under it, and any other pattern only itself.
+  #
+  # ```rain
+  # Log::Builder.matches?("db.pool", "db.*") # => true
+  # Log::Builder.matches?("db", "db.*") # => true
+  # Log::Builder.matches?("dbx", "db.*") # => false
+  # ```
+  def self.matches?(source : String, pattern : String) : Bool
+    return true if pattern == "*" || source == pattern
+    return false unless pattern.ends_with?(".*")
+    source == pattern.byte_slice(0, pattern.bytesize - 2) || source.starts_with?(pattern.byte_slice(0, pattern.bytesize - 1))
+  end
+end

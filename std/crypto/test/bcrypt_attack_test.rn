@@ -1,0 +1,284 @@
+# What an attacker would try: the published mistakes of other bcrypts,
+# passwords that would match one another, and arguments at their ends.
+
+require "crypto"
+require "base64"
+require "./support"
+
+private GOOD = "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+
+# CVE-2011-2483: a byte over 0x7f, sign-extended, wiped out the up to three
+# before it in its word, so that passwords which differ only there were the
+# same.
+test "bytes before a high one count" do
+  high = [0xff_u8, 0x80_u8, 0xa3_u8]
+  high.each do |last|
+    3.times do |at|
+      a = [97_u8, 98_u8, 99_u8, last, 0_u8]
+      b = a.clone
+      b[at] = b[at] ^ 1_u8
+      assert(digest_of(a) != digest_of(b))
+    end
+  end
+  # Openwall's vector for the mistake itself: not what comes out here.
+  salt = Crypto::Bcrypt.decode("/OK.fbVrR/bpIqNJ5ianF.", 16) || [] of UInt8
+  hash = Crypto::Bcrypt.from_bytes([0xa3_u8, 0_u8], salt, 5)
+  assert(hash.is_a?(Crypto::Bcrypt) && !hash.to_s.ends_with?("CE5elHaaO4EbggVDjb8P19RukzXSM3e"))
+end
+
+# OpenBSD's before 5.5 counted the size in a byte: 260 was 4.
+test "sizes don't wrap around" do
+  long = "abcd" + "z" * 256
+  [255, 256, 257, 260, 328, 65_536, 65_540].each do |size|
+    password = "abcd" + "z" * (size - 4)
+    assert_eq(message_of(Crypto::Bcrypt.hash_secret(password, 4)), "Invalid password size")
+  end
+  short = Crypto::Bcrypt::Password.create("abcd", 4)
+  assert(short.is_a?(Crypto::Bcrypt::Password) && short.verify("abcd") && !short.verify(long))
+  empty = Crypto::Bcrypt::Password.create("", 4)
+  assert(empty.is_a?(Crypto::Bcrypt::Password) && empty.verify("") && !empty.verify("z" * 256))
+  start = Crypto::Bcrypt::Password.create(long[0, 72], 4)
+  assert(start.is_a?(Crypto::Bcrypt::Password) && start.verify(long[0, 72]) && !start.verify(long))
+end
+
+# Okta, 2024: a name of 52 characters filled the 72 bytes, and any password
+# after it did.
+test "nothing is cut off a long key" do
+  key = "id-0123456789abcdef-" + "n" * 52 + "password"
+  assert_eq(message_of(Crypto::Bcrypt.from_password(key, zeros(16), 4)), "Invalid password size")
+end
+
+test "the limit counts bytes, not characters" do
+  assert_eq(message_of(Crypto::Bcrypt.hash_secret("é" * 36, 4)), "no error")
+  assert_eq(message_of(Crypto::Bcrypt.hash_secret("é" * 37, 4)), "Invalid password size")
+end
+
+test "every byte of a full key counts" do
+  key = [] of UInt8
+  72.times { |i| key << ((i * 7 + 1) % 251).to_u8 }
+  whole = digest_of(key)
+  72.times do |i|
+    other = key.clone
+    other[i] = other[i] ^ 0x80_u8
+    assert(digest_of(other) != whole)
+  end
+end
+
+test "sizes of keys as bytes" do
+  assert_eq(digest_of([] of UInt8), "Invalid password size")
+  assert_eq(digest_of(zeros(73)), "Invalid password size")
+  assert(digest_of(zeros(1)).is_a?(Array(UInt8)))
+  assert(digest_of(zeros(72)).is_a?(Array(UInt8)))
+end
+
+# A zero byte is a byte. The key is repeated, so one password with zero
+# bytes can be another's key again: bcrypt's own, and in the docs.
+test "zero bytes inside a password" do
+  stored = Crypto::Bcrypt::Password.create("a\0b", 4)
+  assert(stored.is_a?(Crypto::Bcrypt::Password) && stored.verify("a\0b") && !stored.verify("a") && !stored.verify("a\0c"))
+  short = Crypto::Bcrypt::Password.create("a", 4)
+  assert(short.is_a?(Crypto::Bcrypt::Password) && !short.verify("a\0") && !short.verify("a\0b") && short.verify("a\0a"))
+end
+
+test "errors come in order: cost, salt, password" do
+  long = "x" * 100
+  assert_eq(message_of(Crypto::Bcrypt.from_password(long, zeros(3), 3)), "Invalid cost")
+  assert_eq(message_of(Crypto::Bcrypt.from_password(long, zeros(3), 4)), "Invalid salt size")
+  assert_eq(message_of(Crypto::Bcrypt.from_password(long, zeros(16), 4)), "Invalid password size")
+  assert_eq(message_of(Crypto::Bcrypt.from_salt(long, "?", 32)), "Invalid cost")
+  assert_eq(message_of(Crypto::Bcrypt.from_salt(long, "?", 31)), "Invalid salt size")
+  assert_eq(message_of(Crypto::Bcrypt.from_bytes([] of UInt8, zeros(17), 31)), "Invalid salt size")
+  assert_eq(message_of(Crypto::Bcrypt.hash_secret(long, 0)), "Invalid cost")
+end
+
+test "costs at the ends of the numbers" do
+  [Int64::MIN, -4, 0, 3, 32, 64, 68, 4_294_967_300, Int64::MAX].each do |cost|
+    assert_eq(message_of(Crypto::Bcrypt.hash_secret("pw", cost)), "Invalid cost")
+  end
+end
+
+test "a salt is 22 characters of the alphabet" do
+  good = "CCCCCCCCCCCCCCCCCCCCC."
+  assert_eq(message_of(Crypto::Bcrypt.from_salt("pw", good, 4)), "no error")
+  bad = ["", good + ".", good[0, 21], good[0, 21] + "=", "+" + good[1, 21], good[0, 21] + "\0", good[0, 21] + "é", good[0, 20] + "é", " " + good[0, 21], good[0, 21] + "\n", "é" * 11, "é" * 22]
+  bad.each { |salt| assert_eq(message_of(Crypto::Bcrypt.from_salt("pw", salt, 4)), "Invalid salt size") }
+end
+
+test "what's given stays the caller's" do
+  key = "key".bytes
+  salt = zeros(16)
+  hash = Crypto::Bcrypt.from_bytes(key, salt, 4)
+  assert_eq(key, "key".bytes)
+  salt[0] = 9_u8
+  assert(hash.is_a?(Crypto::Bcrypt) && hash.salt == zeros(16) && hash.digest.size == 24 && hash.cost == 4)
+end
+
+# The tables start from constants that every hash shares, on every thread.
+test "hashes at the same time don't disturb each other" do
+  passwords = [] of String
+  32.times { |i| passwords << "password #{i}" }
+  alone = passwords.map { |p| digest_of(p.bytes) }
+  together = passwords.par_map { |p| digest_of(p.bytes) }
+  assert(alone == together)
+end
+
+test "one changed character and it doesn't verify" do
+  tail = GOOD[7, 53]
+  53.times do |i|
+    # The last character of the salt holds 4 bits nothing reads, and that
+    # of the digest 2: change one that counts.
+    was = Crypto::Bcrypt.decode(tail[i, 1] + ".", 1) || panic("not of the alphabet")
+    now = Crypto::Bcrypt.encode([was[0] ^ 0x80_u8])[0, 1]
+    changed = GOOD[0, 7] + tail[0, i] + now + tail[i + 1, 52 - i]
+    assert_eq(changed.size, 60)
+    assert(!stored_hash(changed).verify("U*U"))
+  end
+  assert(!stored_hash(GOOD.sub("$05$", "$04$")).verify("U*U"))
+end
+
+# Some old hashes have bits set there; they aren't of the salt or digest.
+test "bits left over in the last characters are ignored" do
+  hash = stored_hash("$2a$05$CCCCCCCCCCCCCCCCCCCCC/E5YPO9kmyuRGyh0XouQYb4YMJKvyOeX")
+  assert(hash.verify("U*U") && !hash.verify("U*V"))
+  assert_eq(hash.salt, "CCCCCCCCCCCCCCCCCCCCC/")
+  assert_eq(hash.to_s, "$2a$05$CCCCCCCCCCCCCCCCCCCCC/E5YPO9kmyuRGyh0XouQYb4YMJKvyOeX")
+end
+
+test "the versions that mean the same" do
+  ["2a", "2b", "2y"].each do |version|
+    text = GOOD.sub("2a", version)
+    hash = stored_hash(text)
+    assert(hash.verify("U*U") && !hash.verify("U*u"))
+    assert_eq(hash.version, version)
+    assert_eq(hash.to_s, text)
+    assert_eq(hash.inspect, text)
+  end
+  ["", "1", "2x", "2A", "2c", "2aa", " 2a", "2a ", "a2", "2\0", "２a", "2a" * 100_000].each do |version|
+    assert_eq(fault_in("$#{version}$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"), "Invalid hash version")
+  end
+end
+
+# The first bcrypt hashed the password over and over with nothing between,
+# the later ones with a zero byte: so for 72 bytes they're the same.
+test "hashes of the first version" do
+  made = Crypto::Bcrypt::Password.create("U*U" * 24, 4)
+  first = stored_hash((made.is_a?(Crypto::Bcrypt::Password) ? made.to_s : "").sub("$2a$", "$2$"))
+  assert(first.verify("U*U") && first.verify("U*U" * 24) && !first.verify("U*V") && !first.verify(""))
+  assert(!first.verify("U*U\0") && !first.verify("U*U" * 25))
+  assert(first.to_s.starts_with?("$2$04$"))
+  assert(!stored_hash(GOOD.sub("2a", "2")).verify("U*U"))
+end
+
+test "nothing around a hash or inside it" do
+  [" " + GOOD, GOOD[1, 59], "$" + GOOD, "$" + GOOD[0, 59], "$$$", "$", "$$", "$$$$", "\0" + GOOD, "$2a$05", "$2a$05CCC", "$2a$05$CC$C", "💥"].each do |text|
+    message = fault_in(text)
+    assert(message == "Invalid hash string" || (text == "$$$" && message == "Invalid hash version"))
+  end
+  [GOOD + "\n", GOOD + "\0", GOOD + " ", GOOD + GOOD[29, 31], GOOD[0, 59], GOOD + "é"].each do |text|
+    assert_eq(fault_in(text), "Invalid digest size")
+  end
+  ["$2a$05$", "$2a$05$C", GOOD[0, 28]].each { |text| assert_eq(fault_in(text), "Invalid salt size") }
+  assert_eq(fault_in(GOOD[0, 29]), "Invalid digest size")
+  # 53 characters, whatever their bytes: the size is right, they aren't.
+  ["\n", "\0", "é", "🌈", "+", "=", " ", "-", ":", "@", "[", "`", "{"].each do |wrong|
+    [0, 21, 22, 52].each do |at|
+      tail = GOOD[7, 53]
+      assert_eq(fault_in(GOOD[0, 7] + tail[0, at] + wrong + tail[at + 1, 52 - at]), "Invalid hash string")
+    end
+  end
+end
+
+test "costs that aren't two digits from 04 to 31" do
+  ["", "5", "005", "00", "03", "32", "99", "-5", "+5", " 5", "5 ", "0x", "1e", "/9", ":0", "٠٥", "é", "5\0", "3_1", "1" * 100_000].each do |cost|
+    assert_eq(fault_in("$2a$#{cost}$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"), "Invalid cost")
+  end
+  31.times do |i|
+    next if i + 1 < 4
+    hash = stored_hash("$2a$#{(i + 1).to_s.rjust(2, '0')}$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")
+    assert_eq(hash.cost, i + 1)
+  end
+end
+
+test "which fault is named when there are several" do
+  assert_eq(fault_in("$2x$99$!"), "Invalid hash version")
+  assert_eq(fault_in("$2a$99$!"), "Invalid cost")
+  assert_eq(fault_in("$2a$05$!"), "Invalid salt size")
+  assert_eq(fault_in("$2a$05$" + "!" * 52), "Invalid digest size")
+  assert_eq(fault_in("$2a$05$" + "!" * 53), "Invalid hash string")
+  assert_eq(fault_in("$2x$99$!$"), "Invalid hash string")
+end
+
+test "huge texts are refused in the time it takes to read them" do
+  big = "C" * 4_000_000
+  start = Time.monotonic
+  assert_eq(fault_in(big), "Invalid hash string")
+  assert_eq(fault_in("$" * 4_000_000), "Invalid hash string")
+  assert_eq(fault_in("$" + big), "Invalid hash string")
+  assert_eq(fault_in("$" + big + "$05$" + GOOD[7, 53]), "Invalid hash version")
+  assert_eq(fault_in("$2a$" + big + "$" + GOOD[7, 53]), "Invalid cost")
+  assert_eq(fault_in(GOOD + big), "Invalid digest size")
+  assert_eq(fault_in("$2a$05$" + "é" * 2_000_000), "Invalid digest size")
+  assert(Crypto::Bcrypt.from_salt("pw", big, 4).is_a?(Crypto::CryptoError))
+  assert(Crypto::Bcrypt.hash_secret(big, 4).is_a?(Crypto::CryptoError))
+  assert(Crypto::Bcrypt.decode(big, 3_000_000).is_a?(Array(UInt8)))
+  assert((Time.monotonic - start).total_seconds < 5.0)
+end
+
+test "decoding any count" do
+  [Int64::MIN, -1, 4, 5, 6_148_914_691_236_517_205, Int64::MAX].each do |count|
+    assert(Crypto::Bcrypt.decode("./AB", count).nil?)
+  end
+  4.times { |count| assert_eq(Crypto::Bcrypt.decode("./AB", count), [0_u8, 16_u8, 131_u8][0, count]) }
+  assert_eq(Crypto::Bcrypt.decode("", 0), [] of UInt8)
+  assert(Crypto::Bcrypt.decode("", 1).nil?)
+  assert(Crypto::Bcrypt.decode("!", 0).nil?)
+  # A character is refused wherever it stands, also after the last needed.
+  assert(Crypto::Bcrypt.decode("./AB!", 3).nil?)
+  assert(Crypto::Bcrypt.decode("./ABé", 3).nil?)
+end
+
+# The alphabet against the usual base64 read through its own order.
+test "the alphabet's 64 characters and no others" do
+  order = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+  128.times do |code|
+    character = String.from_bytes([code.to_u8])
+    place = order.index(character)
+    # Two characters whose first gives a byte's upper six bits.
+    byte = Crypto::Bcrypt.decode(character + ".", 1)
+    if place.nil?
+      assert(byte.nil?)
+    else
+      assert_eq(byte, [(place * 4).to_u8])
+    end
+  end
+end
+
+property "what's encoded decodes" do |data : Array(UInt8)|
+  text = Crypto::Bcrypt.encode(data)
+  assert_eq(text.size, (data.size * 4 + 2) // 3)
+  Crypto::Bcrypt.decode(text, data.size) == data
+end
+
+property "encoding is base64 in another alphabet" do |data : Array(UInt8)|
+  usual = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  order = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+  expected = ""
+  Base64.strict_encode_bytes(data).each_char do |c|
+    at = usual.index(c.to_s)
+    expected << order[at, 1] unless at.nil?
+  end
+  Crypto::Bcrypt.encode(data) == expected
+end
+
+property "errors never show what was read" do |text : String|
+  marked = "s3cret-#{text}"
+  r = Crypto::Bcrypt::Password.parse(marked)
+  s = Crypto::Bcrypt::Password.parse("$" + marked)
+  r.is_a?(Crypto::CryptoError) && s.is_a?(Crypto::CryptoError) && !r.message.includes?("s3cret") && !s.message.includes?("s3cret")
+end
+
+property "decoding never panics and gives what was asked, or nil" do |text : String, count : Int64|
+  data = Crypto::Bcrypt.decode(text, count)
+  small = Crypto::Bcrypt.decode(text, count % 8)
+  (data.nil? || data.size == count) && (small.nil? || small.size == count % 8)
+end

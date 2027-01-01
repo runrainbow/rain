@@ -1,0 +1,1933 @@
+# crates/driver/src/index.rs: the definition index (docs/index.md):
+# a SQLite database in the
+# cache, rebuilt from the source, holding every top-level and type-level
+# definition of a drop with its hashes and the definitions it names, and
+# `rain test`'s results cached by hash.
+#
+# Each definition has four hashes: `text_hash` (its text, as `rain
+# check`'s cache keys a body), `body_hash` (its body without its name or
+# position, lines trimmed), `signature_hash` (its header without its name,
+# whitespace collapsed) and `definition_hash` (its kind,
+# signature and body with the definition hashes of what it names;
+# definitions that name each other are hashed together as one group).
+#
+# How the port differs:
+# - rusqlite is selfhost/sqlite. The schema is Rust's, table for table,
+#   so either compiler reads what the other wrote (the database is shared:
+#   the same file in the same cache folder). The `meta` row `inputs`
+#   hashes the compiler's identity and the port's own fingerprint text, so
+#   after the other compiler wrote the index, a check writes it again: the
+#   same rows, nothing moved or changed.
+# - `open_read`'s `plain_tables` can't turn on SQLite's defensive mode
+#   (`sqlite3_db_config` is variadic, which Rain can't call yet, gap
+#   noted in PORTING.md): it sets `PRAGMA trusted_schema = OFF` and
+#   `cell_size_check`, and refuses views, triggers, virtual tables and
+#   generated columns as Rust does.
+# - Rust's `BTreeMap`s and `BTreeSet`s are sorted arrays or `Hash`es read
+#   in sorted key order; tuples compared field by field are compared by
+#   helper methods.
+# - `update` reads the old rows after working out the new ones, where Rust
+#   reads them on another thread meanwhile.
+# - A definition's references (`refs`) are an `Array(String)`.
+require "diagnostics"
+require "syntax"
+require "hir"
+require "json"
+require "digest"
+require "sqlite"
+require "./drop"
+require "./paths"
+require "./cache"
+require "./native"
+require "./iface"
+require "./check_cache"
+require "./check_cmd"
+require "./doc_comments"
+require "./doc"
+require "./help"
+
+# Something a definition names: a function (by key), a type or a constant,
+# in its drop (Rust's `Dep`).
+@[Derive(Clone, Eq)]
+struct IndexDep
+  # The drop it's in.
+  property drop : String
+  # `function`, `type` or `constant`.
+  property kind : String
+  # Its name in the drop.
+  property name : String
+
+  # A text that sorts as Rust's derived `Ord` (drop, kind, name).
+  def sort_key : String = "#{@drop}\u{0}#{@kind}\u{0}#{@name}"
+end
+
+# One definition's row (Rust's `Def`).
+@[Derive(Clone)]
+struct IndexDef
+  # Stable identity: `drop|Cart#total/0`; `~2` and on for a repeat.
+  property key : String = ""
+  # As people write it: `Cart#total`, `Cart.new`, `tax_for`, `Cart`.
+  property name : String = ""
+  # `def`, `method`, `class_method`, `struct`, ..., `test`.
+  property kind : String = ""
+  # Its drop.
+  property drop : String = ""
+  # Its file, relative to the drop's folder.
+  property file : String = ""
+  # 1-based start line and column, end line and column.
+  property line : Int64 = 0
+  property col : Int64 = 0
+  property end_line : Int64 = 0
+  property end_col : Int64 = 0
+  # Byte offsets in the file.
+  property start_byte : Int64 = 0
+  property end_byte : Int64 = 0
+  # Its doc comment's first and last line (1-based), if it has one.
+  property doc : {Int64, Int64}? = nil
+  property text_hash : String = ""
+  property body_hash : String = ""
+  property signature_hash : String = ""
+  property definition_hash : String = ""
+  # What it names, sorted.
+  property deps : Array(IndexDep) = [] of IndexDep
+  # What it names as the check cache's records keep it, for a row just
+  # worked out.
+  property refs : Array(String)? = nil
+
+  # Its span, compared as Rust's `(u32, u32, u32, u32)`.
+  def span_cmp(o : IndexDef) : Int32
+    return @line <=> o.line if @line != o.line
+    return @col <=> o.col if @col != o.col
+    return @end_line <=> o.end_line if @end_line != o.end_line
+    @end_col <=> o.end_col
+  end
+
+  # `(file, span, key)` order.
+  def place_cmp(o : IndexDef) : Int32
+    return @file <=> o.file if @file != o.file
+    s = span_cmp(o)
+    return s if s != 0
+    @key <=> o.key
+  end
+end
+
+# A drop's index as worked out from a check (Rust's `Index`).
+struct IndexBuilt
+  property drop : String
+  # Each file: its path in the drop and its text's hash, sorted.
+  property files : Array({String, String}) = [] of {String, String}
+  # Sorted by file and position.
+  property defs : Array(IndexDef) = [] of IndexDef
+end
+
+# A type's or constant's declaration from the syntax tree: the whole
+# declaration, and its own text (Rust's `Decl`).
+@[Derive(Clone)]
+struct IndexDecl
+  property full : Diagnostics::Span
+  property own : String
+end
+
+# What the index holds now (Rust's `Old`).
+struct IndexOld
+  # Each definition's content hash and place, by key.
+  property defs : Hash(String, {String, String}) = {} of String => {String, String}
+  # Each file's text hash, by path.
+  property files : Hir::SortedMap(String, String) = Hir::SortedMap(String, String).new
+  # SQLite's `data_version` when read.
+  property version : Int64 = 0
+end
+
+# The dependency drops' rows to write (Rust's `DepUpdate`).
+struct IndexDepUpdate
+  # Every dependency drop's name now.
+  property current : Array(String) = [] of String
+  # Those worked out again: name, version, definitions.
+  property fresh : Array({String, String, Array(IndexDef)}) = [] of {String, String, Array(IndexDef)}
+end
+
+# index.rs's functions.
+module DefIndex
+  # The schema's version (the `meta` table's `schema`).
+  SCHEMA = 2
+
+  # The JSON listing's version.
+  LISTING_VERSION = 1
+
+  # A short hex hash of `parts` joined by NULs (the first 10 bytes of
+  # their SHA-256).
+  #
+  # ```rain
+  # DefIndex.hash([""]) # => "e3b0c44298fc1c149afb"
+  # ```
+  def self.hash(parts : Array(String)) : String
+    h = Digest::Sha256.new
+    i = 0
+    while i < parts.size
+      h.update!("\u{0}") if i > 0
+      h.update!(parts[i])
+      i += 1
+    end
+    Cache.hex(h.final).byte_slice(0, 20)
+  end
+
+  # The hash of `text`'s lines trimmed, blank ones left out, after `tag`.
+  #
+  # ```rain
+  # DefIndex.trimmed_hash("body", "  a\n\n b ") == DefIndex.trimmed_hash("body", "a\nb") # => true
+  # ```
+  def self.trimmed_hash(tag : String, text : String) : String
+    h = Digest::Sha256.new
+    h.update!(tag)
+    h.update!("\u{0}")
+    DefIndex.lines(text).each do |l|
+      t = l.strip
+      if !t.empty?
+        h.update!(t)
+        h.update!("\n")
+      end
+    end
+    Cache.hex(h.final).byte_slice(0, 20)
+  end
+
+  # Rust's `str::lines`: split at `\n`, a `\r` before it dropped, no last
+  # empty line.
+  def self.lines(text : String) : Array(String)
+    out = [] of String
+    start = 0
+    n = text.bytesize
+    while start < n
+      stop = n
+      if k = text.byte_index("\n", start)
+        stop = k
+      end
+      l = text.byte_slice(start, stop - start)
+      l = l.byte_slice(0, l.bytesize - 1) if l.ends_with?("\r")
+      out << l
+      start = stop + 1
+    end
+    out
+  end
+
+  # Runs of whitespace as one space, none at the ends.
+  #
+  # ```rain
+  # DefIndex.collapsed("  def  f(x)\n  : Int64 ") # => "def f(x) : Int64"
+  # ```
+  def self.collapsed(text : String) : String
+    out = ""
+    word = ""
+    text.each_char do |c|
+      if c.whitespace?
+        if !word.empty?
+          out << " " if !out.empty?
+          out << word
+          word = ""
+        end
+      else
+        word << c.to_s
+      end
+    end
+    if !word.empty?
+      out << " " if !out.empty?
+      out << word
+    end
+    out
+  end
+
+  # A definition's text split into its header (the first line, continued
+  # while parentheses are open; for a one-line `def f(x) = x`, up to the
+  # `=`) and the rest.
+  #
+  # ```rain
+  # DefIndex.split_header("def f(x : Int64 = 1) : Int64 = x + 1") # => {"def f(x : Int64 = 1) : Int64 ", " x + 1"}
+  # ```
+  def self.split_header(text : String) : {String, String}
+    h = ProjectPrint.head_of(text, 0)
+    if eq = h.eq
+      return {text.byte_slice(0, eq), text.byte_slice(eq + 1, text.bytesize - eq - 1)}
+    end
+    {text.byte_slice(0, h.finish), text.byte_slice(h.finish, text.bytesize - h.finish)}
+  end
+
+  # `header` with the definition's own name (the first time it follows
+  # `def `, `def self.` or a type keyword) left out.
+  #
+  # ```rain
+  # DefIndex.without_name("def self.load(x)", "load") # => "def self.(x)"
+  # DefIndex.without_name("struct Geo::Point(T)", "Geo::Point") # => "struct (T)"
+  # ```
+  def self.without_name(header : String, name : String) : String
+    short = Doc.last_segment(name)
+    ["def self.", "def ", "struct ", "class ", "module ", "enum ", "lib "].each do |lead|
+      if at = header.byte_index(lead)
+        from = at + lead.bytesize
+        rest = header.byte_slice(from, header.bytesize - from)
+        [name.clone, short].each do |n|
+          if rest.starts_with?(n)
+            return header.byte_slice(0, from) + rest.byte_slice(n.bytesize, rest.bytesize - n.bytesize)
+          end
+        end
+      end
+    end
+    header.clone
+  end
+
+  # A test's header without its name (the string literal).
+  #
+  # ```rain
+  # DefIndex.without_test_name("test \"adds\" do") # => "test  do"
+  # ```
+  def self.without_test_name(header : String) : String
+    if a = header.byte_index("\"")
+      if b = header.byte_rindex("\"")
+        if b > a
+          return header.byte_slice(0, a) + header.byte_slice(b + 1, header.bytesize - b - 1)
+        end
+      end
+    end
+    header.clone
+  end
+
+  # A `f:`/`t:`/`c:` reference as an `IndexDep`.
+  def self.dep_of(r : String) : IndexDep?
+    c = r.byte_index(":")
+    return nil if c.nil?
+    kind = r.byte_slice(0, c)
+    rest = r.byte_slice(c + 1, r.bytesize - c - 1)
+    b = rest.byte_index("|")
+    return nil if b.nil?
+    k = ""
+    if kind == "f"
+      k = "function"
+    elsif kind == "t"
+      k = "type"
+    elsif kind == "c"
+      k = "constant"
+    else
+      return nil
+    end
+    IndexDep.new(drop: rest.byte_slice(0, b), kind: k, name: rest.byte_slice(b + 1, rest.bytesize - b - 1))
+  end
+
+  # Deps sorted as Rust's derived order, repeats left out.
+  def self.sorted_deps(own list : Array(IndexDep)) : Array(IndexDep)
+    list.sort! { |a, b| a.sort_key <=> b.sort_key }
+    out = [] of IndexDep
+    list.each do |d|
+      if out.empty? || out[out.size - 1].sort_key != d.sort_key
+        out << d.clone
+      end
+    end
+    out
+  end
+
+  # A file's path in its drop: relative to the drop's folder, or its name
+  # for a file on its own.
+  def self.rel(path : String, root : String?) : String
+    return Iface.rel_path(path, root) if !root.nil?
+    if n = Paths.file_name(path)
+      return n
+    end
+    Paths.display(path)
+  end
+
+  # Type `t` as a reference: an enum's variant counts as its enum.
+  def self.add_type(prog : Hir::Program, t : Hir::TypeId, mut out : Array(String)) : Nil
+    i = t.index
+    if v = prog.types[i].variant_of
+      i = v[0].index
+    end
+    d = prog.types[i].drop
+    out << "t:#{prog.drops[d]}|#{prog.types[i].name}" if d < prog.drops.size
+  end
+
+  # What function `id`'s code names after name resolution, as the check
+  # cache's records keep it, sorted.
+  def self.func_refs(prog : Hir::Program, keys : Array(String), id : Hir::FuncId) : Array(String) = FuncRefs.func_refs(prog, keys, id)
+
+  # ---------------------------------------------------------------
+  # Declarations from the syntax trees.
+
+  # Each type's and constant's declaration in `file`, by where its name
+  # starts.
+  def self.ast_decls(items : Array(Syntax::Expr), text : String) : Hash(Int64, IndexDecl)
+    out = {} of Int64 => IndexDecl
+    DefIndex.walk_items(items, text, mut out)
+    out
+  end
+
+  # The text of `span`, less the spans in `holes` (sorted, inside it).
+  def self.text_without(text : String, span : Diagnostics::Span, holes : Array(Diagnostics::Span)) : String
+    out = ""
+    at = span.start
+    holes.each do |h|
+      if h.start >= at && h.finish <= span.finish
+        out << DefIndex.slice(text, at, h.start)
+        at = h.finish
+      end
+    end
+    out << DefIndex.slice(text, at, span.finish)
+    out
+  end
+
+  # `text[a..b]`, or "" when that's outside it.
+  def self.slice(text : String, a : Int64, b : Int64) : String
+    return "" if a < 0 || b > text.bytesize || a > b
+    text.byte_slice(a, b - a)
+  end
+
+  # Whether `e` is a definition of its own.
+  def self.definition?(e : Syntax::Expr) : Bool
+    case e.kind
+    in Syntax::ExprKind::DefItem(_) then return true
+    in Syntax::ExprKind::TypeItem(_) then return true
+    in Syntax::ExprKind::EnumItem(_) then return true
+    in Syntax::ExprKind::Lib(_, _, _, _) then return true
+    in Syntax::ExprKind::Test(_, _, _, _, _) then return true
+    in Syntax::ExprKind::PrivateConst(_) then return true
+    in Syntax::ExprKind::Assign(target, _) then return DefIndex.path?(target.value)
+    else
+    end
+    false
+  end
+
+  private def self.path?(e : Syntax::Expr) : Bool
+    case e.kind
+    in Syntax::ExprKind::PathExpr(_) then return true
+    else
+    end
+    false
+  end
+
+  # The first name of a path target, if `e` is one.
+  private def self.path_start(e : Syntax::Expr) : Int64?
+    case e.kind
+    in Syntax::ExprKind::PathExpr(p)
+      return p.names[0].span.start if !p.names.empty?
+    else
+    end
+    nil
+  end
+
+  private def self.holes(body : Array(Syntax::Expr)) : Array(Diagnostics::Span)
+    out = [] of Diagnostics::Span
+    body.each { |m| out << m.span if DefIndex.definition?(m) }
+    out
+  end
+
+  private def self.walk_items(items : Array(Syntax::Expr), text : String, mut out : Hash(Int64, IndexDecl)) : Nil
+    items.each do |e|
+      case e.kind
+      in Syntax::ExprKind::TypeItem(t)
+        out[t.value.name.span.start] = IndexDecl.new(full: e.span, own: DefIndex.text_without(text, e.span, DefIndex.holes(t.value.body)))
+        DefIndex.walk_items(t.value.body, text, mut out)
+      in Syntax::ExprKind::EnumItem(en)
+        out[en.value.name.span.start] = IndexDecl.new(full: e.span, own: DefIndex.text_without(text, e.span, DefIndex.holes(en.value.body)))
+        DefIndex.walk_items(en.value.body, text, mut out)
+      in Syntax::ExprKind::Lib(_, name, _, inner)
+        out[name.span.start] = IndexDecl.new(full: e.span, own: DefIndex.text_without(text, e.span, [] of Diagnostics::Span))
+        DefIndex.walk_items(inner, text, mut out)
+      in Syntax::ExprKind::Assign(target, value)
+        if s = DefIndex.path_start(target.value)
+          out[s] = IndexDecl.new(full: e.span, own: DefIndex.text_without(text, value.value.span, [] of Diagnostics::Span))
+        end
+      in Syntax::ExprKind::PrivateConst(inner)
+        DefIndex.private_const(inner.value, e.span, text, mut out)
+      else
+      end
+    end
+  end
+
+  private def self.private_const(inner : Syntax::Expr, full : Diagnostics::Span, text : String, mut out : Hash(Int64, IndexDecl)) : Nil
+    case inner.kind
+    in Syntax::ExprKind::Assign(target, value)
+      if s = DefIndex.path_start(target.value)
+        out[s] = IndexDecl.new(full: full, own: DefIndex.text_without(text, value.value.span, [] of Diagnostics::Span))
+      end
+    else
+    end
+  end
+
+  # ---------------------------------------------------------------
+  # Working the rows out.
+
+  # What each drop's names count as in definition hashes: its source
+  # hash (Rust's `Versions::of`), remembered in `known`.
+  def self.version_of(project : Project, drop : String, mut known : Hash(String, String)) : String
+    if have = known[drop]?
+      return have.clone
+    end
+    v = ""
+    found = false
+    project.drops.each do |d|
+      if !found && d.name == drop
+        found = true
+        v = DefIndex.drop_version(project, d)
+      end
+    end
+    if !found
+      if c = project.core
+        if c.name == drop
+          found = true
+          v = DefIndex.drop_version(project, c)
+        end
+      end
+    end
+    # The core library the checker loaded itself: the compiler's, as
+    # Rust names it (`compiler` and its package version), so definition
+    # hashes are the Rust compiler's.
+    v = "compiler #{Help::NUMBER}" if !found
+    known[drop.clone] = v
+    v
+  end
+
+  private def self.drop_version(project : Project, d : LoadedDrop) : String
+    if d.from_interface
+      if i = d.interface
+        return i.header.source_hash.clone
+      end
+      return ""
+    end
+    Iface.source_hash(project.map, d)
+  end
+
+  # What the check cache's save says function `key` names, if it was
+  # saved with text hash `text_hash` (Rust's `lookup` in `update`).
+  def self.saved_refs(saved : CacheSaved?, key : String, text_hash : String) : Array(String)?
+    if s = saved
+      if r = s.records[key]?
+        return r.refs.clone if r.hash == text_hash
+        return nil
+      end
+      if x = s.refs_only[key]?
+        return x[1].clone if x[0] == text_hash
+      end
+    end
+    nil
+  end
+
+  # The index of `project`'s drop (its first) from a check of it.
+  def self.build(project : Project, program : Hir::Program, saved : CacheSaved?) : IndexBuilt?
+    return nil if project.drops.empty?
+    got = DefIndex.collect(project, program, project.drops[0], saved, full: true)
+    return nil if got.nil?
+    defs = got
+    known = {} of String => String
+    DefIndex.definition_hashes(mut defs, project, mut known)
+    files = [] of {String, String}
+    project.drops[0].files.each do |f|
+      files << {DefIndex.rel(f.path, project.drops[0].root), DefIndex.hash([project.map.file(f.id).text])}
+    end
+    files.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+    uniq = [] of {String, String}
+    files.each { |f| uniq << f.clone if uniq.empty? || uniq[uniq.size - 1][0] != f[0] }
+    IndexBuilt.new(drop: project.drops[0].name, files: uniq, defs: defs)
+  end
+
+  # The rows of `main`'s definitions (before their definition hashes),
+  # sorted by file and position, with what each names. With `full`, the
+  # drop being checked; without, a dependency drop as `rain ripple` keeps
+  # it.
+  def self.collect(project : Project, program : Hir::Program, main : LoadedDrop, saved : CacheSaved?, full : Bool) : Array(IndexDef)?
+    d = -1
+    k = 0
+    while k < program.drops.size
+      if program.drops[k] == main.name
+        d = k
+        break
+      end
+      k += 1
+    end
+    return nil if d < 0
+    keys = program.func_keys
+    # Files by id: their place in `main.files`.
+    files = {} of Int64 => Int64
+    k = 0
+    while k < main.files.size
+      files[main.files[k].id] = k
+      k += 1
+    end
+    decls = {} of Int64 => Hash(Int64, IndexDecl)
+    comments = {} of Int64 => DocComments
+    main.files.each do |f|
+      decls[f.id] = DefIndex.ast_decls(f.ast.items, project.map.file(f.id).text)
+      comments[f.id] = DocComments.make(project.map.file(f.id).text, f.ast) if full
+    end
+    rows = [] of IndexDef
+    # Types.
+    ti = 0
+    while ti < program.types.size
+      DefIndex.type_row(project, program, main, d, ti, program.types[ti], files, decls, comments, keys, full, mut rows)
+      ti += 1
+    end
+    # Functions and tests.
+    tests = {} of Int64 => Int64
+    k = 0
+    while k < program.tests.size
+      tests[program.tests[k].func.index] = k
+      k += 1
+    end
+    fi = 0
+    while fi < program.funcs.size
+      DefIndex.func_row(project, program, main, d, fi, program.funcs[fi], files, comments, keys, tests, saved, full, mut rows)
+      fi += 1
+    end
+    # Constants.
+    ci = 0
+    while ci < program.consts.size
+      DefIndex.const_row(project, program, main, d, program.consts[ci], files, decls, comments, keys, full, mut rows)
+      ci += 1
+    end
+    # Sorted by file and position, then key; a key two definitions share
+    # gets `~2`, `~3` in that order.
+    rows.sort! do |a, b|
+      if a.file != b.file
+        a.file <=> b.file
+      elsif a.start_byte != b.start_byte
+        a.start_byte <=> b.start_byte
+      else
+        a.key <=> b.key
+      end
+    end
+    count = {} of String => Int64
+    out = [] of IndexDef
+    rows.each do |r0|
+      r = r0.clone
+      n = 1_i64
+      if c = count[r.key]?
+        n = c + 1
+      end
+      count[r.key] = n
+      r.key = "#{r.key}~#{n}" if n > 1
+      # A definition doesn't depend on itself.
+      me = DefIndex.own_ref(r)
+      refs = [] of String
+      if rs = r.refs
+        rs.each { |x| refs << x if x != me }
+      end
+      r.refs = refs
+      if !full
+        r.deps = DefIndex.deps_of(r)
+        r.refs = nil
+      end
+      out << r
+    end
+    out
+  end
+
+  # Where `span` is: start line and column, end line and column.
+  private def self.position(map : Diagnostics::SourceMap, span : Diagnostics::Span) : {Int64, Int64, Int64, Int64}
+    a = map.line_col(span.file, span.start)
+    b = map.line_col(span.file, span.finish)
+    {a.line, a.col, b.line, b.col}
+  end
+
+  # A row for a definition at `full_span`.
+  private def self.add(project : Project, main : LoadedDrop, files : Hash(Int64, Int64), comments : Hash(Int64, DocComments), key : String, name : String, kind : String, full_span : Diagnostics::Span, texts : {String, String, String}, refs : Array(String), mut rows : Array(IndexDef)) : Nil
+    fi = files[full_span.file]?
+    return if fi.nil?
+    pos = DefIndex.position(project.map, full_span)
+    r = IndexDef.new(key: key.clone, name: name.clone, kind: kind.clone, drop: main.name, file: DefIndex.rel(main.files[fi].path, main.root))
+    r.line = pos[0]
+    r.col = pos[1]
+    r.end_line = pos[2]
+    r.end_col = pos[3]
+    r.start_byte = full_span.start
+    r.end_byte = full_span.finish
+    if c = comments[full_span.file]?
+      lines = c.above_lines(c.line_of(full_span.start))
+      r.doc = {lines[0] + 1, lines[1]} if lines[0] < lines[1]
+    end
+    r.text_hash = texts[0]
+    r.body_hash = texts[1]
+    r.signature_hash = texts[2]
+    r.refs = refs.clone
+    rows << r
+  end
+
+  private def self.type_row(project : Project, program : Hir::Program, main : LoadedDrop, d : Int64, ti : Int64, t : Hir::TypeDef, files : Hash(Int64, Int64), decls : Hash(Int64, Hash(Int64, IndexDecl)), comments : Hash(Int64, DocComments), keys : Array(String), full : Bool, mut rows : Array(IndexDef)) : Nil
+    return if t.drop != d || !t.variant_of.nil? || !files.has_key?(t.span.file)
+    decl = DefIndex.decl_at(decls, t.span.file, t.span.start)
+    return if decl.nil?
+    kind = ""
+    case t.kind
+    in Hir::TypeKind::Struct
+      kind = t.c_struct ? "c_struct" : (t.is_class ? "class" : "struct")
+    in Hir::TypeKind::Module then kind = "module"
+    in Hir::TypeKind::Enum then kind = "enum"
+    in Hir::TypeKind::Lib then kind = "lib"
+    else
+      return
+    end
+    own_hash = DefIndex.trimmed_hash("type", DefIndex.without_name(decl.own, t.name))
+    me = "t:#{main.name}|#{t.name}"
+    refs = [] of String
+    if !full
+      # A dependency's type names only its parent and what it includes.
+      tys = t.includes.clone
+      if p = t.parent
+        tys << Hir::Ty::Named(p)
+      end
+      Hir::Refs.of_tys(program, tys).types.each { |x| DefIndex.add_type(program, x, mut refs) }
+      kept = [] of String
+      refs.each { |x| kept << x if x != me }
+      DefIndex.add(project, main, files, comments, "#{main.name}|#{t.name}", t.name, kind, decl.full, {DefIndex.hash([decl.own]), own_hash, own_hash}, CheckCache.sorted_unique(kept), mut rows)
+      return
+    end
+    # What its declarations name: fields' types, its parent, what it
+    # includes, its variants' fields.
+    tys = [] of Hir::Ty
+    t.fields.each { |f| tys << f.ty }
+    t.includes.each { |x| tys << x }
+    if p = t.parent
+      tys << Hir::Ty::Named(p)
+    end
+    t.variants.each { |v| program.types[v.index].fields.each { |f| tys << f.ty } }
+    Hir::Refs.of_tys(program, tys).types.each { |x| DefIndex.add_type(program, x, mut refs) }
+    kept = [] of String
+    refs.each { |x| kept << x if x != me }
+    t.fields.each do |f|
+      if e = f.default
+        r = Hir::Refs.of_expr(program, e)
+        r.types.each { |x| DefIndex.add_type(program, x, mut kept) }
+        r.funcs.each { |g| kept << "f:#{keys[g.index]}" }
+      end
+    end
+    DefIndex.add(project, main, files, comments, "#{main.name}|#{t.name}", t.name, kind, decl.full, {DefIndex.hash([decl.own]), own_hash, own_hash}, CheckCache.sorted_unique(kept), mut rows)
+  end
+
+  private def self.func_row(project : Project, program : Hir::Program, main : LoadedDrop, d : Int64, i : Int64, f : Hir::FuncDef, files : Hash(Int64, Int64), comments : Hash(Int64, DocComments), keys : Array(String), tests : Hash(Int64, Int64), saved : CacheSaved?, full : Bool, mut rows : Array(IndexDef)) : Nil
+    return if f.drop != d
+    if m = program.main
+      return if m.index == i
+    end
+    return if !full && tests.has_key?(i)
+    return if i >= program.def_spans.size
+    sp = program.def_spans[i]
+    return if sp.nil?
+    return if !files.has_key?(sp.file)
+    whole = DefIndex.slice(project.map.file(sp.file).text, sp.start, sp.finish)
+    text_hash = ProjectPrint.text_hash(project.map, sp)
+    parts = DefIndex.split_header(whole)
+    kind = ""
+    name = ""
+    head = ""
+    if ti = tests[i]?
+      case program.tests[ti].kind
+      in Syntax::TestKind::Test then kind = "test"
+      in Syntax::TestKind::Property then kind = "property"
+      in Syntax::TestKind::Fuzz then kind = "fuzz"
+      end
+      name = "test #{Syntax::RustDebug.str(program.tests[ti].name)}"
+      head = DefIndex.without_test_name(parts[0])
+    else
+      case f.owner
+      in Hir::Owner::Free
+        kind = "def"
+        name = f.name
+      in Hir::Owner::Instance(t)
+        kind = "method"
+        name = "#{program.types[t.index].name}##{f.name}"
+      in Hir::Owner::Class(t)
+        kind = "class_method"
+        name = "#{program.types[t.index].name}.#{f.name}"
+      end
+      head = DefIndex.without_name(parts[0], f.name)
+    end
+    body_hash = DefIndex.trimmed_hash("body", parts[1])
+    sig_hash = DefIndex.hash([kind, DefIndex.collapsed(head)])
+    refs = DefIndex.saved_refs(saved, keys[i], text_hash)
+    if refs.nil?
+      if l = main.interface
+        refs = DefIndex.record_refs(l, keys[i], text_hash)
+      end
+    end
+    if refs.nil?
+      if full || !main.from_interface
+        refs = FuncRefs.func_refs(program, keys, Hir::FuncId.new(i))
+      else
+        refs = [] of String
+      end
+    end
+    DefIndex.add(project, main, files, comments, keys[i], name, kind, sp, {text_hash, body_hash, sig_hash}, refs, mut rows)
+  end
+
+  # What an interface file's record of `key` names, if its text hash is
+  # `text_hash`.
+  private def self.record_refs(l : IfaceLoaded, key : String, text_hash : String) : Array(String)?
+    l.records.each do |r|
+      if r[0] == key
+        return r[1].refs.clone if r[1].hash == text_hash
+        return nil
+      end
+    end
+    nil
+  end
+
+  private def self.const_row(project : Project, program : Hir::Program, main : LoadedDrop, d : Int64, c : Hir::ConstDef, files : Hash(Int64, Int64), decls : Hash(Int64, Hash(Int64, IndexDecl)), comments : Hash(Int64, DocComments), keys : Array(String), full : Bool, mut rows : Array(IndexDef)) : Nil
+    return if c.drop != d || c.hidden || !files.has_key?(c.span.file)
+    decl = DefIndex.decl_at(decls, c.span.file, c.span.start)
+    return if decl.nil?
+    full_text = DefIndex.slice(project.map.file(c.span.file).text, decl.full.start, decl.full.finish)
+    refs = [] of String
+    if v = c.value
+      r = Hir::Refs.of_expr(program, v)
+      r.types.each { |x| DefIndex.add_type(program, x, mut refs) }
+      r.funcs.each { |g| refs << "f:#{keys[g.index]}" }
+      r.consts.each do |k|
+        if !program.consts[k.index].hidden
+          refs << "c:#{program.drops[program.consts[k.index].drop]}|#{program.consts[k.index].name}"
+        end
+      end
+    end
+    DefIndex.add(project, main, files, comments, "#{main.name}|#{c.name}", c.name, "constant", decl.full, {DefIndex.hash([full_text]), DefIndex.trimmed_hash("body", decl.own), DefIndex.hash(["constant", DefIndex.collapsed(decl.own)])}, CheckCache.sorted_unique(refs), mut rows)
+  end
+
+  # The declaration whose name starts at `start` in file `file`.
+  private def self.decl_at(decls : Hash(Int64, Hash(Int64, IndexDecl)), file : Int64, start : Int64) : IndexDecl?
+    return nil if !decls.has_key?(file) || !decls[file].has_key?(start)
+    decls[file][start].clone
+  end
+
+  # How the check cache's records name definition `d` (its key without a
+  # `~2`).
+  def self.own_ref(d : IndexDef) : String
+    key = d.key
+    if k = d.key.byte_index("~")
+      key = d.key.byte_slice(0, k)
+    end
+    kind = "f"
+    if ["struct", "class", "module", "enum", "lib", "c_struct"].includes?(d.kind)
+      kind = "t"
+    elsif d.kind == "constant"
+      kind = "c"
+    end
+    "#{kind}:#{key}"
+  end
+
+  # `d`'s dependencies from its references, sorted.
+  def self.deps_of(d : IndexDef) : Array(IndexDep)
+    out = [] of IndexDep
+    if rs = d.refs
+      rs.each do |x|
+        if dep = DefIndex.dep_of(x)
+          out << dep
+        end
+      end
+    end
+    DefIndex.sorted_deps(out)
+  end
+
+  # The hash of everything a row holds but its place.
+  def self.content_hash(d : IndexDef) : String
+    h = Digest::Sha256.new
+    [d.name, d.kind, d.drop, d.text_hash, d.body_hash, d.signature_hash, d.definition_hash].each do |part|
+      h.update!(part)
+      h.update!("\u{0}")
+    end
+    if rs = d.refs
+      rs.each do |x|
+        h.update!(x)
+        h.update!("\u{0}")
+      end
+    end
+    Cache.hex(h.final).byte_slice(0, 20)
+  end
+
+  # A row's place as one text: file, span, bytes and doc comment lines.
+  def self.place_of(d : IndexDef) : String
+    doc = "-"
+    if x = d.doc
+      doc = "#{x[0]},#{x[1]}"
+    end
+    "#{d.file}\u{0}#{d.line},#{d.col},#{d.end_line},#{d.end_col}\u{0}#{d.start_byte},#{d.end_byte}\u{0}#{doc}"
+  end
+
+  # Each definition's hash (Rust's `definition_hashes`).
+  def self.definition_hashes(mut defs : Array(IndexDef), project : Project, mut known : Hash(String, String)) : Nil
+    n = defs.size
+    local = {} of String => Int64
+    k = 0
+    while k < n
+      local[DefIndex.own_ref(defs[k])] = k
+      k += 1
+    end
+    refs = [] of Array(String)
+    defs.each do |d|
+      if rs = d.refs
+        refs << rs.clone
+      else
+        refs << [] of String
+      end
+    end
+    targets = [] of Array(Int64)
+    edges = [] of Array(Int64)
+    refs.each do |r|
+      t = [] of Int64
+      e = [] of Int64
+      r.each do |x|
+        if j = local[x]?
+          t << j
+          e << j
+        else
+          t << -1
+        end
+      end
+      targets << t
+      edges << e
+    end
+    own = [] of String
+    defs.each { |d| own << DefIndex.hash([d.kind, d.signature_hash, d.body_hash]) }
+    # Names in other drops, each once: the name and its drop's version.
+    outside = {} of String => String
+    k = 0
+    while k < n
+      j = 0
+      while j < refs[k].size
+        x = refs[k][j]
+        if targets[k][j] < 0 && x.bytesize >= 2
+          rest = x.byte_slice(2, x.bytesize - 2)
+          drop = rest
+          if b = rest.byte_index("|")
+            drop = rest.byte_slice(0, b)
+          end
+          if drop != defs[k].drop && !outside.has_key?(x)
+            outside[x] = DefIndex.hash([x, DefIndex.version_of(project, drop, mut known)])
+          end
+        end
+        j += 1
+      end
+      k += 1
+    end
+    done = [] of String
+    n.times { done << "" }
+    DefIndex.components(edges).each do |group|
+      entries = [] of String
+      group.each do |m|
+        parts = [] of {Int64, String}
+        j = 0
+        while j < refs[m].size
+          at = targets[m][j]
+          if at >= 0 && group.includes?(at)
+            parts << {0_i64, own[at]}
+          elsif at >= 0
+            parts << {1_i64, done[at]}
+          elsif v = outside[refs[m][j]]?
+            parts << {3_i64, v}
+          else
+            parts << {2_i64, refs[m][j]}
+          end
+          j += 1
+        end
+        parts.sort! { |a, b| a[0] != b[0] ? a[0] <=> b[0] : a[1] <=> b[1] }
+        h = Digest::Sha256.new
+        h.update!(own[m])
+        parts.each do |p|
+          h.update!(String.from_bytes([p[0].to_u8]))
+          h.update!(p[1])
+          h.update!("\u{0}")
+        end
+        entries << Cache.hex(h.final).byte_slice(0, 20)
+      end
+      entries.sort!
+      all = ["group"]
+      entries.each { |e| all << e }
+      group_hash = DefIndex.hash(all)
+      group.each { |m| done[m] = DefIndex.hash(["definition", group_hash, own[m]]) }
+    end
+    k = 0
+    while k < n
+      defs[k].definition_hash = done[k]
+      k += 1
+    end
+  end
+
+  # Strongly connected components of a graph, each before any component
+  # that reaches it (dependencies first), without recursion (Tarjan's).
+  #
+  # ```rain
+  # DefIndex.components([[1_i64], [2_i64], [1_i64], [] of Int64]) # => [[1, 2], [0], [3]]
+  # ```
+  def self.components(edges : Array(Array(Int64))) : Array(Array(Int64))
+    n = edges.size
+    index = [] of Int64
+    low = [] of Int64
+    on_stack = [] of Bool
+    n.times do
+      index << -1
+      low << 0
+      on_stack << false
+    end
+    stack = [] of Int64
+    nxt = 0_i64
+    out = [] of Array(Int64)
+    root = 0
+    while root < n
+      if index[root] >= 0
+        root += 1
+        next
+      end
+      work_node = [root]
+      work_edge = [0_i64]
+      index[root] = nxt
+      low[root] = nxt
+      nxt += 1
+      stack << root
+      on_stack[root] = true
+      while !work_node.empty?
+        v = work_node[work_node.size - 1]
+        e = work_edge[work_edge.size - 1]
+        if e < edges[v].size
+          w = edges[v][e]
+          work_edge[work_edge.size - 1] = e + 1
+          if index[w] < 0
+            index[w] = nxt
+            low[w] = nxt
+            nxt += 1
+            stack << w
+            on_stack[w] = true
+            work_node << w
+            work_edge << 0
+          elsif on_stack[w]
+            low[v] = index[w] if index[w] < low[v]
+          end
+        else
+          work_node.pop!
+          work_edge.pop!
+          if !work_node.empty?
+            u = work_node[work_node.size - 1]
+            low[u] = low[v] if low[v] < low[u]
+          end
+          if low[v] == index[v]
+            group = [] of Int64
+            while !stack.empty?
+              w = stack[stack.size - 1]
+              stack.pop!
+              on_stack[w] = false
+              group << w
+              break if w == v
+            end
+            group.sort!
+            out << group
+          end
+        end
+      end
+      root += 1
+    end
+    out
+  end
+
+  # ---------------------------------------------------------------
+  # The database.
+
+  # Where the index of the project at `path` is: Rain's cache, under the
+  # hash of the drop's folder (or a lone file's path).
+  def self.db_path(path : String) : String
+    root = Drops.project_root(path)
+    if Paths.dir?(root)
+      if m = Drops.find_manifest(root)
+        root = Paths.dir_of(m)
+      end
+    end
+    DefIndex.db_at(root)
+  end
+
+  # The index of a loaded project: its drop's folder, or its one file.
+  def self.db_of(project : Project) : String?
+    return nil if project.drops.empty?
+    if r = project.drops[0].root
+      return DefIndex.db_at(r)
+    end
+    return nil if project.drops[0].files.empty?
+    DefIndex.db_at(project.drops[0].files[0].path)
+  end
+
+  # The database file for the folder or file `root`.
+  def self.db_at(root : String) : String
+    r = root.empty? ? "." : root.clone
+    abs = r
+    if c = Paths.canonicalize(r)
+      abs = c
+    end
+    Paths.join(Paths.join(Paths.join(Native.cache_dir, "index"), DefIndex.hash([abs])), "index.db")
+  end
+
+  # The tables (Rust's `TABLES`).
+  def self.tables : String
+    <<-'SQL'
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS files (
+      path TEXT PRIMARY KEY,
+      drop_name TEXT NOT NULL,
+      text_hash TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS definitions (
+      key TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      drop_name TEXT NOT NULL,
+      file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+      line INTEGER NOT NULL,
+      col INTEGER NOT NULL,
+      end_line INTEGER NOT NULL,
+      end_col INTEGER NOT NULL,
+      start_byte INTEGER NOT NULL,
+      end_byte INTEGER NOT NULL,
+      doc_line INTEGER,
+      doc_end_line INTEGER,
+      text_hash TEXT NOT NULL,
+      body_hash TEXT NOT NULL,
+      signature_hash TEXT NOT NULL,
+      definition_hash TEXT NOT NULL,
+      content_hash TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS definitions_by_file ON definitions(file, start_byte);
+    CREATE INDEX IF NOT EXISTS definitions_by_name ON definitions(name);
+    CREATE TABLE IF NOT EXISTS dependencies (
+      from_key TEXT NOT NULL REFERENCES definitions(key) ON DELETE CASCADE,
+      to_drop TEXT NOT NULL,
+      to_kind TEXT NOT NULL,
+      to_name TEXT NOT NULL,
+      PRIMARY KEY (from_key, to_drop, to_kind, to_name)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS dependencies_to ON dependencies(to_drop, to_kind, to_name);
+    CREATE TABLE IF NOT EXISTS test_results (
+      test TEXT NOT NULL,
+      flags TEXT NOT NULL,
+      compiler TEXT NOT NULL,
+      inputs_hash TEXT NOT NULL,
+      passed INTEGER NOT NULL,
+      output TEXT NOT NULL,
+      files TEXT NOT NULL DEFAULT '',
+      UNIQUE (test, flags, compiler, inputs_hash)
+    );
+    CREATE TABLE IF NOT EXISTS test_inputs (
+      test TEXT NOT NULL,
+      flags TEXT NOT NULL,
+      input TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (test, flags, input)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS test_inputs_by_input ON test_inputs(input);
+    SQL
+  end
+
+  # The versions definitions had before they changed, kept for `rain
+  # ripple` (Rust's `PREVIOUS_TABLE`).
+  def self.previous_table : String
+    <<-'SQL'
+    CREATE TABLE IF NOT EXISTS previous (
+      key TEXT PRIMARY KEY,
+      present INTEGER NOT NULL,
+      name TEXT,
+      kind TEXT,
+      file TEXT,
+      line INTEGER,
+      col INTEGER,
+      end_line INTEGER,
+      end_col INTEGER,
+      body_hash TEXT,
+      signature_hash TEXT,
+      definition_hash TEXT,
+      deps TEXT
+    ) WITHOUT ROWID;
+    SQL
+  end
+
+  # What `rain ripple` keeps of the dependency drops (Rust's
+  # `DEP_TABLES`).
+  def self.dep_tables_sql : String
+    <<-'SQL'
+    CREATE TABLE IF NOT EXISTS dep_drops (
+      drop_name TEXT PRIMARY KEY,
+      version TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS dep_definitions (
+      key TEXT PRIMARY KEY,
+      drop_name TEXT NOT NULL,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      file TEXT NOT NULL,
+      line INTEGER NOT NULL,
+      col INTEGER NOT NULL,
+      end_line INTEGER NOT NULL,
+      end_col INTEGER NOT NULL,
+      body_hash TEXT NOT NULL,
+      signature_hash TEXT NOT NULL,
+      deps TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS dep_definitions_by_drop ON dep_definitions(drop_name);
+    CREATE TABLE IF NOT EXISTS previous_dep_drops (
+      drop_name TEXT PRIMARY KEY,
+      version TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS previous_dep_definitions (
+      key TEXT PRIMARY KEY,
+      drop_name TEXT NOT NULL,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      file TEXT NOT NULL,
+      line INTEGER NOT NULL,
+      col INTEGER NOT NULL,
+      end_line INTEGER NOT NULL,
+      end_col INTEGER NOT NULL,
+      body_hash TEXT NOT NULL,
+      signature_hash TEXT NOT NULL,
+      deps TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS previous_dep_definitions_by_drop ON previous_dep_definitions(drop_name);
+    SQL
+  end
+
+  # The dependency tables without the kept ones, each `dep_` table named
+  # `{prefix}dep_` (`rain ripple`'s `start_dep_drops`).
+  def self.dep_tables(prefix : String) : String
+    out = [] of String
+    DefIndex.dep_tables_sql.split(";\n").each do |t|
+      out << t.gsub("dep_", "#{prefix}dep_") if !t.includes?("previous_")
+    end
+    out.join(";\n")
+  end
+
+  # The versions in table `{prefix}dep_drops` (none if it isn't there),
+  # sorted by name.
+  def self.read_dep_versions(db : Sqlite::Db, prefix : String) : Hir::SortedMap(String, String)
+    out = Hir::SortedMap(String, String).new
+    rows = db.query("SELECT drop_name, version FROM #{prefix}dep_drops", [] of Sqlite::SqlValue)
+    if rows.is_a?(Array(Sqlite::Row))
+      rows.each { |r| out[r.text(0)] = r.text(1) }
+    end
+    out
+  end
+
+  # A definition as a stored dependency row has it.
+  private def self.dep_row(r : Sqlite::Row) : IndexDef
+    d = IndexDef.new(key: r.text(0), drop: r.text(1), name: r.text(2), kind: r.text(3), file: r.text(4))
+    d.line = r.int(5)
+    d.col = r.int(6)
+    d.end_line = r.int(7)
+    d.end_col = r.int(8)
+    d.body_hash = r.text(9)
+    d.signature_hash = r.text(10)
+    d.deps = DefIndex.deps_from_text(r.text(11))
+    d
+  end
+
+  # The definitions of `drops` in table `{prefix}dep_definitions`.
+  def self.read_dep_defs(db : Sqlite::Db, prefix : String, drops : Array(String)) : Array(IndexDef) | Sqlite::SqlError
+    out = [] of IndexDef
+    drops.each do |name|
+      rows = try db.query("SELECT key, drop_name, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, deps FROM #{prefix}dep_definitions WHERE drop_name = ?1 ORDER BY key", [name] of Sqlite::SqlValue)
+      rows.each { |r| out << DefIndex.dep_row(r) }
+    end
+    out
+  end
+
+  # Writes drop `drop`'s version and definitions into the `{prefix}`
+  # tables, replacing what they held of it.
+  def self.write_dep_drop(db : Sqlite::Db, prefix : String, drop : String, version : String, defs : Array(IndexDef)) : Nil | Sqlite::SqlError
+    try db.exec("DELETE FROM #{prefix}dep_definitions WHERE drop_name = ?1", [drop.clone] of Sqlite::SqlValue)
+    defs.each do |d|
+      args = [d.key, drop.clone, d.name, d.kind, d.file, d.line, d.col, d.end_line, d.end_col, d.body_hash, d.signature_hash, DefIndex.deps_to_text(d.deps)] of Sqlite::SqlValue
+      try db.exec("INSERT OR REPLACE INTO #{prefix}dep_definitions (key, drop_name, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, deps) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", args)
+    end
+    try db.exec("INSERT OR REPLACE INTO #{prefix}dep_drops (drop_name, version) VALUES (?1, ?2)", [drop.clone, version.clone] of Sqlite::SqlValue)
+    nil
+  end
+
+  # Removes drop `drop` from the `{prefix}` tables.
+  def self.remove_dep_drop(db : Sqlite::Db, prefix : String, drop : String) : Nil | Sqlite::SqlError
+    try db.exec("DELETE FROM #{prefix}dep_definitions WHERE drop_name = ?1", [drop.clone] of Sqlite::SqlValue)
+    try db.exec("DELETE FROM #{prefix}dep_drops WHERE drop_name = ?1", [drop.clone] of Sqlite::SqlValue)
+    nil
+  end
+
+  # Dependencies as one text: a line per dependency, its drop, kind and
+  # name split by tabs.
+  def self.deps_to_text(deps : Array(IndexDep)) : String
+    lines = [] of String
+    deps.each { |d| lines << "#{d.drop}\t#{d.kind}\t#{d.name}" }
+    lines.join("\n")
+  end
+
+  # `deps_to_text`'s text as dependencies, sorted.
+  def self.deps_from_text(text : String) : Array(IndexDep)
+    out = [] of IndexDep
+    DefIndex.lines(text).each do |l|
+      a = l.byte_index("\t")
+      next if a.nil?
+      rest = l.byte_slice(a + 1, l.bytesize - a - 1)
+      b = rest.byte_index("\t")
+      next if b.nil?
+      out << IndexDep.new(drop: l.byte_slice(0, a), kind: rest.byte_slice(0, b), name: rest.byte_slice(b + 1, rest.bytesize - b - 1))
+    end
+    DefIndex.sorted_deps(out)
+  end
+
+  # The value of a query's first row's first column, or nil.
+  def self.scalar(db : Sqlite::Db, sql : String, args : Array(Sqlite::SqlValue)) : String?
+    r = db.query_one(sql, args)
+    if r.is_a?(Sqlite::Row)
+      return r.text_or_nil(0)
+    end
+    nil
+  end
+
+  # Opens (making it if needed) the database at `file` for writing, with
+  # today's schema.
+  def self.open_write(file : String) : Sqlite::Db | Sqlite::SqlError
+    dir = Paths.dir_of(file)
+    _ = Dir.mkdir_p(dir)
+    Cache.used(dir)
+    db = try Sqlite::Db.open(file, read_only: false)
+    db.busy_timeout(2000)
+    try db.exec_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
+    schema = DefIndex.scalar(db, "SELECT value FROM meta WHERE key = 'schema'", [] of Sqlite::SqlValue)
+    if schema != DefIndex::SCHEMA.to_s
+      # Another version's tables (or none): made again, empty.
+      try db.exec_batch("BEGIN")
+      sql = ""
+      ["dependencies", "definitions", "files", "test_inputs", "test_results", "previous", "dep_drops", "dep_definitions", "previous_dep_drops", "previous_dep_definitions", "meta"].each do |t|
+        sql << "DROP TABLE IF EXISTS #{t};\n"
+      end
+      sql << DefIndex.tables
+      made = db.exec_batch(sql)
+      if made.is_a?(Sqlite::SqlError)
+        _ = db.exec_batch("ROLLBACK")
+        return made
+      end
+      put = db.exec("INSERT INTO meta (key, value) VALUES ('schema', ?1)", [DefIndex::SCHEMA.to_s] of Sqlite::SqlValue)
+      if put.is_a?(Sqlite::SqlError)
+        _ = db.exec_batch("ROLLBACK")
+        return put
+      end
+      try db.exec_batch("COMMIT")
+    end
+    try db.exec_batch(DefIndex.previous_table)
+    try db.exec_batch(DefIndex.dep_tables_sql)
+    db
+  end
+
+  # Opens the database at `file` to read: nil if there's none, or it has
+  # another schema.
+  def self.open_read(file : String) : Sqlite::Db?
+    return nil if !File.exists?(file)
+    Cache.used(Paths.dir_of(file))
+    db = Sqlite::Db.open(file, read_only: true)
+    return nil if db.is_a?(Sqlite::SqlError)
+    db.busy_timeout(2000)
+    return nil if !DefIndex.plain_tables(db)
+    schema = db.query_one("SELECT value FROM meta WHERE key = 'schema'", [] of Sqlite::SqlValue)
+    return nil if schema.is_a?(Sqlite::SqlError)
+    if schema.is_a?(Sqlite::Row)
+      return db if schema.text_or_nil(0) == DefIndex::SCHEMA.to_s
+    end
+    nil
+  end
+
+  # Readies a database that may not be one Rain wrote for reading, and
+  # says whether reading it runs only what Rain's own tables would: no
+  # views, triggers, virtual tables or generated columns.
+  def self.plain_tables(db : Sqlite::Db) : Bool
+    return false if !db.exec_batch("PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;").nil?
+    r = db.query_one("SELECT count(*) FROM sqlite_schema WHERE type NOT IN ('table', 'index') OR (type = 'table' AND (upper(sql) LIKE 'CREATE VIRTUAL%' OR upper(sql) LIKE '%GENERATED%' OR upper(sql) LIKE '% AS (%' OR upper(sql) LIKE '% AS(%'))", [] of Sqlite::SqlValue)
+    if r.is_a?(Sqlite::Row)
+      return !r.null?(0) && r.int(0) == 0
+    end
+    false
+  end
+
+  # SQLite's `data_version`.
+  def self.data_version(db : Sqlite::Db) : Int64 | Sqlite::SqlError
+    r = try db.query_one("PRAGMA data_version", [] of Sqlite::SqlValue)
+    if r.is_a?(Sqlite::Row)
+      return r.int(0)
+    end
+    0_i64
+  end
+
+  # What `db` holds now (Rust's `read_rows`).
+  def self.read_rows(db : Sqlite::Db) : IndexOld | Sqlite::SqlError
+    old = IndexOld.new
+    rows = try db.query("SELECT key, content_hash, file, line, col, end_line, end_col, start_byte, end_byte, doc_line, doc_end_line FROM definitions", [] of Sqlite::SqlValue)
+    rows.each do |r|
+      doc = "-"
+      doc = "#{r.int(9)},#{r.int(10)}" if !r.null?(9) && !r.null?(10)
+      place = "#{r.text(2)}\u{0}#{r.int(3)},#{r.int(4)},#{r.int(5)},#{r.int(6)}\u{0}#{r.int(7)},#{r.int(8)}\u{0}#{doc}"
+      old.defs[r.text(0)] = {r.text(1), place}
+    end
+    files = try db.query("SELECT path, text_hash FROM files", [] of Sqlite::SqlValue)
+    files.each { |r| old.files[r.text(0)] = r.text(1) }
+    old.version = try DefIndex.data_version(db)
+    old
+  end
+
+  # Writes `index` into the database, in one transaction, changing only
+  # what differs (Rust's `write`): how many definitions were written and
+  # how many moved, or why it couldn't.
+  def self.write(db : Sqlite::Db, own old : IndexOld, index : IndexBuilt, print : String, inputs : String, drops : String, deps : IndexDepUpdate) : {Int64, Int64} | String
+    began = db.exec_batch("BEGIN IMMEDIATE")
+    return began.message.clone if began.is_a?(Sqlite::SqlError)
+    got = DefIndex.write_in(db, old, index, print, inputs, drops, deps)
+    if got.is_a?(Sqlite::SqlError)
+      _ = db.exec_batch("ROLLBACK")
+      return got.message.clone
+    end
+    done = db.exec_batch("COMMIT")
+    if done.is_a?(Sqlite::SqlError)
+      _ = db.exec_batch("ROLLBACK")
+      return done.message.clone
+    end
+    got
+  end
+
+  private def self.write_in(db : Sqlite::Db, own old0 : IndexOld, index : IndexBuilt, print : String, inputs : String, drops : String, deps : IndexDepUpdate) : {Int64, Int64} | Sqlite::SqlError
+    # Another process may have written since: then compare with what's
+    # there now.
+    now = try DefIndex.data_version(db)
+    was_version = old0.version
+    old = old0
+    if now != was_version
+      old = try DefIndex.read_rows(db)
+    end
+    written = 0_i64
+    moved_n = 0_i64
+    # A fresh index has no history: only changes to rows it already held
+    # are kept in `previous`.
+    history = !old.defs.empty?
+    keep_old = "INSERT OR IGNORE INTO previous (key, present, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, definition_hash, deps) SELECT key, 1, name, kind, file, line, col, end_line, end_col, body_hash, signature_hash, definition_hash, (SELECT group_concat(to_drop || char(9) || to_kind || char(9) || to_name, char(10)) FROM dependencies WHERE from_key = ?1) FROM definitions WHERE key = ?1"
+    keep_new = "INSERT OR IGNORE INTO previous (key, present) VALUES (?1, 0)"
+    # Files: gone ones take their rows with them.
+    old.files.keys.each do |p|
+      gone = true
+      index.files.each { |f| gone = false if f[0] == p }
+      try db.exec("DELETE FROM files WHERE path = ?1", [p] of Sqlite::SqlValue) if gone
+    end
+    index.files.each do |f|
+      if old.files[f[0]]? != f[1]
+        try db.exec("INSERT INTO files (path, drop_name, text_hash) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET text_hash = excluded.text_hash, drop_name = excluded.drop_name", [f[0], index.drop, f[1]] of Sqlite::SqlValue)
+      end
+    end
+    new_keys = Set(String).new
+    index.defs.each { |d| new_keys << d.key }
+    # The old keys in key order, as Rust's `BTreeMap` iterates them.
+    old_keys = [] of String
+    old.defs.each { |k, _| old_keys << k }
+    old_keys.sort!
+    old_keys.each do |k|
+      if !new_keys.includes?(k)
+        try db.exec(keep_old, [k] of Sqlite::SqlValue) if history
+        try db.exec("DELETE FROM definitions WHERE key = ?1", [k] of Sqlite::SqlValue)
+        written += 1
+      end
+    end
+    index.defs.each do |d|
+      content = DefIndex.content_hash(d)
+      place = DefIndex.place_of(d)
+      doc_a : Sqlite::SqlValue = nil
+      doc_b : Sqlite::SqlValue = nil
+      if x = d.doc
+        doc_a = x[0]
+        doc_b = x[1]
+      end
+      skip = false
+      if o = old.defs[d.key]?
+        if o[0] == content
+          if o[1] != place
+            try db.exec("UPDATE definitions SET file = ?2, line = ?3, col = ?4, end_line = ?5, end_col = ?6, start_byte = ?7, end_byte = ?8, doc_line = ?9, doc_end_line = ?10 WHERE key = ?1", [d.key, d.file, d.line, d.col, d.end_line, d.end_col, d.start_byte, d.end_byte, doc_a, doc_b] of Sqlite::SqlValue)
+            moved_n += 1
+          end
+          skip = true
+        else
+          try db.exec(keep_old, [d.key] of Sqlite::SqlValue) if history
+          try db.exec("DELETE FROM definitions WHERE key = ?1", [d.key] of Sqlite::SqlValue)
+        end
+      elsif history
+        try db.exec(keep_new, [d.key] of Sqlite::SqlValue)
+      end
+      if !skip
+        written += 1
+        try db.exec("INSERT INTO definitions (key, name, kind, drop_name, file, line, col, end_line, end_col, start_byte, end_byte, doc_line, doc_end_line, text_hash, body_hash, signature_hash, definition_hash, content_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)", [d.key, d.name, d.kind, d.drop, d.file, d.line, d.col, d.end_line, d.end_col, d.start_byte, d.end_byte, doc_a, doc_b, d.text_hash, d.body_hash, d.signature_hash, d.definition_hash, content] of Sqlite::SqlValue)
+        DefIndex.deps_of(d).each do |x|
+          try db.exec("INSERT OR IGNORE INTO dependencies (from_key, to_drop, to_kind, to_name) VALUES (?1, ?2, ?3, ?4)", [d.key, x.drop, x.kind, x.name] of Sqlite::SqlValue)
+        end
+      end
+    end
+    # The dependency drops' source hashes, and (for `rain ripple`) the
+    # ones from before they first changed.
+    if history
+      if was = DefIndex.scalar(db, "SELECT value FROM meta WHERE key = 'drops'", [] of Sqlite::SqlValue)
+        if was != drops
+          try db.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('previous_drops', ?1)", [was] of Sqlite::SqlValue)
+        end
+      end
+    end
+    # The dependency drops: a changed one's rows from before its first
+    # change since `rain ripple` last took them are kept.
+    was_v = DefIndex.read_dep_versions(db, "")
+    deps.fresh.each do |x|
+      if v = was_v[x[0]]?
+        try DefIndex.keep_dep(db, x[0], v) if v != x[1]
+      end
+      try DefIndex.write_dep_drop(db, "", x[0], x[1], x[2])
+    end
+    k = 0
+    while k < was_v.keys.size
+      name = was_v.keys[k]
+      if !deps.current.includes?(name)
+        try DefIndex.keep_dep(db, name, was_v.values[k])
+        try DefIndex.remove_dep_drop(db, "", name)
+      end
+      k += 1
+    end
+    [{"inputs", inputs.clone}, {"drop", index.drop}, {"fingerprint", print.clone}, {"drops", drops.clone}].each do |kv|
+      try db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [kv[0], kv[1]] of Sqlite::SqlValue)
+    end
+    {written, moved_n}
+  end
+
+  # Keeps drop `name`'s rows from before its first change (Rust's `keep`).
+  private def self.keep_dep(db : Sqlite::Db, name : String, version : String) : Nil | Sqlite::SqlError
+    n = try db.exec("INSERT OR IGNORE INTO previous_dep_drops (drop_name, version) VALUES (?1, ?2)", [name.clone, version.clone] of Sqlite::SqlValue)
+    if n == 1
+      try db.exec("INSERT OR REPLACE INTO previous_dep_definitions SELECT * FROM dep_definitions WHERE drop_name = ?1", [name.clone] of Sqlite::SqlValue)
+    end
+    nil
+  end
+
+  # A drop's version as `inputs_of` and `dep_versions` count it.
+  private def self.loaded_version(project : Project, d : LoadedDrop, std_by_compiler : Bool) : String
+    if d.from_interface
+      if i = d.interface
+        return i.header.source_hash.clone
+      end
+    end
+    return ProjectPrint.compiler_id if std_by_compiler && d.std
+    Iface.source_hash(project.map, d)
+  end
+
+  # The hash of everything the index of `project` is worked out from, and
+  # the dependency drops' names and source hashes, one per line.
+  def self.inputs_of(project : Project, print : String) : {String, String}?
+    return nil if project.drops.empty?
+    parts = ["schema #{DefIndex::SCHEMA}", "print #{print}", "drop #{project.drops[0].name}"]
+    project.drops[0].files.each do |f|
+      parts << "file #{DefIndex.rel(f.path, project.drops[0].root)} #{DefIndex.hash([project.map.file(f.id).text])}"
+    end
+    drops = [] of String
+    k = 1
+    while k < project.drops.size
+      DefIndex.input_part(project, project.drops[k], mut parts, mut drops)
+      k += 1
+    end
+    if c = project.core
+      DefIndex.input_part(project, c, mut parts, mut drops)
+    end
+    drops.sort!
+    parts << "core #{ProjectPrint.compiler_id}" if project.core.nil?
+    {DefIndex.hash(parts), drops.join("\n")}
+  end
+
+  private def self.input_part(project : Project, d : LoadedDrop, mut parts : Array(String), mut drops : Array(String)) : Nil
+    v = DefIndex.loaded_version(project, d, std_by_compiler: true)
+    drops << "#{d.name} #{v}" if !d.std
+    parts << "dep #{d.name} #{v}"
+  end
+
+  # Every dependency drop's (not the `test/` folder's) name and version
+  # for `dep_drops`, sorted, each once.
+  def self.dep_versions(project : Project) : Array({String, String})
+    out = [] of {String, String}
+    k = 1
+    while k < project.drops.size
+      out << {project.drops[k].name, DefIndex.loaded_version(project, project.drops[k], std_by_compiler: false)} if !project.drops[k].tests
+      k += 1
+    end
+    if c = project.core
+      out << {c.name, DefIndex.loaded_version(project, c, std_by_compiler: false)} if !c.tests
+    end
+    out.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+    uniq = [] of {String, String}
+    out.each { |x| uniq << x.clone if uniq.empty? || uniq[uniq.size - 1][0] != x[0] }
+    uniq
+  end
+
+  # After a clean check: works the index out and writes it (unless
+  # `RAIN_INDEX=0`). Errors are noted with `RAIN_TIMINGS=1` only.
+  def self.update(project : Project, program : Hir::Program, saved : CacheSaved, print : String) : Nil
+    return if !DefIndex.enabled
+    file = DefIndex.db_of(project)
+    return if file.nil?
+    got = DefIndex.inputs_of(project, print)
+    return if got.nil?
+    inputs = got[0]
+    drops = got[1]
+    known = Hir::SortedMap(String, String).new
+    if prior = DefIndex.open_read(file)
+      if DefIndex.meta(prior, "inputs") == inputs && !DefIndex.meta(prior, "drops").nil?
+        CheckCmd.timing_note("index: unchanged")
+        return
+      end
+      known = DefIndex.read_dep_versions(prior, "")
+    end
+    t = Os.clock_mono
+    index = DefIndex.build(project, program, saved)
+    t = CheckCmd.timing("index", t)
+    return if index.nil?
+    deps = IndexDepUpdate.new
+    DefIndex.dep_versions(project).each do |x|
+      deps.current << x[0]
+      next if known[x[0]]? == x[1]
+      k = 1
+      while k < project.drops.size
+        if project.drops[k].name == x[0]
+          if defs = DefIndex.collect(project, program, project.drops[k], saved, full: false)
+            deps.fresh << {x[0], x[1], defs}
+          end
+          break
+        end
+        k += 1
+      end
+      if k >= project.drops.size
+        if c = project.core
+          if c.name == x[0]
+            if defs = DefIndex.collect(project, program, c, saved, full: false)
+              deps.fresh << {x[0], x[1], defs}
+            end
+          end
+        end
+      end
+    end
+    t = CheckCmd.timing("index dependencies", t)
+    db = DefIndex.open_write(file)
+    if db.is_a?(Sqlite::SqlError)
+      CheckCmd.timing_note("index not updated: #{db.message}")
+      return
+    end
+    old = DefIndex.read_rows(db)
+    if old.is_a?(Sqlite::SqlError)
+      CheckCmd.timing_note("index not updated: #{old.message}")
+      return
+    end
+    res = DefIndex.write(db, old, index, print, inputs, drops, deps)
+    CheckCmd.timing("index write", t)
+    if res.is_a?(String)
+      CheckCmd.timing_note("index not updated: #{res}")
+    else
+      CheckCmd.timing_note("index: #{res[0]} definitions written, #{res[1]} moved")
+    end
+  end
+
+  # Whether the index is kept (`RAIN_INDEX=0` turns it off).
+  def self.enabled : Bool
+    if v = ENV["RAIN_INDEX"]?
+      return v != "0"
+    end
+    true
+  end
+
+  # Every file the database's rows were worked out from: its path and
+  # text hash, sorted by path.
+  def self.read_files(db : Sqlite::Db) : Array({String, String}) | Sqlite::SqlError
+    rows = try db.query("SELECT path, text_hash FROM files ORDER BY path", [] of Sqlite::SqlValue)
+    out = [] of {String, String}
+    rows.each { |r| out << {r.text(0), r.text(1)} }
+    out
+  end
+
+  # Every definition in the database, sorted by file and position.
+  def self.read_defs(db : Sqlite::Db) : Array(IndexDef) | Sqlite::SqlError
+    deps = {} of String => Array(IndexDep)
+    drows = try db.query("SELECT from_key, to_drop, to_kind, to_name FROM dependencies ORDER BY from_key, to_drop, to_kind, to_name", [] of Sqlite::SqlValue)
+    drows.each do |r|
+      k = r.text(0)
+      if !deps.has_key?(k)
+        deps[k] = [] of IndexDep
+      end
+      list = deps[k].clone
+      list << IndexDep.new(drop: r.text(1), kind: r.text(2), name: r.text(3))
+      deps[k] = list
+    end
+    rows = try db.query("SELECT key, name, kind, drop_name, file, line, col, end_line, end_col, start_byte, end_byte, doc_line, doc_end_line, text_hash, body_hash, signature_hash, definition_hash FROM definitions ORDER BY file, start_byte, key", [] of Sqlite::SqlValue)
+    out = [] of IndexDef
+    rows.each do |r|
+      d = IndexDef.new(key: r.text(0), name: r.text(1), kind: r.text(2), drop: r.text(3), file: r.text(4))
+      d.line = r.int(5)
+      d.col = r.int(6)
+      d.end_line = r.int(7)
+      d.end_col = r.int(8)
+      d.start_byte = r.int(9)
+      d.end_byte = r.int(10)
+      d.doc = {r.int(11), r.int(12)} if !r.null?(11) && !r.null?(12)
+      d.text_hash = r.text(13)
+      d.body_hash = r.text(14)
+      d.signature_hash = r.text(15)
+      d.definition_hash = r.text(16)
+      if l = deps[d.key]?
+        d.deps = l.clone
+      end
+      out << d
+    end
+    out
+  end
+
+  # A value of `meta`.
+  def self.meta(db : Sqlite::Db, key : String) : String? = DefIndex.scalar(db, "SELECT value FROM meta WHERE key = ?1", [key.clone] of Sqlite::SqlValue)
+
+  # A span as the listing has it.
+  def self.span_json(d : IndexDef) : JsonValue
+    JsonValue::Obj([{"line", JsonValue::Int(d.line)}, {"col", JsonValue::Int(d.col)}, {"end_line", JsonValue::Int(d.end_line)}, {"end_col", JsonValue::Int(d.end_col)}])
+  end
+
+  # A dependency as JSON.
+  def self.dep_json(x : IndexDep) : JsonValue
+    JsonValue::Obj([{"drop", JsonValue::Str(x.drop)}, {"kind", JsonValue::Str(x.kind)}, {"name", JsonValue::Str(x.name)}])
+  end
+
+  # A definition as the JSON listing has it.
+  def self.def_json(d : IndexDef) : JsonValue
+    doc = JsonValue::Null
+    if x = d.doc
+      doc = JsonValue::Obj([{"line", JsonValue::Int(x[0])}, {"end_line", JsonValue::Int(x[1])}])
+    end
+    deps = [] of JsonValue
+    d.deps.each { |x| deps << DefIndex.dep_json(x) }
+    JsonValue::Obj([
+      {"key", JsonValue::Str(d.key)},
+      {"name", JsonValue::Str(d.name)},
+      {"kind", JsonValue::Str(d.kind)},
+      {"drop", JsonValue::Str(d.drop)},
+      {"file", JsonValue::Str(d.file)},
+      {"span", DefIndex.span_json(d)},
+      {"doc", doc},
+      {"text_hash", JsonValue::Str(d.text_hash)},
+      {"body_hash", JsonValue::Str(d.body_hash)},
+      {"signature_hash", JsonValue::Str(d.signature_hash)},
+      {"definition_hash", JsonValue::Str(d.definition_hash)},
+      {"dependencies", JsonValue::Arr(deps)},
+    ])
+  end
+
+  # A string field of a JSON object, or nil.
+  def self.jstr(v : Json::Any, k : String) : String?
+    if h = v.as_h_or_nil
+      if x = h[k]?
+        return x.as_s_or_nil
+      end
+    end
+    nil
+  end
+
+  # A field of a JSON object, or nil.
+  def self.jget(v : Json::Any, k : String) : Json::Any?
+    if h = v.as_h_or_nil
+      if x = h[k]?
+        return x.clone
+      end
+    end
+    nil
+  end
+
+  # serde_json's `as_u64` of field `k`, cut to 32 bits as Rust's `as u32`.
+  def self.ju32(v : Json::Any, k : String) : Int64?
+    if x = DefIndex.jget(v, k)
+      if n = x.as_i_or_nil
+        return n & 4294967295_i64 if n >= 0
+      end
+    end
+    nil
+  end
+
+  # A definition from the JSON listing.
+  def self.def_from_json(v : Json::Any) : IndexDef?
+    key = DefIndex.jstr(v, "key")
+    name = DefIndex.jstr(v, "name")
+    kind = DefIndex.jstr(v, "kind")
+    drop = DefIndex.jstr(v, "drop")
+    file = DefIndex.jstr(v, "file")
+    return nil if key.nil? || name.nil? || kind.nil? || drop.nil? || file.nil?
+    span = DefIndex.jget(v, "span")
+    return nil if span.nil?
+    l = DefIndex.ju32(span, "line")
+    c = DefIndex.ju32(span, "col")
+    el = DefIndex.ju32(span, "end_line")
+    ec = DefIndex.ju32(span, "end_col")
+    return nil if l.nil? || c.nil? || el.nil? || ec.nil?
+    d = IndexDef.new(key: key, name: name, kind: kind, drop: drop, file: file)
+    d.line = l
+    d.col = c
+    d.end_line = el
+    d.end_col = ec
+    if dv = DefIndex.jget(v, "doc")
+      if !DefIndex.null?(dv)
+        a = DefIndex.ju32(dv, "line")
+        b = DefIndex.ju32(dv, "end_line")
+        return nil if a.nil? || b.nil?
+        d.doc = {a, b}
+      end
+    end
+    th = DefIndex.jstr(v, "text_hash")
+    bh = DefIndex.jstr(v, "body_hash")
+    sh = DefIndex.jstr(v, "signature_hash")
+    dh = DefIndex.jstr(v, "definition_hash")
+    return nil if th.nil? || bh.nil? || sh.nil? || dh.nil?
+    d.text_hash = th
+    d.body_hash = bh
+    d.signature_hash = sh
+    d.definition_hash = dh
+    list = DefIndex.jget(v, "dependencies")
+    return nil if list.nil?
+    arr = list.as_a_or_nil
+    return nil if arr.nil?
+    deps = [] of IndexDep
+    arr.each do |x|
+      xd = DefIndex.jstr(x, "drop")
+      xk = DefIndex.jstr(x, "kind")
+      xn = DefIndex.jstr(x, "name")
+      return nil if xd.nil? || xk.nil? || xn.nil?
+      deps << IndexDep.new(drop: xd, kind: xk, name: xn)
+    end
+    d.deps = deps
+    d
+  end
+
+  # Whether a JSON value is `null`.
+  def self.null?(v : Json::Any) : Bool
+    case v
+    in Json::Any::Null then return true
+    else
+    end
+    false
+  end
+
+  # The JSON listing of `defs`, made from `files`.
+  def self.listing_json(drop : String, files : Array({String, String}), defs : Array(IndexDef)) : JsonValue
+    fs = [] of JsonValue
+    files.each { |f| fs << JsonValue::Obj([{"path", JsonValue::Str(f[0])}, {"text_hash", JsonValue::Str(f[1])}]) }
+    ds = [] of JsonValue
+    defs.each { |d| ds << DefIndex.def_json(d) }
+    JsonValue::Obj([
+      {"version", JsonValue::Int(DefIndex::LISTING_VERSION)},
+      {"format", JsonValue::Str("rain-definitions")},
+      {"drop", JsonValue::Str(drop.clone)},
+      {"files", JsonValue::Arr(fs)},
+      {"definitions", JsonValue::Arr(ds)},
+    ])
+  end
+
+  # Rust's io::Error text for a failed read of `path`.
+  def self.io_text(e : IoError) : String
+    case e.kind
+    when IoError::Kind::NotFound then "No such file or directory (os error 2)"
+    when IoError::Kind::PermissionDenied then "Permission denied (os error 13)"
+    else
+      Paths.io_reason(e)
+    end
+  end
+
+  # Whether `file` is a SQLite database, from its first bytes; an error
+  # for anything but a plain file.
+  def self.is_sqlite(file : String) : Bool | String
+    info = File.info(file)
+    if info.is_a?(IoError)
+      return "#{Paths.display(file)}: #{DefIndex.io_text(info)}"
+    end
+    return "#{Paths.display(file)}: not a file" if !File.file?(file)
+    bytes = File.read_bytes(file)
+    if bytes.is_a?(IoError)
+      return "#{Paths.display(file)}: #{DefIndex.io_text(bytes)}"
+    end
+    head = "SQLite format 3\u{0}".bytes
+    return false if bytes.size < 16
+    k = 0
+    while k < 16
+      return false if bytes[k] != head[k]
+      k += 1
+    end
+    true
+  end
+
+  # A JSON value's text as serde_json prints it.
+  def self.json_text(v : Json::Any) : String = DefIndex.to_value(v).to_s
+
+  # A `Json::Any` as a `JsonValue`.
+  def self.to_value(v : Json::Any) : JsonValue
+    case v
+    in Json::Any::Null then JsonValue::Null
+    in Json::Any::Bool(b) then JsonValue::Boolean(b)
+    in Json::Any::Int(n) then JsonValue::Int(n)
+    in Json::Any::Float(f) then JsonValue::Str(f.to_s)
+    in Json::Any::String(s) then JsonValue::Str(s)
+    in Json::Any::Array(a)
+      items = [] of JsonValue
+      a.each { |x| items << DefIndex.to_value(x) }
+      JsonValue::Arr(items)
+    in Json::Any::Object(h)
+      entries = [] of {String, JsonValue}
+      h.each { |k, x| entries << {k, DefIndex.to_value(x)} }
+      JsonValue::Obj(entries)
+    end
+  end
+
+  # Reads a listing or an index database: its drop and definitions.
+  def self.read_listing(file : String) : {String, Array(IndexDef)} | String
+    is = DefIndex.is_sqlite(file)
+    return is if is.is_a?(String)
+    if is
+      db = DefIndex.open_read(file)
+      if db.nil?
+        return "#{Paths.display(file)} is a SQLite file, but not a definition index of schema #{DefIndex::SCHEMA}"
+      end
+      defs = DefIndex.read_defs(db)
+      return defs.message.clone if defs.is_a?(Sqlite::SqlError)
+      drop = ""
+      if m = DefIndex.meta(db, "drop")
+        drop = m
+      end
+      return {drop, defs}
+    end
+    text = File.read(file)
+    if text.is_a?(IoError)
+      return "#{Paths.display(file)}: #{DefIndex.io_text(text)}"
+    end
+    v = Json.parse(text)
+    if v.is_a?(Json::ParseError)
+      return "#{Paths.display(file)}: not JSON (#{v.message})"
+    end
+    if DefIndex.jstr(v, "format") != "rain-definitions"
+      return "#{Paths.display(file)} isn't a definition listing (`rain query definitions --format=json`)"
+    end
+    version = DefIndex.jget(v, "version")
+    vn : Int64? = nil
+    if vv = version
+      vn = vv.as_i_or_nil
+    end
+    if vn != DefIndex::LISTING_VERSION
+      shown = "null"
+      if vv = version
+        shown = DefIndex.json_text(vv)
+      end
+      return "#{Paths.display(file)} is a listing of version #{shown}; this compiler reads version #{DefIndex::LISTING_VERSION}"
+    end
+    arr : Array(Json::Any)? = nil
+    if dv = DefIndex.jget(v, "definitions")
+      arr = dv.as_a_or_nil
+    end
+    return "a listing without definitions" if arr.nil?
+    defs = [] of IndexDef
+    arr.each do |x|
+      d = DefIndex.def_from_json(x)
+      return "#{Paths.display(file)}: a definition the listing can't hold" if d.nil?
+      defs << d
+    end
+    drop = ""
+    if s = DefIndex.jstr(v, "drop")
+      drop = s
+    end
+    {drop, defs}
+  end
+end

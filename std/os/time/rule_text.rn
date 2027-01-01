@@ -1,0 +1,149 @@
+require "./change_date"
+require "./zone"
+
+# When summer time is, and what its zone is.
+private struct TimeSummer
+  getter zone : Time::Location::Zone
+  getter start : TimeChangeDate
+  getter finish : TimeChangeDate
+end
+
+# The POSIX `TZ` variable's way to describe a zone, `EST5EDT,M3.2.0,M11.1.0`,
+# which zone files end with too: names with their offsets, west of UTC
+# counted as positive, and the days the clocks change.
+private struct TimeRuleText
+  getter standard : Time::Location::Zone
+  getter summer : TimeSummer?
+
+  # Reads `text`, all of it, or nil. The times of the changes may go from
+  # -167 to 167 hours, as RFC 9636 (3.3.2) and POSIX since 2024 have it. A
+  # summer time without its dates is nil too: POSIX leaves them open.
+  def self.read(text : String) : TimeRuleText?
+    reader = TimeRuleReader.new(text.clone)
+    name = try reader.name!
+    west = try reader.offset!
+    standard = Time::Location::Zone.new(name, -west, dst: false)
+    return TimeRuleText.new(standard, nil) if reader.done?
+    summer_name = try reader.name!
+    # An hour ahead of standard time unless it says otherwise.
+    summer_west = reader.next?(',') ? west - 3600 : try reader.offset!
+    try reader.take!(',')
+    start = try reader.date!
+    try reader.take!(',')
+    finish = try reader.date!
+    return nil if !reader.done?
+    summer = TimeSummer.new(Time::Location::Zone.new(summer_name, -summer_west, dst: true), start, finish)
+    TimeRuleText.new(standard, summer)
+  end
+end
+
+# A rule's text and how far it's read. A method that reads something returns
+# nil when it isn't there.
+private struct TimeRuleReader
+  @text : String
+  @at : Int64 = 0
+
+  # The longest name a zone may have.
+  LONGEST_NAME = 64
+
+  def done? : Bool = @at == @text.bytesize
+
+  def next?(char : Char) : Bool
+    byte = @text.byte_at_or_nil(@at)
+    !byte.nil? && byte.to_i64 == char.ord.to_i64
+  end
+
+  # Moves past `char`.
+  def take!(char : Char) : Bool?
+    return nil if !next?(char)
+    @at += 1
+    true
+  end
+
+  # At least three letters, or `<` and `>` around letters, digits and signs.
+  def name! : String?
+    quoted = !take!('<').nil?
+    from = @at
+    while byte = @text.byte_at_or_nil(@at)
+      break if !name_byte?(byte, quoted)
+      @at += 1
+    end
+    size = @at - from
+    return nil if size < 3 || size > LONGEST_NAME
+    if quoted
+      try take!('>')
+    end
+    @text.byte_slice(from, size)
+  end
+
+  private def name_byte?(byte : UInt8, quoted : Bool) : Bool
+    return true if (byte >= 65_u8 && byte <= 90_u8) || (byte >= 97_u8 && byte <= 122_u8)
+    # Digits, `+` and `-`.
+    quoted && ((byte >= 48_u8 && byte <= 57_u8) || byte == 43_u8 || byte == 45_u8)
+  end
+
+  # Seconds west of UTC, up to 24:59:59 either way.
+  def offset! : Int64? = signed_time!(2, 24)
+
+  # `date[/time]`; two in the morning without a time.
+  def date! : TimeChangeDate?
+    kind = TimeChangeDate::Kind::AnyDay
+    month = 0_i64
+    week = 0_i64
+    day = 0_i64
+    if !take!('M').nil?
+      kind = TimeChangeDate::Kind::Weekday
+      month = try number!(2, 1, 12)
+      try take!('.')
+      week = try number!(1, 1, 5)
+      try take!('.')
+      day = try number!(1, 0, 6)
+    elsif !take!('J').nil?
+      kind = TimeChangeDate::Kind::PlainDay
+      day = try number!(3, 1, 365)
+    else
+      day = try number!(3, 0, 365)
+    end
+    time = 7200_i64
+    if !take!('/').nil?
+      time = try signed_time!(3, 167)
+    end
+    TimeChangeDate.new(kind, month, week, day, time)
+  end
+
+  # `[+-]hours[:minutes[:seconds]]` in seconds.
+  private def signed_time!(digits : Int64, most_hours : Int64) : Int64?
+    negative = !take!('-').nil?
+    _ = take!('+') if !negative
+    hours = try number!(digits, 0, most_hours)
+    seconds = hours * 3600
+    if !take!(':').nil?
+      minutes = try two_digits!
+      seconds += minutes * 60
+      if !take!(':').nil?
+        seconds += try two_digits!
+      end
+    end
+    negative ? -seconds : seconds
+  end
+
+  private def two_digits! : Int64?
+    from = @at
+    number = try number!(2, 0, 59)
+    @at - from == 2 ? number : nil
+  end
+
+  # A number of up to `digits` digits, from `low` to `high`.
+  private def number!(digits : Int64, low : Int64, high : Int64) : Int64?
+    from = @at
+    number = 0_i64
+    while @at - from < digits
+      byte = @text.byte_at_or_nil(@at) || break
+      break if byte < 48_u8 || byte > 57_u8
+      number = number * 10 + (byte.to_i64 - 48)
+      @at += 1
+    end
+    return nil if @at == from || number < low || number > high
+    number
+  end
+end

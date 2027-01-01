@@ -1,0 +1,355 @@
+require "../io/line_search"
+require "../io/window"
+require "../io/loan"
+
+# How much is read ahead at once.
+private READ_AHEAD = 65_536
+
+# How much is read ahead when the program has the descriptor's number too,
+# and what isn't used is given back after each call.
+private READ_AHEAD_LENT = 4096
+
+# The most one read of what can't seek asks for: such a read returns what
+# there is, where a bigger one waits until it's full.
+private MOST_AT_ONCE = 1_048_576
+
+# The same for a write to what goes both ways: `Os.fd_room` answers for this
+# many.
+private MOST_AT_ONCE_BOTH_WAYS = 512
+
+# Error numbers that are the same on every system Rain runs on.
+private INVALID = 22
+private CANT_SEEK = 29
+
+# What `Os.file_info` calls a file and a folder.
+private PLAIN_FILE = 1
+private FOLDER = 2
+
+# What `Os.open_write` takes.
+private APPEND = 1
+private CREATE = 2
+private TRUNCATE = 4
+private ALSO_READ = 16
+
+# What `Os.fd_flock` takes.
+private SHARED_LOCK = 1
+private EXCLUSIVE_LOCK = 2
+private NO_LOCK = 3
+
+# Whether the system would take `mode` as it is: permission bits, with
+# set-user, set-group and sticky. More bits would be cut off or mean
+# something else.
+private def permissions?(mode : Int64) : Bool = mode >= 0 && mode <= 0o7777
+
+# What a call to `Os` that returns a negative error number came to.
+private def outcome(result : Int64, what : String, path : String) : Nil | IoError
+  result < 0 ? IoError.from_errno(-result, what, path) : nil
+end
+
+# What something that goes both ways (a terminal, a serial line, a named
+# pipe opened `r+`) gives for a read when nothing has come yet, and for every
+# write: its descriptor, to wait for or write to without the `File` in hand.
+# Else a thread that reads would keep out the one that writes what the other
+# side waits for, and one that writes more than there's room for would keep
+# out the one that makes room.
+#
+# What goes only one way is waited for in the read itself.
+private struct FileWait
+  getter fd : Int64
+
+  # The pauses between two looks, in nanoseconds.
+  private SHORTEST = 100_000
+  private LONGEST = 20_000_000
+
+  # Pauses this fiber, twice as long as the last time (0 at first), before
+  # the `File` is asked again; an error if it's cancelled. Asking again and
+  # again finds what another reader read ahead, too, and doesn't need the
+  # poller, which takes one waiter for a descriptor and no `/dev/tty` on
+  # macOS.
+  def self.pause(mut last : Int64) : Nil | IoError
+    last = (last * 2).clamp(SHORTEST, LONGEST)
+    Scheduler.sleep(last) ? IoError.other(Cancelled.new.message) : nil
+  end
+end
+
+# A descriptor and what was read ahead of the program from it.
+#
+# The descriptor's position is ahead of the program's by what's left in the
+# window. Whatever depends on it, or shows it to somebody else, first gives
+# that back by seeking (`settle!`), so only reading sees the difference. What
+# can't seek (a pipe, a terminal) keeps what was read ahead for the next
+# read instead.
+#
+# Every method runs from beginning to end under one `borrow_mut` of the
+# `Shared` it's in, which is what keeps two threads with one `File` from
+# getting in between. None of them can panic there, or run a program's block.
+private struct FileOpened
+  # -1 once closed, which the system answers with its error for that.
+  getter fd : Int64
+  @ahead : IoWindow = IoWindow.new
+  # Whether what was read can be read again after seeking back. Nil until
+  # the first bytes come: only reading some shows it, since a device may
+  # accept a seek and ignore it.
+  @rereads : Bool? = nil
+  # Whether it was opened to read and write.
+  @both_ways : Bool
+  # Whether that and it's no file, so that `FileWait` is for it. Nil until
+  # the first read or write.
+  @waits : Bool? = nil
+  # Grows with everything but reading ahead that changes what comes next,
+  # so that who looked for a line's end, and waited, knows whether to begin
+  # again.
+  @used : Int64 = 0
+  # Whether the program asked for the descriptor's number, and so may use
+  # it at any time.
+  @lent : Bool = false
+
+  # Lends what was read ahead to a loop. Once the descriptor's number was
+  # given out there's nothing to lend, since every call settles.
+  def lend_ahead!(most : Int64) : Shared(IoLoan)?
+    @used = @used &+ 1
+    @ahead.lend!(most)
+  end
+
+  # Reads up to `max` bytes. Only a read from what can't seek returns fewer
+  # when there's more to come.
+  def read!(max : Int64, path : String) : Array(UInt8) | IoError | FileWait
+    return [] of UInt8 if max <= 0
+    @used = @used &+ 1
+    @ahead.recall!
+    if @ahead.left > 0
+      return @ahead.take!(max) if @rereads == false || max <= @ahead.left
+      try settle!(path)
+    end
+    bytes = try pull!(max, path)
+    return bytes if bytes.is_a?(FileWait)
+    if @rereads == false
+      @ahead.passed!(bytes.clone) if !bytes.empty?
+    else
+      @ahead.clear!
+    end
+    bytes
+  end
+
+  # `search` is where an earlier call that had to wait left off, if nothing
+  # was used since `mark`.
+  def line!(mut search : IoLineSearch?, mut mark : Int64, delimiter : String, chomp : Bool, limit : Int64, path : String) : String | Nil | IoError | FileWait
+    known = search.take!
+    looking = known.nil? || mark != @used ? IoLineSearch.of(delimiter, limit) : known
+    size = @ahead.line_size!(mut looking, delimiter, ended: false)
+    while size < 0
+      more = try fill!(path)
+      if more.is_a?(FileWait)
+        search = looking
+        mark = @used
+        return more
+      end
+      size = @ahead.line_size!(mut looking, delimiter, ended: !more)
+    end
+    @used = @used &+ 1
+    line = @ahead.line!(size, looking, delimiter, chomp)
+    try settle!(path) if @lent
+    line
+  end
+
+  # The next line and all whole ones after it that are read ahead already,
+  # as one text; "" at the end. For who reads a file from beginning to end:
+  # one text costs less to make than each of its lines.
+  def lines!(path : String) : String | IoError | FileWait
+    search = IoLineSearch.of("\n", -1)
+    size = @ahead.line_size!(mut search, "\n", ended: false)
+    while size < 0
+      more = try fill!(path)
+      return more if more.is_a?(FileWait)
+      size = @ahead.line_size!(mut search, "\n", ended: !more)
+    end
+    @used = @used &+ 1
+    @ahead.lines!(size)
+  end
+
+  def byte!(path : String) : UInt8 | Nil | IoError | FileWait
+    @ahead.recall!
+    if @ahead.left == 0
+      more = try fill!(path)
+      return more if more.is_a?(FileWait)
+    end
+    @used = @used &+ 1
+    byte = @ahead.byte!
+    try settle!(path) if @lent
+    byte
+  end
+
+  def char!(path : String) : Char | Nil | IoError | FileWait
+    @ahead.recall!
+    while @ahead.char_open?
+      more = try fill!(path)
+      return more if more.is_a?(FileWait)
+      break if !more
+    end
+    @used = @used &+ 1
+    c = @ahead.char!
+    try settle!(path) if @lent
+    c
+  end
+
+  # Reads ahead. False at the end.
+  private def fill!(path : String) : Bool | IoError | FileWait
+    more = try pull!(@lent ? READ_AHEAD_LENT : READ_AHEAD, path)
+    return more if more.is_a?(FileWait)
+    return false if more.empty?
+    @ahead.add!(more)
+    true
+  end
+
+  # Reads from the descriptor, and finds out whether it could go back.
+  private def pull!(max : Int64, path : String) : Array(UInt8) | IoError | FileWait
+    return FileWait.new(@fd) if waits! && !Os.fd_ready(@fd)
+    unknown = @rereads.nil?
+    before = unknown ? Os.fd_seek(@fd, 0, 1) : 0
+    @rereads = false if before < 0
+    bytes = Os.fd_read(@fd, @rereads == false ? Math.min(max, MOST_AT_ONCE) : max)
+    return IoError.from_errno(Os.error, "Error reading file", path) if Os.error > 0
+    if unknown && before >= 0 && !bytes.empty?
+      @rereads = Os.fd_seek(@fd, 0, 1) == before + bytes.size
+    end
+    bytes
+  end
+
+  # Whether this is for `FileWait`. The first look also tells whether it's
+  # a file, which can be read again.
+  private def waits! : Bool
+    known = @waits
+    return known if !known.nil?
+    facts = Os.fd_info(@fd)
+    kind = facts.empty? ? 0 : facts[0]
+    @rereads = true if kind == PLAIN_FILE
+    waits = @both_ways && kind != PLAIN_FILE
+    @waits = waits
+    waits
+  end
+
+  # Moves the descriptor to where the program thinks it is, and forgets
+  # what was read ahead, which may be old by the time it's needed.
+  def settle!(path : String) : Nil | IoError
+    outcome(go_back!, "Unable to seek", path)
+  end
+
+  # `settle!`, with the system's answer.
+  private def go_back! : Int64
+    return 0 if @rereads == false
+    @ahead.recall!
+    moved = @ahead.left > 0 ? Os.fd_seek(@fd, -@ahead.left, 1) : 0
+    @ahead.clear! if moved >= 0
+    moved
+  end
+
+  def unread!(count : Int64, path : String) : Nil | IoError
+    @used = @used &+ 1
+    return IoError.from_errno(INVALID, "Unable to seek", path) if count < 0
+    if !@ahead.back!(count)
+      return IoError.from_errno(CANT_SEEK, "Unable to seek", path) if @rereads == false
+      try seek!(-count, 1, path)
+    end
+    @lent ? settle!(path) : nil
+  end
+
+  # A `FileWait` if the caller is to write them itself.
+  def write!(bytes : Array(UInt8), path : String) : Nil | IoError | FileWait
+    return FileWait.new(@fd) if @both_ways && waits!
+    try settle!(path)
+    outcome(Os.fd_write(@fd, bytes), "Error writing file", path)
+  end
+
+  def seek!(offset : Int64, whence : Int64, path : String) : Int64 | IoError
+    @used = @used &+ 1
+    # The system would look only at 32 bits of `whence`.
+    known = whence >= 0 && whence <= 2
+    @ahead.recall!
+    by = offset.checked_sub(whence == 1 ? @ahead.left : 0)
+    return IoError.from_errno(INVALID, "Unable to seek", path) if !known || by.nil?
+    return IoError.from_errno(CANT_SEEK, "Unable to seek", path) if @rereads == false
+    moved = Os.fd_seek(@fd, by, whence)
+    return IoError.from_errno(-moved, "Unable to seek", path) if moved < 0
+    @ahead.clear!
+    moved
+  end
+
+  def position!(path : String) : Int64 | IoError
+    @ahead.recall!
+    at = @rereads == false ? -CANT_SEEK : Os.fd_seek(@fd, 0, 1)
+    at < 0 ? IoError.from_errno(-at, "Unable to seek", path) : at - @ahead.left
+  end
+
+  # The file's size. What isn't a file may have one too (a disk), which
+  # going to its end and back shows.
+  def size(path : String) : Int64 | IoError
+    facts = Os.fd_info(@fd)
+    return facts[1] if !facts.empty? && (facts[0] == PLAIN_FILE || facts[0] == FOLDER)
+    at = @rereads == false ? -CANT_SEEK : Os.fd_seek(@fd, 0, 1)
+    size = at < 0 ? at : Os.fd_seek(@fd, 0, 2)
+    back = at < 0 ? at : Os.fd_seek(@fd, at, 0)
+    return IoError.from_errno(-size, "Unable to get file info", path) if size < 0
+    back < 0 ? IoError.from_errno(-back, "Unable to seek", path) : size
+  end
+
+  def truncate!(size : Int64, path : String) : Nil | IoError
+    try settle!(path)
+    outcome(Os.fd_truncate(@fd, size), "Error truncating file", path)
+  end
+
+  def sync(data_only : Bool, path : String) : Nil | IoError
+    outcome(Os.fd_sync(@fd, data_only: data_only), "Error syncing file", path)
+  end
+
+  # Takes or lets go of a lock. False if another holder is in the way.
+  def lock!(operation : Int64, path : String) : Bool | IoError
+    # What was read before the lock may have changed since.
+    try settle!(path)
+    result = Os.fd_flock(@fd, operation)
+    return IoError.from_errno(-result, "Error applying or removing file lock", path) if result < 0
+    result == 0
+  end
+
+  # The descriptor's number for the program, which from now on sees the
+  # position move as if nothing were read ahead.
+  def lend!(path : String) : Int64
+    # If this can't be, reading goes on with what's ahead.
+    _ = settle!(path)
+    @lent = true
+    @fd
+  end
+
+  # `lend!` for a program about to start: with a call for the seek that
+  # needs `exec`, since otherwise every use of `Process` needed `fs.read`.
+  def lend_to_child! : Int64
+    @ahead.recall!
+    ahead = @ahead.left
+    if ahead > 0 && @rereads != false && Os.process_put_back(@fd, ahead) >= 0
+      @ahead.clear!
+    end
+    @used = @used &+ 1
+    @lent = true
+    @fd
+  end
+
+  def close!(path : String) : Nil | IoError = outcome(let_go!(whole: true), "Error closing file", path)
+
+  # Closes the descriptor, and returns the system's answer; 0 if that was
+  # done before. What was read ahead is given back only if this value is
+  # `whole`, and not what a panic left. It's called when a `File` is
+  # dropped, so it mustn't panic or nest many calls.
+  def let_go!(whole : Bool) : Int64
+    return 0 if @fd < 0
+    # The descriptor may be a copy of another that goes on from here.
+    _ = go_back! if whole
+    result = Os.fd_close(@fd)
+    @fd = -1
+    @ahead.clear!
+    result
+  end
+
+  # Lets go of the lock, unless the file was closed, which did it.
+  def unlock! : Nil
+    _ = Os.fd_flock(@fd, NO_LOCK) if @fd >= 0
+  end
+end

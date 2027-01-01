@@ -1,0 +1,198 @@
+require "../bytes"
+require "../defaults"
+require "../intake"
+require "../unpacker"
+require "../wrapping"
+require "./contents"
+require "./directory"
+require "./entry"
+require "./label"
+require "./record"
+require "./storage"
+
+module Zip
+  # An archive read through its directory, which is at its end, so its
+  # entries can be read in any order. The directory is read and checked at
+  # once; an entry's data when it's asked for, and checked against the
+  # directory then. For an archive that comes as a stream, see `Reader`.
+  #
+  # Names come back as the archive has them, and may be made to land
+  # outside the folder a program unpacks to ("zip slip"): `../../.zshrc`, or
+  # `/etc/passwd`. A program that writes entries to the disk has to check
+  # them. This unpacks only what lands inside `to`:
+  #
+  # ```rain
+  # require "compress"
+  #
+  # to = "/tmp/out"
+  # zip = Compress::Zip::File.from_bytes(Compress::Zip.build([{"docs/a.txt", "rain".bytes}, {"../b.txt", "snow".bytes}]))
+  # if zip.is_a?(Compress::Zip::File)
+  #   left = 100_000_000 # the most to write in all
+  #   zip.entries.each_with_index do |entry, i|
+  #     name = entry.filename
+  #     # A `\` parts folders on Windows, where a `:` can name a disk.
+  #     next if name.empty? || name.starts_with?("/") || name.includes?("\\") || name.includes?(":")
+  #     # `..` leads out, and macOS has more names that begin with it.
+  #     next if name.includes?("\0") || name.split("/").any? { |part| part.starts_with?("..") }
+  #     path = File.join(to, name)
+  #     if entry.dir?
+  #       _ = Dir.mkdir_p(path)
+  #     else
+  #       data = zip.read_at(i, max_size: left)
+  #       break if data.is_a?(IoError)
+  #       left -= data.size
+  #       _ = Dir.mkdir_p(File.dirname(path))
+  #       _ = File.write_bytes(path, data)
+  #     end
+  #   end
+  # end
+  # File.read("/tmp/out/docs/a.txt") # => "rain"
+  # File.exists?("/tmp/b.txt") # => false
+  # ```
+  #
+  # That also needs `to` to be a new folder: a name can lead through a
+  # symlink that's in there already. Where capitals don't count, as on macOS
+  # and Windows, `A.txt` replaces `a.txt`.
+  struct File
+    private new
+
+    @storage : Storage
+    @directory : Directory
+    # The entries, in the directory's order.
+    getter entries : Array(Entry)
+    # The archive's own comment.
+    getter comment : String
+
+    # The archive in `bytes`, or an error if it isn't one, or is damaged or
+    # made to mislead.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # Compress::Zip::File.from_bytes("rain".bytes).is_a?(IoError) # => true
+    # ```
+    def self.from_bytes(own bytes : Array(UInt8)) : IoError | File = read_directory(Storage.of(bytes))
+
+    # The archive in the file at `path`, which stays open: entries are read
+    # from it when they're asked for.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # _ = File.write_bytes("/tmp/a.zip", Compress::Zip.build([{"a.txt", "rain".bytes}]))
+    # zip = Compress::Zip::File.open("/tmp/a.zip")
+    # zip.is_a?(Compress::Zip::File) && zip.read_string("a.txt") == "rain" # => true
+    # ```
+    def self.open(path : String) : IoError | File = from_file(try DiskFile.open(path))
+
+    # The archive in a file that's open for reading, wherever it's at.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # _ = File.write_bytes("/tmp/b.zip", Compress::Zip.build([{"a.txt", "rain".bytes}]))
+    # file = File.open("/tmp/b.zip")
+    # if file.is_a?(File)
+    #   zip = Compress::Zip::File.from_file(file)
+    #   zip.is_a?(Compress::Zip::File) && zip.entries.size == 1 # => true
+    # end
+    # ```
+    def self.from_file(own file : DiskFile) : IoError | File = read_directory(try Storage.of_file(file))
+
+    private def self.read_directory(own storage : Storage) : IoError | File
+      entries = [] of Entry
+      directory = try Directory.read(storage, mut entries)
+      comment = directory.comment
+      File.new(storage, directory, entries, comment)
+    end
+
+    # The first entry called `filename`, or nil.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # zip = Compress::Zip::File.from_bytes(Compress::Zip.build([{"a.txt", "rain".bytes}]))
+    # if zip.is_a?(Compress::Zip::File)
+    #   zip["a.txt"]?.nil? # => false
+    #   zip["b.txt"]?.nil? # => true
+    # end
+    # ```
+    def []?(filename : String) : Entry?
+      index = @directory.index(filename) || return nil
+      @entries[index].clone
+    end
+
+    # What the entry called `filename` holds. An error if there's none (of
+    # kind `NotFound`), if it's more than `max_size` bytes, or if it's
+    # damaged, or anything but what the directory says. If several entries
+    # have that name it's an error too, as other programs may mean another
+    # of them: see `read_at`.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # zip = Compress::Zip::File.from_bytes(Compress::Zip.build([{"a.txt", "rain".bytes}]))
+    # if zip.is_a?(Compress::Zip::File)
+    #   zip.read("a.txt") == "rain".bytes # => true
+    #   zip.read("a.txt", max_size: 3).is_a?(IoError) # => true
+    #   e = zip.read("b.txt")
+    #   e.is_a?(IoError) && e.message == "Missing zip entry: b.txt" # => true
+    # end
+    # ```
+    def read(filename : String, max_size : Int64 = MAX_SIZE) : IoError | Array(UInt8)
+      index = @directory.index(filename) || return IoError.new(IoError::Kind::NotFound, "Missing zip entry: #{label(filename)}", "")
+      if @directory.repeated?(filename)
+        return IoError.invalid_data("Several zip entries are called #{label(filename)}; read them with read_at")
+      end
+      read_at(index, max_size)
+    end
+
+    # What the entry at `index` of `entries` holds, as `read` gives it. It
+    # panics if there's no such index. To go through a whole archive, use
+    # this and not `read`, as entries may have the same name.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # zip = Compress::Zip::File.from_bytes(Compress::Zip.build([{"a.txt", "rain".bytes}, {"a.txt", "snow".bytes}]))
+    # if zip.is_a?(Compress::Zip::File)
+    #   zip.read_at(1) == "snow".bytes # => true
+    #   zip.read("a.txt").is_a?(IoError) # => true
+    # end
+    # ```
+    def read_at(index : Int64, max_size : Int64 = MAX_SIZE) : IoError | Array(UInt8)
+      filename = @entries[index].filename
+      location = @directory.location(index)
+      record = @directory.record(index)
+      return bad_entry(filename, TWO_NAMES) if @directory.two_names?(record)
+      try refusal(filename, record, Math.max(max_size, 0))
+
+      # Up to the next entry, but no more than there can be of this one: its
+      # local header may have another extra field, and a descriptor may
+      # follow its data.
+      most = LOCAL_SIZE + record.name_size + LONGEST + LARGEST_DESCRIPTOR
+      size = Math.min(location.limit - location.offset, most.saturating_add(record.compressed))
+      unpacker = Unpacker.of(Wrapping::Bare, Intake.of(try @storage.piece(location.offset, size)))
+      local = try read_local!(mut unpacker.intake, NothingMore.new, filename)
+      return bad_entry(filename, "is another in its local header") if !@directory.agrees?(record, local, unpacker.intake.data)
+      unpacker.intake.use!(local.stop - unpacker.intake.at)
+      data = try read_contents!(mut unpacker, NothingMore.new, filename, record)
+      if local.descriptor?
+        try read_descriptor!(mut unpacker.intake, NothingMore.new, filename, record.crc, record.compressed, record.size)
+      end
+      data
+    end
+
+    # `read` as text. Bytes that aren't UTF-8 read as U+FFFD.
+    #
+    # ```rain
+    # require "compress"
+    #
+    # zip = Compress::Zip::File.from_bytes(Compress::Zip.build([{"a.txt", "rain".bytes}]))
+    # zip.is_a?(Compress::Zip::File) && zip.read_string("a.txt") == "rain" # => true
+    # ```
+    def read_string(filename : String, max_size : Int64 = MAX_SIZE) : String | IoError
+      String.from_bytes(try read(filename, max_size))
+    end
+  end
+end

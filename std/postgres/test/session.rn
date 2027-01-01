@@ -1,0 +1,61 @@
+# A client that uses all of a connection, and reads every value in every
+# way there is.
+require "postgres"
+require "./helper"
+
+# Rows with every kind of value, NULLs among them.
+EVERYTHING = "select n, -n * 1000000007::int8 as less, n::int2 as small, n * 1500000000000000000::numeric as big, n / 8::float8 as real8, (n / 3::float8)::float4 as real4, (n / 7::numeric)::numeric(12, 4) as exact, repeat('text ', n * 9) as words, decode('00ff', 'hex') || n::text::bytea as raw, nullif(n % 3, 0) as maybe, timestamptz '2026-01-31 10:20:30.5+00' + n * interval '1 day' as stamp, n * interval '-1 hour' as span, date '2026-01-31' + n as day, json_build_object('n', n) as doc, n % 2 = 0 as even, array[n, null] as list, 'NaN'::float8 as nan, 17::oid as oid from generate_series(1, 12) n"
+
+# How many values could be read, or where it stopped.
+def read_all!(mut c : Connection) : Int64 | PostgresError | Cancelled
+  got = 0
+  while row = try c.next_row!
+    i = 0
+    while i < row.size
+      name = row.column_name(i)
+      got += 1 if !row.value(i).is_a?(PostgresError)
+      got += 1 if !row.string_or_nil(name).is_a?(PostgresError)
+      got += 1 if !row.bytes(i).is_a?(PostgresError)
+      got += 1 if !row.int64(i).is_a?(PostgresError)
+      got += 1 if !row.float64_or_nil(i).is_a?(PostgresError)
+      got += 1 if !row.bool_or_nil(name).is_a?(PostgresError)
+      got += 1 if row.null?(name) || row.column_index(name).nil?
+      i += 1
+    end
+  end
+  got
+end
+
+def use_all(options : Options) : Int64 | PostgresError | Cancelled
+  c = try Postgres.connect(options)
+  total = 0
+  r = c.query!(EVERYTHING)
+  if r.is_a?(Result)
+    r.columns.each { |column| total += column.type_name.size + column.name.size }
+    total += r.tag.size + r.affected_rows % 10
+    total += try read_all!(mut c)
+  end
+  s = c.prepare!(EVERYTHING + " where n > $1")
+  if s.is_a?(Postgres::Statement)
+    2.times do |i|
+      done = c.execute!(s, [i] of Value)
+      total += try read_all!(mut c) if done.is_a?(Result)
+    end
+    _ = c.close_statement!(s)
+  end
+  _ = c.exec!("do $$ begin raise notice 'several'; raise warning 'words'; end $$")
+  _ = c.query!("no such statement")
+  _ = c.exec!("copy (select 1) to stdout")
+  _ = c.exec!("copy pg_temp.nothing from stdin")
+  _ = c.exec!("begin")
+  _ = c.exec!("create temp table t (n int unique deferrable initially deferred) on commit drop")
+  _ = c.exec!("copy t from stdin")
+  _ = c.exec!("rollback")
+  done = c.exec!("set application_name = $$x$$")
+  total += done.tag.size if done.is_a?(Result)
+  all = c.query_all!("select 1 union all select 2")
+  total += all.size if all.is_a?(Array(Row))
+  _ = c.ping!
+  c.close!
+  total
+end

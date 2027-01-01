@@ -1,0 +1,229 @@
+# codec.rn (crates/hir/src/codec.rs, which has no unit tests of its own)
+# and interface_file.rn's trees, by round trips on a real program: the
+# core library with every body checked, and a program using it. Every
+# body saved loads back to the same body (the program's dump is the
+# same with each body replaced by its loaded copy), a body loads into a
+# program that numbers its types differently, and every file's stripped
+# tree loads back to the same tree. `ck_program` and `ck_core_names` are
+# collect_test.rn's.
+
+require "diagnostics"
+require "syntax"
+require "./collect_test"
+
+private def cd_main : String
+  <<-SRC
+    struct Box2(T)
+      getter value : T
+
+      def map(& : T -> T) : Box2(T)
+        Box2.new(yield(@value))
+      end
+    end
+
+    enum Shape
+      Circle(r : Float64)
+      Square(side : Float64)
+
+      def area : Float64
+        case self
+        in Circle(r) then 3.0 * r * r
+        in Square(s) then s * s
+        end
+      end
+    end
+
+    def describe(v : Int64 | String | Nil) : String
+      case v
+      in Int64 then "int \#{v}"
+      in String then "string \#{v.size}"
+      in Nil then "nothing"
+      end
+    end
+
+    def total(xs : Array(Int64)) : Int64
+      sum = 0
+      xs.each { |x| sum += x }
+      sum
+    end
+
+    b = Box2.new(3).map { |x| x * 2 }
+    puts b.value
+    puts Shape::Circle(1.5).area
+    puts describe(nil)
+    f = ->(a : Int64) { a + 1 }
+    puts f.call(total([1, 2, 3]))
+    puts 'é'
+    puts 18446744073709551615_u64
+    puts(-2.5)
+    SRC
+end
+
+# Saves every body of `p` that saves, loads each into a copy of `p` and
+# puts it in place of the checked one; the copy's dump must be `p`'s.
+# How many bodies were saved.
+private def cd_round_trip(p : Hir::Program) : Int64
+  dump = Hir::Dump.program(p, nil)
+  copy = p.clone
+  enc = Hir::NameIndex.new
+  dec = Hir::NameIndex.new
+  saved = 0
+  i = 0
+  while i < p.funcs.size
+    if i < p.def_spans.size
+      if d = p.def_spans[i]
+        if bytes = enc.encode!(p, Hir::FuncId.new(i), d)
+          body = dec.decode!(mut copy, bytes, d)
+          if b = body
+            copy.funcs[i].body = Hir::FuncBody::Code(b.clone)
+          else
+            panic("#{p.func_key(Hir::FuncId.new(i))} didn't load")
+          end
+          saved += 1
+        end
+      end
+    end
+    i += 1
+  end
+  assert Hir::Dump.program(copy, nil) == dump
+  saved
+end
+
+test "every checked body loads back as it was saved" do
+  r = ck_program(cd_main, skip_bodies: false)
+  assert_eq(r[1], [] of String)
+  p = r[0].clone
+  saved = cd_round_trip(p)
+  # The core library's bodies and the program's.
+  assert saved > 500
+end
+
+# The function named `name`.
+private def cd_func(p : Hir::Program, name : String) : Int64
+  i = 0
+  while i < p.funcs.size
+    return i if p.funcs[i].name == name
+    i += 1
+  end
+  panic("no function #{name}")
+end
+
+test "a body loads into a program that numbers its types differently" do
+  head = "def pick(v : Aa | Bb) : Int64\n  case v\n  in Aa then 1\n  in Bb then 2\n  end\nend\n\n"
+  a = ck_program("#{head}struct Aa\nend\n\nstruct Bb\nend\n\nputs pick(Aa.new)\n", skip_bodies: false)
+  b = ck_program("#{head}struct Bb\nend\n\nstruct Aa\nend\n\nputs pick(Aa.new)\n", skip_bodies: false)
+  assert_eq(a[1], [] of String)
+  assert_eq(b[1], [] of String)
+  pa = a[0].clone
+  pb = b[0].clone
+  fa = cd_func(pa, "pick")
+  fb = cd_func(pb, "pick")
+  da = pa.def_spans[fa]
+  db = pb.def_spans[fb]
+  assert !da.nil?
+  if d = da
+    if dd = db
+      assert d == dd
+      bytes = Hir::Codec.encode_body(pa, Hir::FuncId.new(fa), d)
+      assert !bytes.nil?
+      if bs = bytes
+        dump = Hir::Dump.program(pb, nil)
+        copy = pb.clone
+        body = Hir::Codec.decode_body(mut copy, bs, d)
+        assert !body.nil?
+        if bd = body
+          copy.funcs[fb].body = Hir::FuncBody::Code(bd.clone)
+          assert Hir::Dump.program(copy, nil) == dump
+        end
+        # Saved from `b` itself, the bytes differ: the union's members
+        # are in another order.
+        own = Hir::Codec.encode_body(pb, Hir::FuncId.new(fb), d)
+        assert !own.nil?
+        if o = own
+          assert o != bs
+        end
+      end
+    end
+  end
+end
+
+test "a body fails to load where a name is missing or the bytes are damaged" do
+  a = ck_program("def one : Int64\n  Helper.new.value\nend\n\nstruct Helper\n  getter value : Int64 = 1\nend\n\nputs one\n", skip_bodies: false)
+  other = ck_program("def one : Int64\n  1\nend\n\nputs one\n", skip_bodies: false)
+  pa = a[0].clone
+  fa = cd_func(pa, "one")
+  if d = pa.def_spans[fa]
+    bytes = Hir::Codec.encode_body(pa, Hir::FuncId.new(fa), d)
+    if bs = bytes
+      po = other[0].clone
+      assert Hir::Codec.decode_body(mut po, bs, d).nil?
+      # Cut short anywhere, it doesn't load.
+      pa2 = pa.clone
+      n = 0
+      while n < bs.size
+        cut = [] of UInt8
+        n.times { |k| cut << bs[k] }
+        assert Hir::Codec.decode_body(mut pa2, cut, d).nil?
+        n += 1
+      end
+      # Moved to a definition too short for its spans.
+      assert Hir::Codec.decode_body(mut pa2, bs, Diagnostics::Span.new(file: d.file, start: d.start, finish: d.start + 3)).nil?
+      # A span outside the definition can't be saved.
+      assert Hir::Codec.encode_body(pa, Hir::FuncId.new(fa), Diagnostics::Span.new(file: d.file, start: d.start, finish: d.finish - 1)).nil?
+    else
+      assert false
+    end
+  else
+    assert false
+  end
+end
+
+test "refs name what a body calls and uses" do
+  r = ck_program("def pick(v : Aa | Bb) : Int64\n  v.is_a?(Aa) ? 1 : 2\nend\n\nstruct Aa\nend\n\nstruct Bb\nend\n\nputs pick(Aa.new)\n", skip_bodies: false)
+  assert_eq(r[1], [] of String)
+  p = r[0].clone
+  f = cd_func(p, "pick")
+  case p.funcs[f].body
+  in Code(body)
+    refs = Hir::Refs.of_body(p, body)
+    names = refs.types.map { |t| p.types[t.index].name }
+    assert names.includes?("Aa")
+    assert names.includes?("Bb")
+    assert names.includes?("Int64")
+    assert names.includes?("Bool")
+    assert refs.consts.empty?
+  else
+    assert false
+  end
+end
+
+test "every file's stripped tree loads back as it was saved" do
+  files = 0
+  names = ck_core_names
+  names << "../selfhost/hir/src/hir/codec"
+  names.each_with_index do |name, i|
+    text = File.read("#{__DIR__}/../../../std/#{name}.rn")
+    if text.is_a?(String)
+      t = text
+      id = i.to_i64 + 3
+      p = Syntax::Parser.parse(id, t)
+      tree = Hir::Strip.strip_file(p.file)
+      bytes = Hir::InterfaceFile.encode_tree(tree, id)
+      if bs = bytes
+        back = Hir::InterfaceFile.decode_tree(bs, id, t)
+        if bt = back
+          assert Syntax::Dump.file(bt) == Syntax::Dump.file(tree)
+          assert_eq(bt.comments.size, tree.comments.size)
+          again = Hir::InterfaceFile.encode_tree(bt, id)
+          assert again == bytes
+          files += 1
+        else
+          panic("#{name}'s tree didn't load")
+        end
+        # Another file's id: a span lies outside it.
+        assert Hir::InterfaceFile.encode_tree(tree, id + 1).nil? || tree.items.empty?
+      end
+    end
+  end
+  assert_eq(files, ck_core_names.size + 1)
+end

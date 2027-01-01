@@ -1,0 +1,1737 @@
+# crates/driver/src/check_cache.rs: `rain check`'s cache (SPEC §16,
+# decided for M10): the function bodies an earlier check found clean, so
+# the next check can leave them out.
+#
+# A body is left out when the program's declarations are the same (the
+# fingerprint, positions left out), its own text is the same, the bodies
+# of the generic and yielding functions it calls are the same and were
+# clean too, and it had no diagnostics last time. Everything else is
+# checked as usual, so a check with the cache reports exactly what a full
+# check would. Return and block types inferred from bodies are compared
+# after checking; if one changed, the check runs again without the cache.
+#
+# The cache is one JSON file per project in the cache directory
+# (`check/ID/<hash of the project's path>.json`), and next to it
+# `.bodies`, each clean function's checked body, so a build can load it
+# instead of checking it.
+#
+# How the port differs:
+# - Rust's `BodyCache` impl is `CheckCache#start!`, which returns the
+#   `Hir::BodyCache` the checker consults (body_cache.rn's header), with
+#   the saved bodies a build loads already matched to their records.
+# - A `Record` is `Hir::Record` (interface_file.rn): capabilities by
+#   name, in `Capability`'s order.
+# - `index::func_refs` (index.rs, stage 6's definition index) is here as
+#   `FuncRefs`, since records keep what each function names.
+# - The fingerprint text (`declarations`) is the port's own: it holds
+#   what Rust's does (every type, signature, field, constant, extern and
+#   link, without positions), written without Rust's `{:?}`. Only the
+#   port reads its hash, in its own cache folder (cache.rn's identity).
+# - Rust's `check_also` closure is `also`, a `QueryPick` (query.rn)
+#   that `start!` asks `Query.pick` about.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "json"
+require "digest"
+require "./drop"
+require "./paths"
+require "./cache"
+require "./caps"
+require "./manifest"
+require "./iface"
+require "./check_cmd"
+require "./query"
+
+# What a save worked out, for interface files (`Iface.write_all`): each
+# clean function's record and saved body, by key (Rust's `Saved`).
+struct CacheSaved
+  # Records.
+  property records : Hash(String, Hir::Record) = {} of String => Hir::Record
+  # What each function with no record names, with its text hash.
+  property refs_only : Hash(String, {String, Array(String)}) = {} of String => {String, Array(String)}
+  # Bodies: the text hash each was saved with, and the body.
+  property bodies : Hash(String, {String, Array(UInt8)}) = {} of String => {String, Array(UInt8)}
+end
+
+# The cache for one check (Rust's `CheckCache`).
+struct CheckCache
+  property file : String = ""
+  # The project's part of the fingerprint: manifests and requires.
+  property project_print : String = ""
+  property saved_print : String = ""
+  # The hash of the bodies file saved with the records.
+  property saved_bodies : String = ""
+  property saved : Hash(String, Hir::Record) = {} of String => Hir::Record
+  # Set by `start!`: the full fingerprint.
+  property print : String = ""
+  property usable : Bool = false
+  # For a build: bodies are loaded from the saved ones, or checked.
+  property for_build : Bool = false
+  # The saved bodies (read by `start!` for a build, else when saving).
+  property bodies : Hash(String, {String, Array(UInt8)})? = nil
+  # For `rain test`: a file whose declarations `tests_print` leaves out.
+  property tests_skip : Int64? = nil
+  property tests_print : String = ""
+  # Each drop's fingerprint today (`Iface.fingerprint`).
+  property prints : Hash(String, String) = {} of String => String
+  # Drops whose records came from their interface file: its saved bodies.
+  property interfaces : Hash(String, Hash(String, {String, Array(UInt8)})) = {} of String => Hash(String, {String, Array(UInt8)})
+  # Drops read from their interface files: their records stay there.
+  property from_interface : Hash(String, Bool) = {} of String => Bool
+  # The inferred types' print each drop's records were made with.
+  property inferred : Hash(String, String) = {} of String => String
+  # From the last save: what each function without a record named.
+  property saved_refs_only : Hash(String, {String, Array(String)}) = {} of String => {String, Array(String)}
+  # For `rain query refs` and `affected`: which bodies to check even
+  # though their records would let them be left out (Rust's `also`,
+  # `CheckCache::check_also`), picked once declarations are known.
+  property also : QueryPick? = nil
+
+  # Bump when what the cache records, or what makes a body clean, changes.
+  VERSION = 6
+
+  # The cache for the project at `path` (as given to `rain check`).
+  def self.open(path : String, project : Project) : CheckCache = CheckCache.open_named(path, project, "")
+
+  # The cache for `rain test`'s build of the project at `path`: its own
+  # file, loading bodies as a build does, and with `tests_print` leaving
+  # out the declarations of `docs`, the doc tests' generated file.
+  def self.open_for_tests(path : String, project : Project, docs : Int64?) : CheckCache
+    c = CheckCache.open_named(path, project, "-test")
+    c.for_build = true
+    c.tests_skip = docs
+    c
+  end
+
+  private def self.open_named(path : String, project : Project, suffix : String) : CheckCache
+    # One cache per project: the drop's root, or a file on its own.
+    root = Drops.project_root(path)
+    if File.directory?(root)
+      if m = Drops.find_manifest(root)
+        if p = Paths.parent(m)
+          root = p.empty? ? "." : p
+        end
+      end
+    end
+    abs = root
+    if canon = Paths.canonicalize(root)
+      abs = canon
+    end
+    dir = Paths.join(Paths.join(Cache.dir, "check"), Cache.identity)
+    c = CheckCache.new(file: Paths.join(dir, "#{ProjectPrint.hash(abs)}#{suffix}.json"), project_print: ProjectPrint.project_print(project))
+    c.load_records!(project)
+    c
+  end
+
+  # The same cache for `project`, loaded again: its records read again.
+  def reopen!(project : Project) : Nil
+    @saved = {} of String => Hir::Record
+    @saved_print = ""
+    @saved_bodies = ""
+    @prints = {} of String => String
+    @interfaces = {} of String => Hash(String, {String, Array(UInt8)})
+    @from_interface = {} of String => Bool
+    @inferred = {} of String => String
+    @bodies = nil
+    @saved_refs_only = {} of String => {String, Array(String)}
+    load_records!(project)
+  end
+
+  # The drop a key names (`json|Json::Any#to_s/0`).
+  def self.drop_of(key : String) : String
+    if i = key.byte_index("|")
+      return key.byte_slice(0, i)
+    end
+    key.clone
+  end
+
+  # Whether every capability a record names is one this compiler knows
+  # (Rust's `Record::from_file` fails otherwise).
+  private def self.known_caps(r : Hir::Record) : Bool
+    r.caps.each { |c| return false if Capability.from_name(c).nil? }
+    r.uses.each { |u| return false if Capability.from_name(u[0]).nil? }
+    true
+  end
+
+  def load_records!(project : Project) : Nil
+    g = DropGraph.of(project)
+    if !project.core.nil?
+      i = 0
+      while i < g.size
+        d = Iface.drop_at(project, i)
+        @prints[d.name] = Iface.fingerprint(g, d.decl_hash, i)
+        @from_interface[d.name] = true if d.from_interface
+        i += 1
+      end
+    end
+    # A drop's interface file holds its records, whether the drop came
+    # from it or from source: used when its fingerprint is today's.
+    i = 0
+    while i < g.size
+      d = Iface.drop_at(project, i)
+      if loaded = d.interface
+        same = false
+        if p = @prints[d.name]?
+          same = p == loaded.header.fingerprint
+        end
+        ok = same
+        loaded.records.each { |r| ok = false if !CheckCache.known_caps(r[1]) || CheckCache.drop_of(r[0]) != d.name }
+        if ok
+          loaded.records.each { |r| @saved[r[0]] = r[1].clone }
+          @inferred[d.name] = loaded.header.inferred
+          @interfaces[d.name] = loaded.bodies.clone
+        end
+      end
+      i += 1
+    end
+    text = File.read(@file)
+    if text.is_a?(String)
+      v = Json.parse(text)
+      if !v.is_a?(Json::ParseError)
+        load_json!(v)
+      end
+    end
+    # Without today's fingerprints, nothing can be reused.
+    @usable = !@prints.empty?
+  end
+
+  private def load_json!(v : Json::Any) : Nil
+    h = v.as_h_or_nil
+    return if h.nil?
+    version = -1_i64
+    if x = h["version"]?
+      if n = x.as_i_or_nil
+        version = n
+      end
+    end
+    compiler = ""
+    if x = h["compiler"]?
+      if s = x.as_s_or_nil
+        compiler = s
+      end
+    end
+    return if version != CheckCache::VERSION || compiler != Cache.compiler_id
+    Cache.used(@file)
+    Cache.used(bodies_file)
+    @saved_print = CheckCache.str_of(h, "fingerprint")
+    @saved_bodies = CheckCache.str_of(h, "bodies")
+    table = CheckCache.strs_of(h, "inst_keys")
+    ref_table = CheckCache.strs_of(h, "ref_keys")
+    if dv = h["drops"]?
+      if drops = dv.as_h_or_nil
+        drops.each do |name, gv|
+          gh = gv.as_h_or_nil
+          next if gh.nil?
+          known = CheckCache.get_s(@prints, name)
+          if k = known
+            next if CheckCache.str_of(gh, "fingerprint") != k
+          end
+          next if @interfaces.has_key?(name)
+          @inferred[name] = CheckCache.str_of(gh, "inferred")
+          if fv = gh["functions"]?
+            if fns = fv.as_h_or_nil
+              fns.each do |k, rv|
+                next if CheckCache.drop_of(k) != name
+                if r = CheckCache.record_from_json(rv, table, ref_table)
+                  @saved[k] = r
+                end
+              end
+            end
+          end
+          if !known.nil?
+            if ov = gh["refs_only"]?
+              if ro = ov.as_h_or_nil
+                ro.each do |k, x|
+                  arr = x.as_a_or_nil
+                  next if arr.nil? || arr.size < 2 || CheckCache.drop_of(k) != name
+                  hs = arr[0].as_s_or_nil
+                  rs = arr[1].as_s_or_nil
+                  if hh = hs
+                    if rr = rs
+                      if refs = CheckCache.from_indices(rr, ref_table)
+                        @saved_refs_only[k] = {hh, refs}
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  private def self.str_of(h : Hash(String, Json::Any), key : String) : String
+    if x = h[key]?
+      if s = x.as_s_or_nil
+        return s
+      end
+    end
+    ""
+  end
+
+  private def self.strs_of(h : Hash(String, Json::Any), key : String) : Array(String)
+    out = [] of String
+    if x = h[key]?
+      if a = x.as_a_or_nil
+        a.each do |e|
+          if s = e.as_s_or_nil
+            out << s
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # The declarations' fingerprint, set once the check has started.
+  def tests_print_text : String = @tests_print.clone
+
+  def bodies_file : String
+    if @file.ends_with?(".json")
+      return "#{@file.byte_slice(0, @file.bytesize - 5)}.bodies"
+    end
+    "#{@file}.bodies"
+  end
+
+  # The saved bodies, if the bodies file is the one the records were
+  # saved with.
+  def read_bodies : Hash(String, {String, Array(UInt8)})
+    out = {} of String => {String, Array(UInt8)}
+    return out if @saved_bodies.empty?
+    bytes = File.read_bytes(bodies_file)
+    return out if !bytes.is_a?(Array(UInt8))
+    return out if CheckCache.bodies_hash(bytes) != @saved_bodies
+    r = Hir::PostcardReader.new(bytes: bytes, spans: Diagnostics::SpanCodec.unset)
+    read = CheckCache.read_bodies_map(mut r)
+    return out if read.is_a?(Hir::PostcardError)
+    read
+  end
+
+  private def self.read_bodies_map(mut r : Hir::PostcardReader) : Hash(String, {String, Array(UInt8)}) | Hir::PostcardError
+    n = try r.len!
+    out = {} of String => {String, Array(UInt8)}
+    i = 0
+    while i < n
+      k = try r.str!
+      h = try r.str!
+      b = try r.byte_array!
+      out[k] = {h, b}
+      i += 1
+    end
+    out
+  end
+
+  # The bodies map as the bodies file keeps it: postcard's encoding of a
+  # `BTreeMap<String, (String, Vec<u8>)>`.
+  def self.encode_bodies(bodies : Hash(String, {String, Array(UInt8)})) : Array(UInt8)
+    keys = [] of String
+    bodies.each { |k, _| keys << k }
+    keys.sort!
+    w = Hir::PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    w.len!(keys.size)
+    keys.each do |k|
+      w.str!(k)
+      if b = bodies[k]?
+        w.str!(b[0])
+        w.byte_array!(b[1])
+      end
+    end
+    w.bytes.clone
+  end
+
+  # The text hash of every function the last check saved a record of,
+  # in any drop and under any fingerprint (for `rain query affected`).
+  def all_saved_hashes : Hash(String, String)
+    out = {} of String => String
+    text = File.read(@file)
+    return out if text.is_a?(IoError)
+    v = Json.parse(text)
+    return out if v.is_a?(Json::ParseError)
+    h = v.as_h_or_nil
+    return out if h.nil?
+    version = -1_i64
+    if x = h["version"]?
+      if n = x.as_i_or_nil
+        version = n
+      end
+    end
+    return out if version != CheckCache::VERSION || CheckCache.str_of(h, "compiler") != Cache.compiler_id
+    if dv = h["drops"]?
+      if drops = dv.as_h_or_nil
+        drops.each do |_, gv|
+          if gh = gv.as_h_or_nil
+            if fv = gh["functions"]?
+              if fns = fv.as_h_or_nil
+                fns.each do |k, rv|
+                  if rh = rv.as_h_or_nil
+                    if hv = rh["hash"]?
+                      if hs = hv.as_s_or_nil
+                        out[k] = hs
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # Whether the declarations are what they were at the last check.
+  def same_fingerprint(print : String) : Bool = @saved_print == print
+
+  # A cache that remembers nothing, for checking again without it.
+  def forget! : Nil
+    @saved = {} of String => Hir::Record
+    @saved_print = ""
+    @saved_refs_only = {} of String => {String, Array(String)}
+  end
+
+  # How many bodies `program`'s check left out, or loaded (a build).
+  def self.reused(program : Hir::Program) : Int64 = program.skipped.size + program.loaded.size
+
+  # Whether return and block types inferred from bodies are what they
+  # were when the saved records were made, for each drop whose records
+  # were used.
+  def inferred_unchanged(program : Hir::Program) : Bool
+    used = [] of Bool
+    program.drops.size.times { used << false }
+    program.skipped.items.each { |f| used[program.funcs[f.index].drop] = true }
+    program.loaded.items.each { |f| used[program.funcs[f.index].drop] = true }
+    program.unchanged.items.each { |f| used[program.funcs[f.index].drop] = true }
+    d = 0
+    while d < used.size
+      if used[d]
+        i = CheckCache.get_s(@inferred, program.drops[d])
+        return false if i.nil?
+        return false if i != ProjectPrint.inferred_print_of(program, d)
+      end
+      d += 1
+    end
+    true
+  end
+
+  # Rust's `BodyCache::start`: the fingerprint, and what the checker may
+  # leave out or load, once every signature is resolved.
+  def start!(prog : Hir::Program, map : Diagnostics::SourceMap) : Hir::BodyCache
+    @print = ProjectPrint.hash("#{@project_print}\n#{ProjectPrint.declarations(prog, map, nil)}")
+    if ts = @tests_skip
+      @tests_print = ProjectPrint.hash("#{@project_print}\n#{ProjectPrint.declarations(prog, map, ts)}")
+    else
+      @tests_print = @print
+    end
+    bc = Hir::BodyCache.new(active: true, must_check: @for_build)
+    if @usable
+      @saved.each { |k, r| bc.needs_of[k] = r.insts.clone }
+    end
+    return bc if !@usable || @saved.empty?
+    keys = prog.func_keys
+    now = {} of String => String
+    i = 0
+    while i < prog.def_spans.size
+      if s = prog.def_spans[i]
+        now[keys[i]] = Hir::BodyCache.text_hash(map, s)
+      end
+      i += 1
+    end
+    # A record is reusable if every dependency and every function whose
+    # instances it reaches, transitively, is unchanged and has a record.
+    state = {} of String => Bool
+    @saved.each do |k, r|
+      if CheckCache.ok(k, @saved, now, mut state)
+        bc.reusable[k] = r.hash
+      end
+    end
+    if pick = @also
+      Query.pick(pick, prog, now, @saved).each { |k| bc.reusable.delete!(k) }
+    end
+    bc.today = now
+    if @for_build
+      @bodies = read_bodies
+      bc.reusable.each do |k, h|
+        found : {String, Array(UInt8)}? = nil
+        if ib = @interfaces[CheckCache.drop_of(k)]?
+          found = CheckCache.get_body(ib, k)
+        end
+        if found.nil?
+          if bs = @bodies
+            found = CheckCache.get_body(bs, k)
+          end
+        end
+        if f = found
+          bc.bodies[k] = f[1].clone if f[0] == h
+        end
+      end
+    end
+    bc
+  end
+
+  # Whether the record of `k` can be used (Rust's `ok` in `start`).
+  private def self.ok(k : String, saved : Hash(String, Hir::Record), now : Hash(String, String), mut state : Hash(String, Bool)) : Bool
+    return state[k] if state.has_key?(k)
+    # A cycle of dependencies stays fine.
+    state[k.clone] = true
+    fine = false
+    if r = saved[k]?
+      fine = true
+      deps = r.deps.clone
+      r.insts.each { |x| deps << x }
+      deps.each do |d|
+        if fine
+          good = false
+          if dr = saved[d]?
+            if t = now[d]?
+              good = t == dr.hash
+            end
+          end
+          fine = good && CheckCache.ok(d, saved, now, mut state)
+        end
+      end
+    end
+    state[k.clone] = fine
+    fine
+  end
+
+  # Writes the records for `program`'s clean functions. `mir` is its
+  # lowered form, `diagnostics` everything the check reported, and
+  # `found_in` the functions whose own lowered code had a problem.
+  def save(map : Diagnostics::SourceMap, program : Hir::Program, mir : Mir::Program, per_fn : PerFunction, diagnostics : Array(Diagnostics::Diagnostic), found_in : Array(Bool)) : CacheSaved
+    keys = program.func_keys
+    owners = CacheOwners.make(program)
+    n = program.funcs.size
+    dirty = [] of Bool
+    n.times { dirty << false }
+    diagnostics.each do |d|
+      if s = d.span
+        if o = owners.find(s)
+          dirty[o] = true
+        end
+      end
+    end
+    k0 = 0
+    while k0 < n && k0 < found_in.size
+      dirty[k0] = true if found_in[k0]
+      k0 += 1
+    end
+    # Unchanged generic code `lower_for_check` gave only a stub: its
+    # record stays as it was, like a body left out.
+    stubbed = [] of Bool
+    n.times { stubbed << false }
+    mi = 0
+    while mi < mir.funcs.size
+      if mir.funcs[mi].skipped && mir.funcs[mi].check_only && mi < mir.origins.size
+        if o = mir.origins[mi]
+          stubbed[o.index] = true if program.unchanged.includes?(o)
+        end
+      end
+      mi += 1
+    end
+    kept = [] of Bool
+    i = 0
+    while i < n
+      kept << (program.unchanged.includes?(Hir::FuncId.new(i)) && @saved.has_key?(keys[i]))
+      i += 1
+    end
+    want = [] of Bool
+    kept.each { |x| want << !x }
+    closures = CacheClosures.instance_closures(program, mir, want)
+    # Each function's capabilities and first uses, from the MIR functions
+    # written inside it.
+    fn_caps = [] of Int64
+    fn_uses = [] of Array(CapUse?)
+    n.times do
+      fn_caps << 0_i64
+      fn_uses << Caps.no_uses
+    end
+    mi = 0
+    while mi < mir.funcs.size
+      if !mir.funcs[mi].skipped && !mir.funcs[mi].instance
+        if ow = owners.find(mir.funcs[mi].span)
+          fn_caps[ow] = fn_caps[ow] | per_fn.caps[mi]
+          c = 0
+          while c < 6
+            if u = per_fn.uses[mi][c]
+              keep = true
+              if old = fn_uses[ow][c]
+                keep = u.span.file < old.span.file || (u.span.file == old.span.file && u.span.start < old.span.start)
+              end
+              fn_uses[ow][c] = u.clone if keep
+            end
+            c += 1
+          end
+        end
+      end
+      mi += 1
+    end
+    out = CacheSaved.new
+    old_bodies = {} of String => {String, Array(UInt8)}
+    if b = @bodies
+      old_bodies = b.clone
+    else
+      old_bodies = read_bodies
+    end
+    names = Hir::NameIndex.new
+    # Keys more than one function has: no record.
+    uses_of_key = {} of String => Int64
+    i = 0
+    while i < n
+      if i < program.def_spans.size && !program.def_spans[i].nil?
+        uses_of_key[keys[i]] = CheckCache.count_of(uses_of_key, keys[i]) + 1
+      end
+      i += 1
+    end
+    i = 0
+    while i < n
+      span : Diagnostics::Span? = nil
+      span = program.def_spans[i] if i < program.def_spans.size
+      if sp = span
+        save_one(mut out, map, program, keys, i, sp, dirty[i], CheckCache.count_of(uses_of_key, keys[i]) > 1, stubbed[i], kept[i], closures, fn_caps[i], fn_uses[i], old_bodies, mut names)
+      end
+      i += 1
+    end
+    write_files(program, out)
+    out
+  end
+
+  private def save_one(mut out : CacheSaved, map : Diagnostics::SourceMap, program : Hir::Program, keys : Array(String), i : Int64, span : Diagnostics::Span, dirty : Bool, shared : Bool, stubbed : Bool, kept : Bool, closures : Hash(Int64, Array(Int64)), caps : Int64, uses : Array(CapUse?), old_bodies : Hash(String, {String, Array(UInt8)}), mut names : Hir::NameIndex) : Nil
+    key = keys[i]
+    drop_name = program.drops[program.funcs[i].drop]
+    has_code = false
+    case program.funcs[i].body
+    in Hir::FuncBody::Code then has_code = true
+    else
+      nil
+    end
+    if dirty || shared
+      # No record; what it names is still kept for the index.
+      if has_code && !@from_interface.has_key?(drop_name)
+        hash = Hir::BodyCache.text_hash(map, span)
+        refs : Array(String)? = nil
+        if sr = @saved_refs_only[key]?
+          refs = sr[1].clone if sr[0] == hash
+        end
+        if refs.nil?
+          refs = FuncRefs.func_refs(program, keys, Hir::FuncId.new(i))
+        end
+        out.refs_only[key] = {hash, refs}
+      end
+      return
+    end
+    # A drop read from its interface file keeps its records there.
+    return if @from_interface.has_key?(drop_name)
+    id = Hir::FuncId.new(i)
+    rec : Hir::Record? = nil
+    if program.skipped.includes?(id) || stubbed
+      if r = @saved[key]?
+        rec = r.clone
+      else
+        return
+      end
+    else
+      return if !has_code
+      calls = [] of Hir::FuncId
+      case program.funcs[i].body
+      in Hir::FuncBody::Code(body) then body.calls(mut calls)
+      else
+        nil
+      end
+      deps = [] of String
+      calls.each do |g|
+        gcode = false
+        case program.funcs[g.index].body
+        in Hir::FuncBody::Code then gcode = true
+        else
+          nil
+        end
+        if (!program.funcs[g.index].block.nil? || !program.generic_params(g).empty?) && gcode
+          deps << keys[g.index]
+        end
+      end
+      deps = CheckCache.sorted_unique(deps)
+      insts = [] of String
+      if kept
+        if r = @saved[key]?
+          insts = r.insts.clone
+        end
+      elsif cl = closures[i]?
+        cl.each { |g| insts << keys[g] }
+        insts = CheckCache.sorted_unique(insts)
+      end
+      cap_names = [] of String
+      use_list = [] of {String, Int64, Int64, String}
+      c = 0
+      while c < 6
+        cap = Capability.all[c]
+        cap_names << cap.name if caps & (1_i64 << c) != 0
+        if u = uses[c]
+          a = u.span.start - span.start
+          a = 0_i64 if a < 0
+          b = u.span.finish - span.start
+          b = 0_i64 if b < 0
+          use_list << {cap.name, a, b, u.callee}
+        end
+        c += 1
+      end
+      refs = [] of String
+      if kept
+        if r = @saved[key]?
+          refs = r.refs.clone
+        end
+      else
+        refs = FuncRefs.func_refs(program, keys, id)
+      end
+      rec = Hir::Record.new(hash: Hir::BodyCache.text_hash(map, span), deps: deps, insts: insts, caps: cap_names, uses: use_list, refs: refs)
+    end
+    body : Array(UInt8)? = nil
+    if program.skipped.includes?(id) || program.loaded.includes?(id)
+      found : {String, Array(UInt8)}? = nil
+      if ib = @interfaces[CheckCache.drop_of(key)]?
+        found = CheckCache.get_body(ib, key)
+      end
+      if found.nil?
+        found = CheckCache.get_body(old_bodies, key)
+      end
+      if fb = found
+        body = fb[1].clone if fb[0] == rec.hash
+      end
+    else
+      body = names.encode!(program, id, span)
+    end
+    if bb = body
+      out.bodies[key] = {rec.hash, bb.clone}
+    end
+    out.records[key] = rec
+  end
+
+  # A copy of JSON object `h`'s `k`, or nil.
+  def self.field(h : Hash(String, Json::Any), k : String) : Json::Any?
+    if v = h[k]?
+      return v.clone
+    end
+    nil
+  end
+
+  # A copy of `h[k]`, or nil.
+  def self.get_s(h : Hash(String, String), k : String) : String?
+    if v = h[k]?
+      return v.clone
+    end
+    nil
+  end
+
+  # A copy of `h[k]`, or nil.
+  def self.get_body(h : Hash(String, {String, Array(UInt8)}), k : String) : {String, Array(UInt8)}?
+    if v = h[k]?
+      return {v[0], v[1].clone}
+    end
+    nil
+  end
+
+  # `h[k]`, or 0.
+  def self.count_of(h : Hash(String, Int64), k : String) : Int64
+    if v = h[k]?
+      return v
+    end
+    0_i64
+  end
+
+  # A list sorted, each once.
+  def self.sorted_unique(own list : Array(String)) : Array(String)
+    list.sort!
+    out = [] of String
+    list.each { |x| out << x if out.empty? || out[out.size - 1] != x }
+    out
+  end
+
+  # Writes the JSON file and the bodies file for `saved`.
+  private def write_files(program : Hir::Program, saved : CacheSaved) : Nil
+    rkeys = [] of String
+    saved.records.each { |k, _| rkeys << k }
+    rkeys.sort!
+    # Records name the generic code they reach by index into one table,
+    # and what they name by index into another.
+    table = [] of String
+    ref_table = [] of String
+    rkeys.each do |k|
+      if r = saved.records[k]?
+        r.insts.each { |x| table << x }
+        r.refs.each { |x| ref_table << x }
+      end
+    end
+    saved.refs_only.each { |_, v| v[1].each { |x| ref_table << x } }
+    table = CheckCache.sorted_unique(table)
+    ref_table = CheckCache.sorted_unique(ref_table)
+    index = {} of String => Int64
+    k = 0
+    while k < table.size
+      index[table[k]] = k
+      k += 1
+    end
+    ref_index = {} of String => Int64
+    k = 0
+    while k < ref_table.size
+      ref_index[ref_table[k]] = k
+      k += 1
+    end
+    groups = [] of {String, JsonValue}
+    d = 0
+    while d < program.drops.size
+      name = program.drops[d]
+      if !@from_interface.has_key?(name)
+        if print = @prints[name]?
+          functions = [] of {String, JsonValue}
+          rkeys.each do |rk|
+            if CheckCache.drop_of(rk) == name
+              if r = saved.records[rk]?
+                functions << {rk, CheckCache.record_to_json(r, index, ref_index)}
+              end
+            end
+          end
+          refs_only = [] of {String, JsonValue}
+          saved.refs_only.each do |rk, v|
+            if CheckCache.drop_of(rk) == name
+              idx = [] of Int64
+              v[1].each { |x| idx << CheckCache.count_of(ref_index, x) }
+              refs_only << {rk, JsonValue::Arr([JsonValue::Str(v[0]), JsonValue::Str(CheckCache.indices(idx))])}
+            end
+          end
+          groups << {name, JsonValue::Obj([{"fingerprint", JsonValue::Str(print)}, {"inferred", JsonValue::Str(ProjectPrint.inferred_print_of(program, d))}, {"functions", JsonValue::Obj(functions)}, {"refs_only", JsonValue::Obj(refs_only)}])}
+        end
+      end
+      d += 1
+    end
+    bytes = CheckCache.encode_bodies(saved.bodies)
+    v = JsonValue::Obj([{"version", JsonValue::Int(CheckCache::VERSION)}, {"compiler", JsonValue::Str(Cache.compiler_id)}, {"fingerprint", JsonValue::Str(@print)}, {"bodies", JsonValue::Str(CheckCache.bodies_hash(bytes))}, {"inst_keys", JsonValue.strs(table)}, {"ref_keys", JsonValue.strs(ref_table)}, {"drops", JsonValue::Obj(groups)}])
+    if p = Paths.parent(@file)
+      _ = Dir.mkdir_p(p)
+    end
+    # The bodies go first; a body is only used under a record whose text
+    # hash it carries, from the records saved with it.
+    pid = Process.pid
+    bf = bodies_file
+    tmp = "#{bf}.#{pid}.tmp"
+    if !File.write_bytes(tmp, bytes).is_a?(IoError)
+      _ = File.rename(tmp, bf)
+    end
+    tmp = "#{@file}.#{pid}.tmp"
+    if !File.write(tmp, v.to_s).is_a?(IoError)
+      _ = File.rename(tmp, @file)
+    end
+  end
+
+  # Summaries for the stubs of skipped functions in `mir`, for
+  # `Caps.per_function_cached`.
+  def summaries(program : Hir::Program, mir : Mir::Program) : Hash(Int64, CapSummary)
+    keys = program.func_keys
+    owners = CacheOwners.make(program)
+    out = {} of Int64 => CapSummary
+    mi = 0
+    while mi < mir.funcs.size
+      if mir.funcs[mi].skipped
+        if i = owners.find(mir.funcs[mi].span)
+          if dsp = program.def_spans[i]
+            if r = @saved[keys[i]]?
+              out[mi] = CheckCache.summary_of(r, dsp)
+            end
+          end
+        end
+      end
+      mi += 1
+    end
+    out
+  end
+
+  private def self.summary_of(r : Hir::Record, dsp : Diagnostics::Span) : CapSummary
+    s = CapSummary.new(uses: Caps.no_uses)
+    r.caps.each do |c|
+      if cap = Capability.from_name(c)
+        s.caps = s.caps | (1_i64 << cap.index)
+      end
+    end
+    r.uses.each do |u|
+      if cap = Capability.from_name(u[0])
+        span = Diagnostics::Span.new(file: dsp.file, start: dsp.start + u[1], finish: dsp.start + u[2])
+        s.uses[cap.index] = CapUse.new(span: span, callee: u[3])
+      end
+    end
+    s
+  end
+
+  # Where each skipped function's own code first uses each capability
+  # (from its record), with the function's drop name.
+  def skipped_uses(program : Hir::Program) : Array(SkippedUse)
+    keys = program.func_keys
+    out = [] of SkippedUse
+    program.skipped.items.each do |id|
+      i = id.index
+      if i < program.def_spans.size
+        if dsp = program.def_spans[i]
+          if r = @saved[keys[i]]?
+            drop = program.drops[program.funcs[i].drop]
+            r.uses.each do |u|
+              if cap = Capability.from_name(u[0])
+                span = Diagnostics::Span.new(file: dsp.file, start: dsp.start + u[1], finish: dsp.start + u[2])
+                out << SkippedUse.new(drop: drop, at: CapUse.new(span: span, callee: u[3]), cap: cap.index)
+              end
+            end
+          end
+        end
+      end
+    end
+    out
+  end
+
+  # The hash of a bodies file's bytes, which the records saved with it
+  # keep: the first 16 bytes of its SHA-256, in hex.
+  def self.bodies_hash(bytes : Array(UInt8)) : String = Digest::Sha256.hexdigest_bytes(bytes).byte_slice(0, 32)
+
+  # Indices into a table as one string (`"3 17 42"`).
+  def self.indices(xs : Array(Int64)) : String
+    out = ""
+    k = 0
+    while k < xs.size
+      out << " " if k > 0
+      out << xs[k].to_s
+      k += 1
+    end
+    out
+  end
+
+  # The table's entries `indices` names; nil if one is outside it.
+  def self.from_indices(text : String, table : Array(String)) : Array(String)?
+    out = [] of String
+    text.split.each do |w|
+      return nil if w.empty? || w.bytesize > 18
+      k = 0
+      while k < w.bytesize
+        b = w.byte_at(k)
+        return nil if b < 48_u8 || b > 57_u8
+        k += 1
+      end
+      i = w.to_i64
+      return nil if i.nil?
+      return nil if i >= table.size
+      out << table[i]
+    end
+    out
+  end
+
+  def self.record_to_json(r : Hir::Record, index : Hash(String, Int64), ref_index : Hash(String, Int64)) : JsonValue
+    refs = [] of Int64
+    r.refs.each { |x| refs << CheckCache.count_of(ref_index, x) }
+    insts = [] of JsonValue
+    r.insts.each { |x| insts << JsonValue::Int(CheckCache.count_of(index, x)) }
+    uses = [] of JsonValue
+    r.uses.each { |u| uses << JsonValue::Arr([JsonValue::Str(u[0]), JsonValue::Int(u[1]), JsonValue::Int(u[2]), JsonValue::Str(u[3])]) }
+    JsonValue::Obj([{"refs", JsonValue::Str(CheckCache.indices(refs))}, {"hash", JsonValue::Str(r.hash)}, {"deps", JsonValue.strs(r.deps)}, {"insts", JsonValue::Arr(insts)}, {"caps", JsonValue.strs(r.caps)}, {"uses", JsonValue::Arr(uses)}])
+  end
+
+  def self.record_from_json(v : Json::Any, table : Array(String), ref_table : Array(String)) : Hir::Record?
+    h = v.as_h_or_nil
+    return nil if h.nil?
+    rv = CheckCache.field(h, "refs")
+    return nil if rv.nil?
+    rs = rv.as_s_or_nil
+    return nil if rs.nil?
+    refs = CheckCache.from_indices(rs, ref_table)
+    return nil if refs.nil?
+    hv = CheckCache.field(h, "hash")
+    return nil if hv.nil?
+    hash = hv.as_s_or_nil
+    return nil if hash.nil?
+    deps = [] of String
+    dv = CheckCache.field(h, "deps")
+    return nil if dv.nil?
+    da = dv.as_a_or_nil
+    return nil if da.nil?
+    da.each do |d|
+      if s = d.as_s_or_nil
+        deps << s
+      end
+    end
+    insts = [] of String
+    iv = CheckCache.field(h, "insts")
+    return nil if iv.nil?
+    ia = iv.as_a_or_nil
+    return nil if ia.nil?
+    ia.each do |x|
+      n = x.as_i_or_nil
+      return nil if n.nil?
+      return nil if n < 0 || n >= table.size
+      insts << table[n]
+    end
+    caps = [] of String
+    cv = CheckCache.field(h, "caps")
+    return nil if cv.nil?
+    ca = cv.as_a_or_nil
+    return nil if ca.nil?
+    ca.each do |c|
+      if s = c.as_s_or_nil
+        caps << s if !Capability.from_name(s).nil?
+      end
+    end
+    uses = [] of {String, Int64, Int64, String}
+    uv = CheckCache.field(h, "uses")
+    return nil if uv.nil?
+    ua = uv.as_a_or_nil
+    return nil if ua.nil?
+    ua.each do |u|
+      if a = u.as_a_or_nil
+        if a.size >= 4
+          c = a[0].as_s_or_nil
+          x = a[1].as_i_or_nil
+          y = a[2].as_i_or_nil
+          z = a[3].as_s_or_nil
+          if cc = c
+            if xx = x
+              if yy = y
+                if zz = z
+                  uses << {cc, xx, yy, zz} if !Capability.from_name(cc).nil? && xx >= 0 && yy >= 0
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    Hir::Record.new(hash: hash, deps: deps, insts: insts, caps: caps, uses: uses, refs: refs)
+  end
+end
+
+# Finds the function whose definition a span starts in (Rust's `Owners`).
+# Definitions don't overlap, except `main`, which may have definitions
+# between its statements; those win.
+struct CacheOwners
+  # Per file id: `{start, end, function}`, sorted.
+  property by_file : Hash(Int64, Array({Int64, Int64, Int64})) = {} of Int64 => Array({Int64, Int64, Int64})
+  property main_span : Diagnostics::Span? = nil
+  property main_fn : Int64 = -1
+
+  def self.make(program : Hir::Program) : CacheOwners
+    o = CacheOwners.new
+    i = 0
+    while i < program.def_spans.size
+      if s = program.def_spans[i]
+        is_main = false
+        if m = program.main
+          is_main = m.index == i
+        end
+        if is_main
+          o.main_span = s
+          o.main_fn = i
+        else
+          if !o.by_file.has_key?(s.file)
+            o.by_file[s.file] = [] of {Int64, Int64, Int64}
+          end
+          o.add!(s.file, {s.start, s.finish, i})
+        end
+      end
+      i += 1
+    end
+    o.sort!
+    o
+  end
+
+  def add!(file : Int64, e : {Int64, Int64, Int64}) : Nil
+    if list = @by_file[file]?
+      l = list.clone
+      l << e
+      @by_file[file] = l
+    end
+  end
+
+  def sort! : Nil
+    keys = [] of Int64
+    @by_file.each { |k, _| keys << k }
+    keys.each do |k|
+      if list = @by_file[k]?
+        l = list.clone
+        l.sort! { |a, b| a[0] != b[0] ? a[0] <=> b[0] : (a[1] != b[1] ? a[1] <=> b[1] : a[2] <=> b[2]) }
+        @by_file[k] = l
+      end
+    end
+  end
+
+  def find(span : Diagnostics::Span) : Int64?
+    pos = span.start
+    if v = @by_file[span.file]?
+      lo = 0_i64
+      hi = v.size
+      while lo < hi
+        mid = (lo + hi) // 2
+        if v[mid][0] <= pos
+          lo = mid + 1
+        else
+          hi = mid
+        end
+      end
+      if lo > 0
+        e = v[lo - 1]
+        stop = e[1]
+        stop = e[0] + 1 if stop < e[0] + 1
+        return e[2] if e[0] <= pos && pos < stop
+      end
+    end
+    if s = @main_span
+      stop = s.finish
+      stop = s.start + 1 if stop < s.start + 1
+      return @main_fn if s.file == span.file && s.start <= pos && pos < stop
+    end
+    nil
+  end
+end
+
+# check_cache.rs's `instance_closures` and `found_in`.
+module CacheClosures
+  # For each function (by `FuncId` index) that `want` accepts, the
+  # generic functions whose instances its lowered code reaches, through
+  # instances only (Tarjan's algorithm over instances).
+  def self.instance_closures(program : Hir::Program, mir : Mir::Program, want : Array(Bool)) : Hash(Int64, Array(Int64))
+    n = mir.funcs.size
+    fr = mir.fn_refs
+    refs = [] of Array(Int64)?
+    n.times { refs << nil }
+    starts = [] of {Int64, Int64}
+    s = 0
+    while s < n
+      if !mir.funcs[s].instance && !mir.funcs[s].skipped && s < mir.origins.size
+        if o = mir.origins[s]
+          starts << {s, o.index} if o.index < want.size && want[o.index]
+        end
+      end
+      s += 1
+    end
+    none = -1_i64
+    index = [] of Int64
+    low = [] of Int64
+    on = [] of Bool
+    scc = [] of Int64
+    n.times do
+      index << none
+      low << 0_i64
+      on << false
+      scc << none
+    end
+    stack = [] of Int64
+    sets = [] of Array(Int64)
+    next_i = 0_i64
+    roots = [] of Int64
+    starts.each do |st|
+      CacheClosures.refs_of(mir, fr, st[0], mut refs)
+      if r = refs[st[0]]
+        r.each { |w| roots << w if mir.funcs[w].instance }
+      end
+    end
+    roots.each do |root|
+      next if index[root] != none
+      CacheClosures.refs_of(mir, fr, root, mut refs)
+      calls = [{root, 0_i64}]
+      index[root] = next_i
+      low[root] = next_i
+      next_i += 1
+      stack << root
+      on[root] = true
+      while !calls.empty?
+        top = calls.size - 1
+        v = calls[top][0]
+        pos = calls[top][1]
+        rv = 0_i64
+        if r = refs[v]
+          rv = r.size
+        end
+        if pos < rv
+          calls[top] = {v, pos + 1}
+          w = 0_i64
+          if r = refs[v]
+            w = r[pos]
+          end
+          next if !mir.funcs[w].instance
+          if index[w] == none
+            CacheClosures.refs_of(mir, fr, w, mut refs)
+            index[w] = next_i
+            low[w] = next_i
+            next_i += 1
+            stack << w
+            on[w] = true
+            calls << {w, 0_i64}
+          elsif on[w]
+            low[v] = index[w] if index[w] < low[v]
+          end
+          next
+        end
+        calls.pop!
+        if !calls.empty?
+          u = calls[calls.size - 1][0]
+          low[u] = low[v] if low[v] < low[u]
+        end
+        next if low[v] != index[v]
+        id = sets.size
+        members = [] of Int64
+        done = false
+        while !done && !stack.empty?
+          sw = stack[stack.size - 1]
+          _ = stack.pop!
+          on[sw] = false
+          scc[sw] = id
+          members << sw
+          done = sw == v
+        end
+        set = [] of Int64
+        members.each do |m|
+          if m < mir.origins.size
+            if o = mir.origins[m]
+              set << o.index
+            end
+          end
+          if r = refs[m]
+            r.each do |w|
+              c = scc[w]
+              if mir.funcs[w].instance && c != id && c != none
+                sets[c].each { |x| set << x }
+              end
+            end
+          end
+        end
+        sets << CacheClosures.sorted_ints(set)
+      end
+    end
+    out = {} of Int64 => Array(Int64)
+    starts.each do |st|
+      acc = [] of Int64
+      if e = out[st[1]]?
+        acc = e.clone
+      end
+      if r = refs[st[0]]
+        r.each do |w|
+          acc2 = scc[w]
+          if mir.funcs[w].instance && acc2 != none
+            sets[acc2].each { |x| acc << x }
+          end
+        end
+      end
+      out[st[1]] = acc
+    end
+    final = {} of Int64 => Array(Int64)
+    out.each do |f, set|
+      kept = [] of Int64
+      CacheClosures.sorted_ints(set.clone).each do |g|
+        has_code = false
+        case program.funcs[g].body
+        in Hir::FuncBody::Code, Hir::FuncBody::Missing then has_code = true
+        else
+          nil
+        end
+        kept << g if g != f && has_code
+      end
+      final[f] = kept
+    end
+    final
+  end
+
+  private def self.refs_of(mir : Mir::Program, fr : Mir::FnRefs, i : Int64, mut refs : Array(Array(Int64)?)) : Nil
+    return if !refs[i].nil?
+    out = [] of Int64
+    fr.of(mir, i).each { |f| out << f.index }
+    refs[i] = out
+  end
+
+  # A list of numbers, sorted, each once.
+  def self.sorted_ints(own list : Array(Int64)) : Array(Int64)
+    list.sort!
+    out = [] of Int64
+    list.each { |x| out << x if out.empty? || out[out.size - 1] != x }
+    out
+  end
+
+  # The functions (by `FuncId` index, as flags) whose own lowered code had
+  # a problem: lowering found one in it, or the ownership checker did.
+  def self.found_in(program : Hir::Program, mir : Mir::Program, checked : Array({Int64, Diagnostics::Diagnostic})) : Array(Bool)
+    out = [] of Bool
+    program.funcs.size.times { out << false }
+    mark = [] of Int64
+    mir.diag_fns.each { |f| mark << f.index }
+    checked.each { |c| mark << c[0] }
+    mark.each do |i|
+      if i < mir.origins.size
+        if o = mir.origins[i]
+          out[o.index] = true if o.index < out.size
+        end
+      end
+    end
+    out
+  end
+end
+
+# index.rs's `func_refs`: what a function names after name resolution,
+# for the definition index (`f:KEY`, `t:DROP|Type`, `c:DROP|NAME`),
+# sorted, each once. Procs' and blocks' code (`<...>` functions) counts
+# as the function's own.
+module FuncRefs
+  def self.func_refs(prog : Hir::Program, keys : Array(String), id : Hir::FuncId) : Array(String)
+    out = [] of String
+    seen = [id.index]
+    FuncRefs.collect(prog, keys, id, mut out, mut seen)
+    CheckCache.sorted_unique(out)
+  end
+
+  private def self.collect(prog : Hir::Program, keys : Array(String), id : Hir::FuncId, mut out : Array(String), mut seen : Array(Int64)) : Nil
+    refs = [] of Hir::Refs
+    case prog.funcs[id.index].body
+    in Hir::FuncBody::Code(b) then refs << Hir::Refs.of_body(prog, b)
+    else
+      nil
+    end
+    prog.funcs[id.index].params.each do |p|
+      if d = p.default
+        refs << Hir::Refs.of_expr(prog, d)
+      end
+    end
+    sig = [] of Hir::Ty
+    prog.funcs[id.index].params.each { |p| sig << p.ty }
+    sig << prog.funcs[id.index].ret
+    if b = prog.funcs[id.index].block
+      b.params.each { |t| sig << t }
+      sig << b.ret
+    end
+    refs << Hir::Refs.of_tys(prog, sig)
+    case prog.funcs[id.index].owner
+    in Hir::Owner::Instance(t) then FuncRefs.add_type(prog, t, mut out)
+    in Hir::Owner::Class(t) then FuncRefs.add_type(prog, t, mut out)
+    else
+      nil
+    end
+    refs.each do |r|
+      r.funcs.each do |g|
+        next if g == id
+        generated = false
+        case prog.funcs[g.index].body
+        in Hir::FuncBody::Constructor, Hir::FuncBody::Getter, Hir::FuncBody::Setter then generated = true
+        else
+          nil
+        end
+        code = false
+        case prog.funcs[g.index].body
+        in Hir::FuncBody::Code then code = true
+        else
+          nil
+        end
+        if generated
+          case prog.funcs[g.index].owner
+          in Hir::Owner::Instance(t) then FuncRefs.add_type(prog, t, mut out)
+          in Hir::Owner::Class(t) then FuncRefs.add_type(prog, t, mut out)
+          else
+            nil
+          end
+        elsif code && prog.funcs[g.index].name.starts_with?("<")
+          if !seen.includes?(g.index)
+            seen << g.index
+            FuncRefs.collect(prog, keys, g, mut out, mut seen)
+          end
+        elsif g.index < keys.size
+          out << "f:#{keys[g.index]}"
+        end
+      end
+      r.types.each { |t| FuncRefs.add_type(prog, t, mut out) }
+      r.consts.each do |c|
+        if !prog.consts[c.index].hidden && prog.consts[c.index].drop < prog.drops.size
+          out << "c:#{prog.drops[prog.consts[c.index].drop]}|#{prog.consts[c.index].name}"
+        end
+      end
+    end
+  end
+
+  # Type `t` as a reference: an enum's variant counts as its enum.
+  private def self.add_type(prog : Hir::Program, t : Hir::TypeId, mut out : Array(String)) : Nil
+    i = t.index
+    if v = prog.types[i].variant_of
+      i = v[0].index
+    end
+    d = prog.types[i].drop
+    out << "t:#{prog.drops[d]}|#{prog.types[i].name}" if d < prog.drops.size
+  end
+end
+
+# check_cache.rs's fingerprint text: `project_print`, `declarations`,
+# `inferred_print_of`, `canonical_ty_name`, `header`, `text_hash`,
+# `hash`, `compiler_id`.
+module ProjectPrint
+  # A short hex hash: the first 10 bytes of its SHA-256.
+  #
+  # ```rain
+  # ProjectPrint.hash("") # => "e3b0c44298fc1c149afb"
+  # ```
+  def self.hash(text : String) : String = Hir::BodyCache.hash(text)
+
+  # The hash of the source text under `span`.
+  def self.text_hash(map : Diagnostics::SourceMap, span : Diagnostics::Span) : String = Hir::BodyCache.text_hash(map, span)
+
+  # Which compiler wrote a cache.
+  def self.compiler_id : String = Cache.compiler_id
+
+  # The project's part of the fingerprint: each drop's manifest, files and
+  # requires.
+  def self.project_print(project : Project) : String
+    out = ""
+    project.drops.each do |d|
+      out << "drop #{d.name} #{d.namespace} std=#{d.std}\n"
+      if m = d.manifest
+        names = [] of String
+        m.capabilities.each { |c| names << c.name }
+        out << "contracts dev=#{m.contracts_dev_only} clones=#{m.unneeded_clones}\n"
+        out << "caps #{Iface.debug_list(names)}\n"
+        m.dependencies.each do |dep|
+          dn = [] of String
+          dep.capabilities.each { |c| dn << c.name }
+          out << "dep #{dep.name} #{Iface.debug_list(dn)}\n"
+        end
+      end
+      d.files.each do |f|
+        reqs = [] of String
+        f.requires.each { |p| reqs << Paths.shown(p) }
+        out << "file #{Paths.shown(f.path)} requires #{Iface.debug_list(reqs)} drops #{Iface.debug_list(f.drop_requires)}\n"
+        f.embeds.each do |call|
+          ids = [] of String
+          call.files.each { |x| ids << x.id }
+          out << "embed #{Syntax::RustDebug.str(call.pattern)} text=#{call.text} #{Iface.debug_list(ids)}\n"
+        end
+      end
+    end
+    out
+  end
+
+  # A line of source from `s`'s start to the end of its line.
+  private def self.line_of(map : Diagnostics::SourceMap, s : Diagnostics::Span) : String
+    text = map.file(s.file).text
+    stop = text.bytesize
+    if n = text.byte_index("\n", s.start)
+      stop = n
+    end
+    text.byte_slice(s.start, stop - s.start)
+  end
+
+  private def self.names(prog : Hir::Program, ts : Array(Hir::Ty)) : String
+    out = [] of String
+    ts.each { |t| out << prog.ty_name(t) }
+    out.join(", ")
+  end
+
+  private def self.kind_text(k : Hir::TypeKind) : String
+    case k
+    in Hir::TypeKind::Primitive(p) then "Primitive(#{p.name})"
+    in Hir::TypeKind::Struct then "Struct"
+    in Hir::TypeKind::Module then "Module"
+    in Hir::TypeKind::Lib then "Lib"
+    in Hir::TypeKind::Enum then "Enum"
+    in Hir::TypeKind::Unsupported then "Unsupported"
+    end
+  end
+
+  private def self.mode_text(m : Syntax::Mode) : String
+    case m
+    in Borrow then "Borrow"
+    in Mut then "Mut"
+    in Own then "Own"
+    end
+  end
+
+  private def self.body_text(prog : Hir::Program, b : Hir::FuncBody) : String
+    case b
+    in Hir::FuncBody::Code, Hir::FuncBody::Missing then "code"
+    in Hir::FuncBody::Intrinsic then "Intrinsic"
+    in Hir::FuncBody::Abstract then "Abstract"
+    in Hir::FuncBody::Constructor(t) then "Constructor(#{t.index})"
+    in Hir::FuncBody::Getter(f) then "Getter(#{f})"
+    in Hir::FuncBody::Setter(f) then "Setter(#{f})"
+    in Hir::FuncBody::Extern(e)
+      "Extern(#{e} #{prog.externs[e].c_name} #{prog.externs[e].variadic})"
+    end
+  end
+
+  # Every declaration in `prog` before bodies are checked, with positions
+  # left out and types by name. Declarations in file `skip` don't count.
+  def self.declarations(prog : Hir::Program, map : Diagnostics::SourceMap, skip : Int64?) : String
+    out = ""
+    prog.types.each do |t|
+      next if ProjectPrint.skipped(t.span, skip)
+      parent = "None"
+      if p = t.parent
+        parent = "Some(#{prog.types[p.index].name})"
+      end
+      variants = [] of String
+      t.variants.each { |v| variants << prog.types[v.index].name }
+      params = [] of String
+      t.params.each { |p| params << prog.params[p.index].name }
+      out << "type #{t.name} #{ProjectPrint.kind_text(t.kind)} copy=#{t.is_copy} class=#{t.is_class} abstract=#{t.is_abstract} c=#{t.c_struct} private_new=#{t.private_new} parent=#{parent} includes=[#{ProjectPrint.names(prog, t.includes)}] variants=#{Iface.debug_list(variants)} params=#{Iface.debug_list(params)}\n"
+      t.fields.each do |f|
+        acc = "None"
+        if a = f.accessor
+          acc = a.text
+        end
+        out << "  field #{f.name} : #{prog.ty_name(f.ty)} #{acc} | #{ProjectPrint.line_of(map, f.span)}\n"
+        if d = f.default_span
+          out << "  default #{map.snippet(d)}\n"
+        end
+      end
+    end
+    i = 0
+    while i < prog.funcs.size
+      dsp : Diagnostics::Span? = nil
+      dsp = prog.def_spans[i] if i < prog.def_spans.size
+      skipped = ProjectPrint.skipped(prog.funcs[i].span, skip)
+      if ds = dsp
+        skipped = true if ProjectPrint.skipped(ds, skip)
+      end
+      if skipped
+        i += 1
+        next
+      end
+      owner = ""
+      case prog.funcs[i].owner
+      in Hir::Owner::Free then owner = "drop #{prog.drops[prog.funcs[i].drop]}"
+      in Hir::Owner::Instance(t) then owner = "#{prog.types[t.index].name}#"
+      in Hir::Owner::Class(t) then owner = "#{prog.types[t.index].name}."
+      end
+      params = [] of String
+      prog.funcs[i].params.each { |p| params << "#{ProjectPrint.mode_text(p.mode)} #{p.name} : #{prog.ty_name(p.ty)}" }
+      generics = [] of String
+      prog.funcs[i].type_params.each do |p|
+        if prog.params[p.index].int
+          generics << "#{prog.params[p.index].name} : Int64 (integer)"
+        else
+          generics << "#{prog.params[p.index].name} : #{ProjectPrint.names(prog, prog.params[p.index].constraints)}"
+        end
+      end
+      block = "None"
+      if b = prog.funcs[i].block
+        block = "Some(& #{prog.proc_name(b.params, b.muts, b.ret, nil)})"
+      end
+      out << "fn #{owner}#{prog.funcs[i].name}(#{params.join(", ")}) : #{prog.ty_name(prog.funcs[i].ret)} #{block} [#{generics.join(", ")}] private=#{prog.funcs[i].is_private} #{ProjectPrint.body_text(prog, prog.funcs[i].body)}\n"
+      if ds = dsp
+        out << ProjectPrint.signature(map.file(ds.file).text, ds.start)
+        out << "\n"
+      end
+      # Its contract: methods that inherit it check it too.
+      if cs = prog.contracts[Hir::FuncId.new(i)]?
+        cs.each { |c| out << "  clause #{map.snippet(c.span)}\n" }
+      end
+      i += 1
+    end
+    prog.consts.each do |c|
+      next if c.hidden || ProjectPrint.skipped(c.span, skip)
+      out << "const #{c.name} = #{ProjectPrint.line_of(map, c.span)}\n"
+    end
+    out << "links #{Iface.debug_list(prog.links)} #{Iface.debug_list(prog.link_flags)}\n"
+    out
+  end
+
+  private def self.skipped(s : Diagnostics::Span, skip : Int64?) : Bool
+    if k = skip
+      return s.file == k
+    end
+    false
+  end
+
+  # Return and block types of drop `d`'s functions, by name, and its
+  # constants' types: what checking bodies can add to the declarations.
+  def self.inferred_print_of(prog : Hir::Program, d : Int64) : String
+    keys = prog.func_keys
+    out = ""
+    i = 0
+    while i < prog.funcs.size
+      if prog.funcs[i].drop == d
+        out << keys[i]
+        out << " "
+        out << ProjectPrint.canonical_ty_name(prog, prog.funcs[i].ret)
+        if b = prog.funcs[i].block
+          ps = [] of String
+          b.params.each { |t| ps << ProjectPrint.canonical_ty_name(prog, t) }
+          out << " & #{Syntax::Print.proc_params(ps, b.muts).join(", ")} -> #{ProjectPrint.canonical_ty_name(prog, b.ret)}"
+        end
+        out << "\n"
+      end
+      i += 1
+    end
+    prog.consts.each do |c|
+      out << "const #{c.name} : #{ProjectPrint.canonical_ty_name(prog, c.ty)}\n" if c.drop == d
+    end
+    ProjectPrint.hash(out)
+  end
+
+  # A type's name that doesn't depend on how the program numbers types.
+  def self.canonical_ty_name(prog : Hir::Program, t : Hir::Ty) : String
+    case t
+    in Hir::Ty::Named(id)
+      dn = ""
+      dn = prog.drops[prog.types[id.index].drop] if prog.types[id.index].drop < prog.drops.size
+      "#{dn}|#{prog.types[id.index].name}"
+    in Hir::Ty::Union(u)
+      ms = [] of String
+      prog.unions[u.index].each { |m| ms << ProjectPrint.canonical_ty_name(prog, m) }
+      ms.sort!
+      ms.join(" | ")
+    in Hir::Ty::App(a)
+      head = prog.apps[a.index][0]
+      args = [] of String
+      prog.apps[a.index][1].each { |x| args << ProjectPrint.canonical_ty_name(prog, x) }
+      dn = ""
+      dn = prog.drops[prog.types[head.index].drop] if prog.types[head.index].drop < prog.drops.size
+      "#{dn}|#{prog.types[head.index].name}(#{args.join(", ")})"
+    in Hir::Ty::Proc(p)
+      ps = [] of String
+      prog.procs[p.index].params.each { |x| ps << ProjectPrint.canonical_ty_name(prog, x) }
+      "(#{Syntax::Print.proc_params(ps, prog.procs[p.index].muts).join(", ")}) -> #{ProjectPrint.canonical_ty_name(prog, prog.procs[p.index].ret)}"
+    in Hir::Ty::Param(p) then "param #{prog.params[p.index].name}"
+    in Hir::Ty::Error then "{error}"
+    in Hir::Ty::Never then "NoReturn"
+    in Hir::Ty::Int(v) then v.to_s
+    end
+  end
+
+  # A definition's first line, continued while parentheses are open: its
+  # signature, parameter defaults included.
+  #
+  # ```rain
+  # t = "def f(a : Int64,\n      b : Int64 = 2) : Int64\n  a + b\nend\n"
+  # ProjectPrint.header(t, 0) # => "def f(a : Int64,\n      b : Int64 = 2) : Int64"
+  # ```
+  def self.header(text : String, start : Int64) : String
+    h = ProjectPrint.head_of(text, start)
+    text.byte_slice(start, h.finish - start)
+  end
+
+  # A definition's `header` without a one-line body: what other code can
+  # depend on.
+  #
+  # ```rain
+  # ProjectPrint.signature("def f(n : Int64) : Int64 = n * 2\n", 0) # => "def f(n : Int64) : Int64"
+  # ```
+  def self.signature(text : String, start : Int64) : String
+    h = ProjectPrint.head_of(text, start)
+    if eq = h.eq
+      return text.byte_slice(start, eq - start).rstrip
+    end
+    text.byte_slice(start, h.finish - start)
+  end
+
+  # Reads a definition's first line from `start` (its keyword or its name).
+  # Brackets and `=` in strings, char literals and comments don't count.
+  #
+  # ```rain
+  # t = "def f(a : String = \")\") : Int64 = 1\n"
+  # ProjectPrint.head_of(t, 0).eq # => 32
+  # ```
+  def self.head_of(text : String, start : Int64) : DefHead
+    n = text.bytesize
+    i = start
+    depth = 0
+    eq : Int64? = nil
+    while i < n
+      b = text.byte_at(i)
+      if b == 34_u8
+        i = ProjectPrint.after_string(text, i)
+        next
+      elsif b == 39_u8
+        i = ProjectPrint.after_char(text, i)
+        next
+      elsif b == 35_u8
+        while i < n && text.byte_at(i) != 10_u8
+          i += 1
+        end
+        next
+      elsif b == 40_u8 || b == 91_u8 || b == 123_u8
+        depth += 1
+      elsif b == 41_u8 || b == 93_u8 || b == 125_u8
+        depth -= 1
+      elsif b == 10_u8 && depth <= 0
+        return DefHead.new(finish: i, eq: eq)
+      elsif b == 60_u8 && depth > 0 && eq.nil? && i + 2 < n && text.byte_at(i + 1) == 60_u8 && text.byte_at(i + 2) == 45_u8
+        # A default that is a heredoc: its text follows the line, so all of
+        # the rest counts as the header.
+        return DefHead.new(finish: n, eq: eq)
+      elsif b == 61_u8 && depth == 0 && eq.nil? && i > start && text.byte_at(i - 1) == 32_u8
+        # `==`, `[]=` and `name=` have no space on both sides.
+        eq = i if i + 1 < n && (text.byte_at(i + 1) == 32_u8 || text.byte_at(i + 1) == 10_u8)
+      end
+      i += 1
+    end
+    DefHead.new(finish: n, eq: eq)
+  end
+
+  # The offset after the string literal opening at `from`, interpolations
+  # included.
+  private def self.after_string(text : String, from : Int64) : Int64
+    n = text.bytesize
+    i = from + 1
+    while i < n
+      b = text.byte_at(i)
+      if b == 92_u8
+        i += 2
+      elsif b == 34_u8
+        return i + 1
+      elsif b == 35_u8 && i + 1 < n && text.byte_at(i + 1) == 123_u8
+        i = ProjectPrint.after_interpolation(text, i + 1)
+      else
+        i += 1
+      end
+    end
+    n
+  end
+
+  # The offset after the `{ ... }` of an interpolation opening at `from`.
+  private def self.after_interpolation(text : String, from : Int64) : Int64
+    n = text.bytesize
+    i = from
+    depth = 0
+    while i < n
+      b = text.byte_at(i)
+      if b == 34_u8
+        i = ProjectPrint.after_string(text, i)
+        next
+      elsif b == 39_u8
+        i = ProjectPrint.after_char(text, i)
+        next
+      elsif b == 123_u8
+        depth += 1
+      elsif b == 125_u8
+        depth -= 1
+      end
+      i += 1
+      return i if depth == 0
+    end
+    n
+  end
+
+  # The offset after the char literal opening at `from` (after the quote
+  # alone if it isn't closed on its line).
+  private def self.after_char(text : String, from : Int64) : Int64
+    n = text.bytesize
+    j = from + 1
+    while j < n && text.byte_at(j) != 10_u8
+      if text.byte_at(j) == 92_u8
+        j += 2
+      elsif text.byte_at(j) == 39_u8 && j > from + 1
+        return j + 1
+      else
+        j += 1
+      end
+    end
+    from + 1
+  end
+end
+
+# Where the first line of a definition ends, and where a one-line body
+# starts (`ProjectPrint.head_of`).
+struct DefHead
+  # The end of its first line, continued while brackets are open.
+  property finish : Int64
+  # The `=` of `def f(x) = x`, on that line.
+  property eq : Int64?
+end

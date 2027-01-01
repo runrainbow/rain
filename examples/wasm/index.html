@@ -1,0 +1,150 @@
+<!doctype html>
+<!-- Runs hello.wasm, a Rain module built with `rain build --target
+     wasm32-wasi hello.rn`, in the browser. The few WASI calls
+     the Rain runtime makes are answered by the small shim below: output goes
+     into the page, there are no files, and anything else returns ENOSYS. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rain on WASM</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --fg: #1d1d1f; --muted: #6e6e73; --panel: #fff; --line: #d2d2d7; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #161617; --fg: #f5f5f7; --muted: #a1a1a6; --panel: #1d1d1f; --line: #3a3a3c; } }
+  body { margin: 0; padding: 24px 16px; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 680px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; min-height: 1.5em; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  input { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); width: 140px; }
+  button { font: inherit; padding: 4px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); cursor: pointer; }
+  output { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rain on WASM</h1>
+  <p>hello.wasm's <code>main</code> ran when the page loaded; its output:</p>
+  <pre id="stdout"></pre>
+  <p>Calling its <code>@[Export]</code> functions from JavaScript:</p>
+  <div class="row"><label>fib(<input id="n" type="number" value="50" min="0" max="92">)</label><button id="fib">Call</button><output id="fib-out"></output></div>
+  <div class="row"><label>greet(<input id="name" value="browser">)</label><button id="greet">Call</button><output id="greet-out"></output></div>
+</main>
+<script type="module">
+const ESUCCESS = 0, EBADF = 8, ENOSYS = 52, ESPIPE = 70;
+
+class Exit extends Error {
+  constructor(code) { super(`exit ${code}`); this.code = code; }
+}
+
+// The WASI preview 1 calls the Rain runtime makes, answered in the page.
+function wasi(args, out) {
+  let memory;
+  const view = () => new DataView(memory.buffer);
+  const bytes = () => new Uint8Array(memory.buffer);
+  const encoded = args.map(a => new TextEncoder().encode(a + "\0"));
+  const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
+  const calls = {
+    args_sizes_get(argc, size) {
+      view().setUint32(argc, encoded.length, true);
+      view().setUint32(size, encoded.reduce((n, a) => n + a.length, 0), true);
+      return ESUCCESS;
+    },
+    args_get(argv, buf) {
+      for (const a of encoded) {
+        view().setUint32(argv, buf, true);
+        bytes().set(a, buf);
+        argv += 4;
+        buf += a.length;
+      }
+      return ESUCCESS;
+    },
+    environ_sizes_get(count, size) {
+      view().setUint32(count, 0, true);
+      view().setUint32(size, 0, true);
+      return ESUCCESS;
+    },
+    environ_get() { return ESUCCESS; },
+    clock_time_get(id, _precision, time) {
+      const ms = id === 0 ? Date.now() : performance.now();
+      view().setBigUint64(time, BigInt(Math.round(ms * 1e6)), true);
+      return ESUCCESS;
+    },
+    random_get(buf, len) {
+      crypto.getRandomValues(bytes().subarray(buf, buf + len));
+      return ESUCCESS;
+    },
+    fd_write(fd, iovs, count, written) {
+      if (!decoders[fd]) return EBADF;
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const ptr = view().getUint32(iovs + i * 8, true);
+        const len = view().getUint32(iovs + i * 8 + 4, true);
+        out(fd, decoders[fd].decode(bytes().subarray(ptr, ptr + len), { stream: true }));
+        total += len;
+      }
+      view().setUint32(written, total, true);
+      return ESUCCESS;
+    },
+    fd_read(_fd, _iovs, _count, read) {
+      view().setUint32(read, 0, true);
+      return ESUCCESS;
+    },
+    fd_close() { return ESUCCESS; },
+    fd_seek() { return ESPIPE; },
+    fd_prestat_get() { return EBADF; },
+    fd_prestat_dir_name() { return EBADF; },
+    proc_exit(code) { throw new Exit(code); },
+  };
+  const imports = new Proxy(calls, {
+    get: (target, name) => target[name] ?? (() => ENOSYS),
+  });
+  return { imports, setMemory(m) { memory = m; } };
+}
+
+const stdout = document.getElementById("stdout");
+const shim = wasi(["hello.wasm"], (fd, text) => {
+  (fd === 2 ? console.error : () => {})(text);
+  stdout.textContent += text;
+});
+const { instance } = await WebAssembly.instantiateStreaming(
+  fetch("hello.wasm"), { wasi_snapshot_preview1: shim.imports });
+const rain = instance.exports;
+shim.setMemory(rain.memory);
+try {
+  rain._start();
+} catch (e) {
+  if (!(e instanceof Exit)) throw e;
+  if (e.code !== 0) stdout.textContent += `\n(exited with ${e.code})`;
+}
+
+// A String parameter is a NUL-terminated copy in the module's memory, and a
+// returned String is freed with hello_free_string (SPEC §12).
+function cString(s) {
+  const b = new TextEncoder().encode(s + "\0");
+  const p = rain.malloc(b.length);
+  new Uint8Array(rain.memory.buffer).set(b, p);
+  return p;
+}
+function readCString(p) {
+  const m = new Uint8Array(rain.memory.buffer);
+  let end = p;
+  while (m[end] !== 0) end++;
+  return new TextDecoder().decode(m.subarray(p, end));
+}
+
+document.getElementById("fib").onclick = () => {
+  const n = BigInt(document.getElementById("n").value || 0);
+  document.getElementById("fib-out").value = `= ${rain.hello_fib(n)}`;
+};
+document.getElementById("greet").onclick = () => {
+  const arg = cString(document.getElementById("name").value);
+  const result = rain.hello_greet(arg);
+  rain.free(arg);
+  document.getElementById("greet-out").value = `= "${readCString(result)}"`;
+  rain.hello_free_string(result);
+};
+</script>
+</body>
+</html>

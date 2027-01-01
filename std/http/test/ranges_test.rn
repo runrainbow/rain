@@ -1,0 +1,117 @@
+# Numbers read from a request checked against a
+# range (SPEC §9, 2026-11-06). Each
+# hostile value is a BadRequest naming the field, never a number that
+# overflows later.
+require "http"
+
+# A number, or the BadRequest's message.
+def show(r : Int64 | Http::BadRequest) : String
+  r.is_a?(Http::BadRequest) ? r.message.clone : r.to_s
+end
+
+# What `Params.int` made of a query string's `page`.
+def page(query : String) : String = show(Http::Params.int(query, "page", 1..1000))
+
+test "a whole number in range" do
+  assert_eq(page("page=1"), "1")
+  assert_eq(page("page=1000"), "1000")
+  assert_eq(page("?q=x&page=42"), "42")
+  assert_eq(page("page=0042"), "42")
+  # The first of several, as `Params.get`.
+  assert_eq(page("page=7&page=9999"), "7")
+  assert_eq(page("page=%35"), "5")
+end
+
+test "missing or empty" do
+  assert_eq(page(""), "\"page\" is missing")
+  assert_eq(page("other=5"), "\"page\" is missing")
+  assert_eq(page("page="), "\"page\" is missing")
+  assert_eq(page("page"), "\"page\" is missing")
+end
+
+test "not a whole number" do
+  ["abc", "1e3", "%2B5", "+5", "%205", "5%20", "5.0", "-", "--5", "0x10", "5a", "%EF%BC%95", "1_000"].each do |v|
+    assert_eq(page("page=" + v), "\"page\" must be a whole number")
+  end
+end
+
+test "outside the range" do
+  assert_eq(page("page=0"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=1001"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=-1"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=-0"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=-9223372036854775807"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=-9223372036854775808"), "\"page\" must be from 1 to 1000")
+  assert_eq(page("page=9223372036854775807"), "\"page\" must be from 1 to 1000")
+end
+
+test "past Int64" do
+  assert_eq(page("page=9223372036854775808"), "\"page\" is too large a number; it must be from 1 to 1000")
+  assert_eq(page("page=99999999999999999999"), "\"page\" is too large a number; it must be from 1 to 1000")
+  assert_eq(page("page=-9223372036854775809"), "\"page\" is too small a number; it must be from 1 to 1000")
+  assert_eq(page("page=" + "9" * 100_000), "\"page\" is too large a number; it must be from 1 to 1000")
+end
+
+test "the whole Int64 range, and an exclusive range" do
+  lo = 0 - 9223372036854775807 - 1
+  all = Http::Params.int("n=-9223372036854775808", "n", lo..9223372036854775807)
+  assert(!all.is_a?(Http::BadRequest))
+  assert_eq(show(all), "-9223372036854775808")
+  r = Http::Params.int("n=10", "n", 0...10)
+  assert(r.is_a?(Http::BadRequest))
+  if r.is_a?(Http::BadRequest)
+    assert_eq(r.message, "\"n\" must be from 0 to 9")
+    assert_eq(r.field, "n")
+  end
+end
+
+test "a default for a missing or empty field; a bad one is still a BadRequest" do
+  assert_eq(show(Http::Params.int("", "per", 1..100, default: 20)), "20")
+  assert_eq(show(Http::Params.int("per=", "per", 1..100, default: 20)), "20")
+  assert_eq(show(Http::Params.int("per=3", "per", 1..100, default: 20)), "3")
+  assert(Http::Params.int("per=101", "per", 1..100, default: 20).is_a?(Http::BadRequest))
+  assert(Http::Params.int("per=x", "per", 1..100, default: 20).is_a?(Http::BadRequest))
+end
+
+test "Request#int reads the query string" do
+  h = {"host" => "x"}
+  r = Http::Request.new("GET", "/items?page=3", "HTTP/1.1", h.clone, "")
+  assert_eq(show(r.int("page", 1..10)), "3")
+  # The path isn't a field.
+  nothing = Http::Request.new("GET", "/page=3", "HTTP/1.1", h.clone, "")
+  assert(nothing.int("page", 1..10).is_a?(Http::BadRequest))
+  assert_eq(show(nothing.int("page", 1..10, default: 2)), "2")
+  # A form field in the body isn't read: Params.int(req.body, ...) does.
+  post = Http::Request.new("POST", "/", "HTTP/1.1", h.clone, "page=4")
+  assert(post.int("page", 1..10).is_a?(Http::BadRequest))
+  assert_eq(show(Http::Params.int(post.body, "page", 1..10)), "4")
+end
+
+# `BadRequest#response` went when `Http::BadRequest` became an alias of
+# `Uri::ParamError` (2026-11-10): the `uri` drop has no `Response`, and Rain
+# doesn't reopen another drop's type. A handler writes the 400 itself.
+#
+test "a BadRequest answered as a 400 with its message" do
+  r = Http::Params.int("page=x", "page", 1..10)
+  assert(r.is_a?(Http::BadRequest))
+  if r.is_a?(Http::BadRequest)
+    resp = Http::Response.text(r.message, 400)
+    assert_eq(resp.status, 400_i64)
+    assert_eq(resp.body, "\"page\" must be a whole number")
+    assert_eq(resp.headers["content-type"], "text/plain; charset=utf-8")
+  end
+end
+
+test "int_value checks a value already read, as int does" do
+  assert_eq(show(Http::Params.int_value("7", "id", 1..10)), "7")
+  assert_eq(show(Http::Params.int_value("", "id", 1..10)), "\"id\" must be a whole number")
+  assert_eq(show(Http::Params.int_value("-9223372036854775809", "id", 1..10)), "\"id\" is too small a number; it must be from 1 to 10")
+end
+
+test "Request#int reads what Params.parse reads, whatever the query holds" do
+  ["amount=5&note=a?amount=900", "/x?amount=900&amount=5", "?amount=900&amount=5", "http://a/?amount=900&amount=5"].each do |query|
+    req = Http::Request.new("GET", "/pay?" + query, "HTTP/1.1", {"host" => "x"}, "")
+    all = Http::Params.parse(query)
+    assert(all.is_a?(Http::Params) && show(req.int("amount", 1..1000)) == all["amount"])
+  end
+end

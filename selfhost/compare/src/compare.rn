@@ -1,0 +1,357 @@
+# selfhost/compare: runs `rain dump` with two compilers on the same inputs
+# and prints, for each input and layer where they differ, the first line
+# that does. The old
+# compiler is the Rust one; the new one is the port, or any other build to
+# check against it.
+#
+#     rain run selfhost/compare -- --old target/release/rain --new PORT --suite
+#     rain run selfhost/compare -- --old A --new B --layers hir,mir FILE.rn DIR
+#     rain run selfhost/compare -- --old A --new B --feed-input --layers hir,mir FILE.rn
+#
+# With `--feed-input`, the new compiler is given what the old one loaded:
+# for each input and each layer but `syntax`, compare runs `OLD dump
+# input PATH`, saves the listing to a temporary file and runs `NEW dump
+# LAYER --input FILE ... PATH`, so the port's checker can be compared
+# before it has a loader of its own.
+#
+# Exit status: 0 when every output matched, 1 when one didn't, 2 for bad
+# arguments.
+require "option_parser"
+
+# The comparison, as functions the tests call.
+#
+# ```rain
+# Compare.layers.first # => "input"
+# ```
+module Compare
+  # The layers `rain dump` prints, in the order the compiler makes them;
+  # `input` is what the loader gives the checker (`rain dump input`);
+  # `ir-release` is `rain dump ir --release`, and `hir-signatures` is
+  # `rain dump hir --no-bodies` (every body left out: the signatures,
+  # and what checking still does without bodies); `codec` is what a
+  # check saves (checked bodies and stripped trees, as bytes).
+  #
+  # ```rain
+  # Compare.layers.size # => 10
+  # ```
+  def self.layers : Array(String) = ["input", "ast", "hir", "hir-signatures", "codec", "mir", "ir", "ir-release", "diagnostics", "syntax"]
+
+  # Layers compared only when `--layers` names them: `obj` (`rain dump
+  # obj`, each unit's object as LLVM makes it, by size and SHA-256) and
+  # `obj-release`, which compile every unit and take much longer.
+  #
+  # ```rain
+  # Compare.extra_layers # => ["obj", "obj-release"]
+  # ```
+  def self.extra_layers : Array(String) = ["obj", "obj-release"]
+
+  # The folders of Rain's `tests/` that hold programs (not `fixtures/`).
+  #
+  # ```rain
+  # Compare.suites.includes?("run-pass") # => true
+  # ```
+  def self.suites : Array(String) = ["syntax", "fmt", "check-pass", "run-pass", "compile-fail", "dev-vs-release", "test-modes"]
+
+  # What to dump: a file or a drop, and whether every drop it loads (its
+  # dependencies, the standard drops and the core library) is dumped or
+  # only its own.
+  #
+  # ```rain
+  # Compare::Input.new(path: "a.rn", all_drops: false).path # => "a.rn"
+  # ```
+  @[Derive(Clone)]
+  struct Input
+    getter path : String
+    getter all_drops : Bool
+    # Compared only at the `syntax` layer: a folder of files that aren't a
+    # program (the standard library's sources, `selfhost/`).
+    getter syntax_only : Bool = false
+  end
+
+  # What one compiler printed for one input and layer.
+  #
+  # ```rain
+  # Compare::Outcome.new(status: 0, output: "x\n", error: "").output # => "x\n"
+  # ```
+  @[Derive(Clone)]
+  struct Outcome
+    getter status : Int64
+    getter output : String
+    getter error : String
+  end
+
+  # One comparison: how the two dumps differ ("" when they don't), and
+  # whether the old compiler's exited with an error.
+  private struct Found
+    getter text : String
+    getter failed : Bool
+  end
+
+  # Runs `compiler dump LAYER [--all-drops] PATH`.
+  #
+  # ```rain
+  # input = Compare::Input.new(path: "a.rn", all_drops: false)
+  # Compare.dump("echo", "ir-release", input).output # => "dump ir --release a.rn\n"
+  # Compare.dump("no-such-compiler", "ast", input).status # => -1
+  # ```
+  def self.dump(compiler : String, layer : String, input : Input) : Outcome = Compare.run(compiler, Compare.dump_args(layer, input, nil))
+
+  # The arguments of `rain dump LAYER`: `--input LISTING` after the layer
+  # when given, then `--release` for `ir-release` and `obj-release`, `--no-bodies` for
+  # `hir-signatures`, `--all-drops`, the path.
+  #
+  # ```rain
+  # input = Compare::Input.new(path: "a.rn", all_drops: true)
+  # Compare.dump_args("ir-release", input, "x.lst") # => ["dump", "ir", "--input", "x.lst", "--release", "--all-drops", "a.rn"]
+  # Compare.dump_args("hir-signatures", input, nil) # => ["dump", "hir", "--no-bodies", "--all-drops", "a.rn"]
+  # ```
+  def self.dump_args(layer : String, input : Input, listing : String?) : Array(String)
+    args = ["dump"]
+    if layer == "ir-release"
+      args << "ir"
+    elsif layer == "obj-release"
+      args << "obj"
+    elsif layer == "hir-signatures"
+      args << "hir"
+    else
+      args << layer.clone
+    end
+    if l = listing
+      args << "--input"
+      args << l.clone
+    end
+    args << "--release" if layer == "ir-release" || layer == "obj-release"
+    args << "--no-bodies" if layer == "hir-signatures"
+    args << "--all-drops" if input.all_drops
+    args << input.path
+    args
+  end
+
+  # Runs `compiler` with `args`; what it printed and its status (-1 when
+  # it couldn't run).
+  def self.run(compiler : String, args : Array(String)) : Outcome
+    r = Process.run(compiler, args)
+    if r.is_a?(ProcessResult)
+      Outcome.new(status: r.status, output: r.output, error: r.error)
+    else
+      Outcome.new(status: -1, output: "", error: "couldn't run #{compiler}: #{r.message}")
+    end
+  end
+
+  # Runs `compiler dump LAYER --input LISTING ... PATH`, where LISTING is
+  # a temporary file holding what `old dump input PATH` printed: the new
+  # compiler checks what the old one loaded (`--feed-input`).
+  #
+  # ```rain
+  # input = Compare::Input.new(path: "a.rn", all_drops: false)
+  # Compare.dump_fed("no-such-compiler", "echo", "hir", input).status # => -1
+  # ```
+  def self.dump_fed(old : String, compiler : String, layer : String, input : Input) : Outcome
+    listing = Compare.run(old, ["dump", "input", input.path])
+    if listing.status != 0
+      return Outcome.new(status: -1, output: "", error: "`#{old} dump input #{input.path}` failed (status #{listing.status}): #{listing.error}")
+    end
+    path = File.tempname("rain-compare-", ".lst")
+    written = File.write(path, listing.output)
+    if !written.nil?
+      return Outcome.new(status: -1, output: "", error: "couldn't write #{path}: #{written.message}")
+    end
+    out = Compare.run(compiler, Compare.dump_args(layer, input, path))
+    File.delete?(path)
+    out
+  end
+
+  # Whether `--feed-input` feeds this layer: every one but `syntax`
+  # (and `input` itself), which read source files on their own.
+  #
+  # ```rain
+  # Compare.fed?("hir") # => true
+  # Compare.fed?("mir") # => true
+  # Compare.fed?("syntax") # => false
+  # ```
+  def self.fed?(layer : String) : Bool = layer != "syntax" && layer != "input"
+
+  # The first line (from 1) where `a` and `b` differ, or nil when they're
+  # the same. Past the end of one, the line after its last.
+  #
+  # ```rain
+  # Compare.first_difference("a\nb\n", "a\nc\n") # => 2
+  # Compare.first_difference("a\n", "a\n") # => nil
+  # Compare.first_difference("a\n", "a\nb\n") # => 2
+  # ```
+  def self.first_difference(a : String, b : String) : Int64?
+    return nil if a == b
+    xs = a.split("\n")
+    ys = b.split("\n")
+    i = 0
+    while i < xs.size && i < ys.size
+      return i + 1 if xs[i] != ys[i]
+      i += 1
+    end
+    i + 1
+  end
+
+  # Line `n` (from 1) of `text`, or a note when it has fewer lines.
+  #
+  # ```rain
+  # Compare.line_at("a\nb", 2) # => "b"
+  # Compare.line_at("a", 3) # => "(no line 3)"
+  # ```
+  def self.line_at(text : String, n : Int64) : String
+    lines = text.split("\n")
+    return "(no line #{n})" if n > lines.size
+    lines[n - 1].clone
+  end
+
+  # How the two outcomes differ, or nil when they don't: the exit status,
+  # then the first different line of the output and of the errors.
+  #
+  # ```rain
+  # a = Compare::Outcome.new(status: 0, output: "x\ny\n", error: "")
+  # b = Compare::Outcome.new(status: 0, output: "x\nz\n", error: "")
+  # Compare.describe(a, b) # => "  output, line 2:\n    old: y\n    new: z\n"
+  # Compare.describe(a, a.clone).nil? # => true
+  # ```
+  def self.describe(a : Outcome, b : Outcome) : String?
+    out = ""
+    if a.status != b.status
+      out += "  exit status: #{a.status} (old), #{b.status} (new)\n"
+    end
+    if n = Compare.first_difference(a.output, b.output)
+      out += "  output, line #{n}:\n    old: #{Compare.line_at(a.output, n)}\n    new: #{Compare.line_at(b.output, n)}\n"
+    end
+    if n = Compare.first_difference(a.error, b.error)
+      out += "  errors, line #{n}:\n    old: #{Compare.line_at(a.error, n)}\n    new: #{Compare.line_at(b.error, n)}\n"
+    end
+    return nil if out.empty?
+    out
+  end
+
+  # Every program under `root/tests/` (a folder with a `rain.yml` counts
+  # once, as a drop), then `inputs/std.rn`, which requires every standard
+  # drop, with all its drops; then every file of `std/` and `selfhost/`,
+  # at the `syntax` layer only.
+  #
+  # ```rain
+  # Compare.suite("/r").map { |i| i.path.clone } # => ["/r/selfhost/compare/inputs/std.rn", "/r/std", "/r/selfhost"]
+  # ```
+  def self.suite(root : String) : Array(Input)
+    drops = Dir.glob("#{root}/tests/**/rain.yml").map { |m| m.rchop("/rain.yml") }
+    out = [] of Input
+    Compare.suites.each do |s|
+      Dir.glob("#{root}/tests/#{s}/**/*.rn").each do |f|
+        if !drops.any? { |d| f.starts_with?(d + "/") }
+          out << Input.new(path: f, all_drops: false)
+        end
+      end
+    end
+    drops.each do |d|
+      if !d.includes?("/fixtures/")
+        out << Input.new(path: d, all_drops: false)
+      end
+    end
+    out << Input.new(path: "#{root}/selfhost/compare/inputs/std.rn", all_drops: true)
+    out << Input.new(path: "#{root}/std", all_drops: false, syntax_only: true)
+    out << Input.new(path: "#{root}/selfhost", all_drops: false, syntax_only: true)
+    out
+  end
+
+  # Compares every input at every layer, `jobs` at a time, printing each
+  # difference as it's found and a summary at the end. The number of
+  # differences.
+  private def self.compare(old : String, new_compiler : String, inputs : Array(Input), layers : Array(String), jobs : Int64, feed : Bool) : Int64
+    work = [] of Int64
+    (0...(inputs.size * layers.size)).each do |i|
+      work << i if !inputs[i // layers.size].syntax_only || layers[i % layers.size] == "syntax"
+    end
+    differ = 0
+    failed = 0
+    work.each_slice(jobs) do |slice|
+      found = slice.par_map do |i|
+        n = i // layers.size
+        l = i % layers.size
+        a = Compare.dump(old, layers[l], inputs[n])
+        b = feed && Compare.fed?(layers[l]) ? Compare.dump_fed(old, new_compiler, layers[l], inputs[n]) : Compare.dump(new_compiler, layers[l], inputs[n])
+        text = ""
+        if d = Compare.describe(a, b)
+          text = "#{inputs[n].path} #{layers[l]}\n#{d}"
+        end
+        Found.new(text: text, failed: a.status != 0)
+      end
+      found.each do |f|
+        failed += 1 if f.failed
+        if !f.text.empty?
+          print f.text
+          differ += 1
+        end
+      end
+    end
+    same = differ == 0 ? "all the same" : "#{differ} differ"
+    puts "#{inputs.size} inputs, #{layers.size} layers: #{same}; #{failed} of the old compiler's dumps exited with an error (compile errors, or a layer past them)"
+    differ
+  end
+
+  # The command line; the exit status.
+  #
+  # ```rain
+  # Compare.main(["--old=rain"]) # => 2
+  # ```
+  def self.main(args : Array(String)) : Int64
+    parser = OptionParser.new
+    parser.on!("--old=PATH", "The compiler to compare against (the Rust one)")
+    parser.on!("--new=PATH", "The compiler being checked (the port)")
+    parser.on!("--suite", "Every program under ROOT/tests/, and the standard library")
+    parser.on!("--root=DIR", "Rain's repository, for --suite (default: .)")
+    parser.on!("--layers=LIST", "Layers, comma-separated (default: #{Compare.layers.join(",")})")
+    parser.on!("--jobs=N", "Dumps at a time (default: one per core)")
+    parser.on!("--all-drops", "Dump every drop the inputs load, not only their own")
+    parser.on!("--feed-input", "Give the new compiler the old one's `dump input` listing (`--input FILE`) at every layer but syntax")
+    r = parser.parse!(args)
+    if r.is_a?(OptionParser::ParseError)
+      STDERR.puts("error: #{r.message}")
+      return 2
+    end
+    old = r.value("--old")
+    new_compiler = r.value("--new")
+    if old.nil? || new_compiler.nil?
+      STDERR.puts("error: give both compilers, --old and --new\n#{parser}")
+      return 2
+    end
+    layers = Compare.layers
+    if list = r.value("--layers")
+      layers = list.split(",")
+      layers.each do |l|
+        if !Compare.layers.includes?(l) && !Compare.extra_layers.includes?(l)
+          STDERR.puts("error: no layer `#{l}`; the layers are #{(Compare.layers + Compare.extra_layers).join(", ")}")
+          return 2
+        end
+      end
+    end
+    jobs = Os.cpu_count
+    if n = r.value("--jobs")
+      j = n.to_i64
+      if j.nil? || j < 1
+        STDERR.puts("error: --jobs takes a number of at least 1")
+        return 2
+      end
+      jobs = j
+    end
+    all = r.flag?("--all-drops")
+    inputs = [] of Input
+    if r.flag?("--suite")
+      root = "."
+      if given = r.value("--root")
+        root = given
+      end
+      inputs = Compare.suite(root)
+    end
+    r.remaining.each { |p| inputs << Input.new(path: p, all_drops: all) }
+    if inputs.empty?
+      STDERR.puts("error: nothing to compare: give files or drops, or --suite")
+      return 2
+    end
+    Compare.compare(old, new_compiler, inputs, layers, jobs, feed: r.flag?("--feed-input")) == 0 ? 0 : 1
+  end
+end
+
+Os.exit(Compare.main(ARGV))

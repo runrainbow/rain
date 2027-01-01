@@ -1,0 +1,196 @@
+require "compress"
+require "./drip"
+require "./support"
+
+# Archives made by hand, field by field, so that any of them can lie. It
+# shares no code with the drop.
+
+def le(mut out : Array(UInt8), value : Int64, width : Int64) : Nil
+  width.times { |i| out << (value >> (8 * i) & 255).to_u8 }
+end
+
+# An entry, and what its two headers say of it.
+@[Derive(Clone)]
+struct Forged
+  property name : String
+  # What's between the local header and the next record.
+  property payload : Array(UInt8)
+  property method : Int64
+  property flags : Int64 = 0
+  property crc : Int64
+  property compressed : Int64
+  property size : Int64
+  property extra : Array(UInt8) = [] of UInt8
+  # The local header, where it's another.
+  property local_name : String? = nil
+  property local_method : Int64? = nil
+  property local_flags : Int64? = nil
+  property local_crc : Int64? = nil
+  property local_compressed : Int64? = nil
+  property local_size : Int64? = nil
+  property local_extra : Array(UInt8) = [] of UInt8
+  # The directory's offset, where it lies.
+  property offset : Int64? = nil
+  property disk : Int64 = 0
+
+  def self.stored(name : String, text : String) : Forged
+    Forged.new(name: name.clone, payload: text.bytes, method: 0, crc: crc_by_hand(text.bytes), compressed: text.bytesize, size: text.bytesize)
+  end
+
+  def self.deflated(name : String, text : String) : Forged
+    packed = Compress::Deflate.compress(text.bytes)
+    size = packed.size
+    Forged.new(name: name.clone, payload: packed, method: 8, crc: crc_by_hand(text.bytes), compressed: size, size: text.bytesize)
+  end
+
+  # One whose sizes follow its data in `trailer`, with zeros before it.
+  def self.streamed(name : String, text : String, trailer : Array(UInt8)) : Forged
+    forged = deflated(name, text)
+    forged.flags = 8
+    forged.local_crc = 0
+    forged.local_compressed = 0
+    forged.local_size = 0
+    forged.payload.concat!(trailer.clone)
+    forged
+  end
+
+  def local : Array(UInt8)
+    out = [] of UInt8
+    name = (@local_name || @name).bytes
+    le(mut out, 0x04034B50, 4)
+    le(mut out, 20, 2)
+    le(mut out, @local_flags || @flags, 2)
+    le(mut out, @local_method || @method, 2)
+    le(mut out, 0x21 << 16, 4)
+    le(mut out, @local_crc || @crc, 4)
+    le(mut out, @local_compressed || @compressed, 4)
+    le(mut out, @local_size || @size, 4)
+    le(mut out, name.size, 2)
+    le(mut out, @local_extra.size, 2)
+    out.concat!(name)
+    out.concat!(@local_extra.clone)
+    out.concat!(@payload.clone)
+    out
+  end
+
+  def central(at : Int64) : Array(UInt8)
+    out = [] of UInt8
+    le(mut out, 0x02014B50, 4)
+    le(mut out, 20, 2)
+    le(mut out, 20, 2)
+    le(mut out, @flags, 2)
+    le(mut out, @method, 2)
+    le(mut out, 0x21 << 16, 4)
+    le(mut out, @crc, 4)
+    le(mut out, @compressed, 4)
+    le(mut out, @size, 4)
+    le(mut out, @name.bytesize, 2)
+    le(mut out, @extra.size, 2)
+    le(mut out, 0, 2)
+    le(mut out, @disk, 2)
+    le(mut out, 0, 6)
+    le(mut out, @offset || at, 4)
+    out.concat!(@name.bytes)
+    out.concat!(@extra.clone)
+    out
+  end
+end
+
+# The CRC-32, a bit at a time (RFC 1952, 8).
+def crc_by_hand(data : Array(UInt8)) : Int64
+  crc = 0xFFFF_FFFF
+  data.each do |byte|
+    crc = crc ^ byte.to_i64
+    8.times { crc = crc & 1 == 1 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
+  end
+  crc ^ 0xFFFF_FFFF
+end
+
+# What the plain end record says, where it isn't the truth.
+struct Lie
+  property disk : Int64 = 0
+  property here : Int64? = nil
+  property count : Int64? = nil
+  property size : Int64? = nil
+  property offset : Int64? = nil
+  property comment : String = ""
+  # How long it says the comment is.
+  property comment_size : Int64? = nil
+  # Bytes between the directory and the end record.
+  property between : Array(UInt8) = [] of UInt8
+end
+
+def forge(entries : Array(Forged), lie : Lie = Lie.new) : Array(UInt8)
+  out = [] of UInt8
+  directory = [] of UInt8
+  entries.each do |entry|
+    directory.concat!(entry.central(out.size))
+    out.concat!(entry.local)
+  end
+  offset = out.size
+  size = directory.size
+  out.concat!(directory)
+  out.concat!(lie.between.clone)
+  le(mut out, 0x06054B50, 4)
+  le(mut out, lie.disk, 2)
+  le(mut out, lie.disk, 2)
+  le(mut out, lie.here || lie.count || entries.size, 2)
+  le(mut out, lie.count || entries.size, 2)
+  le(mut out, lie.size || size, 4)
+  le(mut out, lie.offset || offset, 4)
+  le(mut out, lie.comment_size || lie.comment.bytesize, 2)
+  out.concat!(lie.comment.bytes)
+  out
+end
+
+# A Zip64 end record at `at` and its locator.
+def zip64_end(count : Int64, size : Int64, offset : Int64, at : Int64, disks : Int64 = 1) : Array(UInt8)
+  out = [] of UInt8
+  le(mut out, 0x06064B50, 4)
+  le(mut out, 44, 8)
+  le(mut out, 45 << 16 | 45, 4)
+  le(mut out, 0, 8)
+  le(mut out, count, 8)
+  le(mut out, count, 8)
+  le(mut out, size, 8)
+  le(mut out, offset, 8)
+  le(mut out, 0x07064B50, 4)
+  le(mut out, 0, 4)
+  le(mut out, at, 8)
+  le(mut out, disks, 4)
+  out
+end
+
+# A Zip64 extra field of these numbers.
+def zip64_extra(numbers : Array(Int64)) : Array(UInt8)
+  out = [] of UInt8
+  le(mut out, 1, 2)
+  le(mut out, numbers.size * 8, 2)
+  numbers.each { |n| le(mut out, n, 8) }
+  out
+end
+
+# What `Zip::File` says of an archive: what's wrong with it, or each entry
+# read by its name.
+def opened(bytes : Array(UInt8), max_size : Int64 = Compress::MAX_SIZE) : String
+  zip = Compress::Zip::File.from_bytes(bytes.clone)
+  return zip.message.clone if zip.is_a?(IoError)
+  zip.entries.map { |entry| "#{entry.filename}: #{shown(zip.read(entry.filename, max_size))}" }.join("; ")
+end
+
+# The same of `Zip::Reader`, up to the end or an error.
+def streamed(bytes : Array(UInt8), max_size : Int64 = Compress::MAX_SIZE, most : Int64 = 1_000_000) : String
+  reader = Compress::Zip::Reader.from(Drip.of(bytes, most), max_size)
+  out = [] of String
+  while true
+    entry = reader.next_entry!
+    case entry
+    in Nil then break
+    in IoError
+      out << entry.message
+      break
+    in Compress::Zip::Entry then out << "#{entry.filename}: #{shown(reader.read!)}"
+    end
+  end
+  out.join("; ")
+end

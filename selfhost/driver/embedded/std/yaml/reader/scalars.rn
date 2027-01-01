@@ -1,0 +1,185 @@
+require "../any"
+require "../bytes"
+require "../reader"
+require "../scalar"
+require "./anchors"
+require "./places"
+require "./properties"
+require "./quoted"
+
+# A scalar, or an alias, that was read: it may turn out to be a key, so
+# what it stands for isn't worked out yet.
+private struct Scalar
+  # Where it begins.
+  getter at : Int64
+  # The bytes of its text, if that's in the YAML as it is; an alias's name.
+  getter from : Int64
+  getter to : Int64
+  # Else its text.
+  getter made : String? = nil
+  getter plain : Bool = false
+  getter alias : Bool = false
+end
+
+private struct Reader
+  # Reads the scalar or alias whose first byte, at `@at`, is `b`. In a block
+  # collection its lines must be indented by more than `parent`; a `key` is
+  # on one line.
+  private(drop) def scalar!(b : UInt8, parent : Int64, key : Bool) : Scalar
+    case b
+    when QUOTE then double_quoted!(parent)
+    when APOSTROPHE then single_quoted!(parent)
+    when STAR
+      at = @at
+      name = name!
+      Scalar.new(at: at, from: at + 1, to: at + 1 + name.bytesize, alias: true)
+    else
+      plain!(b, parent, key)
+    end
+  end
+
+  # The scalar as a value.
+  private(drop) def scalar_value!(s : Scalar, properties : Properties) : Any
+    if s.alias
+      stop!("an alias can't have an anchor or a tag", properties.at) if properties.any?
+      return aliased!(@text.byte_slice(s.from, s.to - s.from), s.at)
+    end
+    return Any::Null if failed?
+    if !properties.any?
+      if made = s.made
+        return s.plain ? plain_value(made, 0, made.bytesize) : Any::String(made)
+      end
+      return plain_value(@text, s.from, s.to) if s.plain
+      return Any::String(@text.byte_slice(s.from, s.to - s.from))
+    end
+    text = text_of(s)
+    value = tagged!(text, s.plain, properties.kind, properties.at)
+    name_value!(value, properties, text)
+  end
+
+  # The scalar as a key, which is its text. Whether that's a plain `<<` is
+  # in `@merge` then.
+  private(drop) def scalar_key!(s : Scalar, properties : Properties) : String
+    @merge = false
+    if s.alias
+      stop!("an alias can't have an anchor or a tag", properties.at) if properties.any?
+      return aliased_key!(@text.byte_slice(s.from, s.to - s.from), s.at)
+    end
+    return "" if failed?
+    text = text_of(s)
+    if properties.any?
+      # A tag that doesn't fit is wrong here too.
+      value = tagged!(text, s.plain, properties.kind, properties.at)
+      _ = name_value!(value, properties, text)
+    end
+    @merge = s.plain && text == "<<" && properties.kind != Kind::Str
+    text
+  end
+
+  private def text_of(s : Scalar) : String
+    if made = s.made
+      return made.clone
+    end
+    @text.byte_slice(s.from, s.to - s.from)
+  end
+
+  # Reads a plain scalar: one that begins with `b`, in no quotes.
+  private def plain!(b : UInt8, parent : Int64, key : Bool) : Scalar
+    start = @at
+    if !begins_plain?(b, byte_of(@text, start &+ 1))
+      stop!("found a character that no value may begin with", start)
+      return Scalar.new(at: start, from: start, to: start)
+    end
+    to, stop = plain_end(start)
+    took!(stop)
+    return Scalar.new(at: start, from: start, to: to, plain: true) if key || !break?(byte_of(@text, stop))
+
+    # It goes on over the next lines that are indented enough, but not past
+    # a comment.
+    text = ""
+    while break?(byte_of(@text, @at))
+      breaks = 0
+      while break?(byte_of(@text, @at))
+        new_line!(@at)
+        breaks += 1
+        @at = spaces_end(@at)
+        if byte_of(@text, @at) == TAB
+          @tab = @at
+          @at = white_end(@at)
+        end
+      end
+      break unless goes_on?(parent)
+      from = @at
+      to_here, stop = plain_end(from)
+      took!(stop)
+      text << @text.byte_slice(start, to - start) if text.empty?
+      fold!(mut text, breaks)
+      text << @text.byte_slice(from, to_here - from)
+    end
+    return Scalar.new(at: start, from: start, to: to, plain: true) if text.empty?
+    Scalar.new(at: start, from: start, to: to, made: text, plain: true)
+  end
+
+  # Whether a plain scalar goes on with what's at `@at`, the first thing on
+  # its line.
+  private def goes_on?(parent : Int64) : Bool
+    b = byte_of(@text, @at)
+    return false if b == 0 || b == HASH || @at == @line && marker?(@at)
+    return indent > parent unless @in_flow
+    indent >= @flow_indent && !flow_mark?(b) && !(b == COLON && ends_key?(@at &+ 1))
+  end
+
+  # Where the part of a plain scalar that begins at `from` ends on its line,
+  # without the white space after it, and with it.
+  private def plain_end(from : Int64) : {Int64, Int64}
+    in_flow = @in_flow
+    at = from
+    to = from
+    while b = @text.byte_at_or_nil(at)
+      if b > COLON
+        break if in_flow && flow_mark?(b)
+      elsif b == SPACE || b == TAB
+        at = at &+ 1
+        next
+      elsif b == COLON
+        break if ends_key?(at &+ 1)
+      elsif b == HASH
+        break if to < at
+      elsif break?(b) || b == COMMA && in_flow
+        break
+      end
+      at = at &+ 1
+      to = at
+    end
+    {to, at}
+  end
+
+  # Whether a colon with this after it, at `at`, ends a key: white space, or
+  # in a flow collection what ends an element.
+  private(drop) def ends_key?(at : Int64) : Bool
+    b = byte_of(@text, at)
+    blank?(b) || @in_flow && flow_mark?(b)
+  end
+
+  # Whether a plain scalar may begin with `b` and then `after`.
+  private def begins_plain?(b : UInt8, after : UInt8) : Bool
+    case b
+    when MINUS, QUESTION, COLON
+      !blank?(after) && !(@in_flow && flow_mark?(after))
+    when COMMA, OPEN_BRACKET, CLOSE_BRACKET, OPEN_BRACE, CLOSE_BRACE, HASH, AMPERSAND, STAR, EXCLAMATION, BAR, GREATER, APOSTROPHE, QUOTE, PERCENT, AT, BACKTICK
+      false
+    else
+      true
+    end
+  end
+end
+
+# What `breaks` line breaks in a row are in a folded scalar: one is a space,
+# and each more a line break.
+private def fold!(mut text : String, breaks : Int64) : Nil
+  if breaks == 1
+    text << " "
+  else
+    text << "\n" * (breaks - 1)
+  end
+end

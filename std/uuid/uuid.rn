@@ -1,0 +1,396 @@
+require "digest"
+require "json"
+require "./namespace"
+require "./parse_error"
+require "./text"
+require "./variant"
+require "./version"
+
+# A universally unique identifier (RFC 9562): 16 bytes, written as 32 hex
+# digits in groups of 8, 4, 4, 4 and 12. It copies like a number, compares
+# and sorts by its bytes, and works as a `Hash` key.
+#
+# `v7` ids sort by when they were made, which suits a database key; `v4` ids
+# say nothing about when. Both take their random bits from the system's
+# secure source, but an id is a name, not a password: anyone who has seen a
+# `v7` id knows part of the next one.
+#
+# ```rain
+# require "uuid"
+#
+# id = Uuid.v7
+# Uuid.parse(id.to_s) == id # => true
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+struct Uuid
+  include Inspectable
+
+  # Bytes 0 to 7, byte 0 highest, so that comparing the halves as numbers
+  # compares the bytes in order.
+  getter high : UInt64
+  # Bytes 8 to 15, byte 8 highest.
+  getter low : UInt64
+
+  # A random id: 122 bits from the system's secure source.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v4.version # => V4
+  # Uuid.v4 == Uuid.v4 # => false
+  # ```
+  def self.v4 : Uuid
+    bytes = Uuid.random_bytes(16)
+    Uuid.new(Uuid.half(bytes, 0), Uuid.half(bytes, 8)).stamped(Version::V4)
+  end
+
+  # An id that begins with the current time: ids made later sort later,
+  # those from the same quarter of a microsecond in any order.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v7 < Uuid.v7_at(4_000_000_000_000_000_000) # => true
+  # ```
+  def self.v7 : Uuid = Uuid.v7_at(Os.clock_real)
+
+  # A `v7` id for a time in nanoseconds since 1970 (UTC). Panics for a time
+  # before that, which the id can't hold.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v7_at(1_645_557_742_000_000_000).to_s[0, 18] # => "017f22e2-79b0-7000"
+  # ```
+  def self.v7_at(nanoseconds : Int64) : Uuid
+    panic("Uuid.v7_at of a time before 1970: #{nanoseconds} ns") if nanoseconds < 0
+    # The milliseconds always fit their 48 bits: an `Int64` of nanoseconds
+    # ends in the year 2262.
+    milliseconds = nanoseconds // 1_000_000
+    # What's left of the millisecond, in 4096ths, fills the 12 bits after the
+    # version (RFC 9562, section 6.2, method 3).
+    fraction = nanoseconds % 1_000_000 * 4096 // 1_000_000
+    high = ((milliseconds << 16) | fraction).to_u64
+    Uuid.new(high, Uuid.half(Uuid.random_bytes(8), 0)).stamped(Version::V7)
+  end
+
+  # The id of a name within a namespace, the same wherever it's worked out
+  # (from a SHA-1 hash). Any id can be the namespace; `Namespace` has the
+  # RFC's four.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # dns = Uuid::Namespace::Dns.uuid
+  # Uuid.v5("www.example.com", dns).to_s # => "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+  # ```
+  def self.v5(name : String, namespace : Uuid) : Uuid
+    hash = Digest::Sha1.digest_bytes(namespace.bytes + name.bytes)
+    Uuid.new(Uuid.half(hash, 0), Uuid.half(hash, 8)).stamped(Version::V5)
+  end
+
+  # `v5` with an MD5 hash, for programs that already have such ids; use `v5`
+  # for new ones.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # dns = Uuid::Namespace::Dns.uuid
+  # Uuid.v3("www.example.com", dns).to_s # => "5df41881-3aed-3515-88a7-2f4a814cf09e"
+  # ```
+  def self.v3(name : String, namespace : Uuid) : Uuid
+    hash = Digest::Md5.digest_bytes(namespace.bytes + name.bytes)
+    Uuid.new(Uuid.half(hash, 0), Uuid.half(hash, 8)).stamped(Version::V3)
+  end
+
+  # An id around 16 bytes of a program's own making, whose version and
+  # variant bits (6 of them) are replaced. Whether it's unique is up to the
+  # bytes.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # bytes = Random.secure_bytes(16)
+  # id = Uuid.v8(bytes)
+  # id.is_a?(Uuid) && id.version == Uuid::Version::V8 # => true
+  # ```
+  def self.v8(bytes : Array(UInt8)) : Uuid | ParseError
+    id = try Uuid.from_bytes(bytes)
+    id.stamped(Version::V8)
+  end
+
+  # The id whose bits are all 0, which stands for no id.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.nil_uuid.to_s # => "00000000-0000-0000-0000-000000000000"
+  # ```
+  def self.nil_uuid : Uuid = Uuid.new(0, 0)
+
+  # The id whose bits are all 1, which sorts after every other.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.max_uuid.to_s # => "ffffffff-ffff-ffff-ffff-ffffffffffff"
+  # ```
+  def self.max_uuid : Uuid = Uuid.new(UInt64::MAX, UInt64::MAX)
+
+  # Reads an id: 32 hex digits in either case, alone, with hyphens in their
+  # usual places, or with hyphens after `urn:uuid:`. Nothing else is an id,
+  # not even one with braces or spaces around it.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # id = Uuid.parse("6BA7B810-9DAD-11D1-80B4-00C04FD430C8")
+  # id == Uuid::Namespace::Dns.uuid # => true
+  # Uuid.parse("6ba7b810").is_a?(Uuid::ParseError) # => true
+  # ```
+  def self.parse(text : String) : Uuid | ParseError
+    id = if text.bytesize != URN_SIZE
+           read_digits(text)
+         elsif text.bytes_at?(0, URN_PREFIX, ignore_case: true)
+           read_digits(text.byte_slice(URN_PREFIX.bytesize))
+         else
+           nil
+         end
+    id.nil? ? ParseError.about_text(text) : id
+  end
+
+  # The id of 16 bytes, all of them kept as they are.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # bytes = Uuid.max_uuid.bytes
+  # Uuid.from_bytes(bytes) == Uuid.max_uuid # => true
+  # Uuid.from_bytes([1_u8]).is_a?(Uuid::ParseError) # => true
+  # ```
+  def self.from_bytes(bytes : Array(UInt8)) : Uuid | ParseError
+    return ParseError.about_size(bytes.size) if bytes.size != 16
+    Uuid.new(Uuid.half(bytes, 0), Uuid.half(bytes, 8))
+  end
+
+  # The same id with its variant bits, the top 1 to 3 of byte 8, set to
+  # `variant`'s; with `Unknown`, the same id.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # id = Uuid.max_uuid.with_variant(Uuid::Variant::Rfc4122)
+  # id.to_s # => "ffffffff-ffff-ffff-bfff-ffffffffffff"
+  # ```
+  def with_variant(variant : Variant) : Uuid
+    low = case variant
+          in Unknown then @low
+          in Ncs then @low & 0x7fff_ffff_ffff_ffff_u64
+          in Rfc4122 then (@low & 0x3fff_ffff_ffff_ffff_u64) | 0x8000_0000_0000_0000_u64
+          in Microsoft then (@low & 0x1fff_ffff_ffff_ffff_u64) | 0xc000_0000_0000_0000_u64
+          in Future then @low | 0xe000_0000_0000_0000_u64
+          end
+    Uuid.new(@high, low)
+  end
+
+  # The same id with its version, the top 4 bits of byte 6, set to
+  # `version`; with `Unknown`, the same id.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # id = Uuid.nil_uuid.with_version(Uuid::Version::V4)
+  # id.to_s # => "00000000-0000-4000-0000-000000000000"
+  # ```
+  def with_version(version : Version) : Uuid
+    number = version.to_i.to_u64
+    number == 0 ? self : Uuid.new((@high & 0xffff_ffff_ffff_0fff_u64) | (number << 12), @low)
+  end
+
+  # Whose rules the id's other bits follow: `Rfc4122` for all but very old
+  # ids.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v4.variant # => Rfc4122
+  # ```
+  def variant : Variant
+    top = @low >> 61
+    if top < 4
+      Variant::Ncs
+    elsif top < 6
+      Variant::Rfc4122
+    elsif top == 6
+      Variant::Microsoft
+    else
+      Variant::Future
+    end
+  end
+
+  # How the id was made, as its version bits have it. They only mean this
+  # when the `variant` is `Rfc4122`.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid::Namespace::Dns.uuid.version # => V1
+  # ```
+  def version : Version = Version.of_bits((@high >> 12) & 15)
+
+  # Whether it's a `v4` id, by its version and variant.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v4.v4? # => true
+  # ```
+  def v4? : Bool = made_as?(Version::V4)
+
+  # Whether it's a `v7` id, by its version and variant.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v4.v7? # => false
+  # ```
+  def v7? : Bool = made_as?(Version::V7)
+
+  # When a `v7` id was made, to the millisecond; nil for other ids. It's
+  # what the id says, so for an id from outside, what its sender chose. Nil
+  # too past the year 9999, the last a `Time` can have.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.v7_at(1_500_000_000).time == Time.unix_ms(1500) # => true
+  # Uuid.v4.time.nil? # => true
+  # ```
+  def time : Time?
+    ms = (@high >> 16).to_i64
+    v7? && ms <= LAST_MS ? Time.unix_ms(ms) : nil
+  end
+
+  # The 16 bytes, in the order they're written.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid::Namespace::Dns.uuid.bytes.first(4) # => [107, 167, 184, 16]
+  # ```
+  def bytes : Array(UInt8)
+    out = [] of UInt8
+    [@high, @low].each do |half|
+      8.times { |i| out << ((half >> (56 - 8 * i).to_u64) & 255).to_u8 }
+    end
+    out
+  end
+
+  # The usual text: lowercase hex digits with hyphens.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid::Namespace::Dns.uuid.to_s # => "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+  # ```
+  def to_s : String = write_digits(@high, @low)
+
+  # `to_s` inside `Uuid(...)`.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.nil_uuid.inspect # => "Uuid(00000000-0000-0000-0000-000000000000)"
+  # ```
+  def inspect : String = "Uuid(#{self})"
+
+  # The 32 lowercase hex digits, without hyphens.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid::Namespace::Dns.uuid.hexstring # => "6ba7b8109dad11d180b400c04fd430c8"
+  # ```
+  def hexstring : String = to_s.delete('-')
+
+  # The id as a URN, a kind of URI.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.nil_uuid.urn # => "urn:uuid:00000000-0000-0000-0000-000000000000"
+  # ```
+  def urn : String = "#{URN_PREFIX}#{self}"
+
+  # Writes the id as a JSON string.
+  #
+  # ```rain
+  # require "json"
+  # require "uuid"
+  #
+  # b = Json::Builder.new
+  # Uuid.nil_uuid.to_json(mut b)
+  # b.to_s # => "\"00000000-0000-0000-0000-000000000000\""
+  # ```
+  def to_json(mut b : Json::Builder)
+    b.string!(to_s)
+  end
+
+  # The id as a JSON string.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # Uuid.nil_uuid.to_json # => "\"00000000-0000-0000-0000-000000000000\""
+  # ```
+  def to_json : String = "\"#{self}\""
+
+  # The id in a parsed JSON value, which must be a string `parse` takes.
+  #
+  # ```rain
+  # require "json"
+  # require "uuid"
+  #
+  # Uuid.from_json_any(Json::Any::Int(1)).is_a?(Json::ParseError) # => true
+  # ```
+  def self.from_json_any(any : Json::Any) : Uuid | Json::ParseError
+    text = any.as_s_or_nil || return Json::ParseError.about("Invalid UUID: not a JSON string")
+    id = Uuid.parse(text)
+    id.is_a?(ParseError) ? Json::ParseError.about(id.message) : id
+  end
+
+  # The id in JSON text that's one string.
+  #
+  # ```rain
+  # require "uuid"
+  #
+  # id = Uuid.v4
+  # Uuid.from_json(id.to_json) == id # => true
+  # ```
+  def self.from_json(text : String) : Uuid | Json::ParseError
+    Uuid.from_json_any(try Json.parse(text))
+  end
+
+  # `count` bytes from the system's secure source. Fewer would leave part of
+  # an id guessable, so they'd be a panic, not an id.
+  private def self.random_bytes(count : Int64) : Array(UInt8)
+    bytes = Random.secure_bytes(count)
+    panic("the system gave #{bytes.size} random bytes instead of #{count}") if bytes.size != count
+    bytes
+  end
+
+  # The 8 bytes from `start` as a number, the first one highest.
+  private def self.half(bytes : Array(UInt8), start : Int64) : UInt64
+    half = 0_u64
+    8.times { |i| half = (half << 8) | bytes[start + i].to_u64 }
+    half
+  end
+
+  # The same id marked as made in the RFC's way `version`.
+  private def stamped(version : Version) : Uuid = with_version(version).with_variant(Variant::Rfc4122)
+
+  private def made_as?(wanted : Version) : Bool = version == wanted && variant == Variant::Rfc4122
+end
+
+# 9999-12-31T23:59:59.999Z.
+private LAST_MS = 253_402_300_799_999

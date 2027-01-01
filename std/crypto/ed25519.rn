@@ -1,0 +1,218 @@
+# Ed25519 signatures (RFC 8032) through OpenSSL's EVP calls, as AES-GCM
+# uses them.
+#
+
+require "./lib"
+require "./error"
+
+# A private Ed25519 key: it signs, and its public key verifies what it
+# signed (`Ed25519.verify`). The key is its 32-byte seed, as RFC 8032
+# and OpenSSL's raw keys store it; keep that secret. Its copy is wiped
+# when it's dropped (as `Aes256Gcm`'s key is; OpenSSL's own copy, made
+# for each signature and freed with it, isn't wiped by this code).
+#
+# Signatures are deterministic: the same key and message always give
+# the same 64 bytes, so no random number is needed when signing.
+#
+# ```rain
+# require "crypto"
+#
+# key = Crypto::Ed25519.generate
+# if key.is_a?(Crypto::Ed25519)
+#   sig = key.sign("checks passed".bytes)
+#   pub = key.public_key
+#   if sig.is_a?(Array(UInt8)) && pub.is_a?(Array(UInt8))
+#     Crypto::Ed25519.verify(pub, "checks passed".bytes, sig) # => true
+#     Crypto::Ed25519.verify(pub, "checks failed".bytes, sig) # => false
+#   end
+# end
+# ```
+struct Ed25519
+  # Made by `generate` or `from_seed`, which check the seed's size.
+  private new
+
+  # A seed's (private key's) size in bytes.
+  SEED_SIZE = 32_i64
+  # A public key's size in bytes.
+  PUBLIC_SIZE = 32_i64
+  # A signature's size in bytes.
+  SIGNATURE_SIZE = 64_i64
+
+  # OpenSSL's number for Ed25519 keys (EVP_PKEY_ED25519, NID_ED25519).
+  private KIND = 1087_i32
+
+  @seed : Array(UInt8)
+
+  # A new key from the system's secure random source.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # a = Crypto::Ed25519.generate
+  # b = Crypto::Ed25519.generate
+  # a.is_a?(Crypto::Ed25519) && b.is_a?(Crypto::Ed25519) && a.seed != b.seed # => true
+  # ```
+  def self.generate : Ed25519 | CryptoError
+    seed = Random.secure_bytes(SEED_SIZE)
+    key = Ed25519.from_seed(seed)
+    seed.wipe!
+    key
+  end
+
+  # The key whose seed is these 32 bytes: a `CryptoError` for any other
+  # size. The bytes given stay the caller's to wipe.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # Crypto::Ed25519.from_seed(("s" * 32).bytes).is_a?(Crypto::Ed25519) # => true
+  # Crypto::Ed25519.from_seed(("s" * 31).bytes).is_a?(Crypto::CryptoError) # => true
+  # ```
+  def self.from_seed(seed : Array(UInt8)) : Ed25519 | CryptoError
+    return CryptoError.new("Invalid key size: an Ed25519 seed is 32 bytes, not #{seed.size}") if seed.size != SEED_SIZE
+    Ed25519.new(seed.clone)
+  end
+
+  # Wipes the seed.
+  def finalize
+    @seed.wipe!
+  end
+
+  # A copy of the 32-byte seed, to store the key (keep it secret, and wipe
+  # the copy when done).
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Ed25519.from_seed(("s" * 32).bytes)
+  # key.is_a?(Crypto::Ed25519) && key.seed == ("s" * 32).bytes # => true
+  # ```
+  def seed : Array(UInt8) = @seed.clone
+
+  # The 32-byte public key: give it to whoever checks this key's
+  # signatures.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Ed25519.from_seed(("s" * 32).bytes)
+  # if key.is_a?(Crypto::Ed25519)
+  #   pub = key.public_key
+  #   pub.is_a?(Array(UInt8)) && pub.size == 32 # => true
+  # end
+  # ```
+  def public_key : Array(UInt8) | CryptoError
+    out = Ed25519.zeros(PUBLIC_SIZE)
+    seed = @seed.clone
+    ok = false
+    unsafe do
+      k = LibCrypto.evp_pkey_new_raw_private_key(Ed25519::KIND, 0_u64, seed.to_unsafe, SEED_SIZE.to_u64)
+      if k != 0
+        size = PUBLIC_SIZE.to_u64
+        ok = LibCrypto.evp_pkey_get_raw_public_key(k, out.to_unsafe, pointerof(size)) == 1 && size == PUBLIC_SIZE.to_u64
+        LibCrypto.evp_pkey_free(k)
+      end
+      LibCrypto.err_clear_error unless ok
+    end
+    seed.wipe!
+    return CryptoError.new("Ed25519: OpenSSL couldn't make the public key") unless ok
+    out
+  end
+
+  # The 64-byte signature of `message`.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Ed25519.from_seed(("s" * 32).bytes)
+  # if key.is_a?(Crypto::Ed25519)
+  #   a = key.sign("hi".bytes)
+  #   b = key.sign("hi".bytes)
+  #   a.is_a?(Array(UInt8)) && b.is_a?(Array(UInt8)) && a == b # => true
+  # end
+  # ```
+  def sign(message : Array(UInt8)) : Array(UInt8) | CryptoError
+    out = Ed25519.zeros(SIGNATURE_SIZE)
+    seed = @seed.clone
+    input = message.clone
+    ok = false
+    unsafe do
+      k = LibCrypto.evp_pkey_new_raw_private_key(Ed25519::KIND, 0_u64, seed.to_unsafe, SEED_SIZE.to_u64)
+      if k != 0
+        ctx = LibCrypto.evp_md_ctx_new
+        if ctx != 0
+          size = SIGNATURE_SIZE.to_u64
+          good = LibCrypto.evp_digest_sign_init(ctx, 0_u64, 0_u64, 0_u64, k) == 1
+          good = LibCrypto.evp_digest_sign(ctx, out.to_unsafe, pointerof(size), input.to_unsafe, input.size.to_u64) == 1 && size == SIGNATURE_SIZE.to_u64 if good
+          ok = good
+          LibCrypto.evp_md_ctx_free(ctx)
+        end
+        LibCrypto.evp_pkey_free(k)
+      end
+      LibCrypto.err_clear_error unless ok
+    end
+    seed.wipe!
+    return CryptoError.new("Ed25519: OpenSSL couldn't sign") unless ok
+    out
+  end
+
+  # `sign` for a string's bytes.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Ed25519.from_seed(("s" * 32).bytes)
+  # if key.is_a?(Crypto::Ed25519)
+  #   a = key.sign_string("hi")
+  #   b = key.sign("hi".bytes)
+  #   a.is_a?(Array(UInt8)) && b.is_a?(Array(UInt8)) && a == b # => true
+  # end
+  # ```
+  def sign_string(message : String) : Array(UInt8) | CryptoError = sign(message.bytes)
+
+  # Whether `signature` is the signature of `message` by the key whose
+  # public key is `public_key`. False for keys or signatures of the wrong
+  # size, a public key that isn't a point on the curve, or any change to
+  # the message or the signature.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # key = Crypto::Ed25519.from_seed(("s" * 32).bytes)
+  # if key.is_a?(Crypto::Ed25519)
+  #   sig = key.sign("hi".bytes)
+  #   pub = key.public_key
+  #   if sig.is_a?(Array(UInt8)) && pub.is_a?(Array(UInt8))
+  #     Crypto::Ed25519.verify(pub, "hi".bytes, sig) # => true
+  #     Crypto::Ed25519.verify(pub, "hi".bytes, sig[0, 63]) # => false
+  #   end
+  # end
+  # ```
+  def self.verify(public_key : Array(UInt8), message : Array(UInt8), signature : Array(UInt8)) : Bool
+    return false if public_key.size != PUBLIC_SIZE || signature.size != SIGNATURE_SIZE
+    pub = public_key.clone
+    sig = signature.clone
+    input = message.clone
+    ok = false
+    unsafe do
+      k = LibCrypto.evp_pkey_new_raw_public_key(Ed25519::KIND, 0_u64, pub.to_unsafe, PUBLIC_SIZE.to_u64)
+      if k != 0
+        ctx = LibCrypto.evp_md_ctx_new
+        if ctx != 0
+          good = LibCrypto.evp_digest_verify_init(ctx, 0_u64, 0_u64, 0_u64, k) == 1
+          ok = good && LibCrypto.evp_digest_verify(ctx, sig.to_unsafe, SIGNATURE_SIZE.to_u64, input.to_unsafe, input.size.to_u64) == 1
+          LibCrypto.evp_md_ctx_free(ctx)
+        end
+        LibCrypto.evp_pkey_free(k)
+      end
+      LibCrypto.err_clear_error
+    end
+    ok
+  end
+
+  private def self.zeros(size : Int64) : Array(UInt8)
+    out = [] of UInt8
+    out.resize!(size, 0_u8)
+    out
+  end
+end

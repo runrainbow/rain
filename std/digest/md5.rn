@@ -1,0 +1,278 @@
+# MD5 (RFC 1321), written in Rain, for protocols and formats that still
+# use it: S3's `Content-MD5`, ETags, MySQL's and PostgreSQL's old password
+# schemes. It's broken for anything that needs collision resistance; use
+# SHA-256 for new hashes.
+
+require "base64"
+require "./hex"
+
+# MD5's constants: the integer part of 2^32 * |sin(i + 1)|.
+MD5_K = [
+  0xd76aa478_u32,
+  0xe8c7b756_u32,
+  0x242070db_u32,
+  0xc1bdceee_u32,
+  0xf57c0faf_u32,
+  0x4787c62a_u32,
+  0xa8304613_u32,
+  0xfd469501_u32,
+  0x698098d8_u32,
+  0x8b44f7af_u32,
+  0xffff5bb1_u32,
+  0x895cd7be_u32,
+  0x6b901122_u32,
+  0xfd987193_u32,
+  0xa679438e_u32,
+  0x49b40821_u32,
+  0xf61e2562_u32,
+  0xc040b340_u32,
+  0x265e5a51_u32,
+  0xe9b6c7aa_u32,
+  0xd62f105d_u32,
+  0x02441453_u32,
+  0xd8a1e681_u32,
+  0xe7d3fbc8_u32,
+  0x21e1cde6_u32,
+  0xc33707d6_u32,
+  0xf4d50d87_u32,
+  0x455a14ed_u32,
+  0xa9e3e905_u32,
+  0xfcefa3f8_u32,
+  0x676f02d9_u32,
+  0x8d2a4c8a_u32,
+  0xfffa3942_u32,
+  0x8771f681_u32,
+  0x6d9d6122_u32,
+  0xfde5380c_u32,
+  0xa4beea44_u32,
+  0x4bdecfa9_u32,
+  0xf6bb4b60_u32,
+  0xbebfbc70_u32,
+  0x289b7ec6_u32,
+  0xeaa127fa_u32,
+  0xd4ef3085_u32,
+  0x04881d05_u32,
+  0xd9d4d039_u32,
+  0xe6db99e5_u32,
+  0x1fa27cf8_u32,
+  0xc4ac5665_u32,
+  0xf4292244_u32,
+  0x432aff97_u32,
+  0xab9423a7_u32,
+  0xfc93a039_u32,
+  0x655b59c3_u32,
+  0x8f0ccc92_u32,
+  0xffeff47d_u32,
+  0x85845dd1_u32,
+  0x6fa87e4f_u32,
+  0xfe2ce6e0_u32,
+  0xa3014314_u32,
+  0x4e0811a1_u32,
+  0xf7537e82_u32,
+  0xbd3af235_u32,
+  0x2ad7d2bb_u32,
+  0xeb86d391_u32,
+]
+
+# How far each of a round's steps rotates, four per round.
+MD5_SHIFTS = [7_u32, 12_u32, 17_u32, 22_u32, 5_u32, 9_u32, 14_u32, 20_u32, 4_u32, 11_u32, 16_u32, 23_u32, 6_u32, 10_u32, 15_u32, 21_u32]
+
+# An MD5 hash being computed: give it data with `update!`, then read the
+# hash with `final`, `hexfinal` or `base64final`.
+#
+# ```rain
+# require "digest"
+#
+# h = Digest::Md5.new
+# h.update!("message ")
+# h.update!("digest")
+# h.hexfinal # => "f96b697d7cb7938d525a2f31aaf161d0"
+# ```
+@[Derive(Clone)]
+struct Md5
+  @state : Array(UInt32) = [0x67452301_u32, 0xefcdab89_u32, 0x98badcfe_u32, 0x10325476_u32]
+  @pending : Array(UInt8) = [] of UInt8
+  @length : UInt64 = 0_u64
+
+  # The hash of a string's UTF-8 bytes: 16 bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.digest("").size # => 16
+  # ```
+  def self.digest(data : String) : Array(UInt8) = Md5.digest_bytes(data.bytes)
+
+  # The hash of bytes.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.digest_bytes("abc".bytes) == Digest::Md5.digest("abc") # => true
+  # ```
+  def self.digest_bytes(data : Array(UInt8)) : Array(UInt8)
+    h = Md5.new
+    h.update_bytes!(data)
+    h.final
+  end
+
+  # The hash of a string as 32 lowercase hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.hexdigest("abc") # => "900150983cd24fb0d6963f7d28e17f72"
+  # ```
+  def self.hexdigest(data : String) : String = hex(Md5.digest(data))
+
+  # The hash of bytes as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.hexdigest_bytes([] of UInt8) # => "d41d8cd98f00b204e9800998ecf8427e"
+  # ```
+  def self.hexdigest_bytes(data : Array(UInt8)) : String = hex(Md5.digest_bytes(data))
+
+  # The hash of a string in base64, as S3's `Content-MD5` header wants it.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.base64digest("") # => "1B2M2Y8AsgTpgAmY7PhCfg=="
+  # ```
+  def self.base64digest(data : String) : String = Base64.strict_encode_bytes(Md5.digest(data))
+
+  # Adds a string's UTF-8 bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Md5.new
+  # h.update!("abc")
+  # h.final == Digest::Md5.digest("abc") # => true
+  # ```
+  def update!(data : String)
+    update_bytes!(data.bytes)
+  end
+
+  # Adds bytes to what's hashed.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # h = Digest::Md5.new
+  # h.update_bytes!("abc".bytes)
+  # h.final == Digest::Md5.digest("abc") # => true
+  # ```
+  def update_bytes!(data : Array(UInt8))
+    @length = @length &+ data.size.to_u64
+    i = 0
+    while i < data.size
+      @pending << data[i]
+      if @pending.size == 64
+        md5_compress(mut @state, @pending, 0)
+        @pending.clear!
+      end
+      i += 1
+    end
+  end
+
+  # The hash of everything given so far: 16 bytes. More can be added after.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.new.final == Digest::Md5.digest("") # => true
+  # ```
+  def final : Array(UInt8)
+    state = @state.clone
+    tail = @pending.clone
+    tail << 0x80_u8
+    while tail.size % 64 != 56
+      tail << 0_u8
+    end
+    # The length in bits, little-endian.
+    bits = @length &* 8_u64
+    k = 0
+    while k < 8
+      tail << ((bits >> (k * 8).to_u64) & 0xff_u64).to_u8
+      k += 1
+    end
+    start = 0
+    while start < tail.size
+      md5_compress(mut state, tail, start)
+      start += 64
+    end
+    out = [] of UInt8
+    state.each do |word|
+      out << (word & 0xff_u32).to_u8
+      out << ((word >> 8_u32) & 0xff_u32).to_u8
+      out << ((word >> 16_u32) & 0xff_u32).to_u8
+      out << (word >> 24_u32).to_u8
+    end
+    out
+  end
+
+  # The hash of everything given so far as hex digits.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.new.hexfinal # => "d41d8cd98f00b204e9800998ecf8427e"
+  # ```
+  def hexfinal : String = hex(final)
+
+  # The hash of everything given so far in base64.
+  #
+  # ```rain
+  # require "digest"
+  #
+  # Digest::Md5.new.base64final # => "1B2M2Y8AsgTpgAmY7PhCfg=="
+  # ```
+  def base64final : String = Base64.strict_encode_bytes(final)
+end
+
+# One MD5 block, the 64 bytes of `data` from `start`, mixed into the state.
+private def md5_compress(mut h : Array(UInt32), data : Array(UInt8), start : Int64)
+  m = [] of UInt32
+  t = 0
+  while t < 16
+    at = start + t * 4
+    m << (data[at].to_u32 | (data[at + 1].to_u32 << 8_u32) | (data[at + 2].to_u32 << 16_u32) | (data[at + 3].to_u32 << 24_u32))
+    t += 1
+  end
+  a = h[0]
+  b = h[1]
+  c = h[2]
+  d = h[3]
+  i = 0
+  while i < 64
+    f = 0_u32
+    g = 0
+    if i < 16
+      f = (b & c) | (~b & d)
+      g = i
+    elsif i < 32
+      f = (d & b) | (~d & c)
+      g = (5 * i + 1) % 16
+    elsif i < 48
+      f = b ^ c ^ d
+      g = (3 * i + 5) % 16
+    else
+      f = c ^ (b | ~d)
+      g = (7 * i) % 16
+    end
+    f = f &+ a &+ MD5_K[i] &+ m[g]
+    a = d
+    d = c
+    c = b
+    s = MD5_SHIFTS[(i // 16) * 4 + i % 4]
+    b = b &+ ((f << s) | (f >> (32_u32 - s)))
+    i += 1
+  end
+  h[0] = h[0] &+ a
+  h[1] = h[1] &+ b
+  h[2] = h[2] &+ c
+  h[3] = h[3] &+ d
+end

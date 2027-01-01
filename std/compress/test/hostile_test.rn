@@ -1,0 +1,432 @@
+# Archives that lie. Each is made by hand and wrong in one way.
+require "compress"
+require "./drip"
+require "./forge"
+require "./support"
+
+private def two : Array(Forged) = [Forged.stored("a", "rain"), Forged.deflated("b", "snow snow snow")]
+
+private DIRECTORY = "Invalid zip archive: its directory isn't what its end record says"
+
+test "a truthful one is fine" do
+  assert_eq(opened(forge(two)), "a: rain; b: snow snow snow")
+  assert_eq(streamed(forge(two)), "a: rain; b: snow snow snow")
+end
+
+test "no end record, or one that's cut" do
+  none = "Invalid zip archive: it has no end record"
+  assert_eq(opened([] of UInt8), none)
+  assert_eq(opened("PK".bytes), none)
+  whole = forge(two)
+  whole.size.times { |n| assert_eq(opened(whole[0, n]), none) }
+  assert_eq(opened(forge(two, Lie.new(comment_size: 1))), none)
+  assert_eq(opened(forge(two, Lie.new(comment: "ab", comment_size: 1))), none)
+end
+
+test "an end record inside the comment is an error" do
+  # An archive inside the comment of another.
+  inner = forge([Forged.stored("inner", "x")])
+  comment = String.from_bytes(forge([] of Forged))
+  assert_eq(opened(forge(two, Lie.new(comment: comment))), "Invalid zip archive: its directory isn't where it says")
+  assert_eq(opened(inner), "inner: x")
+  # Python, Go and unzip take one whose own comment doesn't fit too, and
+  # would see its archive where we see ours.
+  fake = "PK\u0005\u0006" + "\0" * 16
+  none = "Invalid zip archive: it has no end record"
+  assert_eq(opened(forge(two, Lie.new(comment: fake + "\u0001\0"))), none)
+  assert_eq(opened(forge(two, Lie.new(comment: fake + "\0\0rain"))), none)
+end
+
+test "each entry can be read when some have the same name" do
+  same = forge([Forged.stored("a", "rain"), Forged.stored("b", "sun"), Forged.stored("a", "snow")])
+  zip = Compress::Zip::File.from_bytes(same)
+  return if zip.is_a?(IoError)
+  assert_eq(zip.entries.size, 3)
+  assert_eq(shown(zip.read("a")), "Several zip entries are called a; read them with read_at")
+  assert_eq(shown(zip.read("b")), "sun")
+  assert_eq([0, 1, 2].map { |i| shown(zip.read_at(i)) }, ["rain", "sun", "snow"])
+  assert_eq(shown(zip.read_at(2, max_size: 3)), "Entry a is over max_size (3 bytes)")
+end
+
+test "a second name in an extra field is an error, but for an old character set" do
+  # Version 1, a CRC of the other name that nobody here looks at, and `evil`.
+  field = hex("7570 0900 01 00000000 6576696c")
+  entry = Forged.stored("good", "rain")
+  entry.extra = field.clone
+  entry.local_extra = field.clone
+  message = "Entry good has another name in its extra field"
+  assert_eq(opened(forge([entry.clone])), "good: #{message}")
+  assert_eq(streamed(forge([entry.clone])), message)
+  entry.extra = hex("7570 0900 01 00000000 676f6f64")
+  entry.local_extra = entry.extra.clone
+  assert_eq(opened(forge([entry.clone])), "good: rain")
+end
+
+test "the directory's count, size and offset have to be right" do
+  assert_eq(opened(forge(two, Lie.new(count: 1))), DIRECTORY)
+  assert_eq(opened(forge(two, Lie.new(count: 0))), DIRECTORY)
+  assert_eq(opened(forge(two, Lie.new(count: 3))), "Invalid zip archive: its directory has no room for 3 entries")
+  assert_eq(opened(forge(two, Lie.new(count: 65_535))), "Invalid zip archive: its directory has no room for 65535 entries")
+  misplaced = "Invalid zip archive: its directory isn't where it says"
+  assert_eq(opened(forge(two, Lie.new(size: 10))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(size: 0xFFFF_FFFF))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(offset: 0))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(offset: 0xFFFF_FFFF))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(between: [0_u8]))), misplaced)
+  # Right as numbers, but it begins at an entry.
+  whole = forge(two)
+  assert_eq(opened(forge(two, Lie.new(offset: 0, size: whole.size - 22))), DIRECTORY)
+end
+
+test "a directory whose header runs out of it" do
+  whole = forge(two)
+  at = whole.size - 22 - 47
+  whole[at + 28] = 2_u8
+  assert_eq(opened(whole), DIRECTORY)
+end
+
+test "several disks" do
+  several = "Invalid zip archive: it's a part of one on several disks"
+  assert_eq(opened(forge(two, Lie.new(disk: 1))), several)
+  assert_eq(opened(forge(two, Lie.new(here: 1))), several)
+  entry = Forged.stored("a", "rain")
+  entry.disk = 1
+  assert_eq(opened(forge([entry])), several)
+end
+
+test "Zip64's record counts only for what doesn't fit" do
+  whole = forge(two)
+  directory = whole.size - 22 - 2 * 47
+  at = whole.size - 22
+  fields = Lie.new(count: 65_535, size: 0xFFFF_FFFF, offset: 0xFFFF_FFFF, between: zip64_end(2, 94, directory, at))
+  assert_eq(opened(forge(two, fields)), "a: rain; b: snow snow snow")
+  # The same with only some left to it, or none.
+  assert_eq(opened(forge(two, Lie.new(count: 65_535, between: zip64_end(2, 94, directory, at)))), "a: rain; b: snow snow snow")
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 94, directory, at)))), "a: rain; b: snow snow snow")
+  disagree = "Invalid zip archive: its two end records disagree"
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(1, 94, directory, at)))), disagree)
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 47, directory, at)))), disagree)
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 94, 0, at)))), disagree)
+  misplaced = "Invalid zip archive: its Zip64 end record isn't where it says"
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 94, directory, at - 1)))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 94, directory, Int64::MAX)))), misplaced)
+  assert_eq(opened(forge(two, Lie.new(between: zip64_end(2, 94, directory, -1)))), misplaced)
+  assert(opened(forge(two, Lie.new(between: zip64_end(2, 94, directory, at, disks: 2)))).includes?("several disks"))
+  huge = Lie.new(count: 65_535, size: 0xFFFF_FFFF, offset: 0xFFFF_FFFF, between: zip64_end(-1, -1, -1, at))
+  assert(opened(forge(two, huge)).includes?("Invalid zip archive"))
+  huge = Lie.new(count: 65_535, between: zip64_end(Int64::MAX, 94, directory, at))
+  assert(opened(forge(two, huge)).includes?("has no room for"))
+end
+
+test "an entry that isn't all before the directory" do
+  outside = "Entry a isn't all before the directory"
+  [40, 0xFFFF_FFFE].each do |offset|
+    entry = Forged.stored("a", "rain")
+    entry.offset = offset
+    assert_eq(opened(forge([entry])), outside)
+  end
+  entry = Forged.stored("a", "rain")
+  entry.compressed = 5
+  entry.size = 5
+  assert_eq(opened(forge([entry])), outside)
+  # Offsets in Zip64's field, up to the largest there is.
+  [0xFFFF_FFFF, 1 << 40, Int64::MAX].each do |offset|
+    entry = Forged.stored("a", "rain")
+    entry.offset = 0xFFFF_FFFF
+    entry.extra = zip64_extra([offset])
+    assert_eq(opened(forge([entry])), outside)
+  end
+  # The local extra field is only known from the local header.
+  entry = Forged.stored("a", "rain")
+  bytes = forge([entry])
+  bytes[28] = 1_u8
+  assert_eq(opened(bytes), "a: Unexpected end of compressed data")
+end
+
+test "two entries that overlap (CVE-2019-13232)" do
+  entries = two
+  entries[1].offset = 0
+  assert(opened(forge(entries)).includes?("overlaps another"))
+  # One inside the other's data.
+  inner = Forged.stored("b", "x").local
+  outer = Forged.stored("a", String.from_bytes(inner))
+  other = Forged.stored("b", "x")
+  other.offset = 31
+  other.payload = [] of UInt8
+  assert(opened(forge([outer, other])).includes?("overlaps another"))
+  # By only the local extra field, which shows once it's read.
+  entries = two
+  bytes = forge(entries)
+  bytes[28] = 1_u8
+  assert(opened(bytes).starts_with?("a: Unexpected end"))
+end
+
+test "65,535 entries over the same bytes are refused at once" do
+  first = Forged.stored("a", "rain")
+  bytes = first.local
+  size = bytes.size
+  central = first.central(0)
+  65_534.times { bytes.concat!(central.clone) }
+  le(mut bytes, 0x06054B50, 4)
+  le(mut bytes, 0, 4)
+  le(mut bytes, 65_534, 2)
+  le(mut bytes, 65_534, 2)
+  le(mut bytes, 65_534 * 47, 4)
+  le(mut bytes, size, 4)
+  le(mut bytes, 0, 2)
+  began = Time.monotonic
+  assert_eq(opened(bytes), "Entry a overlaps another")
+  assert((Time.monotonic - began) < 3.seconds)
+end
+
+test "entries in another order than the directory's" do
+  bytes = Forged.stored("a", "rain").local
+  second = bytes.size
+  bytes.concat!(Forged.stored("b", "snow").local)
+  at = bytes.size
+  bytes.concat!(Forged.stored("b", "snow").central(second))
+  bytes.concat!(Forged.stored("a", "rain").central(0))
+  le(mut bytes, 0x06054B50, 4)
+  le(mut bytes, 0, 4)
+  le(mut bytes, 2, 2)
+  le(mut bytes, 2, 2)
+  le(mut bytes, 94, 4)
+  le(mut bytes, at, 4)
+  le(mut bytes, 0, 2)
+  assert_eq(opened(bytes), "b: snow; a: rain")
+end
+
+test "a local header that says something else (CVE-2024-24789)" do
+  another = "a: Entry a is another in its local header"
+  entry = Forged.stored("a", "rain")
+  entry.local_name = "b"
+  assert_eq(opened(forge([entry])), another)
+  entry = Forged.stored("a", "rain")
+  entry.local_name = "ab"
+  assert(opened(forge([entry.clone])).starts_with?("a: "))
+  assert(!opened(forge([entry])).includes?("rain"))
+  entry = Forged.stored("a", "rain")
+  entry.local_method = 8
+  assert_eq(opened(forge([entry])), another)
+  entry = Forged.stored("a", "rain")
+  entry.local_flags = 1
+  assert_eq(opened(forge([entry])), another)
+  entry = Forged.stored("a", "rain")
+  entry.local_crc = 0
+  assert_eq(opened(forge([entry])), another)
+  entry = Forged.stored("a", "rain")
+  entry.local_size = 3
+  assert_eq(opened(forge([entry])), another)
+  entry = Forged.stored("a", "rain")
+  entry.local_compressed = 3
+  assert_eq(opened(forge([entry])), another)
+  # Zeros are fine only when a descriptor follows.
+  entry = Forged.stored("a", "rain")
+  entry.local_crc = 0
+  entry.local_size = 0
+  entry.local_compressed = 0
+  assert_eq(opened(forge([entry])), another)
+end
+
+test "no local header where one should be" do
+  bytes = forge(two)
+  bytes[0] = 0_u8
+  assert(opened(bytes).starts_with?("a: Invalid zip archive: there's no entry where one should be; b: snow"))
+  assert_eq(streamed(bytes), "Invalid zip archive: there's no entry where one should be")
+end
+
+test "a stream that stops being an archive isn't at its end" do
+  one = Forged.stored("a", "rain").local
+  assert_eq(streamed(one), "a: rain; Unexpected end of compressed data")
+  junk = one.clone
+  junk.concat!("not an archive, and more than thirty bytes".bytes)
+  assert_eq(streamed(junk), "a: rain; Invalid zip archive: there's no entry where one should be")
+  # The end record without a directory, and a directory without entries.
+  ended = one
+  ended.concat!(forge([] of Forged))
+  ended.concat!(many(0_u8, 40))
+  assert_eq(streamed(ended), "a: rain; Invalid zip archive: there's no entry where one should be")
+  assert_eq(streamed(Forged.stored("a", "rain").central(0)), "Invalid zip archive: there's no entry where one should be")
+  assert_eq(streamed([] of UInt8), "Unexpected end of compressed data")
+end
+
+test "sizes of 2^63 or more" do
+  wrong = "Entry a has no right Zip64 sizes"
+  entry = Forged.stored("a", "rain")
+  entry.size = 0xFFFF_FFFF
+  entry.extra = zip64_extra([-1])
+  assert_eq(opened(forge([entry.clone])), wrong)
+  # No Zip64 field, too short a one, and two.
+  entry.extra = [] of UInt8
+  assert_eq(opened(forge([entry.clone])), wrong)
+  entry.extra = zip64_extra([] of Int64)
+  assert_eq(opened(forge([entry.clone])), wrong)
+  twice = zip64_extra([4])
+  twice.concat!(zip64_extra([5]))
+  entry.extra = twice
+  assert_eq(opened(forge([entry])), wrong)
+  local = Forged.stored("a", "rain")
+  local.local_size = 0xFFFF_FFFF
+  local.local_compressed = 0xFFFF_FFFF
+  local.local_extra = zip64_extra([-1, -1])
+  assert_eq(streamed(forge([local])), wrong)
+end
+
+test "sizes in Zip64's field that needn't be there" do
+  entry = Forged.stored("a", "rain")
+  entry.size = 0xFFFF_FFFF
+  entry.compressed = 0xFFFF_FFFF
+  entry.extra = zip64_extra([4, 4])
+  entry.local_extra = zip64_extra([4, 4])
+  assert_eq(opened(forge([entry.clone])), "a: rain")
+  assert_eq(streamed(forge([entry])), "a: rain")
+end
+
+test "a declared size over max_size, however little there is" do
+  assert_eq(opened(forge(two), max_size: 4), "a: rain; b: Entry b is over max_size (4 bytes)")
+  assert_eq(streamed(forge(two), max_size: 4), "a: rain; b: Entry b is over max_size (4 bytes)")
+  assert_eq(opened(forge(two), max_size: 3), "a: Entry a is over max_size (3 bytes); b: Entry b is over max_size (3 bytes)")
+  assert_eq(opened(forge(two), max_size: -1), "a: Entry a is over max_size (0 bytes); b: Entry b is over max_size (0 bytes)")
+end
+
+test "far more compressed data than max_size bytes need" do
+  entry = Forged.deflated("a", "rain")
+  entry.payload = many(0_u8, 5_000)
+  entry.compressed = 5_000
+  assert_eq(opened(forge([entry.clone]), max_size: 100), "a: Entry a is over max_size (100 bytes)")
+  assert_eq(streamed(forge([entry]), max_size: 100), "a: Entry a is over max_size (100 bytes)")
+end
+
+test "a size that the data can't have" do
+  entry = Forged.deflated("a", "rain")
+  entry.size = 100_000_000
+  assert_eq(opened(forge([entry.clone])), "a: Entry a can't hold as much as it says")
+  assert(streamed(forge([entry])).starts_with?("a: Entry a can't hold as much as it says"))
+  entry = Forged.stored("a", "rain")
+  entry.size = 5
+  assert_eq(opened(forge([entry.clone])), "a: Entry a is stored, but its two sizes differ")
+  assert(streamed(forge([entry])).starts_with?("a: Entry a is stored, but its two sizes differ"))
+end
+
+test "data that's more or less than declared, or not all used" do
+  text = "rain rain rain rain"
+  entry = Forged.deflated("a", text)
+  entry.size = text.bytesize - 1
+  assert_eq(opened(forge([entry.clone])), "a: Entry a holds more than it says")
+  assert(streamed(forge([entry.clone])).starts_with?("a: Entry a holds more than it says"))
+  entry.size = text.bytesize + 1
+  assert_eq(opened(forge([entry])), "a: Entry a holds less than it says")
+  entry = Forged.deflated("a", text)
+  entry.payload << 0_u8
+  entry.compressed += 1
+  assert_eq(opened(forge([entry.clone])), "a: Entry a has more compressed data than it uses")
+  assert(streamed(forge([entry])).starts_with?("a: Entry a has more compressed data than it uses"))
+  entry = Forged.deflated("a", text)
+  entry.compressed -= 1
+  assert_eq(opened(forge([entry])), "a: Unexpected end of compressed data")
+end
+
+test "damaged data and a wrong CRC" do
+  crc = crc_by_hand("rain".bytes)
+  entry = Forged.stored("a", "rain")
+  entry.crc = 1
+  assert_eq(opened(forge([entry.clone])), "a: Checksum failed for entry a (expected 1, got #{crc})")
+  assert(streamed(forge([entry])).starts_with?("a: Checksum failed for entry a (expected 1, got #{crc})"))
+  entry = Forged.deflated("a", "rain")
+  entry.crc = 1
+  assert_eq(opened(forge([entry])), "a: Checksum failed for entry a (expected 1, got #{crc})")
+  entry = Forged.deflated("a", "rain")
+  entry.payload[0] = 7_u8
+  assert_eq(opened(forge([entry])), "a: deflate: invalid block type")
+end
+
+test "encrypted and unsupported entries don't stop the others" do
+  locked = Forged.stored("locked", "????")
+  locked.flags = 1
+  odd = Forged.stored("odd", "????")
+  odd.method = 12
+  entries = [locked, odd, Forged.stored("a", "rain")]
+  said = "locked: Entry locked is encrypted; odd: Unsupported compression method: 12; a: rain"
+  assert_eq(opened(forge(entries)), said)
+  assert_eq(streamed(forge(entries)), said)
+end
+
+test "names in messages are cut, and can't act on a terminal" do
+  entry = Forged.stored("\e]0;x" + "n" * 1_000, "rain")
+  entry.crc = 1
+  zip = Compress::Zip::File.from_bytes(forge([entry]))
+  if zip.is_a?(Compress::Zip::File)
+    message = shown(zip.read(zip.entries[0].filename))
+    assert(!message.includes?("\e") && message.size < 200)
+  else
+    assert(false)
+  end
+end
+
+private def descriptor(text : String, width : Int64, signed : Bool, compressed : Int64? = nil, size : Int64? = nil, crc : Int64? = nil) : Array(UInt8)
+  out = [] of UInt8
+  le(mut out, 0x08074B50, 4) if signed
+  le(mut out, crc || crc_by_hand(text.bytes), 4)
+  le(mut out, compressed || Compress::Deflate.compress(text.bytes).size, width)
+  le(mut out, size || text.bytesize, width)
+  out
+end
+
+test "descriptors with 4- and 8-byte sizes, with and without a signature" do
+  ["rain rain rain", ""].each do |text|
+    [4, 8].each do |width|
+      [true, false].each do |signed|
+        entries = [Forged.streamed("a", text, descriptor(text, width, signed)), Forged.stored("b", "snow")]
+        assert_eq(opened(forge(entries)), "a: #{text}; b: snow")
+        assert_eq(streamed(forge(entries)), "a: #{text}; b: snow")
+        assert_eq(streamed(forge(entries), most: 1), "a: #{text}; b: snow")
+      end
+    end
+  end
+end
+
+test "a descriptor that lies" do
+  text = "rain rain rain"
+  [4, 8].each do |width|
+    [true, false].each do |signed|
+      wrong = [descriptor(text, width, signed, compressed: 1), descriptor(text, width, signed, size: 1)]
+      wrong.each do |trailer|
+        bytes = forge([Forged.streamed("a", text, trailer), Forged.stored("b", "snow")])
+        assert(opened(bytes).starts_with?("a: Entry a has other sizes than it says"))
+        assert_eq(streamed(bytes), "a: Entry a has other sizes than it says; Entry a has other sizes than it says")
+      end
+      bytes = forge([Forged.streamed("a", text, descriptor(text, width, signed, crc: 5)), Forged.stored("b", "snow")])
+      assert(opened(bytes).starts_with?("a: Checksum failed for entry a"))
+      assert(streamed(bytes).starts_with?("a: Checksum failed for entry a (expected 5, got #{crc_by_hand(text.bytes)})"))
+    end
+  end
+  # None at all: the next entry's header is there.
+  bytes = forge([Forged.streamed("a", text, [] of UInt8), Forged.stored("b", "snow")])
+  assert(!opened(bytes).starts_with?("a: rain"))
+  assert(!streamed(bytes).starts_with?("a: rain"))
+end
+
+test "a header with sizes and a descriptor has to have the right ones" do
+  text = "rain rain rain"
+  entry = Forged.streamed("a", text, descriptor(text, 4, signed: true))
+  entry.local_size = 3
+  assert_eq(opened(forge([entry.clone])), "a: Entry a is another in its local header")
+  assert(streamed(forge([entry.clone])).starts_with?("a: Entry a is another than its header says"))
+  entry.local_size = text.bytesize
+  assert_eq(opened(forge([entry.clone])), "a: #{text}")
+  assert_eq(streamed(forge([entry])), "a: #{text}")
+end
+
+test "a streamed bomb stops at max_size" do
+  text = "\0" * 5_000_000
+  bytes = forge([Forged.streamed("a", text, descriptor(text, 4, signed: true))])
+  assert(streamed(bytes, max_size: 1_000).starts_with?("a: Entry a is over max_size (1000 bytes)"))
+end
+
+test "claimed sizes take no memory before they're checked" do
+  # A stored entry that says 200 MB, in a stream that ends after 4 bytes.
+  entry = Forged.stored("a", "rain")
+  entry.compressed = 200_000_000
+  entry.size = 200_000_000
+  assert(streamed(entry.local).starts_with?("a: Unexpected end of compressed data"))
+end

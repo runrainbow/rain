@@ -1,0 +1,639 @@
+# crates/mir/src/lower.rs, part 3 of 10: functions (Rust lines 961-1715:
+# `drain` through `const_fn`): the worklist, instances of generic code,
+# interface methods compiled for a union `Self`, C functions, names, and
+# lowering each kind of function (ordinary, endless, procs' and spawned
+# blocks' bodies, getters, constants' initializers). See lower.rn for how
+# the port is shaped.
+#
+# Rust reads the function being lowered through `hir.func(id)`; the port
+# reads each field it needs from `@hir.funcs[i]` into a local (a `!`
+# method can't hold a part of `@hir`), and clones the body
+# (`lf_body`). Rust's `Env` built by zipping `generic_params` with the
+# type arguments is `lf_env`. A proc's or spawned block's parts, which
+# Rust binds from its expression, are passed to `lf_proc!` and
+# `lf_spawn!`.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./lower_lent"
+
+struct Lowerer
+  # The key of a function instance in `fns`.
+  def self.fn_key(func : Hir::FuncId, targs : Array(Lty)) : String = "#{func.index}|#{Lty.keys(targs)}"
+
+  # Lowers every queued job.
+  def drain! : Nil
+    while !@queue.empty?
+      j = @queue.shift!
+      next if j.nil?
+      child = @proc_jobs.has_key?(j.id.index) || @spawn_jobs.has_key?(j.id.index)
+      origin : Hir::FuncId? = nil
+      if child
+        origin = @child_origins.delete!(j.id.index)
+      else
+        origin = j.func
+      end
+      if o = origin
+        @origins[j.id.index] = o
+      end
+      @current = origin
+      found = @found
+      f = function!(j)
+      @out.diag_fns << j.id if @found > found
+      @current = nil
+      @funcs[j.id.index] = f
+    end
+  end
+
+  # The function for `func` with these type arguments, queued to be
+  # lowered the first time it's asked for.
+  def instance!(func : Hir::FuncId, own targs : Array(Lty)) : FnId
+    key = Lowerer.fn_key(func, targs)
+    if found = @fns[key]?
+      return found
+    end
+    id = FnId.new(@funcs.size)
+    @funcs << nil
+    @fns[key] = id
+    @queue.push!(Job.new(func: func, targs: targs, id: id, check_only: false))
+    id
+  end
+
+  # Abstract method `func` of `Clone`, `Equatable`, `Hashable` or
+  # `Inspectable` compiled for a union `Self` (in `targs`), adding it on
+  # first use (SPEC §5, decided 2026-10-30).
+  def union_instance!(func : Hir::FuncId, own targs : Array(Lty)) : FnId
+    key = Lowerer.fn_key(func, targs)
+    if found = @fns[key]?
+      return found
+    end
+    id = FnId.new(@funcs.size)
+    @funcs << nil
+    @fns[key] = id
+    @union_jobs << id.index
+    @queue.push!(Job.new(func: func, targs: targs, id: id, check_only: false))
+    id
+  end
+
+  # The core function a union's method calls for each member (std's
+  # `union_member_clone` and friends), compiled for that member.
+  def member_helper!(name : String, own member : Lty) : FnId
+    core = @hir.core_drop
+    panic("the core library") if core.nil?
+    f : Hir::FuncId? = nil
+    if i = @hir.free_funcs[core].index_of(name)
+      f = @hir.free_funcs[core].values[i][0] if !@hir.free_funcs[core].values[i].empty?
+    end
+    if g = f
+      return instance!(g, [member])
+    end
+    panic("core defines `#{name}`")
+  end
+
+  # The body of a union's `clone`, `==`, `hash(mut h)` or `inspect`: one
+  # branch per member, each running the member's own method on what the
+  # value holds. `==` is false for different members; `hash` mixes in the
+  # member's index first, then the member's hash.
+  def union_fn!(job : Job) : Function
+    fi = job.func.index
+    t = lf_instance_owner(job.func)
+    panic("interface methods are instance methods") if t.nil?
+    env = lf_env(job.func, job.targs)
+    name = fn_name(job.func, env)
+    st = self_lty(t, env)
+    stkey = st.key
+    members = [] of Lty
+    case st
+    in Lty::Union(ms) then members = ms.clone
+    else
+      panic("a union's method on #{stkey}")
+    end
+    fname = @hir.funcs[fi].name
+    nparams = @hir.funcs[fi].params.size
+    op = ""
+    if fname == "clone" && nparams == 0
+      op = "clone"
+    elsif fname == "inspect" && nparams == 0
+      op = "inspect"
+    elsif fname == "hash" && nparams == 1
+      op = "hash"
+    elsif fname == "==" && nparams == 1
+      op = "eq"
+    else
+      panic("no union method `#{fname}`")
+    end
+    span = @hir.funcs[fi].span
+    fret = @hir.funcs[fi].ret
+    fdrop = @hir.funcs[fi].drop
+    @b = Builder.make(span, env.clone, check: false)
+    uty = mir_ty!(st)
+    s = add_local!(LocalDecl.new(name: "self", span: span, ty: uty.clone, kind: LocalKind::SelfParam(ParamKind::Read)))
+    other : Local? = nil
+    if nparams > 0
+      pty = @hir.funcs[fi].params[0].ty
+      pname = @hir.funcs[fi].params[0].name.clone
+      pmode = @hir.funcs[fi].params[0].mode
+      ty = bty!(pty)
+      other = add_local!(LocalDecl.new(name: pname, span: span, ty: ty, kind: LocalKind::Param(Lower.param_kind(pmode))))
+    end
+    @b.frames << [] of Local
+    ret = bty!(fret)
+    result = temp!(ret.clone)
+    join = new_block!(span)
+    n = members.size
+    k = 0
+    while k < n
+      m = members[k].clone
+      if k + 1 < n
+        bool_ty = Ty::Prim(Prim::Bool)
+        is_m = temp!(bool_ty)
+        push!(Statement::Assign(Place.local(is_m), Rvalue::IsMember(Operand::Ref(Place.local(s)), [k])), span)
+        here = new_block!(span)
+        next_block = new_block!(span)
+        set_term!(Terminator::If(Operand::Copy(Place.local(is_m)), here, next_block), span)
+        switch_to!(here)
+        union_arm!(op, m, k, s, other, result, uty, span)
+        set_term!(Terminator::Goto(join), span)
+        switch_to!(next_block)
+      else
+        union_arm!(op, m, k, s, other, result, uty, span)
+        set_term!(Terminator::Goto(join), span)
+      end
+      k += 1
+    end
+    switch_to!(join)
+    v = adapt(Val::Place(Place.local(result)), Use::Consume, span)
+    ret!(v, span)
+    store_copies!
+    locals = replace(mut @b.locals, [] of LocalDecl)
+    blocks = replace(mut @b.blocks, [] of Block)
+    params = 1 + nparams
+    Function.new(symbol: Lower.symbol(@hir.drops[fdrop], name, params), name: name, params: params, ret: ret, drop: fdrop, check_only: false, instance: true, skipped: false, parent: nil, locals: locals, blocks: blocks, span: span)
+  end
+
+  # The MIR index of C function `e` (declared by `fid`), adding it on
+  # first use. Only called C functions end up in the program.
+  def extern_index!(e : Int64, fid : Hir::FuncId) : Int64
+    if found = @extern_ids[e]?
+      return found
+    end
+    env = Hir::SortedMap(Hir::ParamId, Lty).new
+    params = [] of Ty
+    np = @hir.funcs[fid.index].params.size
+    j = 0
+    while j < np
+      pt = @hir.funcs[fid.index].params[j].ty
+      params << ty!(pt, env)
+      j += 1
+    end
+    rt = @hir.funcs[fid.index].ret
+    ret = ty!(rt, env)
+    ext = ExternFn.new(c_name: @hir.externs[e].c_name, params: params, ret: ret, span: @hir.funcs[fid.index].span)
+    i = @extern_list.size
+    @extern_list << ext
+    @extern_ids[e] = i
+    i
+  end
+
+  # The type `self` has in a method of `t`, for these arguments.
+  def self_lty(t : Hir::TypeId, env : Hir::SortedMap(Hir::ParamId, Lty)) : Lty
+    if s = @hir.types[t.index].self_param
+      if v = env[s]?
+        return v
+      end
+      return Lty::Opaque(s)
+    end
+    return Lty::Named(t) if @hir.types[t.index].params.empty?
+    args = [] of Lty
+    @hir.types[t.index].params.each do |p|
+      if v = env[p]?
+        args << v
+      else
+        args << Lty::Opaque(p)
+      end
+    end
+    Lty::App(t, args)
+  end
+
+  # The readable name of a function instance: `Point#plus`,
+  # `Box(Int64)#get`, `Version#>` (an interface method on Version),
+  # `max(Int64)`.
+  def fn_name(fid : Hir::FuncId, env : Hir::SortedMap(Hir::ParamId, Lty)) : String
+    fi = fid.index
+    fname = @hir.funcs[fi].name
+    base = ""
+    case @hir.funcs[fi].owner
+    in Hir::Owner::Free then base = fname
+    in Hir::Owner::Instance(t)
+      # An interface's (or abstract class's) method compiled for a type
+      # also says where it's from: `Square#describe@Shape`, unlike the
+      # type's own `Square#describe`, which `super` may call it from.
+      if @hir.types[t.index].self_param.nil?
+        base = "#{lty_name(self_lty(t, env))}##{fname}"
+      else
+        base = "#{lty_name(self_lty(t, env))}##{fname}@#{@hir.types[t.index].name}"
+      end
+    in Hir::Owner::Class(t)
+      # A module's class methods (`Levenshtein.distance`) are named after
+      # the module: its `Self` is only for its instance methods. (Compiled
+      # for a type that includes the module, it's named after that type.)
+      opaque = false
+      case self_lty(t, env)
+      in Lty::Opaque then opaque = true
+      else
+      end
+      if @hir.types[t.index].kind == Hir::TypeKind::Module && opaque
+        base = "#{@hir.types[t.index].name}.#{fname}"
+      else
+        base = "#{lty_name(self_lty(t, env))}.#{fname}"
+      end
+    end
+    return base if @hir.funcs[fi].type_params.empty?
+    args = [] of String
+    @hir.funcs[fi].type_params.each do |p|
+      if v = env[p]?
+        args << lty_name(v)
+      else
+        args << lty_name(Lty::Opaque(p))
+      end
+    end
+    "#{base}(#{args.join(", ")})"
+  end
+
+  # A generic function instance whose type arguments nest deeper than any
+  # program writes: code that calls itself with a bigger type would need
+  # an instance for every depth, so lowering would never end. E0423 at the
+  # function, and a stub that calls nothing, so the worklist ends.
+  def endless_fn!(job : Job, own deep : Lty) : Function
+    fi = job.func.index
+    span = @hir.funcs[fi].span
+    shown = lty_name(deep)
+    if shown.size > 80
+      cut = ""
+      i = 0
+      shown.each_char do |c|
+        cut << c.to_s if i < 60
+        i += 1
+      end
+      shown = "#{cut}..."
+    end
+    fname = @hir.funcs[fi].name
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0423, "`#{fname}` is instantiated with ever bigger types, without end", span)
+    d.label = "each call makes a new instance"
+    d.note!("it reached `#{shown}`; no instance may nest types over #{Lower::MAX_TYPE_DEPTH} deep or hold over #{Lower::MAX_TYPE_SIZE}")
+    d.help = "call it with the same type it was given (or a fixed one), or take an `Array(T)` and recurse over it"
+    @found += 1
+    if !@out.diags.any? { |x| x.span == d.span && x.code == d.code }
+      @out.diags << d
+    end
+    env = lf_env(job.func, job.targs)
+    name = fn_name(job.func, env)
+    fret = @hir.funcs[fi].ret
+    fdrop = @hir.funcs[fi].drop
+    @b = Builder.make(span, env, check: true)
+    ret = bty!(fret)
+    params = lf_param_count(job.func)
+    Function.new(symbol: Lower.symbol(@hir.drops[fdrop], name, params), name: name, params: params, ret: ret, drop: fdrop, check_only: true, instance: false, skipped: true, parent: nil, locals: [] of LocalDecl, blocks: [] of Block, span: span)
+  end
+
+  # Lowers one job.
+  def function!(job : Job) : Function
+    pj = @proc_jobs.delete!(job.id.index)
+    return proc_fn!(job, pj) if !pj.nil?
+    sj = @spawn_jobs.delete!(job.id.index)
+    return spawn_fn!(job, sj) if !sj.nil?
+    return union_fn!(job) if @union_jobs.delete!(job.id.index)
+    fi = job.func.index
+    job.targs.each do |t|
+      return endless_fn!(job, t.clone) if Lower.too_big(t)
+    end
+    if getter = lf_getter(job.func)
+      return getter_fn!(job, getter)
+    end
+    code = false
+    missing = false
+    case @hir.funcs[fi].body
+    in Hir::FuncBody::Code then code = true
+    in Hir::FuncBody::Missing then missing = true
+    else
+    end
+    outside = false
+    if o = @only
+      outside = !o.includes?(job.func) && job.targs.empty? && @hir.funcs[fi].block.nil? && code
+    end
+    # Only the ownership checker reads a check-only copy, and it has this
+    # one's result.
+    reused = @stub_unchanged && job.check_only && @hir.unchanged.includes?(job.func)
+    span = @hir.funcs[fi].span
+    fret = @hir.funcs[fi].ret
+    fdrop = @hir.funcs[fi].drop
+    if missing || outside || reused
+      # Generic code compiled for these arguments needs its body: `rain
+      # check`'s cache left out one that code it checked reaches other
+      # than by calling it (an interface's vtable, a struct's `finalize`).
+      if @only.nil? && !job.check_only && !job.targs.empty?
+        @out.missing << job.func
+      end
+      # Left unchecked by `rain check`'s cache: only its signature matters
+      # to the code calling it.
+      env = lf_env(job.func, job.targs)
+      name = fn_name(job.func, env)
+      @b = Builder.make(span, env, check: true)
+      ret = bty!(fret)
+      params = lf_param_count(job.func)
+      return Function.new(symbol: Lower.symbol(@hir.drops[fdrop], name, params), name: name, params: params, ret: ret, drop: fdrop, check_only: true, instance: false, skipped: true, parent: nil, locals: [] of LocalDecl, blocks: [] of Block, span: span)
+    end
+    body = lf_body(job.func)
+    panic("only functions with bodies") if body.nil?
+    env = lf_env(job.func, job.targs)
+    name = fn_name(job.func, env)
+    @b = Builder.make(span, env.clone, check: job.check_only)
+    @b.self_id = job.id
+    t = lf_instance_owner(job.func)
+    instance = !t.nil?
+    if tt = t
+      st = self_lty(tt, env)
+      ty = mir_ty!(st)
+      s = add_local!(LocalDecl.new(name: "self", span: span, ty: ty, kind: LocalKind::SelfParam(Lower.self_kind_of(@hir, job.func))))
+      @b.scopes[0].self_place = Place.local(s)
+    end
+    @b.scopes[0].hir_locals = body.locals.clone
+    nparams = @hir.funcs[fi].params.size
+    @b.scopes[0].views = body_views!(job.func, body)
+    @b.scopes[0].params = @hir.funcs[fi].params.map { |p| Lower.param_kind(p.mode) }
+    @b.scopes[0].self_kind = Lower.self_kind_of(@hir, job.func) if instance
+    returned!(body.expr)
+    i = 0
+    while i < body.locals.size
+      ty = bty!(body.locals[i].ty)
+      named = !body.locals[i].name.starts_with?("%")
+      kind = LocalKind::Var
+      if i < nparams
+        kind = LocalKind::Param(Lower.param_kind(@hir.funcs[fi].params[i].mode))
+      elsif !named
+        kind = LocalKind::Temp
+      end
+      nm : String? = nil
+      sp : Diagnostics::Span? = nil
+      if named
+        nm = body.locals[i].name
+        sp = body.locals[i].span
+      end
+      local = add_local!(LocalDecl.new(name: nm, span: sp, binding: body.locals[i].binding, ty: ty, kind: kind))
+      @b.scopes[0].map << Place.local(local)
+      i += 1
+    end
+    @b.contracts = body.contracts.clone
+    entry_contracts!(span)
+    @b.frames << [] of Local
+    v = operand!(body.expr, Use::Consume)
+    ret!(v, body.exit)
+    ret = bty!(fret)
+    store_copies!
+    locals = replace(mut @b.locals, [] of LocalDecl)
+    blocks = replace(mut @b.blocks, [] of Block)
+    params = nparams + (instance ? 1 : 0)
+    Function.new(symbol: Lower.symbol(@hir.drops[fdrop], name, params), name: name, params: params, ret: ret, drop: fdrop, check_only: job.check_only, instance: !job.targs.empty? && !job.check_only, skipped: false, parent: nil, locals: locals, blocks: blocks, span: span)
+  end
+
+  # A proc's body as a function: `self` is its environment (captures,
+  # read-only), then its parameters.
+  def proc_fn!(job : Job, own pj : ProcJob) : Function
+    case pj.expr.kind
+    in Hir::ExprKind::Proc(params, uses, captures, locals, body, _, _)
+      return lf_proc!(job, pj, params, uses, captures, locals, body.value)
+    else
+      panic("a proc")
+    end
+  end
+
+  # `proc_fn!` on the proc's parts.
+  private def lf_proc!(job : Job, pj : ProcJob, params : Array(Hir::LocalId), uses : Array(Hir::BlockUse), captures : Array(Hir::LocalId), locals : {Int64, Int64}, body : Hir::Expr) : Function
+    span = pj.expr.span
+    instance = !pj.env.empty? && !job.check_only
+    @b = Builder.make(span, pj.env.clone, check: job.check_only)
+    @b.self_id = job.id
+    s = add_local!(LocalDecl.new(name: "self", span: span, ty: Ty::Struct(pj.env_struct), kind: LocalKind::SelfParam(ParamKind::Read)))
+    @b.scopes[0].hir_locals = pj.hir_locals.clone
+    @b.scopes[0].views = LowerLent.views(@hir, pj.hir_locals.size, body, 0)
+    returned!(body)
+    map = [] of Place
+    pj.hir_locals.size.times { map << Place.local(s) }
+    ci = 0
+    captures.each do |c|
+      map[c.index] = Place.local(s).field(ci)
+      ci += 1
+    end
+    params.each_with_index do |p, k|
+      # Given a value, a `mut` parameter changes what it's lent; it's never
+      # a view of something else.
+      @b.scopes[0].views[p.index] = false
+      ty = bty!(pj.hir_locals[p.index].ty)
+      kind = uses[k] == Hir::BlockUse::Read ? ParamKind::Read : ParamKind::Mut
+      local = add_local!(LocalDecl.new(name: pj.hir_locals[p.index].name, span: pj.hir_locals[p.index].span, ty: ty, kind: LocalKind::Param(kind)))
+      place = Place.local(local)
+      if uses[k] == Hir::BlockUse::Offered
+        place.lent = true
+        place.hand = Hand.new(param: k, offered: pj.hir_locals[p.index].span)
+      end
+      map[p.index] = place
+    end
+    lf_body_locals!(pj.hir_locals, params, locals, mut map)
+    @b.scopes[0].map = map
+    @b.frames << [] of Local
+    v = operand!(body, Use::Consume)
+    ret!(v, span)
+    ret = bty!(body.ty)
+    store_copies!
+    blocks = replace(mut @b.blocks, [] of Block)
+    all = replace(mut @b.locals, [] of LocalDecl)
+    name = "proc#{job.id.index}"
+    nparams = params.size + 1
+    Function.new(symbol: Lower.symbol(@hir.drops[pj.drop], name, nparams), name: name, params: nparams, ret: ret, drop: pj.drop, check_only: job.check_only, instance: instance, skipped: false, parent: pj.parent, locals: all, blocks: blocks, span: span)
+  end
+
+  # The locals a proc's or spawned block's body declares (`locals[0]` up
+  # to `locals[1]`, its parameters aside), added to the builder and `map`.
+  private def lf_body_locals!(hir_locals : Array(Hir::LocalDef), params : Array(Hir::LocalId), locals : {Int64, Int64}, mut map : Array(Place)) : Nil
+    i = locals[0]
+    while i < locals[1]
+      ii = i
+      if !params.any? { |p| p.index == ii }
+        ty = bty!(hir_locals[i].ty)
+        named = !hir_locals[i].name.starts_with?("%")
+        nm : String? = nil
+        sp : Diagnostics::Span? = nil
+        kind = LocalKind::Temp
+        if named
+          nm = hir_locals[i].name
+          sp = hir_locals[i].span
+          kind = LocalKind::Var
+        end
+        local = add_local!(LocalDecl.new(name: nm, span: sp, binding: hir_locals[i].binding, ty: ty, kind: kind))
+        map[i] = Place.local(local)
+      end
+      i += 1
+    end
+  end
+
+  # A spawned block's body as a function: its captures (read in place, or
+  # copied), then its parameters (owned). A value that's one of its
+  # `Error` members fails the scope before it's returned.
+  def spawn_fn!(job : Job, own sj : SpawnJob) : Function
+    # A detached fiber owns its captures; a spawned one reads them.
+    case sj.expr.kind
+    in Hir::ExprKind::Spawn(_, _, _, _, params, captures, locals, body, errs)
+      return lf_spawn!(job, sj, params, captures, locals, body.value, errs, owned: false, par_map: false)
+    in Hir::ExprKind::Detach(captures, locals, body)
+      return lf_spawn!(job, sj, [] of Hir::LocalId, captures, locals, body.value, [] of Int64, owned: true, par_map: false)
+    in Hir::ExprKind::ParMap(_, param, captures, locals, body)
+      return lf_spawn!(job, sj, [param], captures, locals, body.value, [] of Int64, owned: false, par_map: true)
+    else
+      panic("a spawn")
+    end
+  end
+
+  # `spawn_fn!` on the block's parts.
+  private def lf_spawn!(job : Job, sj : SpawnJob, params : Array(Hir::LocalId), captures : Array(Hir::LocalId), locals : {Int64, Int64}, body : Hir::Expr, errs : Array(Int64), owned : Bool, par_map : Bool) : Function
+    span = sj.expr.span
+    instance = !sj.env.empty? && !job.check_only
+    @b = Builder.make(span, sj.env.clone, check: job.check_only)
+    @b.self_id = job.id
+    @b.scopes[0].hir_locals = sj.hir_locals.clone
+    @b.scopes[0].views = LowerLent.views(@hir, sj.hir_locals.size, body, 0)
+    map = [] of Place
+    sj.hir_locals.size.times { map << Place.local(Local.new(0)) }
+    captures.each do |c|
+      ty = bty!(sj.hir_locals[c.index].ty)
+      kind = owned ? ParamKind::Own : ParamKind::Read
+      local = add_local!(LocalDecl.new(name: sj.hir_locals[c.index].name, span: sj.hir_locals[c.index].span, ty: ty, kind: LocalKind::Param(kind)))
+      map[c.index] = Place.local(local)
+    end
+    params.each do |p|
+      ty = bty!(sj.hir_locals[p.index].ty)
+      # `par_map`'s element is lent; values passed to `spawn` move in.
+      kind = par_map ? ParamKind::Read : ParamKind::Own
+      local = add_local!(LocalDecl.new(name: sj.hir_locals[p.index].name, span: sj.hir_locals[p.index].span, ty: ty, kind: LocalKind::Param(kind)))
+      map[p.index] = Place.local(local)
+    end
+    lf_body_locals!(sj.hir_locals, params, locals, mut map)
+    @b.scopes[0].map = map
+    @b.frames << [] of Local
+    @b.fiber_errs = {body.ty, errs.clone} if !errs.empty?
+    v = operand!(body, Use::Consume)
+    if errs.empty?
+      ret!(v, span)
+    else
+      rty = bty!(body.ty)
+      r = temp!(rty)
+      push!(Statement::Assign(Place.local(r), Rvalue::Use(v)), span)
+      fail_if_error!(Place.local(r), body.ty, errs, span)
+      ret!(Operand::Move(Place.local(r), span), span)
+    end
+    ret = bty!(body.ty)
+    store_copies!
+    blocks = replace(mut @b.blocks, [] of Block)
+    all = replace(mut @b.locals, [] of LocalDecl)
+    nparams = captures.size + params.size
+    name = "spawned block"
+    if owned
+      name = "detached fiber"
+    elsif par_map
+      name = "par_map block"
+    end
+    Function.new(symbol: Lower.symbol(@hir.drops[sj.drop], "spawn#{job.id.index}", nparams), name: name, params: nparams, ret: ret, drop: sj.drop, check_only: job.check_only, instance: instance, skipped: false, parent: sj.parent, locals: all, blocks: blocks, span: span)
+  end
+
+  # A getter as a function, for an interface's vtable: it returns a copy
+  # of its field (a clone, for a `String`) that the caller owns.
+  def getter_fn!(job : Job, field : Int64) : Function
+    fi = job.func.index
+    t = lf_instance_owner(job.func)
+    panic("getters are instance methods") if t.nil?
+    env = lf_env(job.func, job.targs)
+    name = fn_name(job.func, env)
+    span = @hir.funcs[fi].span
+    fret = @hir.funcs[fi].ret
+    fdrop = @hir.funcs[fi].drop
+    @b = Builder.make(span, env.clone, check: job.check_only)
+    st = self_lty(t, env)
+    sty = mir_ty!(st)
+    s = add_local!(LocalDecl.new(name: "self", span: span, ty: sty, kind: LocalKind::SelfParam(ParamKind::Read)))
+    @b.frames << [] of Local
+    p = Place.local(s).field(field)
+    p.lent = true
+    v = owned_copy!(Val::Place(p), fret, span)
+    op = adapt(v, Use::Consume, span)
+    ret!(op, span)
+    ret = bty!(fret)
+    store_copies!
+    locals = replace(mut @b.locals, [] of LocalDecl)
+    blocks = replace(mut @b.blocks, [] of Block)
+    Function.new(symbol: Lower.symbol(@hir.drops[fdrop], name, 1), name: name, params: 1, ret: ret, drop: fdrop, check_only: job.check_only, instance: !job.targs.empty? && !job.check_only, skipped: false, parent: nil, locals: locals, blocks: blocks, span: span)
+  end
+
+  # A constant's initializer.
+  def const_fn!(drop : Int64, name : String, ty : Hir::Ty, value : Hir::Expr, span : Diagnostics::Span) : Function
+    @b = Builder.make(span, Hir::SortedMap(Hir::ParamId, Lty).new, check: false)
+    @b.frames << [] of Local
+    v = operand!(value, Use::Consume)
+    ret!(v, span)
+    ret = bty!(ty)
+    store_copies!
+    locals = replace(mut @b.locals, [] of LocalDecl)
+    blocks = replace(mut @b.blocks, [] of Block)
+    Function.new(name: "const #{name}", symbol: Lower.symbol(@hir.drops[drop], "const #{name}", 0), params: 0, ret: ret, drop: drop, check_only: false, instance: false, skipped: false, parent: nil, locals: locals, blocks: blocks, span: span)
+  end
+
+  # What generic parameters stand for in function `func` compiled for
+  # `targs` (Rust's `generic_params(...).zip(targs).collect()`).
+  private def lf_env(func : Hir::FuncId, targs : Array(Lty)) : Hir::SortedMap(Hir::ParamId, Lty)
+    env = Hir::SortedMap(Hir::ParamId, Lty).new
+    ps = @hir.generic_params(func)
+    i = 0
+    while i < ps.size && i < targs.size
+      env[ps[i]] = targs[i].clone
+      i += 1
+    end
+    env
+  end
+
+  # The type whose instance method `func` is, if it is one.
+  private def lf_instance_owner(func : Hir::FuncId) : Hir::TypeId?
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t) then t
+    else
+      nil
+    end
+  end
+
+  # The field a generated getter reads, if `func` is one.
+  private def lf_getter(func : Hir::FuncId) : Int64?
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Getter(i) then i
+    else
+      nil
+    end
+  end
+
+  # A copy of `func`'s checked body, if it has one.
+  private def lf_body(func : Hir::FuncId) : Hir::Body?
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Code(b) then b.clone
+    else
+      nil
+    end
+  end
+
+  # The number of parameters a stub for `func` has: its own, and `self`
+  # for an instance method.
+  private def lf_param_count(func : Hir::FuncId) : Int64
+    n = @hir.funcs[func.index].params.size
+    n += 1 if !lf_instance_owner(func).nil?
+    n
+  end
+end

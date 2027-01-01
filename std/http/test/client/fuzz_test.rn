@@ -1,0 +1,166 @@
+# Whatever bytes a server sends, a client must neither panic nor hang, must
+# make the same of them however they're cut into pieces on the way, and must
+# never take what's left of them for the answer to its next request.
+require "http"
+require "./helper"
+require "tls"
+
+# How much a server here says at most: what fits in a socket that nobody
+# reads any more.
+MOST = 4_000
+
+# The answer to the request after the one that's looked at.
+NEXT = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfresh"
+
+# What a client that asks with `method` makes of each of `deliveries`: the
+# pieces a server writes before it closes the connection.
+def outcomes(deliveries : Array(Array(Array(UInt8))), method : String) : Array(String)
+  path = File.tempname("client", ".sock")
+  listener = UnixListener.bind(path)
+  panic("can't listen: #{listener.message}") if listener.is_a?(IoError)
+  sent = deliveries
+  asked = method
+  results = Channel(String).new(capacity: deliveries.size)
+  said = results.share
+  # A delivery is over when its connection is closed.
+  over = Channel(Bool).new(capacity: 1)
+  closed = over.share
+  r = scope(timeout: 15.seconds) do |s|
+    s.spawn(listener) do |listener|
+      sent.each do |pieces|
+        say(try listener.accept, pieces)
+        _ = closed.send(true)
+        say(try listener.accept, [NEXT.bytes])
+      end
+      nil
+    end
+    s.spawn do
+      sent.size.times do
+        client = Http::Client.new("localhost", 80, socket_path: path.clone, timeout: 10.seconds, max_body: 1_000)
+        first = outcome(client.exec!(asked, asked == "CONNECT" ? "a.example:443" : "/", NO_HEADERS))
+        _ = over.receive
+        assert_eq(show(client.get!("/")), "200 \"fresh\"")
+        _ = said.send(first)
+      end
+      Done.new
+    end
+    nil
+  end
+  panic("#{deliveries.inspect} doesn't end") if !r.is_a?(Done)
+  got = [] of String
+  deliveries.size.times do
+    one = results.receive
+    got << one if one.is_a?(String)
+  end
+  got
+end
+
+# Reads a request, writes each of `pieces` and closes the connection.
+def say(own conn : UnixStream, pieces : Array(Array(UInt8)))
+  _ = conn.read(4_096)
+  pieces.each do |piece|
+    # An error is the client being done before the end.
+    _ = conn.write_bytes(piece)
+    # Long enough for the client to have its turn, so that it gets this
+    # piece by itself.
+    _ = sleep(1.nanoseconds)
+  end
+end
+
+# All there is to see of an answer or an error, in a line.
+def outcome(own r : Result) : String
+  case r
+  in Http::Response
+    assert(r.bytes.size <= 1_000)
+    "#{r.status} #{r.headers.inspect} #{r.cookies.to_cookie_header.inspect} #{r.bytes.inspect}"
+  in Http::ClientError
+    r.message.each_char { |c| panic("unsafe to print: #{r.message.inspect}") if unsafe_to_print?(c.ord.to_i64) }
+    assert(r.message.size < 400)
+    show(r)
+    # Nothing here runs out of time, and it's all in plain sight.
+  in TimeoutError, Cancelled, Tls::TlsError then panic(show(r))
+  in IoError then show(r)
+  end
+end
+
+# What could steer a terminal, turn text around or not be seen.
+def unsafe_to_print?(code : Int64) : Bool
+  code < 32 || code >= 127 && code < 160 || code >= 0x200b && code <= 0x200f || code >= 0x202a && code <= 0x202e || code >= 0x2060 && code <= 0x206f || code == 0xfeff
+end
+
+METHODS = ["GET", "HEAD", "CONNECT"]
+
+# The first two bytes of `data` say how it's asked for and where `raw`, the
+# answer, is cut.
+def check_answer(data : Array(UInt8), raw : Array(UInt8)) : Nil
+  cut = data[1].to_i64 * raw.size // 255
+  deliveries = [[raw.clone], [raw[0, cut], raw[cut, raw.size - cut]]]
+  deliveries << raw.map { |b| [b] } if raw.size <= 300
+  got = outcomes(deliveries, METHODS[data[0].to_i64 % 3])
+  got.each { |one| assert_eq(one, got[0]) }
+  assert_eq(got.size, deliveries.size)
+  nil
+end
+
+fuzz "a response's bytes" do |data : Array(UInt8)|
+  check_answer(data, data[2, data.size - 2 < MOST ? data.size - 2 : MOST]) if data.size >= 2
+  nil
+end
+
+# What responses are made of, and what looks like it.
+WORDS = [
+  "HTTP/1.1 200 OK\r\n",
+  "HTTP/1.0 200 OK\r\n",
+  "HTTP/1.1 100 Continue\r\n\r\n",
+  "HTTP/1.1 204 \r\n",
+  "HTTP/1.1 ",
+  "101",
+  "304 x",
+  "content-length: 5\r\n",
+  "Content-Length: 0\r\n",
+  "content-length:",
+  "transfer-encoding: chunked\r\n",
+  "Transfer-Encoding: x\r\n",
+  "connection: close\r\n",
+  "connection: keep-alive\r\n",
+  "set-cookie: a=1; path=/\r\n",
+  "set-cookie: ;=\r\n",
+  "x: y\r\n",
+  "x : y\r\n",
+  " folded\r\n",
+  "\r\n",
+  "\n",
+  "\r",
+  "\r\n\r\n",
+  ":",
+  " ",
+  "\t",
+  ";",
+  ",",
+  "0\r\n\r\n",
+  "0\r\n",
+  "5\r\nhello\r\n",
+  "5;a=b\r\nhello\r\n",
+  "A\r\n0123456789\r\n",
+  "ffffffffffffffff\r\n",
+  "7fffffffffffffff",
+  "hello",
+  "é",
+  "\u0000",
+  "\e[2J",
+  "99999999999999999999",
+  "-1",
+  "+5",
+]
+
+fuzz "words of a response" do |data : Array(UInt8)|
+  if data.size >= 2
+    raw = [] of UInt8
+    data[2, data.size - 2].each do |b|
+      word = WORDS[b.to_i64 % WORDS.size].bytes
+      raw.concat!(word) if raw.size + word.size <= MOST
+    end
+    check_answer(data, raw)
+  end
+  nil
+end

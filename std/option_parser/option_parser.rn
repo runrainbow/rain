@@ -1,0 +1,478 @@
+require "./declared"
+require "./flag_value"
+require "./found"
+require "./handler"
+require "./match"
+require "./parse_error"
+require "./result"
+require "./settings"
+
+# Reads a program's command line, by POSIX's conventions (`-v`, `-n NAME`,
+# `-vn NAME`, `--`) and with GNU's long flags (`--name=NAME`). A program
+# declares its flags; `to_s` is the help text made from them.
+#
+# `parse!` reads all the arguments at once. `start!` and `next!` give them
+# one at a time, for a program with subcommands that have flags of their
+# own.
+#
+# ```rain
+# require "option_parser"
+#
+# parser = OptionParser.new
+# parser.banner = "Usage: greet [options] FILE"
+# parser.on!("-n NAME", "--name=NAME", "Who to greet")
+# parser.on!("-l", "--loud", "Shout")
+#
+# result = parser.parse!(["-l", "--name", "Ada", "out.txt"])
+# if result.is_a?(OptionParser::Result)
+#   result.flag?("--loud") # => true
+#   result.value("--name") # => "Ada"
+#   result.args # => ["out.txt"]
+# end
+# ```
+struct OptionParser
+  # The first line of the help text, if any: how the program is called.
+  property banner : String? = nil
+  # How many characters wide the help text's column of flags is.
+  getter summary_width : Int64 = 32
+  # What each flag's line of the help text starts with.
+  property summary_indent : String = "    "
+  # Whether a flag's optional value must be attached to it (`--color=red`,
+  # `-cred`), as in GNU's programs, so that `--color red` is a flag without
+  # a value and an argument.
+  property gnu_optional_args : Bool = false
+  # The arguments read so far that aren't flags, and flags nobody declared.
+  getter args : Array(String) = []
+  # The arguments after `--`, or from where `stop!` was called.
+  getter rest : Array(String) = []
+  @declared : Array(Declared) = []
+
+  # What `start!` was given, and the next argument to read.
+  @input : Array(String) = []
+  @index : Int64 = 0
+  # The flags still to come of the argument before that, last one first.
+  @letters : Array(Found) = []
+  # Which of `args` are undeclared flags, and how many were reported.
+  @undeclared : Array(Int64) = []
+  @reported : Int64 = 0
+
+  # What the end of the arguments brings back: the settings, if a program
+  # can have changed them meanwhile, and everything that was declared until
+  # the first subcommand was found, if one was.
+  @settings : Settings? = nil
+  @all_declared : Array(Declared)? = nil
+
+  # Sets how wide the column of flags is. Panics if `width` is negative.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.summary_width = 10
+  # parser.on!("-v", "Talk more")
+  # parser.to_s # => "    -v         Talk more"
+  # ```
+  def summary_width=(width : Int64)
+    panic("summary_width can't be negative (it's #{width})") if width < 0
+    @summary_width = width
+  end
+
+  # Declares a flag with one name, or a subcommand (a word without a dash).
+  # `flag` says whether it takes a value, as `definition` reads it.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("-v", "Talk more")
+  # parser.on!("--name=NAME", "Who to greet")
+  # parser.on!("build", "Build the project")
+  # parser.handlers.size # => 3
+  # ```
+  def on!(flag : String, description : String)
+    @declared << Declared.flag("", flag, description)
+  end
+
+  # Declares a flag with a short and a long name. A value that either form
+  # needs is needed for both. `short_flag` may be `""`; otherwise it panics
+  # if one of them doesn't start with a dash.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("-n NAME", "--name", "Who to greet")
+  # parser.handlers[0].keys # => ["-n", "--name"]
+  # parser.handlers[0].value.to_s # => "Required"
+  # ```
+  def on!(short_flag : String, long_flag : String, description : String)
+    OptionParser.check_dash("short_flag", short_flag) unless short_flag.empty?
+    OptionParser.check_dash("long_flag", long_flag)
+    @declared << Declared.flag(short_flag, long_flag, description)
+  end
+
+  # Adds a line to the help text, such as a heading for the flags declared
+  # after it.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.separator!("Output:")
+  # parser.on!("-q", "Say nothing")
+  # parser.to_s # => "Output:\n    -q                               Say nothing"
+  # ```
+  def separator!(message : String = "")
+    @declared << Declared.separator(message)
+  end
+
+  # The help text's lines after the banner, one for each flag (with
+  # newlines in it if its description has more lines) and each separator.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("--loud", "Shout")
+  # parser.flags # => ["        --loud                       Shout"]
+  # ```
+  def flags : Array(String) = @declared.map { |d| d.layout(@summary_indent, @summary_width) }
+
+  # The declared flags and subcommands. When a name was declared twice, the
+  # later one counts.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("-n [NAME]", "Who to greet")
+  # parser.handlers.map { |h| h.keys.join(" ") } # => ["-n"]
+  # ```
+  def handlers : Array(Handler) = @declared.compact_map { |d| d.handler }
+
+  # The help text: the banner, then a line for each flag.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new(banner: "Usage: greet")
+  # parser.on!("-n NAME", "--name=NAME", "Who to greet")
+  # parser.to_s # => "Usage: greet\n    -n NAME, --name=NAME             Who to greet"
+  # ```
+  def to_s : String
+    lines = flags
+    if banner = @banner
+      lines.unshift!(banner)
+    end
+    lines.join("\n")
+  end
+
+  # Reads all of `args`, and gives what it found or the first problem. A
+  # flag nobody declared is a problem only when there's no other, since
+  # it's looked at last.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("-n NAME", "Who to greet")
+  # parser.parse!(["-n"]) # => ParseError(missing: true, option: "-n")
+  # result = parser.parse!(["-nAda", "x", "--", "-n"])
+  # if result.is_a?(OptionParser::Result)
+  #   result.values("-n") # => ["Ada"]
+  #   result.remaining # => ["x", "-n"]
+  # end
+  # ```
+  def parse!(args : Array(String)) : ParseError | Result
+    begin!
+    matches = [] of Match
+    while found = read!(args)
+      if found.kind == FoundKind::MissingValue
+        finish!
+        return ParseError.missing_value(flag_name(found, args))
+      end
+      next if found.kind == FoundKind::Argument
+      matches << match(found, args)
+      narrow! if found.kind == FoundKind::Subcommand
+    end
+    error = undeclared!
+    finish!
+    return error unless error.nil?
+    Result.new(matches, @args.clone, @rest.clone)
+  end
+
+  # Gets ready to read `args` with `next!`.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("build", "Build the project")
+  # parser.start!(["build", "--fast"])
+  # while found = parser.next!
+  #   case found
+  #   in OptionParser::Match
+  #     # The flags of a subcommand are declared when it's found.
+  #     parser.on!("--fast", "Skip the checks") if found.is?("build")
+  #   in OptionParser::ParseError
+  #     puts found.message
+  #   end
+  # end
+  # parser.handlers.size # => 1
+  # ```
+  def start!(args : Array(String))
+    begin!
+    @settings = Settings.new(@banner.clone, @summary_width, @summary_indent, @declared.size)
+    @input = args.clone
+  end
+
+  # The next flag, subcommand or argument, or what's wrong with it; nil
+  # after the last, when the parser has the declarations again that it had
+  # before `start!`. Reading can go on after an error. Undeclared flags come
+  # last.
+  #
+  # When a subcommand is found, the parser forgets it, the other ones and
+  # the separators until then, so that its help text is about this one.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("-v", "Talk more")
+  # parser.start!(["-j", "-v"])
+  # parser.next! # => Match(flag: "-v", value: "", keys: ["-v"])
+  # parser.next! # => ParseError(missing: false, option: "-j")
+  # parser.next! # => nil
+  # ```
+  def next! : Match | ParseError | Nil
+    # Out of `self` meanwhile, so that reading can lend it and change the
+    # rest.
+    input = replace(mut @input, [] of String)
+    found = read!(input)
+    if found.nil?
+      error = undeclared!
+      finish! if error.nil?
+      return error
+    end
+    if found.kind == FoundKind::MissingValue
+      error = ParseError.missing_value(flag_name(found, input))
+      @input = input
+      return error
+    end
+    result = match(found, input)
+    narrow! if found.kind == FoundKind::Subcommand
+    @input = input
+    result
+  end
+
+  # Ends the flags as `--` does: the arguments from the next one on are
+  # `rest`, whatever they look like.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # parser = OptionParser.new
+  # parser.on!("exec", "Run a program")
+  # parser.start!(["exec", "ls", "-l"])
+  # parser.next! # => Match(flag: "exec", value: "", keys: ["exec"])
+  # parser.stop!
+  # parser.rest # => ["ls", "-l"]
+  # parser.next! # => nil
+  # ```
+  def stop!
+    @rest.concat!(@input.skip(@index))
+    while @input.size > @index
+      _ = @input.pop!
+    end
+  end
+
+  # What declaring `flag` means: the name to look for, and whether a value
+  # follows it. A value in brackets is optional.
+  #
+  # ```rain
+  # require "option_parser"
+  #
+  # OptionParser.definition("-n NAME").keys # => ["-n"]
+  # OptionParser.definition("-n NAME").value # => Required
+  # OptionParser.definition("--color=[WHEN]").value # => Optional
+  # OptionParser.definition("build").value # => None
+  # ```
+  def self.definition(flag : String) : Handler
+    name_size = Declared.name_size(flag)
+    Handler.new([flag.byte_slice(0, name_size)], Declared.value_of(flag, name_size))
+  end
+
+  private def self.check_dash(argument : String, flag : String)
+    return if flag.byte_at_or_nil(0) == DASH
+    panic("Argument '#{argument}' (#{flag.inspect}) must start with a dash (-)")
+  end
+
+  private def begin! : Nil
+    @args.clear!
+    @rest.clear!
+    @input.clear!
+    @index = 0
+    @letters.clear!
+    @undeclared.clear!
+    @reported = 0
+    @settings = nil
+    @all_declared = nil
+  end
+
+  # Takes the declarations back to what `parse!` or `start!` found, and
+  # leaves nothing for `next!`.
+  private def finish! : Nil
+    @index = 0
+    @reported = @undeclared.size
+    if all = @all_declared.take!
+      @declared = all
+    end
+    settings = @settings.take! || return
+    @banner = settings.banner.clone
+    @summary_width = settings.summary_width
+    @summary_indent = settings.summary_indent
+    while @declared.size > settings.declared
+      _ = @declared.pop!
+    end
+  end
+
+  # Goes on to the next thing in `args`, which stay the same all through;
+  # nil after the last. Undeclared flags are only noted.
+  private def read!(args : Array(String)) : Found?
+    if letter = @letters.pop!
+      return letter
+    end
+    while @index < args.size
+      at = @index
+      arg = args[at]
+      size = arg.bytesize
+      @index += 1
+      if !dashed?(arg)
+        return word!(arg, at)
+      elsif size == 2 && arg.byte_at(1) == DASH
+        @rest.concat!(args.skip(@index))
+        @index = args.size
+      elsif i = find(arg)
+        return flag!(i, args, at, 0, size)
+      elsif arg.byte_at(1) == DASH
+        found = flag_with_value(arg, at)
+        return found unless found.nil?
+        note_undeclared!(arg)
+      else
+        @letters = letters_of!(arg, args, at)
+        if letter = @letters.pop!
+          return letter
+        end
+        note_undeclared!(arg)
+      end
+    end
+    nil
+  end
+
+  # Whether `arg` is written as a flag, or `--`; `-` alone isn't.
+  private def dashed?(arg : String) : Bool = arg.bytesize > 1 && arg.byte_at(0) == DASH
+
+  # The declared flag or subcommand `name`, as an index in `declared`.
+  private def find(name : String) : Int64? = Declared.find(@declared, name)
+
+  # The subcommand `arg`, as an index in `declared`. Only the first argument
+  # that isn't a flag can be one: in `tool a.txt *`, a file called `build`
+  # is a file.
+  private def subcommand(arg : String) : Int64?
+    arg == "-" || @args.size > @undeclared.size ? nil : find(arg)
+  end
+
+  # `arg` as a subcommand, or an argument.
+  private def word!(arg : String, at : Int64) : Found
+    i = subcommand(arg)
+    unless i.nil?
+      return Found.new(FoundKind::Subcommand, at, 0, arg.bytesize, declared: i)
+    end
+    @args << arg.clone
+    Found.new(FoundKind::Argument, at, 0, 0)
+  end
+
+  # The flag `i`, whose name ends argument `at`: the next one may be its
+  # value. An optional value is never written as a flag, declared or not:
+  # taken for one, `--` would let a file named `-x` in `tool -l -- "$file"`
+  # be a flag, and a mistyped flag would go unnoticed.
+  private def flag!(i : Int64, args : Array(String), at : Int64, start : Int64, size : Int64) : Found
+    plain = Found.new(FoundKind::Flag, at, start, size, declared: i)
+    return plain unless @declared[i].takes_value?
+    if @declared[i].needs_value?
+      return Found.new(FoundKind::MissingValue, at, start, size) if @index == args.size
+    elsif @gnu_optional_args || @index == args.size || dashed?(args[@index]) || !subcommand(args[@index]).nil?
+      return plain
+    end
+    @index += 1
+    Found.new(FoundKind::Flag, at, start, size, declared: i, value_arg: at + 1)
+  end
+
+  # The flag of `--name=value`, or nil if none with a value is called so.
+  private def flag_with_value(arg : String, at : Int64) : Found?
+    size = try arg.byte_index("=")
+    i = try find(arg.byte_slice(0, size))
+    return nil unless @declared[i].takes_value?
+    Found.new(FoundKind::Flag, at, 0, size, declared: i, value_arg: at, value_start: size + 1)
+  end
+
+  # The flags written together in `arg`, last one first, up to one that
+  # takes the rest as its value, or the next argument if there's no rest.
+  # None if any isn't declared: then the whole argument isn't.
+  private def letters_of!(arg : String, args : Array(String), at : Int64) : Array(Found)
+    letters = [] of Found
+    start = 1
+    while c = arg.char_at_byte(start)
+      i = find("-" + c.to_s) || return [] of Found
+      size = c.bytesize
+      if @declared[i].takes_value? && start + size < arg.bytesize
+        letters << Found.new(FoundKind::Flag, at, start, size, declared: i, value_arg: at, value_start: start + size)
+        break
+      end
+      letters << flag!(i, args, at, start, size)
+      start += size
+    end
+    letters.reverse!
+    letters
+  end
+
+  private def note_undeclared!(arg : String) : Nil
+    @undeclared << @args.size
+    @args << arg.clone
+  end
+
+  # The error for the next undeclared flag; nil after the last.
+  private def undeclared! : ParseError?
+    return nil if @reported == @undeclared.size
+    @reported += 1
+    ParseError.invalid(@args[@undeclared[@reported - 1]])
+  end
+
+  # What was found in `args`, copied out of them.
+  private def match(found : Found, args : Array(String)) : Match
+    if found.kind == FoundKind::Argument
+      return Match.new("", args[found.arg], [] of String)
+    end
+    Match.new(flag_name(found, args), flag_value(found, args), @declared[found.declared].names)
+  end
+
+  private def flag_name(found : Found, args : Array(String)) : String
+    return args[found.arg].byte_slice(0, found.name_size) if found.name_start == 0
+    "-" + args[found.arg].byte_slice(found.name_start, found.name_size)
+  end
+
+  private def flag_value(found : Found, args : Array(String)) : String
+    found.value_arg < 0 ? "" : args[found.value_arg].byte_slice(found.value_start)
+  end
+
+  # Leaves only the flags declared: a subcommand has none of the ones
+  # beside it, and its name again is an argument.
+  private def narrow! : Nil
+    kept = [] of Declared
+    @declared.each do |d|
+      kept << d.clone if !d.separator? && !d.subcommand?
+    end
+    all = replace(mut @declared, kept)
+    @all_declared = all if @all_declared.nil?
+  end
+end

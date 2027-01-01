@@ -1,0 +1,200 @@
+# timeout: 60
+# UDP sockets (for a DNS server, say): IPv4 and IPv6
+# round trips, replies to the sender's address, a socket bound to `::`
+# answering IPv4 senders, a receive's deadline, datagrams cut to the
+# buffer's room, sending part of a buffer, network keys, reuse_port, and
+# several fibers on threads of their own receiving from one socket
+# through `share`.
+
+def ip(text : String) : IpAddress
+  if a = IpAddress.parse(text)
+    return a
+  end
+  panic("not an address: #{text}")
+end
+
+# A datagram from `client` to `server` and the reply to the address it
+# came from.
+def round_trip(host : String) : Nil | IoError | Cancelled
+  server = try UdpSocket.bind(host, 0)
+  client = try UdpSocket.bind(host, 0)
+  buffer = [] of UInt8
+  buffer.resize!(512, 0_u8)
+  from = SocketAddress.new
+  try client.send([104_u8, 105_u8], to: SocketAddress.of(ip(host), server.port))
+  whole = try server.receive(mut buffer, mut from)
+  puts "#{host}: server got #{buffer} whole: #{whole}"
+  puts "#{host}: from the client's port: #{from.port == client.port}, address #{from.address}"
+  try server.send([111_u8, 107_u8], to: from)
+  _ = try client.receive(mut buffer, mut from)
+  puts "#{host}: client got #{buffer} from the server's port: #{from.port == server.port}"
+  nil
+end
+
+# A socket bound to `::` takes an IPv4 datagram from an IPv4-mapped
+# address, and its reply to that address reaches the IPv4 socket; an
+# IPv4 address given to it is sent IPv4-mapped.
+def dual_stack : Nil | IoError | Cancelled
+  any = try UdpSocket.bind("::", 0)
+  v4 = try UdpSocket.bind("127.0.0.1", 0)
+  buffer = [] of UInt8
+  buffer.resize!(16, 0_u8)
+  from = SocketAddress.new
+  try v4.send([1_u8], to: SocketAddress.of(ip("127.0.0.1"), any.port))
+  _ = try any.receive(mut buffer, mut from)
+  puts ":: sees #{from.address} (IPv4 once unmapped: #{from.address.unmap.ipv4?})"
+  try any.send([2_u8], to: from)
+  _ = try v4.receive(mut buffer, mut from)
+  puts "reply to the mapped address: #{buffer}"
+  try any.send([3_u8], to: SocketAddress.of(ip("127.0.0.1"), v4.port))
+  _ = try v4.receive(mut buffer, mut from)
+  puts "reply to the IPv4 address: #{buffer}"
+  nil
+end
+
+# A buffer's room is what it has held: a datagram longer is cut, and
+# the next one still gets the whole room although the buffer is shorter.
+def truncation : Nil | IoError | Cancelled
+  server = try UdpSocket.bind("127.0.0.1", 0)
+  client = try UdpSocket.bind("127.0.0.1", 0)
+  to = SocketAddress.of(ip("127.0.0.1"), server.port)
+  buffer = [] of UInt8
+  buffer.resize!(8, 0_u8)
+  from = SocketAddress.new
+  try client.send([1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8, 9_u8, 10_u8], to: to)
+  whole = try server.receive(mut buffer, mut from)
+  puts "10 bytes into room for 8: #{buffer} whole: #{whole}"
+  try client.send([1_u8, 2_u8], to: to)
+  whole = try server.receive(mut buffer, mut from)
+  puts "then 2: #{buffer} whole: #{whole}"
+  try client.send([1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8], to: to)
+  whole = try server.receive(mut buffer, mut from)
+  puts "then 8: #{buffer.size} bytes, whole: #{whole}"
+  try client.send([] of UInt8, to: to)
+  whole = try server.receive(mut buffer, mut from)
+  puts "then an empty one: #{buffer} whole: #{whole}"
+  empty = [] of UInt8
+  try client.send([1_u8], to: to)
+  whole = try server.receive(mut empty, mut from)
+  puts "1 byte into no room: #{empty} whole: #{whole}"
+  nil
+end
+
+# A reply that's the first bytes of a large buffer kept for replies, and
+# the rate limiter's key for each kind of address.
+def partial_send : Nil | IoError | Cancelled
+  server = try UdpSocket.bind("127.0.0.1", 0)
+  client = try UdpSocket.bind("127.0.0.1", 0)
+  reply = [] of UInt8
+  reply.resize!(65536, 7_u8)
+  try server.send(reply, to: SocketAddress.of(ip("127.0.0.1"), client.port), count: 3)
+  buffer = [] of UInt8
+  buffer.resize!(16, 0_u8)
+  from = SocketAddress.new
+  _ = try client.receive(mut buffer, mut from)
+  puts "first 3 of a 64 KiB buffer: #{buffer}"
+  r = server.send(reply, to: SocketAddress.of(ip("127.0.0.1"), client.port), count: 65537)
+  puts "a count past the data: #{r.is_a?(IoError) ? r.message.clone : "sent?"}"
+  puts "network key of #{from.address}: #{from.network_key}"
+  puts "of ::ffff:127.0.0.1: #{SocketAddress.of(ip("::ffff:127.0.0.1"), 1).network_key}"
+  puts "of 2001:db8::1: #{SocketAddress.of(ip("2001:db8::1"), 1).network_key}"
+  puts "of ffff::1: #{SocketAddress.of(ip("ffff::1"), 1).network_key}"
+  nil
+end
+
+def deadline : Nil | IoError | Cancelled
+  server = try UdpSocket.bind("127.0.0.1", 0)
+  buffer = [] of UInt8
+  buffer.resize!(8, 0_u8)
+  from = SocketAddress.new
+  r = server.receive(mut buffer, mut from, deadline: Time.monotonic + 20.milliseconds)
+  case r
+  in IoError then puts "deadline: #{r.kind}"
+  in Bool then puts "deadline: received?"
+  in Cancelled then puts "deadline: cancelled?"
+  end
+  nil
+end
+
+def reuse_port : Nil | IoError | Cancelled
+  a = try UdpSocket.bind("127.0.0.1", 0, reuse_port: true)
+  b = UdpSocket.bind("127.0.0.1", a.port, reuse_port: true)
+  puts "second with reuse_port: #{b.is_a?(UdpSocket)}"
+  c = UdpSocket.bind("127.0.0.1", a.port)
+  case c
+  in IoError then puts "third without it: #{c.message}"
+  in UdpSocket then puts "third without it bound?"
+  end
+  plain = try UdpSocket.bind("127.0.0.1", 0)
+  d = UdpSocket.bind("127.0.0.1", plain.port)
+  puts "a plain socket's port again: #{d.is_a?(IoError)}"
+  nil
+end
+
+# Receives until a datagram starting with 0: how many came before it.
+def count_until_stop(own socket : UdpSocket) : Int64 | IoError | Cancelled
+  buffer = [] of UInt8
+  buffer.resize!(64, 0_u8)
+  from = SocketAddress.new
+  n = 0_i64
+  while true
+    _ = try socket.receive(mut buffer, mut from, deadline: Time.monotonic + 10.seconds)
+    return n if buffer[0] == 0_u8
+    n += 1
+  end
+  n
+end
+
+# Three fibers in a parallel scope each wait on their own handle to one
+# socket; between them they get every datagram.
+def shared_socket : Nil | IoError | Cancelled | TimeoutError
+  server = try UdpSocket.bind("127.0.0.1", 0)
+  client = try UdpSocket.bind("127.0.0.1", 0)
+  to = SocketAddress.of(ip("127.0.0.1"), server.port)
+  h1 = try server.share
+  h2 = try server.share
+  h3 = try server.share
+  total = try scope(parallel: true) do |s|
+    f1 = s.spawn(h1) { |h| count_until_stop(h) }
+    f2 = s.spawn(h2) { |h| count_until_stop(h) }
+    f3 = s.spawn(h3) { |h| count_until_stop(h) }
+    one = [1_u8]
+    i = 0
+    while i < 150
+      _ = client.send(one, to: to)
+      i += 1
+    end
+    stop = [0_u8]
+    _ = client.send(stop, to: to)
+    _ = client.send(stop, to: to)
+    _ = client.send(stop, to: to)
+    n = 0_i64
+    a = f1.wait
+    n += a if a.is_a?(Int64)
+    b = f2.wait
+    n += b if b.is_a?(Int64)
+    c = f3.wait
+    n += c if c.is_a?(Int64)
+    n
+  end
+  puts "three handles received #{total} of 150"
+  nil
+end
+
+def report(what : String, r : Nil | IoError | Cancelled | TimeoutError)
+  case r
+  in IoError then puts "#{what}: #{r.message}"
+  in Cancelled then puts "#{what}: cancelled"
+  in TimeoutError then puts "#{what}: timed out"
+  in Nil
+  end
+end
+
+report("ipv4", round_trip("127.0.0.1"))
+report("ipv6", round_trip("::1"))
+report("dual stack", dual_stack)
+report("truncation", truncation)
+report("partial send", partial_send)
+report("deadline", deadline)
+report("reuse_port", reuse_port)
+report("shared", shared_socket)

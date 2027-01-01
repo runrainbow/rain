@@ -1,0 +1,141 @@
+require "../bytes"
+require "../errors"
+require "../intake"
+require "../output"
+require "../unpacker"
+require "./label"
+require "./record"
+
+# The most that a byte of deflated data can become: a match makes 258 bytes
+# out of two bits at least.
+private BEST_RATIO = 1032
+
+# The most bytes a descriptor takes.
+private LARGEST_DESCRIPTOR = 24
+
+private TWO_NAMES = "has another name in its extra field"
+
+private def over_limit(name : String, limit : Int64) : IoError = bad_entry(name, "is over max_size (#{limit} bytes)")
+
+# What's wrong with an entry that can be known before its data is read. Its
+# sizes must be known.
+private def refusal(name : String, record : Record, limit : Int64) : IoError?
+  unread = unreadable(name, record)
+  return unread if !unread.nil?
+  return over_limit(name, limit) if record.size > limit
+  if record.stored?
+    return bad_entry(name, "is stored, but its two sizes differ") if record.compressed != record.size
+  else
+    # Data that doesn't compress grows by a few bytes in a thousand, or by an
+    # eighth with a poor compressor.
+    return over_limit(name, limit) if record.compressed > limit.saturating_add(limit // 8).saturating_add(1024)
+    return bad_entry(name, "can't hold as much as it says") if record.size > record.compressed.saturating_mul(BEST_RATIO)
+  end
+  nil
+end
+
+# An error for an entry that can't be read whatever is in it.
+private def unreadable(name : String, record : Record) : IoError?
+  return bad_entry(name, "is encrypted") if record.encrypted?
+  return nil if record.stored? || record.method == DEFLATED_METHOD
+  IoError.invalid_data("Unsupported compression method: #{record.method}")
+end
+
+# Reads the data of an entry with known sizes, which `refusal` has nothing
+# against.
+private def read_contents!(mut unpacker : Unpacker, io : Io, name : String, record : Record) : Array(UInt8) | IoError
+  if record.stored?
+    data = try unpacker.intake.take!(io, record.compressed)
+    try check_crc(name, record.crc, crc_of(0_u64, mut data, 0, data.size))
+    return data
+  end
+  unpacker.restart!
+  out = Output.of(record.size, record.compressed, record.size)
+  stop = unpacker.intake.passed + record.compressed
+  while true
+    more = try out.add!(mut unpacker, io, stop - unpacker.intake.passed)
+    case more
+    in OverLimit then return bad_entry(name, "holds more than it says")
+    in Bool then break if !more
+    end
+  end
+  return bad_entry(name, "holds less than it says") if out.size != record.size
+  return bad_entry(name, "has more compressed data than it uses") if unpacker.intake.passed != stop
+  try check_crc(name, record.crc, out.crc!(0_u64, out.size))
+  out.finish!
+end
+
+private def check_crc(name : String, expected : UInt64, got : UInt64) : IoError?
+  return nil if got == expected
+  IoError.invalid_data("Checksum failed for entry #{label(name)} (expected #{expected}, got #{got})")
+end
+
+# Reads deflated data that ends where it says it does, and the descriptor
+# after it, which has to say what was found, and so does the entry's header
+# where it isn't 0. More than `limit` bytes is an error. Without `keep`,
+# nothing is kept or returned.
+private def stream_contents!(mut unpacker : Unpacker, io : Io, name : String, record : Record, limit : Int64, keep : Bool) : Array(UInt8) | IoError
+  unpacker.restart!
+  out = Output.of(limit, LARGEST_READ // LIKELY_RATIO)
+  began = unpacker.intake.passed
+  crc = 0_u64
+  size = 0
+  while true
+    before = out.size
+    more = try out.add!(mut unpacker, io, Int64::MAX)
+    case more
+    in OverLimit then return over_limit(name, limit)
+    in Bool then break if !more
+    end
+    crc = out.crc!(crc, out.size - before)
+    size += out.size - before
+    out.clear! if !keep
+  end
+  compressed = unpacker.intake.passed - began
+  if (record.crc != 0_u64 && record.crc != crc) || (record.compressed != 0 && record.compressed != compressed) || (record.size != 0 && record.size != size)
+    return bad_entry(name, "is another than its header says")
+  end
+  try read_descriptor!(mut unpacker.intake, io, name, crc, compressed, size)
+  out.finish!
+end
+
+# Moves past an entry's descriptor, which has to have the given CRC and
+# sizes. The sizes are of 4 or 8 bytes each, and there may be a signature
+# first; nothing says which, so what's there has to tell.
+private def read_descriptor!(mut intake : Intake, io : Io, name : String, crc : UInt64, compressed : Int64, size : Int64) : IoError?
+  try intake.need!(io, 12)
+  # A CRC can be the same number as the signature. Then it comes twice when
+  # there's a signature.
+  signed = little(intake.data, intake.at, 4) == DESCRIPTOR_SIGNATURE && (crc != DESCRIPTOR_SIGNATURE || little(intake.data, intake.at + 4, 4) == crc)
+  intake.use!(4) if signed
+  try check_crc(name, little(intake.data, intake.at, 4), crc)
+  intake.use!(4)
+  try intake.need!(io, 8)
+  narrow = little(intake.data, intake.at, 4) == compressed.to_u64 && little(intake.data, intake.at + 4, 4) == size.to_u64
+  # Of an empty entry, the larger sizes begin as the smaller do, and go on
+  # with zeros, which no record does.
+  if !(narrow && size > 0) && try intake.reach!(io, 16)
+    if little(intake.data, intake.at, 8) == compressed.to_u64 && little(intake.data, intake.at + 8, 8) == size.to_u64
+      intake.use!(16)
+      return nil
+    end
+  end
+  return bad_entry(name, "has other sizes than it says") if !narrow
+  intake.use!(8)
+  nil
+end
+
+# Reads a local header, all of which is then in `intake.data`, and doesn't
+# move past it. `name` is the entry's, if that's known, for messages.
+private def read_local!(mut intake : Intake, io : Io, name : String? = nil) : Record | IoError
+  try intake.need!(io, LOCAL_SIZE)
+  return bad_archive("there's no entry where one should be") if little(intake.data, intake.at, 4) != LOCAL_SIGNATURE
+  record = Record.local(intake.data, intake.at)
+  try intake.need!(io, record.stop - intake.at)
+  # What came may have moved the bytes.
+  record = Record.local(intake.data, intake.at)
+  if !record.with_zip64!(intake.data)
+    return bad_entry(name.clone || record.name(intake.data), "has no right Zip64 sizes")
+  end
+  record
+end

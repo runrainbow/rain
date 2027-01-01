@@ -1,0 +1,690 @@
+# crates/mir/src/lower.rs, part 5 of 10: procs and places (Rust lines
+# 2511-3058: `proc_value` through `statement`): proc values, values
+# inside interface values, interface slots and vtables, places, fields,
+# indexes, lent bindings, conditions and statements. See lower.rn for how
+# the port is shaped.
+#
+# Private helpers (`lp_` prefix) read what Rust matches on in the checked
+# program (`hir.func(f).body`, its owner) without binding part of `@hir`
+# while `!` methods run.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./lower_call"
+
+struct Lowerer
+  # A proc value: its captures moved into an environment struct, boxed
+  # with a vtable whose one method is the proc's body.
+  def proc_value!(e : Hir::Expr, captures : Array(Hir::LocalId), span : Diagnostics::Span) : Val
+    hir_locals = @b.scopes[@b.lex].hir_locals.clone
+    # Kept by a chain used up in its expression: it borrows (SPEC §8).
+    borrows = @b.borrowing.includes?(Lowerer.proc_key(e))
+    fields = [] of {String, Ty}
+    ops = [] of Operand
+    captures.each do |c|
+      place = local(c)
+      ty = bty!(hir_locals[c.index].ty)
+      name = hir_locals[c.index].name
+      thread_check!(send: true, ty: ty, what: "a proc can't capture `#{name}`", help: "procs may run on any thread; make it inside the proc instead", span: span)
+      fields << {name, ty.clone}
+      # A value changed where it is (an `Atomic`, a `Lock`) can't be lent
+      # as a copy: such a capture moves, as a kept block's does.
+      if borrows && !is_copy(ty) && !@out.changed_in_place(ty)
+        # A lent copy, kept unchanged until the chain is used up.
+        chain_lend!(place, span)
+        ops << Operand::Ref(place)
+      else
+        ops << capture!(c, place, span)
+      end
+    end
+    id = FnId.new(@funcs.size)
+    @funcs << nil
+    # A borrowing proc's environment holds lent copies: nothing to drop.
+    needs_drop = !borrows && fields.any? { |f| @out.needs_drop(f[1]) }
+    env_struct = @out.structs.size
+    case e.kind
+    in Hir::ExprKind::Proc(_, _, _, _, _, kept_by, copy_fix)
+      @out.proc_notes << ProcNote.new(span: span, env_struct: env_struct, kept_by: lp_kept_by(kept_by), copy_fix: lp_copy_fix(copy_fix))
+    else
+    end
+    @out.structs << StructDef.new(name: "proc#{id.index} env", fields: fields, is_copy: false, finalizer: nil, needs_drop: needs_drop, heap: false)
+    drop = 0_i64
+    di = 0
+    while di < @hir.drop_files.size
+      if @hir.drop_files[di].includes?(span.file)
+        drop = di
+        break
+      end
+      di += 1
+    end
+    parent = next_child!
+    origin = @current
+    @child_origins[id.index] = origin
+    @proc_jobs[id.index] = ProcJob.new(expr: e.clone, hir_locals: hir_locals, env: @b.scopes[@b.lex].env.clone, env_struct: env_struct, drop: drop, parent: parent)
+    @queue << Job.new(func: Hir::FuncId.new(0), targs: [] of Lty, id: id, check_only: @b.check)
+    d = -1_i64
+    case bty!(e.ty)
+    in Ty::Dyn(x) then d = x
+    else
+      panic("a proc is an interface value")
+    end
+    vt = @out.vtables.size
+    @out.vtables << Vtable.new(iface: d, ty: Ty::Struct(env_struct), methods: [id])
+    env_val = temp!(Ty::Struct(env_struct))
+    push!(Statement::Assign(Place.local(env_val), Rvalue::Struct(env_struct, ops)), span)
+    env_op = Operand::Move(Place.local(env_val), span)
+    temp_of!(Rvalue::Dyn(vt, env_op), e.ty, span)
+  end
+
+  # A copy of a proc's `kept_by`.
+  private def lp_kept_by(k : Hir::KeptBy?) : Hir::KeptBy?
+    if x = k
+      return x.clone
+    end
+    nil
+  end
+
+  # A copy of a proc's `copy_fix`.
+  private def lp_copy_fix(k : Hir::CopyFix?) : Hir::CopyFix?
+    if x = k
+      return x.clone
+    end
+    nil
+  end
+
+  # Subclass `index` of the abstract class `recv` is (flow typing proved
+  # it): a lent copy of the object pointer inside, read-only.
+  def inner!(recv : Hir::Expr, index : Int64, ty : Hir::Ty, span : Diagnostics::Span) : Val
+    base = place_or_temp!(recv)
+    rty = bty!(ty)
+    t = add_local!(LocalDecl.new(name: nil, span: nil, source: base.clone, binding: false, ty: rty, kind: LocalKind::Lent))
+    push!(Statement::Assign(Place.local(t), Rvalue::Inner(Operand::Ref(base))), span)
+    p = Place.local(t)
+    p.lent = true
+    Val::Place(p)
+  end
+
+  # The vtable slot `func` has when called on its `Self`, if `Self` is an
+  # abstract class (or interface) value that dispatches it.
+  def dyn_slot!(func : Hir::FuncId, ltargs : Array(Lty)) : {Int64, Int64}?
+    owner = lp_instance_owner(func)
+    return nil if owner.nil?
+    s = @hir.types[owner.index].self_param
+    return nil if s.nil?
+    gp = @hir.generic_params(func)
+    pos = -1_i64
+    i = 0
+    while i < gp.size
+      if gp[i] == s
+        pos = i
+        break
+      end
+      i += 1
+    end
+    return nil if pos < 0 || pos >= ltargs.size
+    st = ltargs[pos].clone
+    return nil if !is_dyn(st)
+    d = -1_i64
+    case mir_ty!(st)
+    in Ty::Dyn(x) then d = x
+    else
+    end
+    return nil if d < 0
+    slot = lp_slot(d, func)
+    return nil if slot < 0
+    {d, slot}
+  end
+
+  # The owner of an instance method, if `func` is one.
+  private def lp_instance_owner(func : Hir::FuncId) : Hir::TypeId?
+    case @hir.funcs[func.index].owner
+    in Hir::Owner::Instance(t) then t
+    else
+      nil
+    end
+  end
+
+  # Where `func` is among interface `d`'s slots, or -1.
+  private def lp_slot(d : Int64, func : Hir::FuncId) : Int64
+    i = 0
+    while i < @dyn_slots[d].size
+      return i if @dyn_slots[d][i] == func
+      i += 1
+    end
+    -1_i64
+  end
+
+  # The vtable slot of `func` for a receiver of checked type `recv`, if
+  # that's an abstract class value.
+  def dyn_slot_on!(func : Hir::FuncId, recv : Hir::Ty) : {Int64, Int64}?
+    return nil if abstract_class(recv).nil?
+    lt = blty(recv)
+    d = -1_i64
+    case mir_ty!(lt)
+    in Ty::Dyn(x) then d = x
+    else
+    end
+    return nil if d < 0
+    slot = lp_slot(d, func)
+    return nil if slot < 0
+    {d, slot}
+  end
+
+  # The MIR index of the implementation of interface type `iface` by type
+  # `ty`, adding it (and instances of its methods) on first use.
+  def vtable!(ty : Hir::Ty, iface : Hir::Ty) : Int64
+    lt = blty(ty)
+    li = blty(iface)
+    d = -1_i64
+    case mir_ty!(li)
+    in Ty::Dyn(x) then d = x
+    else
+      panic("not an interface: #{li.key}")
+    end
+    key = "#{lt.key} #{d}"
+    if v = @vtables[key]?
+      return v
+    end
+    idx = @out.vtables.size
+    @vtables[key] = idx
+    concrete = mir_ty!(lt)
+    @out.vtables << Vtable.new(iface: d, ty: concrete, methods: [] of FnId)
+    methods = [] of FnId
+    @dyn_slots[d].each do |f|
+      name = @hir.funcs[f.index].name.clone
+      arity = @hir.funcs[f.index].params.size
+      g = f
+      targs = [lt.clone]
+      if x = dispatch!(lt, name, arity, f)
+        g = x[0]
+        targs = x[1].clone
+      else
+        # An abstract class's method the type doesn't override, or an
+        # interface's default it doesn't replace: that one, compiled for
+        # this type (its `Self`).
+        case li
+        in Lty::App(_, a) then a.each { |y| targs << y.clone }
+        else
+        end
+      end
+      methods << instance!(g, targs)
+    end
+    @out.vtables[idx].methods = methods
+    idx
+  end
+
+  # The place an expression denotes, if it is one (variables, `self`,
+  # fields, and fields lent by getters).
+  def place_of!(e : Hir::Expr) : Place?
+    case e.kind
+    in Hir::ExprKind::Local(id) then return local(id)
+    in Hir::ExprKind::SelfRef
+      if sp = @b.scopes[@b.lex].self_place
+        return sp.clone
+      end
+      return nil
+    in Hir::ExprKind::Field(recv, index)
+      return nil if !abstract_class(recv.value.ty).nil?
+      base = place_of!(recv.value)
+      return nil if base.nil?
+      return field_place!(base, recv.value.ty, index)
+    in Hir::ExprKind::Call(func, recv, args, _, _)
+      if r = recv
+        getter = lp_getter(func)
+        # Through an abstract class's value: its type's getter.
+        return nil if !getter.nil? && !abstract_class(r.value.ty).nil?
+        if lp_shared_borrow(func)
+          w = @hir.funcs[func.index].name == "borrow_mut"
+          return shared_borrow!(r.value, w, e.span)
+        end
+        if i = getter
+          base = place_or_temp!(r.value)
+          p = base.field(i)
+          p.lent = true
+          p.writable = is_property(func, i)
+          return p
+        end
+        if is_index_fn(func)
+          if a0 = args[0]
+            return index_place!(r.value, a0, e.span)
+          end
+          panic("index")
+        end
+        # `h[k]` and `d[i]` used in place within a statement, lent for
+        # writing as `Array#[]` is (SPEC §4, Q16).
+        if lp_intrinsic(func) && core_intrinsic(func, "Hash", "[]")
+          return hash_place!(func, r.value, args, lp_ltargs(e), e.span)
+        end
+        if lp_intrinsic(func) && core_intrinsic(func, "Deque", "[]")
+          return deque_place!(func, r.value, args, lp_ltargs(e), e.ty, e.span)
+        end
+      end
+      return nil
+    else
+      return nil
+    end
+  end
+
+  # The field a generated getter reads, if `func` is one.
+  private def lp_getter(func : Hir::FuncId) : Int64?
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Getter(i) then i
+    else
+      nil
+    end
+  end
+
+  # Whether `func`'s body is supplied by the compiler.
+  private def lp_intrinsic(func : Hir::FuncId) : Bool
+    case @hir.funcs[func.index].body
+    in Hir::FuncBody::Intrinsic then true
+    else
+      false
+    end
+  end
+
+  # Whether `func` is `Shared#borrow` or `Shared#borrow_mut`.
+  private def lp_shared_borrow(func : Hir::FuncId) : Bool
+    return false if !lp_intrinsic(func)
+    return false if @hir.funcs[func.index].name != "borrow" && @hir.funcs[func.index].name != "borrow_mut"
+    owner = lp_instance_owner(func)
+    return false if owner.nil?
+    @hir.types[owner.index].kind == Hir::TypeKind::Primitive(Hir::Prim::Shared)
+  end
+
+  # Field `index` of a place of checked type `ty`: a struct field, or a
+  # union member (remapped to the concrete union's order).
+  def field_place!(own base : Place, ty : Hir::Ty, index : Int64) : Place
+    if @hir.is_union(ty)
+      if i = member!(ty, index)
+        # A narrowed read of a place lent to an inlined method: it
+        # mustn't have changed since the call began.
+        held = [] of Operand
+        first : Diagnostics::Span? = nil
+        @b.inline_lent.each do |x|
+          if x[1].overlaps(base)
+            first = x[2] if first.nil?
+            held << Operand::Ref(Place.local(x[0]))
+          end
+        end
+        if sp = first
+          push!(Statement::Hold(held), sp)
+        end
+        return base.field(i)
+      end
+      return base
+    end
+    base.field(index)
+  end
+
+  # Whether `func` is `Array#[]` or `StaticArray#[]`.
+  def is_index_fn(func : Hir::FuncId) : Bool
+    return false if @hir.funcs[func.index].name != "[]"
+    return false if !lp_intrinsic(func)
+    owner = lp_instance_owner(func)
+    return false if owner.nil?
+    k = @hir.types[owner.index].kind
+    k == Hir::TypeKind::Primitive(Hir::Prim::Array) || k == Hir::TypeKind::Primitive(Hir::Prim::StaticArray)
+  end
+
+  # The lowered type arguments of a call.
+  private def lp_ltargs(e : Hir::Expr) : Array(Lty)
+    ltargs = [] of Lty
+    case e.kind
+    in Hir::ExprKind::Call(_, _, _, targs, _)
+      targs.each { |t| ltargs << blty(t) }
+    else
+      panic("a call")
+    end
+    ltargs
+  end
+
+  # Whether `func` is the core library's `name` method of type `ty`.
+  def core_intrinsic(func : Hir::FuncId, ty : String, name : String) : Bool
+    return false if @hir.funcs[func.index].name != name
+    owner = lp_instance_owner(func)
+    return false if owner.nil?
+    c = @hir.core_drop
+    return false if c.nil?
+    @hir.types[owner.index].name == ty && @hir.types[owner.index].drop == c
+  end
+
+  # Whether an expression is `array[i]`, or `h[k]` or `d[i]` (whose value
+  # is a place too, SPEC §4).
+  def is_index(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Call(func, _, _, _, _) then is_index_fn(func) || core_intrinsic(func, "Hash", "[]") || core_intrinsic(func, "Deque", "[]")
+    else
+      false
+    end
+  end
+
+  # `array[i]` used in place within a statement: the element itself,
+  # bounds-checked, lent for reading and (if the array may change) for
+  # writing, like Rust's `IndexMut` (SPEC §4).
+  def index_place!(recv : Hir::Expr, index : Hir::Expr, span : Diagnostics::Span) : Place
+    base = place_or_temp!(recv)
+    iop = operand!(index, Use::Borrow)
+    int64 = Ty::Prim(Prim::Int64)
+    il = temp!(int64)
+    push!(Statement::Assign(Place.local(il), Rvalue::Use(iop)), index.span)
+    push!(Statement::CheckIndex(Operand::Ref(base.clone), Operand::Copy(Place.local(il))), span)
+    p = base.index(il)
+    p.writable = !base.lent || base.writable
+    p.lent = true
+    p
+  end
+
+  # `array[i]` whose value outlives the statement (passed to a block,
+  # bound in a condition): a lent snapshot that remembers its array, so
+  # the array can't change while it's used (E0313).
+  def index_snapshot!(e : Hir::Expr) : Place
+    case e.kind
+    in Hir::ExprKind::Call(func, recv, args, _, _)
+      if r = recv
+        v = Val::Const(Const::Nil)
+        if is_index_fn(func)
+          v = array_op!(func, r.value, args, e.ty, e.span)
+        elsif core_intrinsic(func, "Hash", "[]")
+          v = hash_index!(func, r.value, args, lp_ltargs(e), e.ty, e.span)
+        else
+          v = deque_op!(func, r.value, args, lp_ltargs(e), e.ty, e.span)
+        end
+        case v
+        in Val::Place(p) then return p.clone
+        in Val::Const then panic("an element is a place")
+        end
+      end
+    else
+    end
+    panic("not an index")
+  end
+
+  # A name bound by a `case` pattern or a condition to a lent part of a
+  # value (SPEC §4, §6): a read-only snapshot of that place. A copy type
+  # is copied; anything else is a `Lent` local whose source is the place,
+  # so the place can't change while the name is still used (E0313). An
+  # element or constant that is already lent stays as it is.
+  def lend_binding!(own p : Place, own name : String?, span : Diagnostics::Span) : Place
+    if @b.locals[p.local.index].kind == LocalKind::Lent
+      q = p
+      q.lent = true
+      q.writable = false
+      return q
+    end
+    ty = place_ty(p)
+    t = Local.new(0)
+    if is_copy(ty)
+      t = temp!(ty)
+      push!(Statement::Assign(Place.local(t), Rvalue::Use(Operand::Copy(p))), span)
+    else
+      src = p.clone
+      src.lent = false
+      src.writable = false
+      # Marks the source as a binding's, for messages.
+      src.pattern = true
+      t = add_local!(LocalDecl.new(binding: !name.nil?, name: name, span: nil, source: src, ty: ty, kind: LocalKind::Lent))
+      push!(Statement::Assign(Place.local(t), Rvalue::Use(Operand::Ref(p))), span)
+    end
+    out = Place.local(t)
+    out.lent = true
+    out.writable = false
+    out
+  end
+
+  # Whether a getter's field is a `property`, so lending it for writing
+  # is allowed.
+  def is_property(getter : Hir::FuncId, field : Int64) : Bool
+    owner = lp_instance_owner(getter)
+    return false if owner.nil?
+    if a = @hir.types[owner.index].fields[field].accessor
+      case a
+      in Syntax::AccessorKind::Property then return true
+      else
+      end
+    end
+    false
+  end
+
+  def place_or_temp!(e : Hir::Expr) : Place
+    pl = place_of!(e)
+    return pl if !pl.nil?
+    # A lent value narrowed to a type parameter that stands for a union
+    # (`x` in `if x = xs[i]?`): lent on, as to a union parameter.
+    case e.kind
+    in Hir::ExprKind::Convert(inner)
+      if only_lent!(inner.value)
+        if op = lend_convert!(inner.value, e.ty, e.span)
+          case op
+          in Operand::Ref(p) then return p.clone
+          else
+          end
+        end
+      end
+    else
+    end
+    v = value!(e)
+    case v
+    in Val::Place(p) then p.clone
+    in Val::Const(c)
+      ty = bty!(e.ty)
+      t = temp!(ty)
+      push!(Statement::Assign(Place.local(t), Rvalue::Use(Operand::Const(c.clone))), e.span)
+      Place.local(t)
+    end
+  end
+
+  # Whether `e` is a variable or `self` that holds a lent value.
+  def only_lent!(e : Hir::Expr) : Bool
+    case e.kind
+    in Hir::ExprKind::Local then nil
+    in Hir::ExprKind::SelfRef then nil
+    else
+      return false
+    end
+    if p = place_of!(e)
+      return p.lent || borrowed(p.local) || @b.locals[p.local.index].kind == LocalKind::Lent
+    end
+    false
+  end
+
+  # A condition's value, its temporaries dropped before the branches (or
+  # the loop body) run: a `Shared` borrow in `if s.borrow.ready?` ends
+  # there, as does one per `while` iteration. A temporary that a binding
+  # is lent from is kept instead (SPEC §4, Q23a) and returned: the caller
+  # drops it at the end of the statement.
+  def condition!(cond : Hir::Expr) : {Operand, Array(Local)}
+    start = lp_start_condition!
+    c = operand!(cond, Use::Borrow)
+    ends = lp_end_condition!(start[0], start[1])
+    dropped = ends[0]
+    kept = ends[1].clone
+    return {c, kept} if dropped.empty?
+    bool_t = Ty::Prim(Prim::Bool)
+    b = temp!(bool_t)
+    push!(Statement::Assign(Place.local(b), Rvalue::Use(c)), cond.span)
+    i = dropped.size - 1
+    while i >= 0
+      t = dropped[i]
+      ty = @b.locals[t.index].ty.clone
+      push!(Statement::Drop(Place.local(t), ty, DropReason::Temporary), cond.span)
+      i -= 1
+    end
+    {Operand::Copy(Place.local(b)), kept}
+  end
+
+  # Starts a condition's frame: where its binding roots start, and the
+  # enclosing condition's frame, to restore.
+  private def lp_start_condition! : {Int64, Int64?}
+    @b.frames << [] of Local
+    outer = @b.cond_frame
+    @b.cond_frame = @b.frames.size - 1
+    {@b.binding_roots.size, outer}
+  end
+
+  # Ends a condition's frame: its temporaries that need dropping, apart
+  # from those a binding is lent from (kept to the end of the statement);
+  # the rest go to the enclosing frame when none need dropping, as before.
+  private def lp_end_condition!(roots : Int64, outer : Int64?) : {Array(Local), Array(Local)}
+    @b.cond_frame = outer
+    temps = lp_pop_frame!
+    bound = [] of Local
+    i = roots
+    while i < @b.binding_roots.size
+      bound << @b.binding_roots[i]
+      i += 1
+    end
+    @b.binding_roots.resize!(roots, Local.new(0))
+    dropped = [] of Local
+    kept = [] of Local
+    temps.each do |t|
+      if needs_drop(@b.locals[t.index].ty)
+        if bound.includes?(t)
+          kept << t
+        else
+          dropped << t
+        end
+      end
+    end
+    if dropped.empty? && !@b.frames.empty?
+      temps.each { |t| @b.frames[@b.frames.size - 1] << t if !kept.includes?(t) }
+    end
+    {dropped, kept}
+  end
+
+  # Drops temporaries kept by conditions (SPEC §4, Q23a), last first.
+  def drop_kept!(kept : Array(Local), span : Diagnostics::Span) : Nil
+    i = kept.size - 1
+    while i >= 0
+      t = kept[i]
+      ty = @b.locals[t.index].ty.clone
+      push!(Statement::Drop(Place.local(t), ty, DropReason::Temporary), span)
+      i -= 1
+    end
+  end
+
+  # The temporary a binding's place is lent from, following lent locals
+  # to their sources, if it's one.
+  def lent_root(p : Place) : Local?
+    l = p.local
+    steps = 0
+    while @b.locals[l.index].kind == LocalKind::Lent && steps < @b.locals.size
+      src = @b.locals[l.index].source
+      return nil if src.nil?
+      l = src.local
+      steps += 1
+    end
+    return l if @b.locals[l.index].kind == LocalKind::Temp
+    nil
+  end
+
+  # The innermost statement's temporaries, taken off the stack.
+  private def lp_pop_frame! : Array(Local)
+    temps = @b.frames[@b.frames.size - 1].clone
+    @b.frames.pop!
+    temps
+  end
+
+  # Branches on a condition with `&&` or `||` in it (through `!`): each
+  # operand jumps on its own, so a name bound in one has a value wherever
+  # the operands after it run, and in the branch taken when the whole
+  # `&&` is true (SPEC §4). The condition's temporaries are dropped on
+  # both edges, except those a binding is lent from, which are returned
+  # for the caller to drop at the end of the statement (SPEC §4, Q23a).
+  # Returns nil, adding nothing, for any other condition.
+  def condition_jumps!(cond : Hir::Expr, yes : BlockId, no : BlockId, span : Diagnostics::Span) : Array(Local)?
+    return nil if !LowerCall.short_circuits(cond)
+    start = lp_start_condition!
+    y = new_block!(span)
+    n = new_block!(span)
+    jump_on!(cond, y, n)
+    ends = lp_end_condition!(start[0], start[1])
+    dropped = ends[0]
+    kept = ends[1].clone
+    [{y, yes}, {n, no}].each do |edge|
+      switch_to!(edge[0])
+      i = dropped.size - 1
+      while i >= 0
+        t = dropped[i]
+        ty = @b.locals[t.index].ty.clone
+        push!(Statement::Drop(Place.local(t), ty, DropReason::Temporary), cond.span)
+        i -= 1
+      end
+      set_term!(Terminator::Goto(edge[1]), span)
+    end
+    kept
+  end
+
+  # Jumps to `yes` when `e` is true and to `no` when it's false,
+  # short-circuiting `&&` and `||` (see `condition_jumps!`).
+  def jump_on!(e : Hir::Expr, yes : BlockId, no : BlockId) : Nil
+    case e.kind
+    in Hir::ExprKind::And(a, b)
+      mid = new_block!(e.span)
+      jump_on!(a.value, mid, no)
+      switch_to!(mid)
+      jump_on!(b.value, yes, no)
+    in Hir::ExprKind::Or(a, b)
+      mid = new_block!(e.span)
+      jump_on!(a.value, yes, mid)
+      switch_to!(mid)
+      jump_on!(b.value, yes, no)
+    in Hir::ExprKind::Not(x) then jump_on!(x.value, no, yes)
+    in Hir::ExprKind::Block(stmts)
+      if stmts.size > 1 && e.ty == stmts[stmts.size - 1].ty
+        i = 0
+        while i < stmts.size - 1
+          statement!(stmts[i])
+          i += 1
+        end
+        jump_on!(stmts[stmts.size - 1], yes, no)
+      else
+        lp_jump_if!(e, yes, no)
+      end
+    else
+      lp_jump_if!(e, yes, no)
+    end
+  end
+
+  # `jump_on!`'s last arm: branch on the value.
+  private def lp_jump_if!(e : Hir::Expr, yes : BlockId, no : BlockId) : Nil
+    c = operand!(e, Use::Borrow)
+    set_term!(Terminator::If(c, yes, no), e.span)
+  end
+
+  # Lowers a statement: its temporaries are finalized right after it.
+  def statement!(e : Hir::Expr) : Nil
+    @b.frames << [] of Local
+    value!(e)
+    temps = lp_pop_frame!
+    # A binding in a condition (`if p = r.query["path"]?`, lowered as a
+    # statement of the condition) is lent from a temporary: the condition
+    # keeps it (SPEC §4, Q23a).
+    if cf = @b.cond_frame
+      if cf == @b.frames.size - 1
+        rest = [] of Local
+        temps.each do |t|
+          if @b.binding_roots.includes?(t)
+            @b.frames[@b.frames.size - 1] << t
+          else
+            rest << t
+          end
+        end
+        temps = rest
+      end
+    end
+    i = temps.size - 1
+    while i >= 0
+      t = temps[i]
+      ty = @b.locals[t.index].ty.clone
+      if needs_drop(ty)
+        push!(Statement::Drop(Place.local(t), ty, DropReason::Temporary), e.span)
+      end
+      i -= 1
+    end
+  end
+end

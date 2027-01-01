@@ -1,0 +1,559 @@
+require "./any"
+require "./bytes"
+require "./error"
+require "./reader/fault"
+require "./reader/numbers"
+require "./reader/escapes"
+
+# Reads JSON a value at a time, straight into what the program wants: what
+# the `from_json` that `@[Derive(Json)]` writes calls.
+#
+# At the first thing it doesn't take, bad JSON, another kind of value than
+# asked for or a member's name with an escape in it, it stops. Then
+# `failed?` is true and every read gives an empty value at once, so a
+# program can read on and look only at the end. It doesn't say what was
+# wrong: `Json.parse` does. It never takes a text that `parse` refuses.
+#
+# ```rain
+# require "json"
+#
+# r = Json::Reader.from("{\"id\": 7, \"tags\": [\"a\", \"b\"]}")
+# id = 0
+# tags = [] of String
+# _ = r.start_object!
+# while r.next_key!
+#   if r.key?("id")
+#     id = r.int!
+#   elsif r.key?("tags")
+#     _ = r.start_array!
+#     while r.next_item!
+#       tags << r.string!
+#     end
+#   else
+#     r.skip!
+#   end
+# end
+# r.done! # => true
+# tags # => ["a", "b"]
+# ```
+struct Reader
+  @text : String
+  # Where the next byte to read is. Once it has stopped that's the end of
+  # the text, so that no read finds anything.
+  @at : Int64 = 0
+  @depth : Int64 = 0
+  # Whether an array or object has just begun, so no comma comes next.
+  @fresh : Bool = false
+  # The bytes of the last key; the size is -1 when there's none.
+  @key_from : Int64 = 0
+  @key_size : Int64 = -1
+  @fault : Fault = Fault::None
+  # Where the fault is.
+  @fault_at : Int64 = 0
+
+  # A reader at the start of `text`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("[1]")
+  # r.start_array! # => true
+  # ```
+  def self.from(text : String) : Reader = Reader.new(text: text.clone)
+
+  # Whether it has stopped.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("\"one\"")
+  # r.int! # => 0
+  # r.failed? # => true
+  # ```
+  def failed? : Bool = @fault != Fault::None
+
+  # Whether it hasn't stopped and only whitespace is left.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("1 2")
+  # r.int! # => 1
+  # r.done! # => false
+  # ```
+  def done! : Bool
+    next_byte!
+    stop!(Fault::Trailing, @at) if @at < @text.bytesize
+    !failed?
+  end
+
+  # Goes into the object that's next; false, and it stops, if there's none.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("{}")
+  # r.start_object! # => true
+  # r.next_key! # => false
+  # ```
+  def start_object! : Bool = start!(OPEN_OBJECT)
+
+  # Goes into the array that's next; false, and it stops, if there's none.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("{}")
+  # r.start_array! # => false
+  # r.failed? # => true
+  # ```
+  def start_array! : Bool = start!(OPEN_ARRAY)
+
+  # Goes to the value of the object's next member, whose name `key?` and
+  # `key` then know. False at the object's end, which it goes past.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("{\"a\": 1}")
+  # _ = r.start_object!
+  # r.next_key! # => true
+  # r.int! # => 1
+  # r.next_key! # => false
+  # ```
+  def next_key! : Bool
+    return false unless next_member!
+    from = @at &+ 1
+    to = plain_end(from)
+    if byte_at(to) != QUOTE
+      stop!(Fault::Unwanted, @at)
+      return false
+    end
+    @key_from = from
+    @key_size = to &- from
+    @at = to &+ 1
+    after_name!
+  end
+
+  # Goes to the array's next element. False at the array's end, which it
+  # goes past.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("[1, 2]")
+  # _ = r.start_array!
+  # sum = 0
+  # while r.next_item!
+  #   sum += r.int!
+  # end
+  # sum # => 3
+  # ```
+  def next_item! : Bool = next_in!(CLOSE_ARRAY, Fault::AfterElement)
+
+  # Whether the last key is `name`, without making a string of it.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("{\"a\": 1}")
+  # _ = r.start_object!
+  # _ = r.next_key!
+  # r.key?("a") # => true
+  # r.key?("b") # => false
+  # ```
+  def key?(name : String) : Bool
+    @key_size == name.bytesize && @text.bytes_at?(@key_from, name)
+  end
+
+  # The last key.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("{\"a\": 1}")
+  # _ = r.start_object!
+  # _ = r.next_key!
+  # r.key # => "a"
+  # ```
+  def key : String = @key_size > 0 ? @text.byte_slice(@key_from, @key_size) : ""
+
+  # Goes past a `null`, if that's next; else reads nothing.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("5")
+  # r.null! # => false
+  # r.int! # => 5
+  # ```
+  def null! : Bool = next_byte! == SMALL_N && word!("null")
+
+  # Reads a string.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("\"a\\tb\"").string! # => "a\tb"
+  # ```
+  def string! : String
+    if next_byte! != QUOTE
+      stop!(Fault::Unwanted, @at)
+      return ""
+    end
+    from = @at &+ 1
+    to = plain_end(from)
+    if byte_at(to) == QUOTE
+      @at = to &+ 1
+      return @text.byte_slice(from, to &- from)
+    end
+    escaped_string!(from, to)
+  end
+
+  # Reads a whole number that fits an `Int64`, written without a point or
+  # an exponent.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("-12").int! # => -12
+  # Json::Reader.from("1.0").int! # => 0
+  # ```
+  def int! : Int64
+    n = wanted_number!
+    return n.int if n.whole
+    stop!(Fault::Unwanted, @at)
+    0
+  end
+
+  # `int!`, but it stops at a number less than `min` or more than `max`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("300")
+  # r.int_in!(0, 255) # => 0
+  # r.failed? # => true
+  # ```
+  def int_in!(min : Int64, max : Int64) : Int64
+    n = int!
+    return n if n >= min && n <= max
+    stop!(Fault::Unwanted, @at)
+    0
+  end
+
+  # Reads any number.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("1.5e3").float! # => 1500.0
+  # Json::Reader.from("2").float! # => 2.0
+  # ```
+  def float! : Float64
+    n = wanted_number!
+    n.whole ? n.int.to_f64 : n.float
+  end
+
+  # Reads any number as the nearest `Float32`; one that's too large for that
+  # is a fault.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("1.5").float32! # => 1.5
+  # ```
+  def float32! : Float32
+    value = float!.to_f32
+    stop_if!(value.infinite?)
+    value
+  end
+
+  # Reads `true` or `false`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("true").bool! # => true
+  # ```
+  def bool! : Bool
+    b = next_byte!
+    return true if b == SMALL_T && word!("true")
+    stop!(Fault::Unwanted, @at) unless b == SMALL_F && word!("false")
+    false
+  end
+
+  # Reads a time: a string in RFC 3339's form. It's nil only once it has
+  # stopped.
+  #
+  # ```rain
+  # require "json"
+  #
+  # t = Json::Reader.from("\"2026-12-27T09:30:00Z\"").time!
+  # t == Time.utc(2026, 12, 27, 9, 30, 0) # => true
+  # ```
+  def time! : Time?
+    text = string!
+    return nil if failed?
+    time = Time.parse_rfc3339(text)
+    return time if time.is_a?(Time)
+    stop!(Fault::Unwanted, @at)
+    nil
+  end
+
+  # Reads any value, as `Json.parse` does.
+  #
+  # ```rain
+  # require "json"
+  #
+  # Json::Reader.from("[1, null]").any!.to_s # => "[1,null]"
+  # ```
+  def any! : Any
+    value = tree!
+    failed? ? Any::Null : value
+  end
+
+  # Goes past any value. It's checked as `any!` would.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("[{\"a\": [1]}, 2]")
+  # _ = r.start_array!
+  # _ = r.next_item!
+  # r.skip!
+  # _ = r.next_item!
+  # r.int! # => 2
+  # ```
+  def skip!
+    case next_byte!
+    when QUOTE then skip_string!
+    when OPEN_OBJECT
+      _ = start_object!
+      while next_member!
+        skip_string!
+        skip! if after_name!
+      end
+    when OPEN_ARRAY
+      _ = start_array!
+      while next_item!
+        skip!
+      end
+    when MINUS, ZERO..NINE then _ = number!
+    else
+      _ = literal!
+    end
+  end
+
+  # For the value of a key that may come once: stops if it was `seen`
+  # already, since only `Json.parse` knows which one counts. Else whether
+  # there's a value other than `null`, which it goes past.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("[null, 1]")
+  # _ = r.start_array!
+  # _ = r.next_item!
+  # r.value!(seen: false) # => false
+  # _ = r.next_item!
+  # r.value!(seen: false) # => true
+  # ```
+  def value!(seen : Bool) : Bool
+    stop_if!(seen)
+    !null! && !failed?
+  end
+
+  # `value!` where there has to be one: it stops at a `null` too.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("null")
+  # r.need!(seen: false)
+  # r.failed? # => true
+  # ```
+  def need!(seen : Bool)
+    stop_if!(!value!(seen))
+  end
+
+  # Stops if `cond`.
+  #
+  # ```rain
+  # require "json"
+  #
+  # r = Json::Reader.from("1")
+  # r.stop_if!(1 > 2)
+  # r.failed? # => false
+  # ```
+  def stop_if!(cond : Bool)
+    stop!(Fault::Unwanted, @at) if cond
+  end
+
+  # The error it stopped at, for `Json.parse`.
+  private(drop) def error : ParseError = @fault.error(@text, @fault_at)
+
+  # Stops, unless it has. The fault is at byte `at`.
+  private(drop) def stop!(fault : Fault, at : Int64) : Nil
+    return if failed?
+    @fault = fault
+    @fault_at = at
+    @at = @text.bytesize
+    @fresh = false
+    @key_size = -1
+  end
+
+  # Goes past whitespace. The byte it's at then, or 0 at the end.
+  private def next_byte! : UInt8
+    while b = @text.byte_at_or_nil(@at)
+      return b if b > SPACE || b != SPACE && b != LINE_FEED && b != CARRIAGE_RETURN && b != TAB
+      @at = @at &+ 1
+    end
+    0_u8
+  end
+
+  private def start!(bracket : UInt8) : Bool
+    if next_byte! != bracket
+      stop!(Fault::Unwanted, @at)
+      return false
+    end
+    if @depth >= MAX_DEPTH
+      stop!(Fault::TooDeep, @at)
+      return false
+    end
+    # Whoever reads a value in a value may call itself for it, with frames
+    # as large as its struct: 28 fields, 240 deep, used up the stack.
+    if @depth >= FREE_DEPTH && Os.stack_low
+      stop!(Fault::NoStack, @at)
+      return false
+    end
+    @depth += 1
+    @at = @at &+ 1
+    @fresh = true
+    true
+  end
+
+  # Goes past a comma, if one is due, or past `bracket`, the end of the
+  # array or object, and returns whether it was the comma.
+  private def next_in!(bracket : UInt8, fault : Fault) : Bool
+    b = next_byte!
+    if b == bracket
+      @at = @at &+ 1
+      @depth = @depth &- 1
+      @fresh = false
+      return false
+    end
+    if @fresh
+      @fresh = false
+      return true
+    end
+    if b != COMMA
+      stop!(fault, @at)
+      return false
+    end
+    @at = @at &+ 1
+    true
+  end
+
+  # Goes to the quote the next member's name starts with. False at the
+  # object's end, which it goes past.
+  private def next_member! : Bool
+    return false unless next_in!(CLOSE_OBJECT, Fault::AfterMember)
+    return true if next_byte! == QUOTE
+    stop!(Fault::ObjectName, @at)
+    false
+  end
+
+  # Goes past the colon after a member's name.
+  private def after_name! : Bool
+    if next_byte! != COLON
+      stop!(Fault::AfterName, @at)
+      return false
+    end
+    @at = @at &+ 1
+    true
+  end
+
+  # Where the first byte from `from` on is that ends a string or needs a
+  # closer look: a quote, a backslash or a control character.
+  private(drop) def plain_end(from : Int64) : Int64
+    i = from
+    while b = @text.byte_at_or_nil(i)
+      break if b == QUOTE || b == BACKSLASH || b < SPACE
+      i = i &+ 1
+    end
+    i
+  end
+
+  private def skip_string! : Nil
+    from = @at &+ 1
+    to = plain_end(from)
+    if byte_at(to) == QUOTE
+      @at = to &+ 1
+    else
+      _ = escaped_string!(from, to)
+    end
+  end
+
+  # Goes past `word`, if it's next. A letter after it isn't looked at:
+  # nothing that may come after a value is one.
+  private def word!(word : String) : Bool
+    return false unless @text.bytes_at?(@at, word)
+    @at = @at &+ word.bytesize
+    true
+  end
+
+  # The byte at `at`, or 0 past the end, where nothing takes it for JSON.
+  private(drop) def byte_at(at : Int64) : UInt8
+    b = @text.byte_at_or_nil(at)
+    b.nil? ? 0_u8 : b
+  end
+
+  # Reads `null`, `true` or `false`, or stops: nothing else begins with
+  # what's next.
+  private def literal! : Any
+    if word!("null")
+      Any::Null
+    elsif word!("true")
+      Any::Bool(true)
+    elsif word!("false")
+      Any::Bool(false)
+    else
+      stop!(Fault::Character, @at)
+      Any::Null
+    end
+  end
+
+  private def wanted_number! : Number
+    b = next_byte!
+    return number! if b == MINUS || b >= ZERO && b <= NINE
+    stop!(Fault::Unwanted, @at)
+    Number.of_int(0)
+  end
+
+  private def tree! : Any
+    case next_byte!
+    when QUOTE then Any::String(string!)
+    when OPEN_OBJECT
+      members = {} of String => Any
+      _ = start_object!
+      while next_member!
+        name = string!
+        members[name] = tree! if after_name!
+      end
+      Any::Object(members)
+    when OPEN_ARRAY
+      items = [] of Any
+      _ = start_array!
+      while next_item!
+        items << tree!
+      end
+      Any::Array(items)
+    when MINUS, ZERO..NINE
+      n = number!
+      n.whole ? Any::Int(n.int) : Any::Float(n.float)
+    else
+      literal!
+    end
+  end
+end

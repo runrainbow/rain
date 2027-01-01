@@ -1,0 +1,595 @@
+# crates/mir/src/lower.rs, part 8 of 10: `value` (Rust lines
+# 4168-4716): every kind of expression. See lower.rn for how the port is
+# shaped.
+#
+# Rust's `match` arms with guards are `case` arms with an `if` inside;
+# where a guard calls `ty` (which may make struct instances), the port
+# calls `bty!` in the same order. The assignment arm's tail (assigning
+# the operand to the local) is `lv_assign_tail!`.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+require "./lower_call"
+require "./lower_lent"
+
+struct Lowerer
+  # Lowers an expression to a value.
+  def value!(e : Hir::Expr) : Val
+    span = e.span
+    if found = place_of!(e)
+      return Val::Place(found)
+    end
+    case e.kind
+    in Hir::ExprKind::IntParam(pid)
+      # `N`: its number in this instance; in a check-only copy, some
+      # `Int64` (SPEC §5).
+      if lt = @b.scopes[@b.lex].env[pid]?
+        case lt
+        in Lty::Int(v) then return Val::Const(Const::Int(Hir::I128.from_i64(v), Prim::Int64))
+        else
+        end
+      end
+      temp_of!(Rvalue::Call(Callee::Check, [] of Operand), e.ty, span)
+    in Hir::ExprKind::Int(v)
+      ip = Prim::Int64
+      case bty!(e.ty)
+      in Ty::Prim(x) then ip = x
+      else
+      end
+      Val::Const(Const::Int(v, ip))
+    in Hir::ExprKind::Float(v)
+      fp = Prim::Float64
+      case bty!(e.ty)
+      in Ty::Prim(x) then fp = x
+      else
+      end
+      Val::Const(Const::Float(v, fp))
+    in Hir::ExprKind::Bool(b) then Val::Const(Const::Bool(b))
+    in Hir::ExprKind::Char(c) then Val::Const(Const::Char(c))
+    in Hir::ExprKind::Nil, Hir::ExprKind::Error then Val::Const(Const::Nil)
+    in Hir::ExprKind::Str(s) then Val::Const(Const::Str(s))
+    in Hir::ExprKind::Interp(parts)
+      ops = [] of Operand
+      parts.each { |part| ops << operand!(part, Use::Borrow) }
+      temp_of!(Rvalue::Concat(ops), e.ty, span)
+    in Hir::ExprKind::Local, Hir::ExprKind::SelfRef then Val::Const(Const::Nil)
+    in Hir::ExprKind::Assign(id, v) then lv_assign!(id, v.value, span)
+    in Hir::ExprKind::Field(recv, index)
+      if !abstract_class(recv.value.ty).nil?
+        return inner!(recv.value, index, e.ty, span)
+      end
+      p = place_or_temp!(recv.value)
+      Val::Place(field_place!(p, recv.value.ty, index))
+    in Hir::ExprKind::SetField(recv, index, value)
+      p = place_or_temp!(recv.value).field(index)
+      r = region_of(p)
+      saved = region_enter!(r, span)
+      v = operand!(value.value, Use::Consume)
+      region_leave!(saved, span)
+      assign!(p.clone, Rvalue::Use(v), span)
+      Val::Place(p)
+    in Hir::ExprKind::Call(func, recv, args, targs, block) then call!(func, recv, args, targs, block, e.ty, span)
+    in Hir::ExprKind::Puts(arg)
+      op = Operand::Const(Const::Str(""))
+      if a = arg
+        op = operand!(a.value, Use::Borrow)
+      end
+      push!(Statement::Puts(op), span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::Panic(msg)
+      op = operand!(msg.value, Use::Borrow)
+      push!(Statement::Panic(op), span)
+      terminate!(Terminator::Unreachable, span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::Assert(cond)
+      op = operand!(cond.value, Use::Borrow)
+      push!(Statement::Assert(op), span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::AssertEq(cond, actual, expected, quote)
+      c = operand!(cond.value, Use::Borrow)
+      a = operand!(actual.value, Use::Borrow)
+      x = operand!(expected.value, Use::Borrow)
+      push!(Statement::AssertEq(c, a, x, quote), span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::IsMember(value, members)
+      if !abstract_class(value.value.ty).nil?
+        # Which subclass: the value's vtable is one of theirs.
+        all = @hir.union_members(value.value.ty)
+        vts = [] of Int64
+        members.each { |m| vts << vtable!(all[m], value.value.ty) }
+        op = operand!(value.value, Use::Borrow)
+        return temp_of!(Rvalue::IsMember(op, vts), e.ty, span)
+      end
+      ut = value.value.ty
+      if !several(ut)
+        # Its members became one type: always that member, but for a nil,
+        # which is `T?`'s `Nil`, not its `T`.
+        value!(value.value)
+        only_nil = blty(ut) == nil_lty && nil_is_other(ut, members)
+        return Val::Const(Const::Bool(!members.empty? && !only_nil))
+      end
+      ms = tested(ut, members)
+      op = operand!(value.value, Use::Borrow)
+      temp_of!(Rvalue::IsMember(op, ms), e.ty, span)
+    in Hir::ExprKind::Convert(inner) then convert!(inner.value, e.ty, span)
+    in Hir::ExprKind::Proc(_, _, captures, _, _, _, _) then proc_value!(e, captures, span)
+    in Hir::ExprKind::Scope then scope_block!(e, span)
+    in Hir::ExprKind::Spawn then spawn_value!(e, span)
+    in Hir::ExprKind::SizeOf(t)
+      ty = bty!(t)
+      size = @out.c_size_align(ty)[0]
+      Val::Const(Const::Int(Hir::I128.from_i64(size), Prim::Int64))
+    in Hir::ExprKind::PointerOf, Hir::ExprKind::ArrayPointer then panic("only an argument of a C call")
+    in Hir::ExprKind::ParMap(array, _, captures, _, _)
+      ops = [] of Operand
+      captures.each do |c|
+        place = local(c)
+        ty = place_ty(place)
+        name = @b.scopes[@b.lex].hir_locals[c.index].name
+        thread_check!(send: false, ty: ty, what: "`par_map`'s block can't share `#{name}`", help: "read it before the call, or give the block what it holds instead", span: span)
+        ops << adapt(Val::Place(place), Use::Borrow, span)
+      end
+      aty = bty!(array.value.ty)
+      case aty
+      in Ty::Array(elem) then thread_check!(send: false, ty: elem.value, what: "`par_map` can't share the elements", help: "the block reads them from several threads", span: span)
+      else
+      end
+      rty = bty!(e.ty)
+      case rty
+      in Ty::Array(r) then thread_check!(send: true, ty: r.value, what: "`par_map`'s block can't return this", help: "its values move to the calling fiber", span: span)
+      else
+      end
+      a = operand!(array.value, Use::Borrow)
+      id = queue_fiber_fn!(e, span)
+      temp_of!(Rvalue::ParMap(id, ops, a), e.ty, span)
+    in Hir::ExprKind::Detach(captures, _, _)
+      ops = [] of Operand
+      # Moved in, and kept on the heap: the fiber outlives arenas.
+      saved = region_enter!(0, span)
+      captures.each do |c|
+        place = local(c)
+        ty = place_ty(place)
+        name = @b.scopes[@b.lex].hir_locals[c.index].name
+        thread_check!(send: true, ty: ty, what: "can't move `#{name}` into a detached fiber", help: "make it inside the fiber instead", span: span)
+        op = capture!(c, place, span)
+        check_escape!(op, span)
+        ops << op
+      end
+      region_leave!(saved, span)
+      id = queue_fiber_fn!(e, span)
+      push!(Statement::Detach(id, ops), span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::Wait(h)
+      op = operand!(h.value, Use::Consume)
+      temp_of!(Rvalue::Wait(op), e.ty, span)
+    in Hir::ExprKind::Join(h)
+      op = operand!(h.value, Use::Borrow)
+      temp_of!(Rvalue::Call(Callee::Sched("join"), [op]), e.ty, span)
+    in Hir::ExprKind::Super(call)
+      # The parent's method itself: no dispatch.
+      case call.value.kind
+      in Hir::ExprKind::Call(func, recv, args, targs, _)
+        ltargs = [] of Lty
+        targs.each { |t| ltargs << blty(t) }
+        call_resolved!(func, ltargs, recv, args, call.value.ty, span)
+      else
+        value!(call.value)
+      end
+    in Hir::ExprKind::ProcCall(recv, args, catching) then lv_proc_call!(e, recv.value, args, catching, span)
+    in Hir::ExprKind::Dyn(inner)
+      return value!(inner.value) if @b.check
+      # Kept: moved into a box.
+      ity = bty!(inner.value.ty)
+      dyn_check!(ity, span)
+      op = operand!(inner.value, Use::Consume)
+      vt = vtable!(inner.value.ty, e.ty)
+      temp_of!(Rvalue::Dyn(vt, op), e.ty, span)
+    in Hir::ExprKind::ArrayLit(values)
+      static = false
+      case bty!(e.ty)
+      in Ty::StaticArray then static = true
+      else
+      end
+      if static
+        ops = [] of Operand
+        values.each { |v| ops << operand!(v, Use::Consume) }
+        return temp_of!(Rvalue::StaticArray(ops), e.ty, span)
+      end
+      at = bty!(e.ty)
+      elem = lv_elem(at)
+      ops = [] of Operand
+      values.each { |v| ops << operand!(v, Use::Consume) }
+      temp_of!(Rvalue::Array(elem, ops), e.ty, span)
+    in Hir::ExprKind::Const(c)
+      # Lent, not owned: not dropped, and keeping it needs `.clone`.
+      ty = bty!(e.ty)
+      t = add_local!(LocalDecl.new(name: @hir.consts[c.index].name, ty: ty, kind: LocalKind::Lent))
+      push!(Statement::Assign(Place.local(t), Rvalue::Global(c.index)), span)
+      p = Place.local(t)
+      p.lent = true
+      Val::Place(p)
+    in Hir::ExprKind::If(cond, then_expr, els) then lv_if!(e, cond.value, then_expr.value, els, span)
+    in Hir::ExprKind::While(cond, body)
+      header = new_block!(span)
+      body_b = new_block!(span)
+      exit = new_block!(span)
+      set_term!(Terminator::Goto(header), span)
+      switch_to!(header)
+      kept = [] of Local
+      if jk = condition_jumps!(cond.value, body_b, exit, span)
+        kept = jk
+      else
+        ck = condition!(cond.value)
+        set_term!(Terminator::If(ck[0].clone, body_b, exit), span)
+        kept = ck[1].clone
+      end
+      # Temporaries a binding is lent from live through each pass (SPEC
+      # §4, Q23a): dropped where the pass ends (the end of the body and
+      # `next` go through `cont`) and after the loop.
+      cont = header
+      cont = new_block!(span) if !kept.empty?
+      switch_to!(body_b)
+      @b.scopes[@b.lex].loops << {cont, exit, @b.extended.size}
+      statement!(body.value)
+      @b.scopes[@b.lex].loops.pop!
+      set_term!(Terminator::Goto(cont), span)
+      if !kept.empty?
+        switch_to!(cont)
+        drop_kept!(kept, cond.value.span)
+        set_term!(Terminator::Goto(header), span)
+      end
+      switch_to!(exit)
+      drop_kept!(kept, cond.value.span)
+      Val::Const(Const::Nil)
+    in Hir::ExprKind::Block(stmts)
+      return Val::Const(Const::Nil) if stmts.empty?
+      if dv = copied_default!(stmts)
+        return dv
+      end
+      n = stmts.size
+      i = 0
+      stmts.each do |s|
+        statement!(s) if i < n - 1
+        i += 1
+      end
+      # A block whose value is discarded is Nil, whatever its last
+      # statement's type.
+      nil_ty = @hir.prim(Hir::Prim::Nil)
+      if e.ty == nil_ty && stmts[n - 1].ty != nil_ty
+        statement!(stmts[n - 1])
+        return Val::Const(Const::Nil)
+      end
+      value!(stmts[n - 1])
+    in Hir::ExprKind::And(a, b) then lv_and_or!(a.value, b.value, is_and: true, span: span)
+    in Hir::ExprKind::Or(a, b) then lv_and_or!(a.value, b.value, is_and: false, span: span)
+    in Hir::ExprKind::Not(x)
+      v = operand!(x.value, Use::Borrow)
+      temp_of!(Rvalue::Not(v), e.ty, span)
+    in Hir::ExprKind::Return(v) then lv_return!(v, span)
+    in Hir::ExprKind::Arena(arena, body) then arena_block!(arena, body.value, e.ty, span)
+    in Hir::ExprKind::Break(value, block)
+      if !block
+        lv_loop_jump!(is_break: true, span: span)
+      else
+        lv_break_block!(value, span)
+      end
+    in Hir::ExprKind::Next(value, block)
+      if !block
+        lv_loop_jump!(is_break: false, span: span)
+      else
+        lv_next_block!(value, span)
+      end
+    in Hir::ExprKind::Yield(args, muts) then yield_to!(args, muts, e.ty, span)
+    end
+  end
+
+  # The element type of an array literal's type (the type itself when it
+  # isn't an `Array`).
+  private def lv_elem(at : Ty) : Ty
+    case at
+    in Ty::Array(t) then t.value.clone
+    else
+      Program.same(at)
+    end
+  end
+
+  # `HK::Assign`: declaring or assigning a local.
+  private def lv_assign!(id : Hir::LocalId, v : Hir::Expr, span : Diagnostics::Span) : Val
+    # A name bound by a `case` pattern is a lent part of the matched
+    # value: it names that place (SPEC §6).
+    if pattern(id)
+      pv = value!(v)
+      case pv
+      in Val::Place(pp)
+        whole = loan(v)[0] == Loan::Param
+        p = lend_binding!(pp.clone, nil, span)
+        @b.param_names << p.local.index if whole
+        p.pattern = true
+        @b.scopes[@b.lex].map[id.index] = p.clone
+        return Val::Place(p)
+      else
+      end
+    end
+    # A variable bound in a condition to a lent value is lent too: it
+    # names the same place (SPEC §4).
+    bound : Val? = nil
+    if binding(id) && is_index(v)
+      bound = Val::Place(index_snapshot!(v))
+    elsif binding(id)
+      bound = value!(v)
+    end
+    if bv = bound
+      case bv
+      in Val::Place(bp)
+        p = bp.clone
+        lentish = p.lent || borrowed(p.local) || LowerCall.is_place_expr(v)
+        # A copy type is copied into the name itself, so the name is the
+        # one messages and `rain dev` show.
+        if lentish && @b.locals[p.local.index].kind != LocalKind::Lent && is_copy(place_ty(p))
+          return lv_assign_tail!(id, Operand::Copy(p), span)
+        end
+        # Any other place is lent: a variable, a parameter or `self`
+        # (owned or borrowed), a part of one, or a value that's lent
+        # already. Only a temporary, such as a call's result, is moved
+        # into the name (SPEC §4, decided 2026-10-30).
+        if lentish
+          name = @b.scopes[@b.lex].hir_locals[id.index].name
+          whole = loan(v)[0] == Loan::Param
+          lp = lend_binding!(p, name, span)
+          @b.param_names << lp.local.index if whole
+          @b.scopes[@b.lex].map[id.index] = lp.clone
+          # Lent from a temporary the condition made: it lives to the end
+          # of the statement (SPEC §4, Q23a). A copy-type value is already
+          # a copy.
+          if !is_copy(place_ty(lp))
+            if root = lent_root(lp)
+              @b.binding_roots << root
+            end
+          end
+          return Val::Place(lp)
+        end
+        return lv_assign_tail!(id, adapt(Val::Place(p), Use::Consume, LowerCall.value_span(v)), span)
+      in Val::Const(c)
+        return lv_assign_tail!(id, adapt(Val::Const(c.clone), Use::Consume, LowerCall.value_span(v)), span)
+      end
+    end
+    # A name for a lent value, or for a borrowed parameter or a part of one:
+    # a view of it (SPEC §4).
+    if lp = lent_view!(id, v, span)
+      return Val::Place(lp)
+    end
+    # Named a lent value in another branch: this one goes in its own
+    # storage, never in that value.
+    if own = @b.scopes[@b.lex].storage.delete!(id.index)
+      @b.scopes[@b.lex].map[id.index] = own
+    end
+    # A variable lives at the arena depth of its first assignment; a value
+    # assigned to it later is made there (SPEC §10).
+    target = local(id)
+    l = target.local.index
+    if @b.assigned.add!(l) && target.fields.empty? && @b.locals[l].kind == LocalKind::Var
+      @b.regions[l] = @b.arena_depth
+    end
+    r = region_of(target)
+    saved = region_enter!(r, span)
+    op = operand!(v, Use::Consume)
+    region_leave!(saved, span)
+    lv_assign_tail!(id, op, span)
+  end
+
+  # The end of `HK::Assign`: the operand assigned to the local.
+  private def lv_assign_tail!(id : Hir::LocalId, own op : Operand, span : Diagnostics::Span) : Val
+    place = local(id)
+    assign!(place.clone, Rvalue::Use(op), span)
+    Val::Place(place)
+  end
+
+  # `p.call(args)` and `p.call_catching(args)`.
+  private def lv_proc_call!(e : Hir::Expr, recv : Hir::Expr, args : Array(Hir::Expr), catching : Bool, span : Diagnostics::Span) : Val
+    d = -1_i64
+    case bty!(recv.ty)
+    in Ty::Dyn(x) then d = x
+    else
+      panic("a proc is an interface value")
+    end
+    ops = [operand!(recv, Use::Borrow)]
+    callee = Callee::Dyn(d, 0)
+    if @b.check
+      callee = Callee::Check
+    elsif catching
+      # The value is the proc's or a `Panic` (SPEC §7).
+      panic_struct = -1_i64
+      case bty!(e.ty)
+      in Ty::Union(ms)
+        ms.each do |m|
+          if panic_struct < 0
+            case m
+            in Ty::Struct(s)
+              panic_struct = s if @out.structs[s].name == "Panic"
+            else
+            end
+          end
+        end
+      else
+        panic("`call_catching`'s value is a union")
+      end
+      panic("`call_catching`'s value includes `Panic`") if panic_struct < 0
+      callee = Callee::DynCatch(d, panic_struct)
+    end
+    # A proc may keep what it's given where its captures live, outside
+    # any arena block here (see `may_share`).
+    saved = region_enter!(0, span)
+    muts = [] of Bool
+    case recv.ty
+    in Hir::Ty::Proc(p) then muts = @hir.procs[p.index].muts.clone
+    else
+      panic("a proc")
+    end
+    args.each_with_index { |a, i| ops << operand!(a, muts[i] ? Use::Mutate : Use::Borrow) }
+    out = temp_of!(Rvalue::Call(callee, ops), e.ty, span)
+    region_leave!(saved, span)
+    out
+  end
+
+  # `if`.
+  private def lv_if!(e : Hir::Expr, cond : Hir::Expr, then_expr : Hir::Expr, els : Box(Hir::Expr)?, span : Diagnostics::Span) : Val
+    yes = known_condition!(cond)
+    if yes.is_a?(Bool)
+      return value!(then_expr) if yes
+      return Val::Const(Const::Nil) if els.nil?
+      return value!(els.value)
+    end
+    ty = bty!(e.ty)
+    result = temp!(ty)
+    base = @b.extended.size
+    c : {Operand, Array(Local)}? = nil
+    c = condition!(cond) if !LowerCall.short_circuits(cond)
+    then_b = new_block!(span)
+    else_b = new_block!(span)
+    join = new_block!(span)
+    if cc = c
+      set_term!(Terminator::If(cc[0].clone, then_b, else_b), span)
+      cc[1].each { |t| @b.extended << t }
+    elsif jk = condition_jumps!(cond, then_b, else_b, span)
+      jk.each { |t| @b.extended << t }
+    end
+    switch_to!(then_b)
+    v = operand!(then_expr, Use::Consume)
+    push!(Statement::Assign(Place.local(result), Rvalue::Use(v)), then_expr.span)
+    set_term!(Terminator::Goto(join), span)
+    switch_to!(else_b)
+    w = Operand::Const(Const::Nil)
+    if x = els
+      w = operand!(x.value, Use::Consume)
+    end
+    push!(Statement::Assign(Place.local(result), Rvalue::Use(w)), span)
+    set_term!(Terminator::Goto(join), span)
+    switch_to!(join)
+    # The condition's kept temporaries end with the statement: after every
+    # branch, an `elsif`'s too (SPEC §4, Q23a).
+    kept = [] of Local
+    i = base
+    while i < @b.extended.size
+      kept << @b.extended[i]
+      i += 1
+    end
+    @b.extended.resize!(base, Local.new(0))
+    drop_kept!(kept, cond.span)
+    Val::Place(Place.local(result))
+  end
+
+  # `&&` and `||`.
+  private def lv_and_or!(a : Hir::Expr, b : Hir::Expr, is_and : Bool, span : Diagnostics::Span) : Val
+    bool_ty = Ty::Prim(Prim::Bool)
+    result = temp!(bool_ty)
+    l = operand!(a, Use::Borrow)
+    push!(Statement::Assign(Place.local(result), Rvalue::Use(l)), a.span)
+    rhs_b = new_block!(span)
+    join = new_block!(span)
+    cond = Operand::Copy(Place.local(result))
+    if is_and
+      set_term!(Terminator::If(cond, rhs_b, join), span)
+    else
+      set_term!(Terminator::If(cond, join, rhs_b), span)
+    end
+    switch_to!(rhs_b)
+    r = operand!(b, Use::Borrow)
+    push!(Statement::Assign(Place.local(result), Rvalue::Use(r)), b.span)
+    set_term!(Terminator::Goto(join), span)
+    switch_to!(join)
+    Val::Place(Place.local(result))
+  end
+
+  # `return`.
+  private def lv_return!(v : Box(Hir::Expr)?, span : Diagnostics::Span) : Val
+    # Returned values outlive every arena block in this body.
+    base = @b.scopes[@b.lex].arena_base
+    op = Operand::Const(Const::Nil)
+    if x = v
+      returned!(x.value)
+      saved = region_enter!(base, span)
+      op = operand!(x.value, Use::Consume)
+      region_leave!(saved, span)
+    end
+    i = base
+    while i < @b.arena_depth
+      push!(Statement::ArenaLeave, span)
+      i += 1
+    end
+    if fe = @b.fiber_errs.clone
+      if @b.scopes[@b.lex].ret.nil?
+        rty = bty!(fe[0])
+        r = temp!(rty)
+        push!(Statement::Assign(Place.local(r), Rvalue::Use(op)), span)
+        fail_if_error!(Place.local(r), fe[0], fe[1], span)
+        op = Operand::Move(Place.local(r), span)
+      end
+    end
+    ret!(op, span)
+    Val::Const(Const::Nil)
+  end
+
+  # `break` and `next` in a loop.
+  private def lv_loop_jump!(is_break : Bool, span : Diagnostics::Span) : Val
+    n = @b.scopes[@b.lex].loops.size
+    panic("checked: inside a loop") if n == 0
+    last = @b.scopes[@b.lex].loops[n - 1]
+    target = is_break ? last[1] : last[0]
+    # Leaving `if` statements inside the loop: their kept temporaries end
+    # here (SPEC §4, Q23a).
+    drop_kept!(lv_kept_since(last[2]), span)
+    terminate!(Terminator::Goto(target), span)
+    Val::Const(Const::Nil)
+  end
+
+  # `next` in a block.
+  private def lv_next_block!(value : Box(Hir::Expr)?, span : Diagnostics::Span) : Val
+    panic("checked: inside a block") if @b.runs.empty?
+    nx = @b.runs[@b.runs.size - 1].next_to
+    base = @b.runs[@b.runs.size - 1].extended
+    res = nx[0]
+    after = nx[1]
+    if v = value
+      if r = res
+        op = operand!(v.value, Use::Consume)
+        push!(Statement::Assign(Place.local(r), Rvalue::Use(op)), span)
+      else
+        statement!(v.value)
+      end
+    end
+    drop_kept!(lv_kept_since(base), span)
+    terminate!(Terminator::Goto(after), span)
+    Val::Const(Const::Nil)
+  end
+
+  # The kept temporaries made since `base` of `Builder#extended`.
+  private def lv_kept_since(base : Int64) : Array(Local)
+    out = [] of Local
+    i = base
+    i = @b.extended.size if i > @b.extended.size
+    while i < @b.extended.size
+      out << @b.extended[i]
+      i += 1
+    end
+    out
+  end
+
+  # `break` in a block.
+  private def lv_break_block!(value : Box(Hir::Expr)?, span : Diagnostics::Span) : Val
+    panic("checked: inside a block") if @b.runs.empty?
+    call = @b.runs[@b.runs.size - 1].call
+    op = Operand::Const(Const::Nil)
+    if v = value
+      op = operand!(v.value, Use::Consume)
+    end
+    push!(Statement::Assign(Place.local(call[0]), Rvalue::Use(op)), span)
+    hand_back!(call[2], span)
+    drop_from!(call[2], DropReason::Exit, span)
+    terminate!(Terminator::Goto(call[1]), span)
+    Val::Const(Const::Nil)
+  end
+end

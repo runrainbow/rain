@@ -1,0 +1,189 @@
+require "./bytes"
+
+# What a call that can fail returns when it does. `kind` says which part
+# failed; `code` and `sql_state` are the server's when it sent an error of
+# its own (`server?`), else 0 and "". The connection still works after a
+# `Server`, `Usage` or `Value` error, and after a `TooLarge` for what
+# wasn't sent or didn't fit `query_all!`; after the others it doesn't
+# (`Connection#usable?`).
+#
+# No message holds a password, and text that came from the server has its
+# control characters replaced and its length limited.
+#
+# ```rain
+# require "mysql"
+#
+# e = Mysql::Options.parse("http://localhost")
+# if e.is_a?(Mysql::MysqlError)
+#   e.kind == Mysql::MysqlError::Kind::Usage # => true
+#   e.server? # => false
+# end
+# ```
+struct MysqlError
+  include Error
+
+  private(drop) new
+
+  # What went wrong: the server refused (`Server`), it couldn't be reached
+  # (`Connect`), the connection broke (`Io`) or took too long (`Timeout`),
+  # TLS failed (`Tls`), logging in isn't possible or safe (`Auth`), the
+  # server's bytes make no sense (`Protocol`), a limit was passed
+  # (`TooLarge`), the call was wrong (`Usage`), or a value isn't what was
+  # asked for (`Value`).
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # Mysql::MysqlError::Kind::Timeout.to_s # => "Timeout"
+  # ```
+  enum Kind
+    Server
+    Connect
+    Io
+    Timeout
+    Tls
+    Auth
+    Protocol
+    TooLarge
+    Usage
+    Value
+  end
+
+  # Which part failed.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("mysql://localhost?port=1")
+  # e.is_a?(Mysql::MysqlError) && e.kind == Mysql::MysqlError::Kind::Usage # => true
+  # ```
+  getter kind : Kind
+  # The server's error number, such as 1062 for a duplicate key; 0 for
+  # errors that aren't the server's.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("nonsense")
+  # e.is_a?(Mysql::MysqlError) && e.code == 0 # => true
+  # ```
+  getter code : Int64
+  # The five characters of the server's SQLSTATE, such as "23000"; ""
+  # for errors that aren't the server's.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("nonsense")
+  # e.is_a?(Mysql::MysqlError) && e.sql_state.empty? # => true
+  # ```
+  getter sql_state : String
+  # What happened, in words.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("nonsense")
+  # e.is_a?(Mysql::MysqlError) && !e.message.empty? # => true
+  # ```
+  getter message : String
+
+  private(drop) def self.of(kind : Kind, own message : String) : MysqlError = MysqlError.new(kind, 0, "", message)
+
+  private(drop) def self.protocol(own message : String) : MysqlError = MysqlError.of(Kind::Protocol, message)
+
+  private(drop) def self.usage(own message : String) : MysqlError = MysqlError.of(Kind::Usage, message)
+
+  # An error a socket or file call gave, `what` naming the step.
+  private(drop) def self.from_io(kind : Kind, what : String, e : IoError) : MysqlError
+    return MysqlError.of(Kind::Timeout, "#{what}: timed out") if e.kind == IoError::Kind::TimedOut
+    MysqlError.of(kind, "#{what}: #{printable(e.message, 300)}")
+  end
+
+  # Whether the server sent this error, so `code` and `sql_state` are set.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("nonsense")
+  # e.is_a?(Mysql::MysqlError) && e.server? # => false
+  # ```
+  def server? : Bool = @kind == Kind::Server
+
+  # The message with what kind of error it is, for a log line.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # e = Mysql::Options.parse("nonsense")
+  # e.is_a?(Mysql::MysqlError) && e.to_s.starts_with?("MySQL usage error: ") # => true
+  # ```
+  def to_s : String
+    label = case @kind
+            in Kind::Server then @sql_state.empty? ? "server error #{@code}" : "server error #{@code} (#{@sql_state})"
+            in Kind::Connect then "connect error"
+            in Kind::Io then "connection error"
+            in Kind::Timeout then "timeout"
+            in Kind::Tls then "TLS error"
+            in Kind::Auth then "login error"
+            in Kind::Protocol then "protocol error"
+            in Kind::TooLarge then "size limit"
+            in Kind::Usage then "usage error"
+            in Kind::Value then "value error"
+            end
+    "MySQL #{label}: #{@message}"
+  end
+end
+
+# Up to `limit` characters of the `size` bytes of `data` from `from`, fit
+# to be printed. Only that much is made into text, however much there is: a
+# character has at most 4 bytes, and one more than `limit` shows that
+# there's more.
+private def shown(data : Array(UInt8), from : Int64, size : Int64, limit : Int64) : String
+  room = (limit + 1) * 4
+  printable(String.from_bytes(data, from, size < room ? size : room), limit)
+end
+
+# `text` fit for a terminal or a log line: at most `limit` characters, with
+# control characters, line breaks and the invisible characters that reorder
+# or hide text replaced.
+private def printable(text : String, limit : Int64) : String
+  out = ""
+  kept = 0
+  text.each_char do |c|
+    return out + "..." if kept == limit
+    n = c.ord
+    if n == 9 || n == 10 || n == 13
+      out << " "
+    elsif n < 32 || (n >= 127 && n < 160) || (n >= 0x200B && n <= 0x200F) || (n >= 0x2028 && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF
+      out << "?"
+    else
+      out << c.to_s
+    end
+    kept += 1
+  end
+  out
+end
+
+# The error a message starting with 0xFF holds, `scan` being after that,
+# without `secret`, in case the server repeats it. That's only looked for
+# in a login's messages, which are small, and in the whole text: half of a
+# secret at a cut wouldn't be found.
+private def server_error(data : Array(UInt8), own scan : Scan, secret : String = "") : MysqlError
+  walk = scan
+  code = walk.int!(data, 2)
+  return MysqlError.protocol("the server sent an error that can't be read") if walk.failed
+  state = ""
+  # An error sent before the login has no state.
+  if walk.rest >= 6 && data[walk.at] == 35_u8
+    state = String.from_bytes(data, walk.at + 1, 5)
+    state = "" if state.bytes.any? { |b| b < 48_u8 || b > 90_u8 }
+    walk.skip!(6)
+  end
+  text = if secret.empty?
+           shown(data, walk.at, walk.rest, 512)
+         else
+           printable(String.from_bytes(data, walk.at, walk.rest).gsub(secret, "***"), 512)
+         end
+  MysqlError.new(MysqlError::Kind::Server, code, state, text)
+end

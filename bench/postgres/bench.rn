@@ -1,0 +1,145 @@
+# The PostgreSQL driver, one task a run: `bench TASK FOLDER PORT ROUNDS`,
+# FOLDER being the Unix socket's. Prints the task's seconds and a checksum
+# of what it read, which `run.py` compares between runs.
+require "postgres"
+
+alias Outcome = Int64 | Postgres::PostgresError | Cancelled
+
+def options(folder : String, port : Int64, tls : String) : Postgres::Options
+  o = Postgres::Options.new(socket: folder.clone, port: port, user: "bench", password: "bench", database: "postgres", io_timeout: 120.seconds)
+  if !tls.empty?
+    o.socket = nil
+    o.host = "localhost"
+    o.ssl_mode = Postgres::SslMode::VerifyIdentity
+    o.ssl_ca = tls.clone
+  end
+  o
+end
+
+# A new connection each time: the login and the close.
+def connects(o : Postgres::Options, n : Int64) : Outcome
+  i = 0
+  while i < n
+    c = try Postgres.connect(o)
+    c.close!
+    i += 1
+  end
+  n
+end
+
+def pings(mut c : Postgres::Connection, n : Int64) : Outcome
+  i = 0
+  while i < n
+    try c.ping!
+    i += 1
+  end
+  n
+end
+
+# One row by its key, through a statement prepared once.
+def points(mut c : Postgres::Connection, n : Int64) : Outcome
+  s = try c.prepare!("select id, name, score from people where id = $1")
+  sum = 0
+  i = 0
+  while i < n
+    try c.execute!(s, [i * 7919 % 200_000 + 1] of Postgres::Value)
+    while row = try c.next_row!
+      sum += try (row.int64(0)) + (try row.string(1)).bytesize
+    end
+    i += 1
+  end
+  sum
+end
+
+# The same without preparing it, as `query!` does.
+def queries(mut c : Postgres::Connection, n : Int64) : Outcome
+  sum = 0
+  i = 0
+  while i < n
+    try c.query!("select id, name, score from people where id = $1", [i * 7919 % 200_000 + 1] of Postgres::Value)
+    while row = try c.next_row!
+      sum += try (row.int64(0)) + (try row.string(1)).bytesize
+    end
+    i += 1
+  end
+  sum
+end
+
+# Every column of every row.
+def scan(mut c : Postgres::Connection, n : Int64) : Outcome
+  sum = 0
+  i = 0
+  while i < n
+    try c.query!("select id, name, score, made, note from people")
+    while row = try c.next_row!
+      sum += try (row.int64(0)) + (try row.string(1)).bytesize + (try row.float64(2)).to_i64
+      sum += (try row.string(3)).bytesize
+      if note = try row.string_or_nil(4)
+        sum += note.bytesize
+      end
+    end
+    i += 1
+  end
+  sum
+end
+
+# The rows read and dropped: what the wire and the checks cost.
+def discards(mut c : Postgres::Connection, n : Int64) : Outcome
+  i = 0
+  while i < n
+    try c.exec!("select id, name, score, made, note from people")
+    i += 1
+  end
+  n
+end
+
+# Rows added one statement at a time, 30 in a transaction.
+def inserts(mut c : Postgres::Connection, n : Int64) : Outcome
+  s = try c.prepare!("insert into scratch (name, score, note) values ($1, $2, $3)")
+  sum = 0
+  i = 0
+  while i < n
+    try c.exec!("begin") if i % 30 == 0
+    r = try c.execute!(s, ["person #{i}", i.to_f64 / 4.0, nil] of Postgres::Value)
+    sum += r.affected_rows
+    i += 1
+    try c.exec!("commit") if i % 30 == 0
+  end
+  sum
+end
+
+def run(task : String, o : Postgres::Options, n : Int64) : Outcome
+  return connects(o, n) if task == "connect" || task == "connect_tls"
+  c = try Postgres.connect(o)
+  r = case task
+      when "ping" then try pings(mut c, n)
+      when "point" then try points(mut c, n)
+      when "query" then try queries(mut c, n)
+      when "scan" then try scan(mut c, n)
+      when "discard" then try discards(mut c, n)
+      when "insert" then try inserts(mut c, n)
+      else
+        -1
+      end
+  c.close!
+  r
+end
+
+def main : Nil
+  args = Os.args
+  task = args[0]
+  o = options(args[1], args[2].to_i64 || 5432, args.size > 4 ? args[4] : "")
+  rounds = args[3].to_i64 || 1
+  out = ""
+  took = Time.measure do
+    r = run(task, o, rounds)
+    out = case r
+          in Int64 then r.to_s
+          in Postgres::PostgresError then "error: #{r}"
+          in Cancelled then "error: cancelled"
+          end
+  end
+  puts "#{took.total_seconds} #{out}"
+end
+
+main

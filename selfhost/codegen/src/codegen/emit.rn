@@ -1,0 +1,96 @@
+# crates/codegen_llvm/src/emit.rs: LLVM IR text to object code, through
+# LLVM's C API (selfhost/llvm, where inkwell's calls are made in the same
+# order: `Llvm::Compiler.compile`). Here are emit.rs's choices: the
+# passes, the CPU, the code generation level, stack probes, sections.
+# Rust's `Phases` is `Llvm::Phases` (nanoseconds).
+
+require "llvm"
+
+# How to compile (Rust's `emit::Options`).
+#
+# ```rain
+# o = Options.new(dev: true)
+# o.triple.nil? # => true
+# ```
+@[Derive(Clone, Eq)]
+struct Options
+  # Instrument with AddressSanitizer (link with `-fsanitize=address`).
+  property sanitize_address : Bool = false
+  # Target triple; nil for LLVM's default for the host. The driver passes
+  # the C compiler's, so objects match what the linker expects.
+  property triple : String? = nil
+  # The dev flavor (`rain dev`, `--fast`): lightly optimized (`-O1`), and
+  # every function reached through a slot that a patch can change.
+  property dev : Bool = false
+  # With `dev`: frame tables, safe points and vtable indexes for `rain dev
+  # --api`.
+  property inspect : Bool = false
+  # With `dev`: panic sites relative to their function's start.
+  property relative_sites : Bool = false
+  # `panic: abort`: no landing pads or unwind tables (SPEC §7).
+  property panic_abort : Bool = false
+end
+
+# emit.rs's constants and functions.
+module Emit
+  # The dev flavor's passes, with codegen at `-O1` too. Part of the cache
+  # key.
+  DEV_PASSES = "default<O1>"
+
+  # Release builds' passes: `-O3`, as `rustc -C opt-level=3` and `clang
+  # -O3` run. Part of the cache key.
+  RELEASE_PASSES = "default<O3>"
+
+  # The CPU objects are compiled for: the one `clang` and `rustc` pick for
+  # the triple. Apple's arm64 Macs all have at least an M1; elsewhere
+  # LLVM's default for the triple (an empty name). Fixed per triple, so
+  # builds stay the same on any machine.
+  #
+  # ```rain
+  # Emit.target_cpu("arm64-apple-macosx15.0.0") # => "apple-m1"
+  # Emit.target_cpu("x86_64-unknown-linux-gnu") # => ""
+  # ```
+  def self.target_cpu(triple : String) : String
+    apple = triple.starts_with?("arm64-apple") || triple.starts_with?("aarch64-apple")
+    return "apple-m1" if apple && (triple.includes?("macos") || triple.includes?("darwin"))
+    ""
+  end
+
+  # LLVM's default target triple for the host.
+  def self.target_triple : String = Llvm::Compiler.default_triple
+
+  # Whether `triple` makes ELF objects (Linux, the BSDs).
+  #
+  # ```rain
+  # Emit.is_elf("x86_64-unknown-linux-gnu") # => true
+  # ```
+  def self.is_elf(triple : String) : Bool = Llvm::Compiler.elf?(triple)
+
+  # What `Llvm::Compiler.compile` is told for `opts`: emit.rs's
+  # `machine` and `compile_timed`'s choices.
+  def self.settings(opts : Options) : Llvm::Settings
+    given = ""
+    if t = opts.triple
+      given = t
+    end
+    triple = Llvm::Compiler.machine_triple(given)
+    passes = opts.dev ? DEV_PASSES : RELEASE_PASSES
+    passes = "default<O1>,asan" if opts.sanitize_address
+    dump = ""
+    if d = ENV["RAIN_DUMP_OPT_IR"]?
+      dump = d
+    end
+    Llvm::Settings.new(triple: triple, cpu: Emit.target_cpu(triple), opt_level: opts.dev ? 1_i32 : 2_i32, passes: passes, stack_probes: !triple.includes?("wasm"), sanitize_address: opts.sanitize_address, sections: Emit.is_elf(triple) && !opts.dev, dump_dir: dump)
+  end
+
+  # Optimizes one unit's IR and returns the object file's bytes. An error
+  # here is a compiler bug (the IR didn't parse or verify).
+  def self.compile(ir : String, name : String, opts : Options) : Array(UInt8) | Llvm::CompileError
+    Llvm::Compiler.compile(ir, name, Emit.settings(opts))
+  end
+
+  # Like `compile`, and how long each step took.
+  def self.compile_timed(ir : String, name : String, opts : Options) : {Array(UInt8), Llvm::Phases} | Llvm::CompileError
+    Llvm::Compiler.compile_timed(ir, name, Emit.settings(opts))
+  end
+end

@@ -1,0 +1,94 @@
+# timeout: 120
+# HTTP over a Unix domain socket, as Docker's and Firecracker's APIs are
+# served: `Http::Server#serve_unix` and `Http::Client.unix`, with GET, PUT
+# with a JSON body, a 404 and a kept connection; a `host` header given by
+# the caller; a client whose socket has no server; and `listen_unix`,
+# which deletes its socket file when it's cancelled.
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status} #{r.body}"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+def or_none(s : String?) : String
+  if t = s
+    t.clone
+  else
+    "?"
+  end
+end
+
+def requests(path : String) : Stop
+  api = Http::Client.unix(path, timeout: 10.seconds)
+  puts show(api.get!("/v1.43/version"))
+  puts show(api.put!("/machine-config", "{\"vcpu_count\":2}", {"content-type" => "application/json"}))
+  puts show(api.get!("/missing"))
+  puts show(api.get!("/host", {"host" => "docker"}))
+  puts show(Http::Client.unix(path + ".none").get!("/"))
+  Stop.new
+end
+
+handler = ->(req : Http::Request) {
+  if req.path == "/v1.43/version"
+    Http::Response.text("{\"Version\":\"rain\",\"Host\":\"#{or_none(req.header("host"))}\"}")
+  elsif req.path == "/machine-config"
+    Http::Response.text("#{req.method} #{or_none(req.header("content-type"))} #{req.body}")
+  elsif req.path == "/host"
+    Http::Response.text(or_none(req.header("host")))
+  else
+    Http::Response.text("no page", 404)
+  end
+}
+def serve_api(server : Http::Server, path : String)
+  listener = UnixListener.bind(path, mode: 0o600)
+  if listener.is_a?(UnixListener)
+    r = scope(timeout: 60.seconds) do |s|
+      s.spawn { server.serve_unix(listener) }
+      s.spawn(path.clone) { |p| requests(p) }
+      nil
+    end
+    case r
+    in Stop then puts "stopped"
+    in Nil then puts "the server ended?"
+    in TimeoutError then puts "timed out"
+    end
+  end
+end
+
+server = Http::Server.new(handler)
+dir = File.tempname("rain-http-unix", nil)
+_ = Dir.mkdir(dir)
+path = File.join(dir.clone, "api.sock")
+serve_api(server, path)
+puts "the socket file is gone: #{!File.exists?(path)}"
+
+# listen_unix binds, serves until cancelled, and deletes the file.
+other = File.join(dir.clone, "other.sock")
+r2 = scope(timeout: 60.seconds) do |s|
+  s.spawn(other.clone) { |p| server.listen_unix(p) }
+  s.spawn(other.clone) do |p|
+    while !File.exists?(p)
+      _ = sleep(5.milliseconds)
+    end
+    puts show(Http::Client.unix(p).get!("/host"))
+    Stop.new
+  end
+  nil
+end
+puts r2.is_a?(Stop)
+puts "listen_unix's file is gone: #{!File.exists?(other)}"
+_ = Dir.delete(dir)

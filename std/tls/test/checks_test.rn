@@ -1,0 +1,225 @@
+# What each side checks of the other's certificate, one thing at a time.
+require "tls"
+require "./support"
+
+LEAF = ["-addext", "basicConstraints=critical,CA:FALSE"]
+
+# What a client that trusts the test authority says when it asks for
+# `hostname` and gets a certificate made with `args`.
+def client_says(name : String, args : Array(String), hostname : String, by : String = FIXTURES + "ca") : String
+  dir = scratch(name)
+  all = LEAF
+  all.concat!(args.clone)
+  certify(dir, name, all, by)
+  met = meet(serving(name, dir + "/"), trusting, hostname)
+  tidy(dir)
+  met.client.clone
+end
+
+def refused(why : String) : String = "TLS handshake failed: certificate verify failed (#{why})"
+
+test "the time a certificate is good for" do
+  san = ["-addext", "subjectAltName=DNS:x.test"]
+  past = san.clone
+  past.concat!(["-not_before", "20200101000000Z", "-not_after", "20210101000000Z"])
+  assert_eq(client_says("past", past, "x.test"), refused("certificate has expired"))
+  future = san.clone
+  future.concat!(["-not_before", "20400101000000Z", "-not_after", "20410101000000Z"])
+  assert_eq(client_says("future", future, "x.test"), refused("certificate is not yet valid"))
+  assert_eq(client_says("now", san, "x.test"), "connected")
+end
+
+test "who signed it" do
+  san = ["-addext", "subjectAltName=DNS:x.test"]
+  assert_eq(client_says("self", san, "x.test", by: ""), refused("self-signed certificate"))
+  assert_eq(client_says("other", san, "x.test", by: FIXTURES + "other-ca"), refused("unable to get local issuer certificate"))
+  # A certificate that's no authority signs another.
+  dir = scratch("leaf")
+  leaf = LEAF
+  leaf.concat!(["-addext", "subjectAltName=DNS:mine.test"])
+  certify(dir, "mine", leaf)
+  forged = LEAF
+  forged.concat!(["-addext", "subjectAltName=DNS:x.test"])
+  certify(dir, "forged", forged, by: dir + "/mine")
+  chain = text_in(dir + "/forged.pem") + text_in(dir + "/mine.pem")
+  server = context_of(Tls::Context.server)
+  ok(server.certificate_chain_pem!(chain))
+  ok(server.private_key!(dir + "/forged.key"))
+  met = meet(server, trusting, "x.test")
+  assert_eq(met.client, refused("invalid CA certificate"))
+  assert met.server.starts_with?("TLS handshake failed: ")
+  tidy(dir)
+end
+
+test "what it's for" do
+  san = ["-addext", "subjectAltName=DNS:x.test", "-addext"]
+  for_clients = san.clone
+  for_clients << "extendedKeyUsage=clientAuth"
+  assert_eq(client_says("clients", for_clients, "x.test"), refused("unsuitable certificate purpose"))
+  for_servers = san
+  for_servers << "extendedKeyUsage=serverAuth"
+  assert_eq(client_says("servers", for_servers, "x.test"), "connected")
+  # And the other way: a server refuses a client with a server's certificate.
+  dir = scratch("purpose")
+  certify(dir, "wrong", ["-addext", "extendedKeyUsage=serverAuth"])
+  certify(dir, "right", ["-addext", "extendedKeyUsage=clientAuth"])
+  server = serving("localhost")
+  server.verify_mode = Tls::VerifyMode::Peer
+  ok(server.ca_certificates!(FIXTURES + "ca.pem"))
+  wrong = trusting
+  ok(wrong.certificate_chain!(dir + "/wrong.pem"))
+  ok(wrong.private_key!(dir + "/wrong.key"))
+  assert_eq(meet(server, wrong, "localhost").server, refused("unsuitable certificate purpose"))
+  right = trusting
+  ok(right.certificate_chain!(dir + "/right.pem"))
+  ok(right.private_key!(dir + "/right.key"))
+  assert_eq(meet(server, right, "localhost").server, "connected")
+  tidy(dir)
+end
+
+test "a wildcard stands for one whole label" do
+  dir = scratch("wildcard")
+  wild = LEAF
+  wild.concat!(["-addext", "subjectAltName=DNS:*.x.test,DNS:w*.y.test,DNS:*.0.0.1,DNS:a.*.z.test"])
+  certify(dir, "wild", wild)
+  server = serving("wild", dir + "/")
+  client = trusting
+  assert_eq(meet(server, client, "a.x.test").client, "connected")
+  assert_eq(meet(server, client, "A.X.TEST").client, "connected")
+  ["a.b.x.test", "x.test", "ww.y.test", "w1.y.test", "a.b.z.test"].each do |name|
+    assert_eq(meet(server, client, name).client, refused("hostname mismatch"))
+  end
+  # Nothing in a name stands for an address.
+  assert_eq(meet(server, client, "127.0.0.1").client, refused("IP address mismatch"))
+  tidy(dir)
+end
+
+test "an address only counts as an address" do
+  as_name = ["-addext", "subjectAltName=DNS:127.0.0.1"]
+  assert_eq(client_says("asname", as_name, "127.0.0.1"), refused("IP address mismatch"))
+  as_common = ["-subj", "/CN=127.0.0.1"]
+  assert_eq(client_says("ascommon", as_common, "127.0.0.1"), refused("IP address mismatch"))
+  as_ip = ["-addext", "subjectAltName=IP:127.0.0.1,IP:::1"]
+  ["127.0.0.1", "127.0.0.1.", "::1", "[::1]", "0:0:0:0:0:0:0:1"].each do |host|
+    assert_eq(client_says("asip", as_ip, host), "connected")
+  end
+  assert_eq(client_says("asip", as_ip, "::2"), refused("IP address mismatch"))
+  # Mapped IPv4 is another address than the IPv4 one.
+  assert_eq(client_says("asip", as_ip, "::ffff:127.0.0.1"), refused("IP address mismatch"))
+end
+
+test "the common name never counts" do
+  assert_eq(client_says("common", ["-subj", "/CN=x.test"], "x.test"), refused("hostname mismatch"))
+  client = trusting(MYSQL_FIXTURES + "ca.pem")
+  server = serving("no_names", dir: MYSQL_FIXTURES)
+  assert_eq(meet(server, client, "localhost").client, refused("hostname mismatch"))
+  # Before and after this call, which used to matter.
+  client.alternative_names_only!
+  assert_eq(meet(server, client, "localhost").client, refused("hostname mismatch"))
+  assert_eq(meet(server, client, "localhost", verify_name: false).client, "connected")
+end
+
+test "names that can't be checked are refused before anything is sent" do
+  client = trusting
+  listener = listening
+  long = "#{"a" * 64}.test"
+  longer = "#{"abcdefg." * 32}test"
+  bad = [
+    "",
+    ".",
+    "..",
+    "x..",
+    "x.test..",
+    ".x.test",
+    "x..test",
+    "a b",
+    " x.test",
+    "x.test ",
+    "x.test\n",
+    "x\u0000.test",
+    "\u0000",
+    "x.test:443",
+    "127.0.0.1:443",
+    "[::1]:443",
+    "[::1",
+    "::1]",
+    "[127.0.0.1]",
+    "[]",
+    "[x.test]",
+    "fe80::1%en0",
+    "::g",
+    "1:2",
+    "127.1",
+    "2130706433",
+    "0x7f.1",
+    "0x7f000001",
+    "0177.0.0.1",
+    "256.0.0.1",
+    "1.2.3.4.5",
+    "x.123",
+    "x.0xff",
+    "*.x.test",
+    "*",
+    "x/y",
+    "user@x.test",
+    "http://x.test",
+    long,
+    longer,
+    "bücher.test",
+    "x.t\u{301}est",
+    "\u{202e}x.test",
+  ]
+  bad.each do |name|
+    tcp = TcpStream.connect("127.0.0.1", listener.port)
+    if tcp.is_a?(TcpStream)
+      served = listener.accept
+      said = say(Tls::Socket.client(tcp, client, name))
+      puts name.inspect unless said.starts_with?("Invalid hostname for TLS: \"")
+      assert said.starts_with?("Invalid hostname for TLS: \"")
+      assert said.bytes.none? { |b| b < 32_u8 }
+      assert said.size < 1300
+      # The connection ended without a byte.
+      if served.is_a?(TcpStream)
+        got = served.read_bytes(10, deadline: soon)
+        assert got.is_a?(Array(UInt8)) && got.empty?
+      end
+    end
+  end
+  hint = say(Tls::Socket.client(connected(listener), client, "bücher.test"))
+  assert hint.includes?("xn--")
+end
+
+test "a client that checks must say whom it wants" do
+  listener = listening
+  said = say(Tls::Socket.client(connected(listener), trusting, nil))
+  assert_eq(said, "TLS needs the server's host name to check its certificate: pass the host, or verify_name: false to check only that the certificate is trusted")
+  # Without a name to check, trust is still checked.
+  assert_eq(meet(serving("untrusted"), trusting, nil, verify_name: false).client, refused("unable to get local issuer certificate"))
+  assert_eq(meet(serving("localhost"), trusting, nil, verify_name: false).client, "connected")
+  # A bad name is refused even where nothing is checked: it can't be sent.
+  careless = trusting
+  careless.verify_mode = Tls::VerifyMode::None
+  assert say(Tls::Socket.client(connected(listener), careless, "a b")).starts_with?("Invalid hostname")
+  assert_eq(meet(serving("untrusted"), careless, "x.test").client, "connected")
+end
+
+test "a weak key or signature isn't accepted" do
+  dir = scratch("weak")
+  out = "#{dir}/weak"
+  # A 1,024-bit key is refused where it's loaded.
+  _ = run_openssl(["req", "-x509", "-newkey", "rsa:1024", "-nodes", "-subj", "/CN=weak", "-addext", "subjectAltName=DNS:weak.test", "-CA", FIXTURES + "ca.pem", "-CAkey", FIXTURES + "ca.key", "-out", out + ".pem", "-keyout", out + ".key"], "")
+  r = Tls::Context.server(out + ".pem", out + ".key")
+  assert r.is_a?(Tls::TlsError)
+  assert_eq(r.message, "Loading the private key failed: ee key too small") if r.is_a?(Tls::TlsError)
+  tidy(dir)
+end
+
+test "a server and a client can't be mixed up" do
+  listener = listening
+  server = serving("localhost")
+  assert_eq(say(Tls::Socket.client(connected(listener), server, "localhost")), "TLS needs a client's context to connect to a server, not a server's")
+  assert_eq(say(Tls::Socket.server(connected(listener), trusting)), "TLS needs a server's context to accept a client, not a client's")
+  mixed = trusting
+  server.on_server_name!(->(name : String) : Tls::Context? { mixed.share })
+  assert_eq(meet(server, trusting, "localhost").server, "TLS needs a server's context for the name a client asks for, not a client's")
+end

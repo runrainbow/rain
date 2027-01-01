@@ -1,0 +1,298 @@
+require "./entry"
+require "./path"
+
+private CHUNK = 262_144
+
+# `Os.open_write`'s flags: make the file, and fail if anything is there.
+private NEW_FILE = 2 | 8
+
+# Copies a file's bytes and permissions to `target`: a file that isn't there
+# yet if `fresh` (anything there, even a dangling link, is then an error),
+# else one that is.
+private def copy_file(source : Entry, target : String, fresh : Bool) : IoError?
+  return source.refusal("neither a file, a folder nor a link") if source.type != File::Type::File
+  input = Os.open_read(source.path)
+  return failure(input, "Error opening file", source.path) if input < 0
+  output = Os.open_write(target, fresh ? NEW_FILE : 0, source.permissions)
+  if output < 0
+    _ = Os.fd_close(input)
+    return failure(output, "Error opening file", target)
+  end
+  # What was opened stays open whatever happens to the path, so once the
+  # path is seen to be right, so is `input`. Permissions come before the
+  # contents, so that these are never more readable than in the source.
+  failed = source.still_there || keep_permissions(source, target, follow: !fresh) || pour(input, output, source.path, target)
+  _ = Os.fd_close(input)
+  # Some disks report a failed write only here.
+  closed = Os.fd_close(output)
+  failed = failed || failure(closed, "Error writing file", target)
+  _ = Os.delete(target) if fresh && !failed.nil?
+  failed
+end
+
+# Gives `target` the source's permissions, when the umask or an earlier file
+# left it with others.
+private def keep_permissions(source : Entry, target : String, follow : Bool) : IoError?
+  made = try Entry.of(target, follow: follow)
+  return made.refusal("not a file") if made.type != source.type
+  return nil if made.permissions == source.permissions
+  failure(Os.chmod(target, source.permissions), "Error changing permissions", target)
+end
+
+# Copies all of `input` to the start of `output`, then cuts off what an
+# older, longer file had after it. Cutting last, not first, means that even
+# if both were one file after all, it would keep its contents.
+private def pour(input : Int64, output : Int64, from : String, to : String) : IoError?
+  copied = 0
+  while true
+    bytes = Os.fd_read(input, CHUNK)
+    break if bytes.empty?
+    written = Os.fd_write(output, bytes)
+    return failure(written, "Error writing file", to) if written < 0
+    copied += written
+  end
+  return IoError.from_errno(Os.error, "Error reading file", from) if Os.error > 0
+  failure(Os.fd_truncate(output, copied), "Error writing file", to)
+end
+
+# Makes something under a temporary name beside `target`, by the block, then
+# renames it to `target`. So `target` is never half made, and a link there is
+# replaced, not followed. If either fails, what was made is removed and
+# `target` is as it was; the rename fails if a folder with anything in it is
+# there, or a folder in place of a file.
+private def put(target : String, & : String -> IoError?) : IoError?
+  temporary = File.join(File.dirname(target), ".copy-#{Random.secure_hex(8)}")
+  failed = yield(temporary)
+  failed = failed || failure(Os.rename(temporary, target), "Error replacing", target)
+  _ = Os.remove_tree(temporary) if !failed.nil?
+  failed
+end
+
+# A folder being copied.
+private struct Folder
+  getter from : Entry
+  getter to : Entry
+  # Whether it wasn't there before, so that its permissions are ours to set.
+  getter made : Bool
+
+  # Makes the folder `target` for `from`'s copy, or takes the one there. A
+  # new one is closed to others until `finish`.
+  def self.prepare(own from : Entry, target : String) : Folder | IoError
+    failed = failure(Os.mkdir(target, 0o700), "Error creating directory", target)
+    made = failed.nil?
+    return failed if !failed.nil? && failed.kind != IoError::Kind::AlreadyExists
+    to = try Entry.of(target, follow: false)
+    return to.refusal("in the way of a folder") if to.type != File::Type::Directory
+    Folder.new(from, to, made)
+  end
+
+  # Sets the permissions of a new folder, once everything is in it.
+  def finish : IoError?
+    return nil if !@made
+    @to.still_there || failure(Os.chmod(@to.path, @from.permissions), "Error changing permissions", @to.path)
+  end
+end
+
+# Copies whatever `source` is to `target`.
+private def copy_tree(own source : Entry, target : String) : IoError?
+  return put(target) { |temporary| copy_leaf(source, temporary) } if source.type != File::Type::Directory
+  # Folders found so far, each after the one it's in; the first `done`
+  # are copied. A list rather than recursion, so that a deep tree can't use
+  # up the stack.
+  folders = [try Folder.prepare(source, target)]
+  done = 0
+  while done < folders.size
+    found = try copy_folder(folders[done], folders[0].to)
+    folders.concat!(found)
+    done += 1
+  end
+  # Innermost first: a folder may lose the permission that lets us in.
+  folders.reverse_each { |folder| try folder.finish }
+  nil
+end
+
+# Copies the files and links in a folder, and gives the folders in it, made
+# but still empty. `top` is the folder the whole copy goes to.
+private def copy_folder(folder : Folder, top : Entry) : Array(Folder) | IoError
+  found = [] of Folder
+  names = Os.list_dir(folder.from.path)
+  return IoError.from_errno(Os.error, "Error reading directory", folder.from.path) if Os.error > 0
+  names.each do |name|
+    entry = try Entry.of(File.join(folder.from.path, name), follow: false)
+    target = File.join(folder.to.path, name)
+    # The entry was looked up through the folder's path, so it's only ours if
+    # that still leads to the folder.
+    try folder.from.still_there
+    try folder.to.still_there
+    # A new folder has only what was copied to it, so this is another name
+    # that the disk takes for the same (`A` and `a`).
+    return entry.refusal("two names in the folder are one where it's copied to") if folder.made && Entry.of(target, follow: false).is_a?(Entry)
+    if entry.type != File::Type::Directory
+      try put(target) { |temporary| copy_leaf(entry, temporary) || folder.from.still_there || folder.to.still_there }
+    elsif entry.same?(top)
+      return entry.refusal("the folder it's copied to")
+    else
+      found << try Folder.prepare(entry, target)
+    end
+  end
+  found
+end
+
+# Copies a file or a link to `target`, where there's nothing yet.
+private def copy_leaf(source : Entry, target : String) : IoError?
+  return copy_file(source, target, fresh: true) if source.type != File::Type::Symlink
+  File.symlink(try File.readlink(source.path), target)
+end
+
+# Whether copying `src_path`, link or not, to `target` would replace what's
+# copied: they're one file, or one is a link to the other. Two links to one
+# file are neither.
+private def same_place?(src_path : String, target : String) : Bool
+  is_same?(src_path, target, follow_first: false, follow_second: false) || is_same?(src_path, target, follow_first: true, follow_second: false) || is_same?(src_path, target, follow_first: false, follow_second: true)
+end
+
+private def is_same?(first : String, second : String, follow_first : Bool, follow_second : Bool) : Bool
+  a = Entry.of(first, follow: follow_first)
+  b = Entry.of(second, follow: follow_second)
+  a.is_a?(Entry) && b.is_a?(Entry) && a.same?(b)
+end
+
+private def onto_itself(src_path : String, target : String) : IoError
+  invalid("Error copying '#{shown(src_path)}' to '#{shown(target)}': they're the same file", src_path)
+end
+
+# An error if `target` would be somewhere in the folder `source`: if any of
+# the folders above it is that folder. Links and `..` in the path are
+# resolved first; comparing the folders rather than their names also finds
+# one that has several.
+private def refuse_inside(source : Entry, target : String) : IoError?
+  folder = try File.realpath(File.dirname(target))
+  while true
+    above = try Entry.of(folder, follow: false)
+    return invalid("Error copying '#{shown(source.path)}' to '#{shown(target)}': a folder can't be copied into itself", source.path) if above.same?(source)
+    up = File.dirname(folder)
+    return nil if up == folder
+    folder = up
+  end
+  nil
+end
+
+# `mv` between disks.
+private def move_by_copy(src_path : String, dest_path : String) : IoError?
+  bare = without_end_slashes(src_path)
+  source = try Entry.of(bare, follow: false)
+  try put(dest_path) { |temporary| copy_tree(source, temporary) }
+  # What was added in the meantime isn't in the copy, so it mustn't go.
+  try nothing_new(bare, dest_path)
+  failure(Os.remove_tree(bare), "Error deleting", src_path)
+end
+
+# An error if there's a name somewhere in `source` that `copy` doesn't have.
+private def nothing_new(source : String, copy : String) : IoError?
+  pairs = [[source.clone, copy.clone]]
+  while pair = pairs.pop!
+    entry = Entry.of(pair[0], follow: false)
+    next if entry.is_a?(IoError) || entry.type != File::Type::Directory
+    copied = Os.list_dir(pair[1]).to_set
+    Os.list_dir(pair[0]).each do |name|
+      path = File.join(pair[0], name)
+      return invalid("Error moving '#{shown(path)}': it was added after its folder was copied, so nothing was deleted", path) if !copied.includes?(name)
+      pairs << [path, File.join(pair[1], name)]
+    end
+  end
+  nil
+end
+
+# What the tests in `test/` can't bring about: something else at a path after
+# it was looked at, and a second disk.
+
+private def set_up
+  _ = Dir.mkdir_p("/tmp/src/sub")
+  _ = Dir.mkdir_p("/tmp/outside")
+  _ = File.write("/tmp/outside/a", "secret")
+  _ = File.write("/tmp/src/a", "a")
+  _ = File.write("/tmp/src/sub/a", "b")
+end
+
+private def look(path : String) : Entry
+  entry = Entry.of(path, follow: false)
+  entry.is_a?(Entry) ? entry : panic(entry.message)
+end
+
+private def swap_for_link(path : String, target : String)
+  _ = Os.rename(path, "/tmp/away")
+  assert(Os.symlink(target, path) == 0)
+end
+
+test "a file swapped for a link isn't copied" do
+  set_up
+  source = look("/tmp/src/a")
+  swap_for_link("/tmp/src/a", "/tmp/outside/a")
+  assert(copy_file(source, "/tmp/copy", fresh: true).is_a?(IoError))
+  assert(!File.exists?("/tmp/copy"))
+end
+
+test "a folder swapped for a link isn't copied" do
+  set_up
+  folder = Folder.prepare(look("/tmp/src/sub"), "/tmp/copy")
+  assert(folder.is_a?(Folder))
+  swap_for_link("/tmp/src/sub", "/tmp/outside")
+  assert(copy_folder(folder, look("/tmp/copy")).is_a?(IoError)) if folder.is_a?(Folder)
+  assert_eq(Dir.children("/tmp/copy"), [] of String)
+end
+
+test "nothing is written through a destination swapped for a link" do
+  set_up
+  folder = Folder.prepare(look("/tmp/src/sub"), "/tmp/copy")
+  swap_for_link("/tmp/copy", "/tmp/outside")
+  if folder.is_a?(Folder)
+    assert(copy_folder(folder, folder.to).is_a?(IoError))
+    assert(folder.finish.is_a?(IoError))
+  end
+  assert_eq(Dir.children("/tmp/outside"), ["a"])
+  assert_eq(File.read("/tmp/outside/a"), "secret")
+end
+
+test "a copy that meets itself stops" do
+  set_up
+  folder = Folder.prepare(look("/tmp/src"), "/tmp/copy")
+  assert(folder.is_a?(Folder) && copy_folder(folder, look("/tmp/src/sub")).is_a?(IoError))
+end
+
+test "moving by copying" do
+  set_up
+  _ = File.symlink("/tmp/outside", "/tmp/src/link")
+  _ = File.chmod("/tmp/src/sub", 0o700)
+  assert(move_by_copy("/tmp/src/", "/tmp/moved").nil?)
+  assert(!File.exists?("/tmp/src"))
+  assert_eq(File.read("/tmp/moved/sub/a"), "b")
+  assert_eq(File.readlink("/tmp/moved/link"), "/tmp/outside")
+  assert_eq(look("/tmp/moved/sub").permissions, 0o700)
+  assert_eq(File.read("/tmp/outside/a"), "secret")
+
+  assert(move_by_copy("/tmp/moved/a", "/tmp/a").nil?)
+  assert_eq(File.read("/tmp/a"), "a")
+  assert(move_by_copy("/tmp/moved/link", "/tmp/link").nil?)
+  assert(File.symlink?("/tmp/link"))
+  assert_eq(Dir.children("/tmp/outside"), ["a"])
+end
+
+test "a move that can't copy changes nothing" do
+  set_up
+  _ = Dir.mkdir_p("/tmp/full/x")
+  assert(move_by_copy("/tmp/src", "/tmp/full").is_a?(IoError))
+  _ = File.chmod("/tmp/src/sub/a", 0)
+  assert(move_by_copy("/tmp/src", "/tmp/moved").is_a?(IoError))
+  assert_eq(Dir.children("/tmp"), ["full", "outside", "src"])
+  assert_eq(Dir.children("/tmp/full"), ["x"])
+  assert_eq(Dir.children("/tmp/src"), ["a", "sub"])
+end
+
+test "what was added while a folder was copied isn't deleted" do
+  set_up
+  _ = Dir.mkdir_p("/tmp/copy/sub")
+  _ = File.write("/tmp/copy/a", "a")
+  assert(nothing_new("/tmp/src", "/tmp/copy").is_a?(IoError))
+  _ = File.write("/tmp/copy/sub/a", "b")
+  assert(nothing_new("/tmp/src", "/tmp/copy").nil?)
+end

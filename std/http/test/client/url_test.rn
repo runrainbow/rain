@@ -1,0 +1,219 @@
+# Which URLs are read, which aren't, and what's made of one: the host and
+# port through `from_url`, and what's asked for through a server.
+require "http"
+require "tls"
+require "./helper"
+
+# The host and port `url` was read as, and whether it's for TLS.
+def place(url : String) : String
+  c = Http::Client.from_url(url)
+  case c
+  in Http::Client then "#{c.tls.nil? ? "plain" : "tls"} #{c.host} #{c.port}"
+  in Http::ClientError then "error: #{c.message}"
+  in Tls::TlsError then "TLS: #{c.message}"
+  end
+end
+
+# What a server on 127.0.0.1 is asked for with each of `urls`, in which
+# HERE is its address and port.
+def targets(urls : Array(String)) : Array(String)
+  given = urls.clone
+  results = Channel(String).new(capacity: urls.size)
+  said = results.share
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      line = (take_request(conn) || "").split("\r\n")[0]
+      _ = conn.write("HTTP/1.1 200 OK\r\ncontent-length: #{line.bytesize}\r\n\r\n#{line}")
+      nil
+    },
+    ->(port : Int64) : Nil {
+      given.each do |url|
+        full = url.gsub("HERE", "127.0.0.1:#{port}")
+        seen = place(full)
+        # Only then is it asked for: a mistake in reading a URL mustn't
+        # make a test talk to someone else.
+        if seen == "plain 127.0.0.1 #{port}"
+          r = Http::Client.get(full)
+          seen = r.is_a?(Http::Response) ? r.body : show(r)
+        end
+        _ = said.send(seen)
+      end
+      nil
+    },
+  )
+  got = [] of String
+  urls.size.times do
+    one = results.receive
+    got << one if one.is_a?(String)
+  end
+  got
+end
+
+def bad(url : String, why : String)
+  c = Http::Client.from_url(url)
+  got = c.is_a?(Http::ClientError) ? c.message : "no ClientError"
+  panic("#{url.inspect} gave #{got}, not #{why.inspect}") if !got.includes?(why)
+end
+
+test "URLs programs read differently are errors" do
+  bad("http://good.example\\@evil.example/", "A URL's host can't hold a backslash")
+  bad("http:\\\\a.example/", "Not an http or https URL")
+  bad("http://a.example/\\..", "A URL can't hold a backslash")
+  bad("http://a.example/?\\", "A URL can't hold a backslash")
+  bad("http://a.example/#\\", "A URL can't hold a backslash")
+  ["\thttp://a.example/", "http://a.example/\r\nx: 1", "http://a.example\n/", "http://a\u0000.example/", "http://a.example/#\n", "http://u\r@a.example/", "http://u\tu@a.example/", "http://a.example/#\t", "http://a.example/\t"].each { |u| bad(u, "control characters") }
+  ["", "a.example", "//a.example/", "ftp://a.example/", "file:///etc/passwd", "http:/a.example/", "http:a.example", " http://a.example/", "httpx://a.example/", "http//a.example"].each { |u| bad(u, "Not an http or https URL") }
+  ["http://", "http:///a", "http://?a", "http://#a", "http://:80/", "http://u@/", "http://[::1", "http://[::1]80/", "http://[::1]@/", "http://::1/"].each { |u| bad(u, "Not a URL") }
+  ["http://[]/", "http://[127.0.0.1]/", "http://[::1%25lo0]/", "http://[v1.a]/", "http://[a.example]/", "http://[::1::]/"].each { |u| bad(u, "Not an IPv6 address") }
+  ["http://a.example:0/", "http://a.example:65536/", "http://a.example:+80/", "http://a.example:80:80/", "http://a.example:8 0/", "http://a.example:99999999999999999999/", "http://a.example:\u{ff18}0/", "http://[::1]:x/", "http://a:b:80/"].each { |u| bad(u, "Not a port in") }
+  ["http://a%2eexample/", "http://a.example%00/", "http://a\u{3002}example/", "http://a,b/", "http://a|b/", "http://<a>/", "http://a..b\u{200b}/", "http://a b.example/"].each { |u| bad(u, "Not a host name") }
+  ["http://a.example/é", "http://a.example/?é", "http://a.example/a b"].each { |u| bad(u, "A request target is visible ASCII") }
+  bad("http://u u@a.example/", "A URL can't hold a space")
+  bad("http://a.example/#a b", "A URL can't hold a space")
+end
+
+test "from_url keeps the host and port" do
+  c = Http::Client.from_url("https://u:p@[::1]:8443/ignored?x", deny_private: true)
+  if c.is_a?(Http::Client)
+    assert_eq(c.host, "::1")
+    assert_eq(c.port, 8443)
+    assert(!c.tls.nil?)
+    assert(c.deny_private)
+    assert_eq(c.max_body, 16_777_216)
+  else
+    panic("not a client")
+  end
+end
+
+test "the host and port of a URL" do
+  assert_eq(place("http://a.example"), "plain a.example 80")
+  assert_eq(place("HTTPS://A.example/B"), "tls A.example 443")
+  assert_eq(place("http://a.example:8080/b/c?d=e/f?g#h?i"), "plain a.example 8080")
+  assert_eq(place("http://a.example?q=1"), "plain a.example 80")
+  assert_eq(place("http://a.example#top"), "plain a.example 80")
+  assert_eq(place("http://a_b-c.example./"), "plain a_b-c.example. 80")
+  assert_eq(place("http://a.example:/"), "plain a.example 80")
+  assert_eq(place("https://a.example:00080/"), "tls a.example 80")
+  assert_eq(place("https://a.example:65535/"), "tls a.example 65535")
+  assert_eq(place("http://127.0.0.1:1/"), "plain 127.0.0.1 1")
+  assert_eq(place("http://[::1]/"), "plain ::1 80")
+  assert_eq(place("http://[2001:DB8::1.2.3.4]:81?q"), "plain 2001:DB8::1.2.3.4 81")
+end
+
+test "what's before the last @ isn't the host" do
+  assert_eq(place("http://user:pass@a.example/"), "plain a.example 80")
+  assert_eq(place("http://good.example@evil.example/"), "plain evil.example 80")
+  assert_eq(place("http://a@good.example:80@evil.example:81/"), "plain evil.example 81")
+  assert_eq(place("http://good.example/@evil.example/"), "plain good.example 80")
+  assert_eq(place("http://good.example?@evil.example/"), "plain good.example 80")
+  assert_eq(place("http://good.example#@evil.example/"), "plain good.example 80")
+end
+
+test "what's asked for" do
+  pairs = [
+    ["http://HERE", "/"],
+    ["HTTP://HERE/B", "/B"],
+    ["http://HERE/b/c?d=e/f?g#h?i", "/b/c?d=e/f?g"],
+    ["http://HERE?q=1", "/?q=1"],
+    ["http://HERE#top", "/"],
+    ["http://HERE/#é", "/"],
+    ["http://HERE//a/../b", "//a/../b"],
+    ["http://user:pass@HERE/a", "/a"],
+    ["http://good.example:80@HERE/a", "/a"],
+    ["http://HERE/@evil.example/", "/@evil.example/"],
+    ["http://HERE?@evil.example/", "/?@evil.example/"],
+    ["http://HERE#@evil.example/", "/"],
+  ]
+  got = targets(pairs.map { |p| p[0] })
+  assert_eq(got, pairs.map { |p| "GET #{p[1]} HTTP/1.1" })
+end
+
+# What URLs are made of after their host.
+MARKS = ["/", "?", "#", "@", ":", "\\", " ", "%", ".", "a", "=", "é", "\t", "//", "..", "http://"]
+
+property "what's asked for is what's between the host and the #" do |start : UInt8, picks : Array(UInt8)|
+  tail = MARKS[start.to_i64 % 3]
+  picks.each { |b| tail << MARKS[b.to_i64 % MARKS.size] }
+  want = tail.split("#")[0]
+  want = "/" + want if !want.starts_with?("/")
+  got = targets(["http://HERE" + tail])[0]
+  if tail.includes?("\\") || tail.includes?(" ") || tail.includes?("\t") || want.includes?("é")
+    got.starts_with?("error: ")
+  else
+    got == "GET #{want} HTTP/1.1"
+  end
+end
+
+fuzz "a URL" do |data : Array(UInt8)|
+  text = String.from_bytes(data)
+  ["http://#{text}", text].each do |url|
+    c = Http::Client.from_url(url)
+    if c.is_a?(Http::Client)
+      assert(c.port >= 1 && c.port <= 65_535)
+      # A name in plain ASCII, or an IPv6 address.
+      plain = !c.host.empty?
+      c.host.each_byte { |b| plain = false if b < 45_u8 || b > 122_u8 || b == 47_u8 || b == 64_u8 || b == 91_u8 || b == 92_u8 || b == 93_u8 }
+      assert(plain)
+      address = c.host.includes?(":")
+      assert(!address || !IpAddress.parse(c.host).nil?)
+      # Named in a URL again, it's the same place.
+      again = Http::Client.from_url("#{c.tls.nil? ? "http" : "https"}://#{address ? "[#{c.host}]" : c.host}:#{c.port}/")
+      assert(again.is_a?(Http::Client) && again.host == c.host && again.port == c.port && again.tls.nil? == c.tls.nil?)
+    elsif c.is_a?(Http::ClientError)
+      c.message.each_byte { |b| assert(b >= 32_u8 && b != 127_u8) }
+      assert(c.message.size < 400)
+    end
+  end
+  nil
+end
+
+test "a refused URL is shown without its user, query and fragment" do
+  [
+    ["http://u:hunter2@a.example:x/", "http://...@a.example:x/"],
+    ["http://hunter2@a b/", "a b"],
+    ["ftp://u:hunter2@a.example/f?hunter2", "ftp://...@a.example/f?..."],
+    ["http://a.example\\/?hunter2", "http://a.example\\\\/?..."],
+    ["http://u:hunter2\\@a.example/#hunter2", "http://...@a.example/#..."],
+    ["http://a.example/a b#hunter2", "http://a.example/a b#..."],
+    ["u:hunter2@a.example", "...@a.example"],
+    ["http://u:/hunter2é#@a.example/", "http://..."],
+    # The user part doesn't end where it should, or may not have.
+    ["http://u:hun/ter2hunter2@a.example/", "http://..."],
+    ["http://u ser:hun/hunter2@a.example/", "http://..."],
+    ["http://u:x?hunter2@a.example/", "http://..."],
+    ["http://u:x#hunter2@a.example/", "http://..."],
+    ["http:/u:hunter2@a.example/", "..."],
+    ["http:u:hunter2@a.example/", "...@a.example/"],
+    ["//u:hunter2@a.example/", "..."],
+    ["http://u:hunter2%40a.example/", "http://..."],
+    ["http://hunter2%40a.example/", "http://..."],
+    ["http://[u:hunter2/@a.example]/", "http://..."],
+    ["a.example#hunter2http://", "a.example#..."],
+    ["http://u:hunter2", "http://u:..."],
+  ].each do |pair|
+    c = Http::Client.from_url(pair[0])
+    message = c.is_a?(Http::ClientError) ? c.message : "no ClientError"
+    panic("#{pair[0]} gave #{message}") if message.includes?("hunter2") || !message.includes?("\"#{pair[1]}\"")
+  end
+end
+
+property "no error shows a user, a query or a fragment" do |picks : Array(UInt8), more : Array(UInt8), scheme : UInt8, bad : Bool|
+  one = ""
+  two = ""
+  picks.each { |b| one << MARKS[b.to_i64 % MARKS.size] }
+  more.each { |b| two << MARKS[b.to_i64 % MARKS.size] }
+  start = ["http://", "https://", "ftp://", "http:/", "//", ""][scheme.to_i64 % 6]
+  tail = bad ? " " : ""
+  [
+    "#{start}u:#{one}hunter2#{two}@a.example/#{tail}",
+    # With a scheme, or a `hunter2http://` would be one like any other.
+    "#{start.empty? ? "http://" : start}#{one}hunter2#{two}@a.example:x/#{tail}",
+    "#{start}a.example/a?#{one}hunter2#{two}#{tail}",
+    "#{start}a.example#{tail}##{one}hunter2#{two}",
+  ].all? do |url|
+    c = Http::Client.from_url(url)
+    # As something to ask for, too.
+    asked = show(Http::Client.unix("/nonexistent/app.sock").get!(url))
+    !asked.includes?("hunter2") && !(c.is_a?(Http::ClientError) && c.message.includes?("hunter2"))
+  end
+end

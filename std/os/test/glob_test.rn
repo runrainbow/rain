@@ -1,0 +1,129 @@
+# `Dir.glob` and `File.match?` on a tree made for the tests: each wildcard,
+# `**/`, braces, classes, escapes, a trailing `/`, dotfiles, symlinked
+# folders, relative and absolute patterns, and folders that don't exist.
+
+def tree : String
+  root = "#{Dir.tempdir}/rain-glob-spec-#{Os.pid}"
+  ["", "/src", "/src/a", "/src/a/b", "/src/.cache", "/other"].each { |d| _ = Dir.mkdir_p(root + d) }
+  ["/src/main.rn", "/src/util.rn", "/src/notes.txt", "/src/a/x.rn", "/src/a/b/y.rn", "/src/.hidden.rn", "/src/.cache/z.rn", "/src/star*.rn", "/other/o.rn"].each do |f|
+    _ = File.write(root + f, "")
+  end
+  _ = File.symlink(root + "/other", root + "/src/link")
+  root
+end
+
+# `names` without the one Windows doesn't allow in a folder.
+def there(names : Array(String)) : Array(String)
+  names.select { |n| !(Os.windows? && n.includes?("*")) }
+end
+
+# Whether this system makes symlinks: Windows only for an administrator or in
+# developer mode, and Wine 10 not at all.
+def symlinks?(root : String) : Bool = !Os.windows? || File.symlink?(root + "/src/link")
+
+# The matches with the tree's folder taken off.
+def rel(root : String, paths : Array(String)) : Array(String)
+  # On Windows the paths found have `/`.
+  top = Os.windows? ? root.gsub("\\", "/") : root.clone
+  paths.map { |p| p.lchop(top) }
+end
+
+test "one folder: *, ? and classes" do
+  r = tree
+  assert_eq(rel(r, Dir.glob(r + "/src/*.rn")), there(["/src/main.rn", "/src/star*.rn", "/src/util.rn"]))
+  assert_eq(rel(r, Dir.glob(r + "/src/????.rn")), ["/src/main.rn", "/src/util.rn"])
+  assert_eq(rel(r, Dir.glob(r + "/src/[mu]*.rn")), ["/src/main.rn", "/src/util.rn"])
+  assert_eq(rel(r, Dir.glob(r + "/src/[!m]*.rn")), there(["/src/star*.rn", "/src/util.rn"]))
+  assert_eq(rel(r, Dir.glob(r + "/src/star\\*.rn")), there(["/src/star*.rn"]))
+end
+
+test "** goes through every folder below, not dotted or symlinked ones" do
+  r = tree
+  assert_eq(rel(r, Dir.glob(r + "/src/**/*.rn")), there(["/src/a/b/y.rn", "/src/a/x.rn", "/src/main.rn", "/src/star*.rn", "/src/util.rn"]))
+  assert_eq(rel(r, Dir.glob(r + "/src/**/b/*")), ["/src/a/b/y.rn"])
+  with_links = rel(r, Dir.glob(r + "/src/**/*.rn", follow_symlinks: true))
+  assert(with_links.includes?("/src/link/o.rn") || !symlinks?(r))
+  everything = rel(r, Dir.glob(r + "/src/**/*.rn", hidden: true))
+  assert(everything.includes?("/src/.hidden.rn"))
+  assert(everything.includes?("/src/.cache/z.rn"))
+end
+
+test "braces, a trailing slash, and paths through a symlink" do
+  r = tree
+  assert_eq(rel(r, Dir.glob(r + "/src/{main,util}.rn")), ["/src/main.rn", "/src/util.rn"])
+  assert_eq(rel(r, Dir.glob(r + "/{src,other}/*.{rn,txt}")), there(["/other/o.rn", "/src/main.rn", "/src/notes.txt", "/src/star*.rn", "/src/util.rn"]))
+  return unless symlinks?(r)
+  assert_eq(rel(r, Dir.glob(r + "/src/*/")), ["/src/a/", "/src/link/"])
+  assert_eq(rel(r, Dir.glob(r + "/src/link/*")), ["/src/link/o.rn"])
+end
+
+test "dotfiles match a part that starts with a dot" do
+  r = tree
+  assert_eq(rel(r, Dir.glob(r + "/src/.*.rn")), ["/src/.hidden.rn"])
+  assert_eq(rel(r, Dir.glob(r + "/src/.cache/*")), ["/src/.cache/z.rn"])
+end
+
+test "relative patterns give relative paths" do
+  r = tree
+  _ = Dir.cd(r + "/src") do
+    assert_eq(Dir.glob("a/**/*.rn"), ["a/b/y.rn", "a/x.rn"])
+    assert_eq(Dir.glob("*.txt"), ["notes.txt"])
+    assert_eq(Dir.glob("./a/*.rn"), ["./a/x.rn"])
+  end
+end
+
+test "no matches" do
+  r = tree
+  assert(Dir.glob(r + "/nothing/**/*").empty?)
+  assert(Dir.glob(r + "/src/*.zig").empty?)
+  assert_eq(rel(r, Dir.glob(r + "/src/main.rn")), ["/src/main.rn"])
+  assert(Dir.glob(r + "/src/missing.rn").empty?)
+end
+
+test "File.match? without the file system" do
+  assert(File.match?("src/**/*.rn", "src/a/b/c.rn"))
+  assert(File.match?("src/**/*.rn", "src/c.rn"))
+  assert(!File.match?("src/*.rn", "src/a/c.rn"))
+  assert(File.match?("a{b,{c,d}}e", "ade"))
+  assert(File.match?("[a-c]x", "bx"))
+  assert(!File.match?("[a-c]x", "dx"))
+  assert(File.match?("[]]", "]"))
+  assert(File.match?("[", "["))
+  assert(File.match?("*", ""))
+  assert(!File.match?("?", ""))
+end
+
+# What took exponential time or memory (security review 2026-11-02,
+# finding 28).
+test "symlink loops are entered once" do
+  root = "#{Dir.tempdir}/rain-glob-loop-#{Os.pid}"
+  _ = Dir.mkdir_p(root + "/a/b")
+  _ = File.write(root + "/a/b/f.rn", "")
+  _ = File.symlink("..", root + "/a/b/up")
+  _ = File.symlink(".", root + "/a/b/here")
+  _ = File.symlink(root + "/a", root + "/a/b/top")
+  found = rel(root, Dir.glob(root + "/a/**/*.rn", follow_symlinks: true))
+  assert_eq(found, ["/a/b/f.rn"])
+  assert_eq(rel(root, Dir.glob(root + "/a/**/*.rn")), ["/a/b/f.rn"])
+  ["/a/b/up", "/a/b/here", "/a/b/top", "/a/b/f.rn"].each { |f| _ = File.delete(root + f) }
+  ["/a/b", "/a", ""].each { |d| _ = Dir.delete(root + d) }
+end
+
+test "stars match in linear time" do
+  name = "a" * 60
+  assert(!File.match?("*a" * 30 + "b", name))
+  assert(File.match?("*a" * 30, name))
+  assert(File.match?("*a*?*[a]*", name))
+  assert(!File.match?("a*b*c", "a" + "b" * 50 + "x"))
+  assert(File.match?(Os.windows? ? "x[*]y*" : "x\\*y*", "x*yz"))
+  deep = ("d/" * 40) + "x"
+  assert(File.match?("**/" * 12 + "x", deep))
+  assert(!File.match?("**/" * 12 + "y", deep))
+end
+
+test "brace groups spell out to at most MAX_ALTERNATIVES patterns" do
+  assert(File.match?("{a,b}" * 12, "ab" * 6))
+  assert(!File.match?("{a,b}" * 13, "a" * 13))
+  assert(!File.match?("{a,b}" * 40, "a" * 40))
+  assert(Dir.glob(Dir.tempdir + "/" + "{a,b}" * 40).empty?)
+end

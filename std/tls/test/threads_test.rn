@@ -1,0 +1,102 @@
+# One context used by many connections on every thread while it changes
+# under them. Dev builds have one thread: `--release` is what tests this,
+# and `--sanitize address` what would see a use after free.
+require "tls"
+require "./support"
+
+# A connection from each side, with a word each way.
+def call(port : Int64, client : Tls::Context, name : String) : Nil | String | Cancelled
+  tcp = TcpStream.connect("127.0.0.1", port)
+  tls = tcp.is_a?(TcpStream) ? Tls::Socket.client(tcp, client, name) : Cancelled.new
+  return say(tls) unless tls.is_a?(Tls::Socket)
+  sent = tls.write!("hello", deadline: soon)
+  got = tls.read!(100, deadline: soon)
+  sent.nil? && got.is_a?(String) && got == name ? nil : "the answer was wrong"
+end
+
+def answer(own tcp : TcpStream, ctx : Tls::Context) : String
+  tls = Tls::Socket.server(tcp, ctx, deadline: soon)
+  return say(tls) unless tls.is_a?(Tls::Socket)
+  _ = tls.read!(100, deadline: soon)
+  name = tls.hostname
+  _ = tls.write!(name ? name : "-", deadline: soon)
+  "connected"
+end
+
+# Changes everything a context has, until 8 callers are done.
+def keep_changing(own main : Tls::Context, own a : Tls::Context, own client : Tls::Context, over : Shared(Atomic(Int64))) : Nil | Cancelled
+  authority = text_in(FIXTURES + "ca.pem")
+  turn = 0
+  while over.borrow.get < 8
+    main.alpn_protocols = turn % 2 == 0 ? ["h2", "http/1.1"] : ["http/1.1"]
+    client.alpn_protocols = turn % 3 == 0 ? ["http/1.1"] : ["h2"]
+    # New stores of trusted certificates, the old ones freed as soon as no
+    # handshake uses them.
+    _ = a.clear_ca_certificates!
+    _ = a.ca_certificates_pem!(authority)
+    a.verify_mode = turn % 2 == 0 ? Tls::VerifyMode::Peer : Tls::VerifyMode::None
+    _ = client.ca_certificates_pem!(authority)
+    _ = main.certificate_chain!(FIXTURES + "localhost.pem")
+    _ = a.private_key!(FIXTURES + "a.test.key")
+    turn += 1
+    try sleep(100.microseconds)
+  end
+  nil
+end
+
+test "connections on every thread while both contexts change" do
+  main = serving("localhost")
+  a = serving("a.test")
+  other = a.share
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? other.share : nil })
+  client = trusting
+  count = 400
+  bad = Shared.new(Atomic(Int64).new(0))
+  done = Shared.new(Atomic(Int64).new(0))
+  wrong = Shared.new(Atomic(Int64).new(0))
+  r = scope(parallel: true, timeout: 50.seconds) do |s|
+    8.times do
+      listener = listening
+      port = listener.port
+      s.spawn(listener, bad.share) do |l, failed|
+        (count // 8).times do
+          tcp = try l.accept
+          failed.borrow.add(1) if answer(tcp, main) != "connected"
+        end
+        nil
+      end
+      s.spawn(port, wrong.share, done.share) do |p, failed, over|
+        (count // 8).times do |i|
+          said = call(p, client, i % 2 == 0 ? "localhost" : "a.test")
+          failed.borrow.add(1) unless said.nil?
+        end
+        over.borrow.add(1)
+        nil
+      end
+    end
+    s.spawn(main.share, a.share, client.share, done.share) { |m, o, c, over| keep_changing(m, o, c, over) }
+    nil
+  end
+  assert r.nil?
+  assert_eq(wrong.borrow.get, 0)
+  assert_eq(bad.borrow.get, 0)
+end
+
+test "a socket moves to another thread and works on, after its context is gone" do
+  listener = listening
+  port = listener.port
+  r = scope(parallel: true, timeout: 30.seconds) do |s|
+    s.spawn do
+      tcp = try listener.accept
+      # The context is made for this one connection.
+      answer(tcp, serving("localhost"))
+      nil
+    end
+    s.spawn do
+      _ = call(port, trusting, "localhost")
+      nil
+    end
+    nil
+  end
+  assert r.nil?
+end

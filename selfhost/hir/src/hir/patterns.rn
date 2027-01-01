@@ -1,0 +1,1717 @@
+# crates/hir/src/body/patterns.rs: `case ... in` (SPEC §6): patterns,
+# nested to any depth, guards, tuple patterns, and coverage. Each arm
+# becomes a test (the subject's member, then each nested part's member
+# and values, then the guard) and the names it binds; the arms make an
+# `if` chain. Coverage is checked the way Rust and OCaml check it
+# (Maranget's usefulness algorithm): a `case` without `else` must match
+# every value, and an arm that can't match anything the arms above don't
+# is an error. See body_cx.rn for how the port's body checker is shaped.
+#
+# Names and shapes that differ from the Rust ones:
+# - `Sub` and `Alt` are `PatSub` and `PatAlt`; they own copies of the
+#   names and patterns Rust's borrow. `Alt`'s `conds` and `nested` pairs
+#   are `AltCond` and `AltNested`, its `destructured` option is
+#   `has_destructured` with `d_member` and `d_pats`. The `(name, field)`
+#   and `(name, part)` pairs are `PatBind` and `PatBound`; `ArmOut` is a
+#   struct; `check_guard`'s pair is `GuardOut`.
+# - The free functions are `Patterns`' class methods: `and` is
+#   `Patterns.and_test` (it always gives a value, as Rust's always gives
+#   `Some`), `show` is `Patterns.show`.
+# - Rust's `Option<Option<Expr>>` (an alternative's test so far) is a
+#   flag and a nilable.
+
+require "diagnostics"
+require "syntax"
+require "./sorted_map"
+require "./program"
+require "./collect"
+require "./body_cx"
+require "./body"
+
+# A pattern as coverage sees it, relative to the type of the value it's
+# matched against (see `Ctors`).
+@[Derive(Clone)]
+enum MatchPat
+  # Matches anything.
+  Wild
+  # Constructor `index` of the value's type and patterns for its parts.
+  Ctor(index : Int64, args : Array(MatchPat))
+  # A literal of a type with too many values to list (numbers, strings):
+  # never covers its type.
+  Lit(key : String)
+  # Any of these: a type pattern that covers several members.
+  Or(alts : Array(MatchPat))
+end
+
+# What kind of constructors a type has, for coverage.
+@[Derive(Eq, Clone)]
+enum CtorKind
+  # An enum's variants; parts are the variant's fields.
+  Enum
+  # A union's members (or an abstract class's subclasses); one part, the
+  # member itself.
+  Union
+  # `true` and `false`.
+  Bool
+  # A struct or class, or `nil`: one constructor, its fields.
+  Single
+  # A tuple: one constructor, its values.
+  Tuple
+end
+
+# The constructors of a type, for coverage. Types with too many values to
+# list (numbers, strings, and anything not destructured) have none.
+@[Derive(Clone)]
+struct Ctors
+  # Their kind.
+  property kind : CtorKind
+  # As a pattern writes each one.
+  property names : Array(String) = [] of String
+  # The types of each one's parts.
+  property args : Array(Array(Ty)) = [] of Array(Ty)
+end
+
+# A name a pattern binds and the part of the subject it's bound to.
+@[Derive(Clone)]
+struct PatBound
+  # The name.
+  property name : Syntax::Name
+  # The part, a lent place.
+  property part : Expr
+end
+
+# A name an arm binds to the subject (no field) or one of its fields.
+@[Derive(Clone)]
+struct PatBind
+  # The name.
+  property name : Syntax::Name
+  # The field, if any.
+  property field : Int64? = nil
+end
+
+# What a nested pattern needs: its tests in order (each part's member
+# before anything that reads inside it) and the names it binds (Rust's
+# `Sub`).
+@[Derive(Clone)]
+struct PatSub
+  # Its tests.
+  property tests : Array(Expr) = [] of Expr
+  # The names it binds.
+  property binds : Array(PatBound) = [] of PatBound
+  # Names a wrong pattern meant to bind.
+  property poisoned : Array(Syntax::Name) = [] of Syntax::Name
+  # An error was reported: the arm counts as covering everything, so
+  # coverage doesn't report again.
+  property broken : Bool = false
+end
+
+# A field value to compare (`Circle(r: 0.0)`, or the whole subject for
+# `in 0`).
+@[Derive(Clone)]
+struct AltCond
+  # The field, or nil for the whole subject.
+  property field : Int64? = nil
+  # The value.
+  property lit : Syntax::Expr
+end
+
+# A field pattern that tests more than a value (`Draw(Circle(r), _)`).
+@[Derive(Clone)]
+struct AltNested
+  # The field.
+  property field : Int64
+  # Its pattern.
+  property pattern : Syntax::AstPattern
+end
+
+# One alternative of an arm on a single subject (Rust's `Alt`).
+@[Derive(Clone)]
+struct PatAlt
+  # Members of the subject's current type it takes.
+  property idx : Array(Int64) = [] of Int64
+  # It takes every member.
+  property wildcard : Bool = false
+  # Field values to compare.
+  property conds : Array(AltCond) = [] of AltCond
+  # Field patterns that test more than a value.
+  property nested : Array(AltNested) = [] of AltNested
+  # What coverage sees: a whole pattern...
+  property mpat : MatchPat = MatchPat::Wild
+  # ...or a destructured member (`d_member`) with its fields' patterns
+  # (`d_pats`).
+  property has_destructured : Bool = false
+  # The destructured member.
+  property d_member : Ty = Ty::Error
+  # Its fields' patterns.
+  property d_pats : Array(MatchPat) = [] of MatchPat
+end
+
+# A finished arm: its tag test (none when it takes everything left), the
+# statements that bind its names (lent snapshots of the subject's parts),
+# its guard (if any), its body, and its span. A guarded arm binds once:
+# the binds dominate both the guard and the body (`[binds; if guard {
+# body } else { rest }]`), so a snapshot is taken at the match and the
+# guard can't change the subject without E0313 (the body no longer
+# re-reads the subject after the guard).
+@[Derive(Clone)]
+struct ArmOut
+  # The tag test.
+  property tag : Expr? = nil
+  # The binding statements.
+  property binds : Array(Expr) = [] of Expr
+  # The guard.
+  property guard : Expr? = nil
+  # The body.
+  property body : Expr
+  # The arm's span.
+  property span : Diagnostics::Span
+end
+
+# An arm's checked guard and the places whose narrowing it ended.
+@[Derive(Clone)]
+struct GuardOut
+  # The guard.
+  property guard : Expr? = nil
+  # Places whose narrowing ended.
+  property lost : Array(NarrowKey) = [] of NarrowKey
+end
+
+# patterns.rs's free functions.
+module Patterns
+  # Whether some branches of a `case` used as a value with no expected
+  # type are `nil` and others aren't: then they make a `T?` (SPEC §6, Q17).
+  def self.nil_join(want : Want, arms : Array(Syntax::InArm), els : Array(Syntax::Expr)?) : Bool
+    nils = 0
+    arms.each { |a| nils += 1 if Bodies.ends_in_nil(a.body) }
+    total = arms.size
+    if e = els
+      nils += 1 if Bodies.ends_in_nil(e)
+      total += 1
+    end
+    !want.discard? && want.expected.nil? && nils > 0 && nils < total
+  end
+
+  # Rust's `and`: `l && r`, or `r` alone.
+  def self.and_test(b : Ty, own l : Expr?, own r : Expr, span : Diagnostics::Span) : Expr
+    if !l.nil?
+      return Bodies.ex(ExprKind::And(Box.new(l), Box.new(r)), b, span)
+    end
+    r
+  end
+
+  # `matched` after the statements binding an arm's names, if any.
+  def self.with_binds(own binds : Array(Expr), own matched : Expr, ty : Ty, s : Diagnostics::Span) : Expr
+    return matched if binds.empty?
+    binds << matched
+    Bodies.ex(ExprKind::Block(binds), ty, s)
+  end
+
+  # `n` wildcards.
+  def self.wilds(n : Int64) : Array(MatchPat)
+    out = [] of MatchPat
+    n.times { out << MatchPat::Wild }
+    out
+  end
+
+  # The patterns of `row` after the first.
+  def self.tail(row : Array(MatchPat)) : Array(MatchPat)
+    out = [] of MatchPat
+    i = 1
+    while i < row.size
+      out << row[i].clone
+      i += 1
+    end
+    out
+  end
+
+  # The types after the first.
+  def self.tail_tys(tys : Array(Ty)) : Array(Ty)
+    out = [] of Ty
+    i = 1
+    while i < tys.size
+      out << tys[i]
+      i += 1
+    end
+    out
+  end
+
+  # Rows whose first pattern is an `Or` become one row per alternative.
+  def self.expand_heads(rows : Array(Array(MatchPat))) : Array(Array(MatchPat))
+    out = [] of Array(MatchPat)
+    rows.each do |r|
+      expanded = false
+      if !r.empty?
+        case r[0]
+        in Or(alts)
+          more = [] of Array(MatchPat)
+          alts.each do |a|
+            row = [a.clone]
+            i = 1
+            while i < r.size
+              row << r[i].clone
+              i += 1
+            end
+            more << row
+          end
+          Patterns.expand_heads(more).each { |x| out << x.clone }
+          expanded = true
+        else
+          nil
+        end
+      end
+      out << r.clone if !expanded
+    end
+    out
+  end
+
+  # Rows for values built with constructor `c` of `arity` parts.
+  def self.specialize(rows : Array(Array(MatchPat)), c : Int64, arity : Int64) : Array(Array(MatchPat))
+    out = [] of Array(MatchPat)
+    rows.each do |r|
+      row : Array(MatchPat)? = nil
+      case r[0]
+      in Ctor(k, args)
+        row = args.clone if k == c
+      in Wild then row = Patterns.wilds(arity)
+      else
+        nil
+      end
+      if x = row
+        y = x.clone
+        i = 1
+        while i < r.size
+          y << r[i].clone
+          i += 1
+        end
+        out << y
+      end
+    end
+    out
+  end
+
+  # Rows for the literal `key`.
+  def self.specialize_lit(rows : Array(Array(MatchPat)), key : String) : Array(Array(MatchPat))
+    out = [] of Array(MatchPat)
+    rows.each do |r|
+      keep = false
+      case r[0]
+      in Wild then keep = true
+      in Lit(k) then keep = k == key
+      else
+        nil
+      end
+      out << Patterns.tail(r) if keep
+    end
+    out
+  end
+
+  # Rows for a value none of the first column's constructors match.
+  def self.default_rows(rows : Array(Array(MatchPat))) : Array(Array(MatchPat))
+    out = [] of Array(MatchPat)
+    rows.each do |r|
+      keep = false
+      case r[0]
+      in Wild then keep = true
+      else
+        nil
+      end
+      out << Patterns.tail(r) if keep
+    end
+    out
+  end
+
+  # The constructors the first column names, and whether it has literals.
+  def self.heads(rows : Array(Array(MatchPat))) : {Array(Int64), Bool}
+    cs = [] of Int64
+    lit = false
+    rows.each do |r|
+      case r[0]
+      in Ctor(c, _)
+        cs << c if !cs.includes?(c)
+      in Lit then lit = true
+      else
+        nil
+      end
+    end
+    {cs, lit}
+  end
+
+  # Constructor `c` of `cs` with its parts, as a pattern writes it. A
+  # union member is shown alone when its value can be anything, and so is
+  # a variant no arm names (`abbreviate`); one that some arm names partly
+  # is shown with its parts (`Circle(_)`).
+  def self.show(cs : Ctors, c : Int64, parts : Array(String), abbreviate : Bool) : String
+    all_wild = parts.all? { |p| p == "_" }
+    case cs.kind
+    in Union
+      return cs.names[c].clone if all_wild
+      parts[0].clone
+    in Bool then cs.names[c].clone
+    in Tuple then "{#{parts.join(", ")}}"
+    in Enum, Single
+      return cs.names[c].clone if parts.empty? || (all_wild && abbreviate)
+      "#{cs.names[c]}(#{parts.join(", ")})"
+    end
+  end
+end
+
+struct Checker
+  # The subject `id`'s type as flow typing knows it, or `declared`.
+  private def pat_current(id : LocalId, declared : Ty) : Ty
+    if t = @cx.narrow[NarrowKey.local(id)]?
+      return t
+    end
+    declared
+  end
+
+  # Forgets the narrowing of every place inside one of `lost`.
+  private def pat_forget_lost!(lost : Array(NarrowKey)) : Nil
+    kept = SortedMap(NarrowKey, Ty).new
+    i = 0
+    while i < @cx.narrow.keys.size
+      k = @cx.narrow.keys[i].clone
+      if !lost.any? { |l| k.within(l) }
+        kept[k] = @cx.narrow.values[i]
+      end
+      i += 1
+    end
+    @cx.narrow = kept
+  end
+
+  # Drops the names declared since `saved`.
+  private def pat_truncate_names!(saved : Int64) : Nil
+    while @cx.names.size > saved
+      @cx.names.pop!
+    end
+  end
+
+  # Whether a name was declared since `saved`.
+  private def pat_declared_since(saved : Int64, text : String) : Bool
+    i = saved
+    while i < @cx.names.size
+      return true if @cx.names[i][0] == text
+      i += 1
+    end
+    false
+  end
+
+  # `case x in ... end` (SPEC §6).
+  def case_in!(subject : Syntax::Expr, arms : Array(Syntax::InArm), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    case subject.kind
+    in TupleLit(elems) then return case_in_values!(elems, subject.span, arms, els, want, span)
+    else
+      nil
+    end
+    b = @prog.prim(Prim::Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    # The subject: a local is narrowed in place; anything else goes into a
+    # temporary first. A place subject (`case @field`) is narrowed in each
+    # arm too, as `if @field.is_a?(T)` narrows it.
+    place_key : NarrowKey? = nil
+    # What a guard must not change (E0511): the subject, and the place it
+    # was read from.
+    guarded = [] of NarrowKey
+    setup : Expr? = nil
+    id = LocalId.new(0)
+    handled = false
+    case subject.kind
+    in Ident(n)
+      if l = local!(n)
+        local!(n)
+        id = l
+        handled = true
+      end
+    in Assign(target, _)
+      # `case r = parse(s)`: the variable it assigns is narrowed.
+      case target.value.kind
+      in Ident(n)
+        v = expr!(subject, Want::Discard)
+        if l = local!(n)
+          setup = v
+          id = l
+        else
+          return Bodies.error(span)
+        end
+        handled = true
+      else
+        nil
+      end
+    else
+      nil
+    end
+    if !handled
+      v = expr!(subject, Want::Value)
+      ty = v.ty
+      s = v.span
+      # A place (`self`, a field) is lent to the temporary, as a pattern's
+      # names are, rather than moved out.
+      place = is_place(v)
+      if place
+        if k = key_of(v)
+          guarded << k
+        end
+      end
+      if place && @prog.is_union(ty) && @prog.enum_of(ty).nil?
+        place_key = key_of(v)
+      end
+      tmp = temp!(ty, s)
+      @cx.locals[tmp.index].pattern = true if place
+      setup = Bodies.ex(ExprKind::Assign(tmp, Box.new(v)), ty, s)
+      id = tmp
+    end
+    declared = @cx.locals[id.index].ty
+    return Bodies.error(span) if declared == Ty::Error
+    before = @cx.narrow.clone
+    # The type coverage is checked against: the subject as it is when the
+    # `case` starts.
+    t0 = pat_current(id, declared)
+    rows = [] of Array(MatchPat)
+    any_broken = false
+    tests = [] of ArmOut
+    guarded << NarrowKey.local(id)
+    guarded_last = false
+    states = [] of SortedMap(NarrowKey, Ty)?
+    expected = want.expected
+    nil_join = Patterns.nil_join(want, arms, els)
+    arms.each do |arm|
+      current = pat_current(id, declared)
+      members = @prog.union_members(current)
+      single = arm.patterns.size == 1
+      enum_subject = enum_among(current)
+      enum_subject = enum_among(declared) if enum_subject.nil?
+      binds = [] of PatBind
+      nested_binds = [] of PatBound
+      # Names a wrong pattern meant to bind: declared with no type, so
+      # their uses don't report again.
+      poisoned = [] of Syntax::Name
+      broken = false
+      alts = [] of PatAlt
+      arm.patterns.each do |p|
+        alt = PatAlt.new
+        case p.kind
+        in Wildcard then alt.wildcard = true
+        in Bind(n)
+          alt.wildcard = true
+          if single
+            binds << PatBind.new(name: n.clone)
+          else
+            alternative_binds!(p.span, mut poisoned, n)
+          end
+        in Literal(lit)
+          is_nil = false
+          case lit.value.kind
+          in NilLit then is_nil = true
+          else
+            nil
+          end
+          if is_nil
+            if i = members.index(nil_ty)
+              alt.idx << i
+              alt.mpat = pat_for!(t0, nil_ty, nil)
+            else
+              useless_pattern!(p.span, current, "nil")
+              broken = true
+            end
+          elsif @prog.is_union(current)
+            unsupported_expr!(p.span, "value patterns on a union (narrow it with a type pattern first)", "a later milestone")
+            broken = true
+          else
+            alt.wildcard = true
+            alt.conds << AltCond.new(field: nil, lit: lit.value.clone)
+            alt.mpat = lit_mpat(current, lit.value)
+          end
+        in PathPat(path)
+          if target = pattern_type!(path, enum_subject, members, p.span)
+            found = pattern_members!(target, members, current, p.span)
+            broken = true if found.empty?
+            ors = [] of MatchPat
+            found.each { |i| ors << pat_for!(t0, members[i], nil) }
+            alt.mpat = MatchPat::Or(ors)
+            alt.idx = found
+          else
+            broken = true
+          end
+        in Destructure(path, fields)
+          if is_generic_type_pattern!(path, fields, members, p.span)
+            gt = generic_type_pattern!(path, fields, members, p.span)
+            gtarget = Ty::Error
+            if g = gt
+              gtarget = g
+            else
+              panic("checked by the guard")
+            end
+            found = pattern_members!(gtarget, members, current, p.span)
+            broken = true if found.empty?
+            ors = [] of MatchPat
+            found.each { |i| ors << pat_for!(t0, members[i], nil) }
+            alt.mpat = MatchPat::Or(ors)
+            alt.idx = found
+          else
+            if target = pattern_type!(path, enum_subject, members, p.span)
+              ok = alt_fields!(mut alt, target, fields, members, current, single, mut binds, mut poisoned, p.span)
+              broken = true if !ok
+            else
+              broken = true
+            end
+          end
+        in TuplePat(ps)
+          if tuple_size(current) == ps.size
+            fields = [] of Syntax::PatternField
+            ps.each { |f| fields << Syntax::PatternField.new(label: nil, pattern: f.clone) }
+            ok = alt_fields!(mut alt, current, fields, members, current, single, mut binds, mut poisoned, p.span)
+            broken = true if !ok
+          else
+            tn = @prog.ty_name(current)
+            err!(Checker.dg("E0508", "this is #{tn}, not a tuple of #{ps.size} values", p.span))
+            broken = true
+          end
+        end
+        alts << alt
+      end
+      idx = [] of Int64
+      alts.each { |a| a.idx.each { |i| idx << i } }
+      idx.sort!
+      uniq = [] of Int64
+      idx.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+      idx = uniq
+      if alts.any? { |a| a.wildcard }
+        all = [] of Int64
+        members.size.times { |i| all << i }
+        idx = all
+      end
+      test = tag_test!(id, idx, members, declared, arm.span)
+      yes_tys = [] of Ty
+      idx.each { |i| yes_tys << members[i] }
+      yes = @prog.union_of!(yes_tys)
+      # Whether the arm can fail for a value of a member it names: then it
+      # doesn't narrow the subject for the arms after it.
+      refutable = !arm.guard.nil?
+      # Each alternative's values and nested patterns, read with the
+      # subject narrowed to its member (after its tag test, which `&&`
+      # evaluates first).
+      if alts.any? { |a| !a.conds.empty? || !a.nested.empty? }
+        several = alts.size > 1
+        any_set = false
+        any_val : Expr? = nil
+        ai = 0
+        while ai < alts.size
+          aidx = [] of Int64
+          if alts[ai].wildcard
+            members.size.times { |i| aidx << i }
+          else
+            aidx = alts[ai].idx.clone
+          end
+          t : Expr? = nil
+          t = tag_test!(id, aidx, members, declared, arm.span) if several
+          if !alts[ai].conds.empty? || !alts[ai].nested.empty?
+            refutable = true if !alts[ai].conds.empty?
+            outer = @cx.narrow.clone
+            ayes_tys = [] of Ty
+            aidx.each { |i| ayes_tys << members[i] }
+            ayes = @prog.union_of!(ayes_tys)
+            apply!([{NarrowKey.local(id), ayes}])
+            conds = replace(mut alts[ai].conds, [] of AltCond)
+            ci = 0
+            while ci < conds.size
+              part = subject_part!(id, conds[ci].field, arm.span)
+              c = compare_lit!(part, conds[ci].lit)
+              t = Patterns.and_test(b, t, c, arm.span)
+              ci += 1
+            end
+            nested = replace(mut alts[ai].nested, [] of AltNested)
+            ni = 0
+            while ni < nested.size
+              fi = nested[ni].field
+              fspan = nested[ni].pattern.span
+              part = subject_part!(id, fi, fspan)
+              fty = part.ty
+              sub = PatSub.new
+              mp = sub_pattern!(part, nested[ni].pattern, single, mut sub)
+              tests_n = replace(mut sub.tests, [] of Expr)
+              ti = 0
+              while ti < tests_n.size
+                e = replace(mut tests_n[ti], Bodies.error(fspan))
+                t = Patterns.and_test(b, t, e, fspan)
+                ti += 1
+              end
+              sub.binds.each { |x| nested_binds << x.clone }
+              sub.poisoned.each { |x| poisoned << x.clone }
+              broken = true if sub.broken
+              if !sub.broken && !irrefutable!(mp, fty)
+                refutable = true
+              end
+              if alts[ai].has_destructured
+                alts[ai].d_pats[fi] = mp
+              end
+              ni += 1
+            end
+            @cx.narrow = outer
+          end
+          # Nil inside: this alternative needs no more than the arm's tag
+          # test.
+          if (any_set && any_val.nil?) || t.nil?
+            any_val = nil
+          elsif !any_set
+            any_val = t
+          else
+            if !any_val.nil? && !t.nil?
+              any_val = Bodies.ex(ExprKind::Or(Box.new(any_val), Box.new(t)), b, arm.span)
+            end
+          end
+          any_set = true
+          ai += 1
+        end
+        if !any_val.nil?
+          test = Patterns.and_test(b, test, any_val, arm.span)
+        end
+      end
+      # Coverage: what this arm matches, against the arms above.
+      if broken
+        any_broken = true
+      else
+        pats = [] of MatchPat
+        ai = 0
+        while ai < alts.size
+          if alts[ai].has_destructured
+            pats << pat_for!(t0, alts[ai].d_member, alts[ai].d_pats.clone)
+          else
+            pats << alts[ai].mpat.clone
+          end
+          ai += 1
+        end
+        useful = false
+        pi = 0
+        while pi < pats.size && !useful
+          useful = useful!(rows, [pats[pi].clone], [t0])
+          pi += 1
+        end
+        unreachable_arm!(arm) if !useful
+        if arm.guard.nil?
+          pats.each { |q| rows << [q.clone] }
+        end
+      end
+      # Don't let a wrong arm narrow the arms after it.
+      refutable = true if broken
+      no_tys = [] of Ty
+      members.size.times do |i|
+        no_tys << members[i] if refutable || !idx.includes?(i)
+      end
+      no = @prog.union_of!(no_tys)
+      outer = @cx.narrow.clone
+      facts = [{NarrowKey.local(id), yes}]
+      if k = place_key
+        facts << {k.clone, yes}
+      end
+      apply!(facts)
+      # Bound names are lent parts of the subject (SPEC §6).
+      saved_names = @cx.names.size
+      prologue = [] of Expr
+      binds.each do |bd|
+        part = subject_part!(id, bd.field, bd.name.span)
+        prologue << bind_part!(bd.name, part)
+      end
+      nested_binds.each do |nb|
+        prologue << bind_part!(nb.name, nb.part.clone)
+      end
+      poisoned.each do |n|
+        declare_local!(n.text, Ty::Error, n.span) if !pat_declared_since(saved_names, n.text)
+      end
+      go = check_guard!(arm.guard, guarded, subject.span)
+      body = arm_body!(arm, [] of Expr, want, mut expected, nil_join)
+      pat_truncate_names!(saved_names)
+      if body.ty != Ty::Never
+        states << @cx.narrow.clone
+      else
+        states << nil
+      end
+      @cx.narrow = outer
+      # What the guard changed stays changed for the arms after it.
+      pat_forget_lost!(go.lost)
+      if no == Ty::Never
+        @cx.narrow[NarrowKey.local(id)] = Ty::Never
+      else
+        apply!([{NarrowKey.local(id), no}])
+      end
+      guarded_last = !arm.guard.nil?
+      tests << ArmOut.new(tag: test, binds: prologue, guard: replace(mut go.guard, nil), body: body, span: arm.span)
+    end
+    missing = witness!(rows, [t0])
+    els_body = case_else!(els, missing, any_broken, t0, subject.span, span, want, mut expected, mut states, nil_join)
+    # Every value is matched: the last arm needs no test.
+    if els.nil? && missing.nil? && !guarded_last && !tests.empty?
+      tests[tests.size - 1].tag = nil
+    end
+    @cx.narrow = before
+    @cx.narrow = merge!(states)
+    ty = nil_ty
+    if !want.discard?
+      if x = expected
+        ty = x
+      end
+    end
+    join_nil_bodies!(mut tests, ty, nil_join, nil_ty)
+    result = chain!(tests, els_body, ty, span, nil_ty)
+    if !setup.nil?
+      return Bodies.ex(ExprKind::Block([setup, result]), ty, span)
+    end
+    result
+  end
+
+  # `case {a, b} in {0, _} ...`: each value matched where it is, lent,
+  # without building a tuple (SPEC §6). The values aren't narrowed.
+  private def case_in_values!(elems : Array(Syntax::Expr), subject_span : Diagnostics::Span, arms : Array(Syntax::InArm), els : Array(Syntax::Expr)?, want : Want, span : Diagnostics::Span) : Expr
+    b = @prog.prim(Prim::Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    setup = [] of Expr
+    ids = [] of LocalId
+    # What a guard must not change (E0511): the values, and the places
+    # they were read from.
+    guarded = [] of NarrowKey
+    elems.each do |e|
+      handled = false
+      case e.kind
+      in Ident(n)
+        if l = local!(n)
+          local!(n)
+          ids << l
+          handled = true
+        end
+      else
+        nil
+      end
+      if !handled
+        v = expr!(e, Want::Value)
+        ty = v.ty
+        s = v.span
+        place = is_place(v)
+        if place
+          if k = key_of(v)
+            guarded << k
+          end
+        end
+        tmp = temp!(ty, s)
+        @cx.locals[tmp.index].pattern = true if place
+        setup << Bodies.ex(ExprKind::Assign(tmp, Box.new(v)), ty, s)
+        ids << tmp
+      end
+    end
+    tys = [] of Ty
+    ids.each { |id| tys << pat_current(id, @cx.locals[id.index].ty) }
+    return Bodies.error(span) if tys.includes?(Ty::Error)
+    n = ids.size
+    rows = [] of Array(MatchPat)
+    any_broken = false
+    tests = [] of ArmOut
+    guarded_last = false
+    states = [] of SortedMap(NarrowKey, Ty)?
+    expected = want.expected
+    nil_join = Patterns.nil_join(want, arms, els)
+    before = @cx.narrow.clone
+    arms.each do |arm|
+      single = arm.patterns.size == 1
+      sub = PatSub.new
+      alt_rows = [] of Array(MatchPat)
+      any_set = false
+      any_val : Expr? = nil
+      arm.patterns.each do |p|
+        s = PatSub.new
+        row = [] of MatchPat
+        tuple_ok = false
+        case p.kind
+        in Wildcard
+          row = Patterns.wilds(n)
+          tuple_ok = true
+        in TuplePat(ps)
+          if ps.size == n
+            i = 0
+            while i < ps.size
+              part = read_local!(ids[i], ps[i].span)
+              row << sub_pattern!(part, ps[i], single, mut s)
+              i += 1
+            end
+            tuple_ok = true
+          end
+        else
+          nil
+        end
+        if !tuple_ok
+          wild = [] of String
+          n.times { wild << "_" }
+          d = Checker.dg("E0508", "this `case` matches #{n} values: write `in {#{wild.join(", ")}}`", p.span)
+          d.help = "each value is matched where it is, so there's no tuple to bind as a whole"
+          err!(d)
+          s.broken = true
+          row = Patterns.wilds(n)
+        end
+        t : Expr? = nil
+        st = replace(mut s.tests, [] of Expr)
+        ti = 0
+        while ti < st.size
+          e = replace(mut st[ti], Bodies.error(p.span))
+          t = Patterns.and_test(b, t, e, p.span)
+          ti += 1
+        end
+        if (any_set && any_val.nil?) || t.nil?
+          any_val = nil
+        elsif !any_set
+          any_val = t
+        else
+          if !any_val.nil? && !t.nil?
+            any_val = Bodies.ex(ExprKind::Or(Box.new(any_val), Box.new(t)), b, arm.span)
+          end
+        end
+        any_set = true
+        s.binds.each { |x| sub.binds << x.clone }
+        s.poisoned.each { |x| sub.poisoned << x.clone }
+        sub.broken = true if s.broken
+        alt_rows << row
+      end
+      test = any_val
+      if sub.broken
+        any_broken = true
+      else
+        useful = false
+        ri = 0
+        while ri < alt_rows.size && !useful
+          useful = useful!(rows, alt_rows[ri], tys)
+          ri += 1
+        end
+        unreachable_arm!(arm) if !useful
+        if arm.guard.nil?
+          alt_rows.each { |r| rows << r.clone }
+        end
+      end
+      saved_names = @cx.names.size
+      prologue = [] of Expr
+      sub.binds.each do |nb|
+        prologue << bind_part!(nb.name, nb.part.clone)
+      end
+      sub.poisoned.each do |nm|
+        declare_local!(nm.text, Ty::Error, nm.span) if !pat_declared_since(saved_names, nm.text)
+      end
+      outer = @cx.narrow.clone
+      arm_guarded = guarded.clone
+      ids.each { |i| arm_guarded << NarrowKey.local(i) }
+      go = check_guard!(arm.guard, arm_guarded, subject_span)
+      body = arm_body!(arm, [] of Expr, want, mut expected, nil_join)
+      pat_truncate_names!(saved_names)
+      if body.ty != Ty::Never
+        states << @cx.narrow.clone
+      else
+        states << nil
+      end
+      @cx.narrow = outer
+      pat_forget_lost!(go.lost)
+      guarded_last = !arm.guard.nil?
+      tests << ArmOut.new(tag: test, binds: prologue, guard: replace(mut go.guard, nil), body: body, span: arm.span)
+    end
+    missing : Array(String)? = nil
+    if w = witness!(rows, tys)
+      missing = ["{#{w.join(", ")}}"]
+    end
+    names = [] of String
+    tys.each { |t| names << @prog.ty_name(t) }
+    what = "{#{names.join(", ")}}"
+    els_body = case_else_named!(els, missing, any_broken, what, subject_span, span, want, mut expected, mut states, nil_join)
+    if els.nil? && missing.nil? && !guarded_last && !tests.empty?
+      tests[tests.size - 1].tag = nil
+    end
+    @cx.narrow = before
+    @cx.narrow = merge!(states)
+    ty = nil_ty
+    if !want.discard?
+      if x = expected
+        ty = x
+      end
+    end
+    join_nil_bodies!(mut tests, ty, nil_join, nil_ty)
+    result = chain!(tests, els_body, ty, span, nil_ty)
+    return result if setup.empty?
+    setup << result
+    Bodies.ex(ExprKind::Block(setup), ty, span)
+  end
+
+  # The `if` chain of a `case`'s arms, from the last backwards; an arm
+  # without a tag test ends it. Each arm runs its binds (lent snapshots)
+  # once, then — if guarded — the guard, falling through to the rest of
+  # the chain when the guard is false. Because the binds come before the
+  # guard in one block, the snapshot is taken at the match and E0313
+  # catches a guard that changes the subject (no re-read after it).
+  private def chain!(own tests : Array(ArmOut), own els : Expr?, ty : Ty, span : Diagnostics::Span, nil_ty : Ty) : Expr
+    chain = els
+    i = tests.size - 1
+    while i >= 0
+      s = tests[i].span
+      tag = replace(mut tests[i].tag, nil)
+      binds = replace(mut tests[i].binds, [] of Expr)
+      guard = replace(mut tests[i].guard, nil)
+      body = replace(mut tests[i].body, Bodies.error(s))
+      # What runs once the tag matches: bind, then the guard decides
+      # between the body and the rest of the chain.
+      inner = Bodies.error(s)
+      if !guard.nil?
+        rest : Box(Expr)? = nil
+        if c = chain
+          rest = Box.new(c.clone)
+        end
+        inner = Patterns.with_binds(binds, Bodies.ex(ExprKind::If(Box.new(guard), Box.new(body), rest), ty, s), ty, s)
+      else
+        inner = Patterns.with_binds(binds, body, ty, s)
+      end
+      if !tag.nil?
+        els_box : Box(Expr)? = nil
+        if !chain.nil?
+          els_box = Box.new(chain)
+        end
+        chain = Bodies.ex(ExprKind::If(Box.new(tag), Box.new(inner), els_box), ty, s)
+      else
+        chain = inner
+      end
+      i -= 1
+    end
+    if !chain.nil?
+      return chain
+    end
+    Bodies.ex(ExprKind::Nil, nil_ty, span)
+  end
+
+  # An arm's body after the names it binds, coerced to the `case`'s type.
+  private def arm_body!(arm : Syntax::InArm, own prologue : Array(Expr), want : Want, mut expected : Ty?, nil_join : Bool) : Expr
+    w = want.discard? ? Want::Discard : Want.of(expected)
+    body = block!(arm.body, w, arm.span)
+    if !prologue.empty?
+      ty = body.ty
+      s = body.span
+      prologue << body
+      body = Bodies.ex(ExprKind::Block(prologue), ty, s)
+    end
+    if !want.discard?
+      if t = expected
+        body = coerce!(body, t, "this `in` branch (all branches must have the same type)")
+      end
+    end
+    if expected.nil? && body.ty != Ty::Never && body.ty != Ty::Error
+      if !nil_join
+        expected = body.ty
+      elsif !Bodies.ends_in_nil(arm.body)
+        # A `nil` branch and `T` ones make a `T?` (SPEC §6, Q17).
+        tj = @prog.union_of!([body.ty, @prog.prim(Prim::Nil)])
+        expected = tj
+        return coerce!(body, tj, "this `in` branch")
+      end
+    end
+    body
+  end
+
+  # `nil` arms checked before the `T` that made the `case` a `T?`,
+  # converted to it (SPEC §6, Q17).
+  private def join_nil_bodies!(mut tests : Array(ArmOut), ty : Ty, nil_join : Bool, nil_ty : Ty) : Nil
+    return if !nil_join || ty == nil_ty
+    i = 0
+    while i < tests.size
+      if tests[i].body.ty == nil_ty
+        b = replace(mut tests[i].body, Bodies.ex(ExprKind::Nil, nil_ty, tests[i].span))
+        tests[i].body = coerce!(b, ty, "this `in` branch")
+      end
+      i += 1
+    end
+  end
+
+  # An arm's guard, checked, and the narrowings it ended (a call that may
+  # change a place, an assignment), which stay ended for later arms. A
+  # guard only tests: one that may change the subject (`subjects`: its
+  # variable and the place it was read from) is E0511 (SPEC §6). Names the
+  # arm bound are lent for reading, so changing them is E0307.
+  private def check_guard!(g : Box(Syntax::Expr)?, subjects : Array(NarrowKey), subject_span : Diagnostics::Span) : GuardOut
+    return GuardOut.new if g.nil?
+    pre = @cx.narrow.clone
+    outer_log = @cx.guard_changes.clone
+    @cx.guard_changes = [] of {NarrowKey, Diagnostics::Span}
+    c = cond!(g.value)
+    log = [] of {NarrowKey, Diagnostics::Span}
+    if l = @cx.guard_changes
+      log = l.clone
+    end
+    @cx.guard_changes = outer_log
+    hit : Diagnostics::Span? = nil
+    log.each do |entry|
+      if hit.nil? && subjects.any? { |s| entry[0].within(s) || s.within(entry[0]) }
+        hit = entry[1]
+      end
+    end
+    if at = hit
+      gspan = g.value.span
+      d = Checker.dg("E0511", "this guard may change the value the `case` is matching", gspan)
+      d.secondary!(at, "this may change it") if at != gspan
+      d.secondary!(subject_span, "the value the arms match")
+      d.help = "a guard only tests: change the value before the `case`, or in the arm's body (SPEC §6)"
+      err!(d)
+    end
+    merged : Array({NarrowKey, Diagnostics::Span})? = nil
+    if o = @cx.guard_changes
+      m = o.clone
+      log.each { |x| m << x.clone }
+      merged = m
+    end
+    if !merged.nil?
+      @cx.guard_changes = merged
+    end
+    lost = [] of NarrowKey
+    i = 0
+    while i < pre.keys.size
+      same = false
+      if now = @cx.narrow[pre.keys[i]]?
+        same = now == pre.values[i]
+      end
+      lost << pre.keys[i].clone if !same
+      i += 1
+    end
+    GuardOut.new(guard: c, lost: lost)
+  end
+
+  # Declares `n` as a lent part of the subject and sets it.
+  private def bind_part!(n : Syntax::Name, own part : Expr) : Expr
+    ty = part.ty
+    local = declare_local!(n.text, ty, n.span)
+    @cx.locals[local.index].pattern = true
+    Bodies.ex(ExprKind::Assign(local, Box.new(part)), ty, n.span)
+  end
+
+  # Reports a name bound in an arm with alternatives (once per arm), and
+  # poisons it.
+  private def alternative_binds!(span : Diagnostics::Span, mut poisoned : Array(Syntax::Name), n : Syntax::Name) : Nil
+    if poisoned.empty?
+      d = Checker.dg("E0508", "an arm with alternatives can't bind names", span)
+      d.help = "give each alternative its own arm"
+      err!(d)
+    end
+    poisoned << n.clone
+  end
+
+  # E0502 for an arm the arms above cover.
+  private def unreachable_arm!(arm : Syntax::InArm) : Nil
+    first = arm.patterns[0].span
+    last = arm.patterns[arm.patterns.size - 1].span
+    d = Checker.dg("E0502", "this arm can't match: the arms above already match everything it does", Diagnostics::Span.new(file: first.file, start: first.start, finish: last.finish))
+    d.help = "remove the arm, or move it above the arm that matches first"
+    err!(d)
+  end
+
+  # The `else` of a `case` on one value, and the coverage errors.
+  private def case_else!(els : Array(Syntax::Expr)?, missing : Array(String)?, any_broken : Bool, t0 : Ty, subject_span : Diagnostics::Span, span : Diagnostics::Span, want : Want, mut expected : Ty?, mut states : Array(SortedMap(NarrowKey, Ty)?), nil_join : Bool) : Expr?
+    what = @prog.ty_name(t0)
+    case_else_named!(els, missing, any_broken, what, subject_span, span, want, mut expected, mut states, nil_join)
+  end
+
+  # The `else` of a `case`, and the coverage errors, the subject's type
+  # shown as `what`.
+  private def case_else_named!(els : Array(Syntax::Expr)?, missing : Array(String)?, any_broken : Bool, what : String, subject_span : Diagnostics::Span, span : Diagnostics::Span, want : Want, mut expected : Ty?, mut states : Array(SortedMap(NarrowKey, Ty)?), nil_join : Bool) : Expr?
+    if e = els
+      if missing.nil? && !any_broken
+        at = span
+        at = e[0].span if !e.empty?
+        d = Checker.dg("E0502", "this `else` can't run: the arms above match every value", at)
+        d.help = "remove the `else`"
+        err!(d)
+      end
+      w = want.discard? ? Want::Discard : Want.of(expected)
+      body = block!(e, w, span)
+      if !want.discard?
+        if t = expected
+          body = coerce!(body, t, "the else branch")
+        elsif nil_join && body.ty != Ty::Never && body.ty != Ty::Error
+          tj = @prog.union_of!([body.ty, @prog.prim(Prim::Nil)])
+          expected = tj
+          body = coerce!(body, tj, "the else branch")
+        end
+      end
+      if body.ty != Ty::Never
+        states << @cx.narrow.clone
+      else
+        states << nil
+      end
+      return body
+    end
+    if ws = missing
+      if !any_broken
+        wtext = ws.join(", ")
+        msg = ""
+        help = ""
+        if wtext == "_"
+          msg = "this `case` doesn't handle every #{what}"
+          help = "add `in _ then ...` or an `else` for the values the arms don't match"
+        else
+          msg = "this `case` doesn't handle #{wtext}"
+          help = "add an arm for it (`in #{wtext} then ...`), or an `else`"
+        end
+        d = Checker.dg("E0501", msg, subject_span)
+        d.help = help
+        err!(d)
+      end
+    end
+    nil
+  end
+
+  # The test that the subject holds one of `idx` (members of its current
+  # type), or none when that's every member. It reads the variable itself
+  # (no conversion, nothing moved) and checks its tag against the
+  # declared members.
+  private def tag_test!(id : LocalId, idx : Array(Int64), members : Array(Ty), declared : Ty, span : Diagnostics::Span) : Expr?
+    return nil if idx.size >= members.size
+    b = @prog.prim(Prim::Bool)
+    all = @prog.union_members(declared)
+    declared_idx = [] of Int64
+    idx.each do |i|
+      if p = all.index(members[i])
+        declared_idx << p
+      end
+    end
+    # Members inside an enum the variable holds (`in Text` on a `Message?`
+    # narrowed to `Message`): test the narrowed value, a part of the
+    # variable. When the arms above narrowed it further, to some of the
+    # enum's variants, the enum is still read in place: a view as the
+    # smaller union would be a conversion, which moves a lent binding (a
+    # false E0306).
+    if declared_idx.size < idx.size
+      holder : Ty? = nil
+      all.each do |h|
+        if holder.nil? && !@prog.enum_of(h).nil?
+          vs = @prog.union_members(h)
+          holder = h if members.all? { |m| vs.includes?(m) }
+        end
+      end
+      view = if h = holder
+               view!(Bodies.ex(ExprKind::Local(id), declared, span), h)
+             else
+               subject_part!(id, nil, span)
+             end
+      vm = @prog.union_members(view.ty)
+      vi = [] of Int64
+      idx.each do |i|
+        if p = vm.index(members[i])
+          vi << p
+        end
+      end
+      return Bodies.ex(ExprKind::IsMember(Box.new(view), vi), b, span)
+    end
+    read = Bodies.ex(ExprKind::Local(id), declared, span)
+    Bodies.ex(ExprKind::IsMember(Box.new(read), declared_idx), b, span)
+  end
+
+  # The fields of a destructured member (`Rect(w, 0.0)`, or a tuple's
+  # values): names to bind, values to compare and nested patterns. False
+  # after an error.
+  private def alt_fields!(mut alt : PatAlt, target : Ty, fields : Array(Syntax::PatternField), members : Array(Ty), current : Ty, single : Bool, mut binds : Array(PatBind), mut poisoned : Array(Syntax::Name), span : Diagnostics::Span) : Bool
+    found = pattern_members!(target, members, current, span)
+    names = [] of Syntax::Name
+    fields.each do |f|
+      case f.pattern.kind
+      in Bind(n) then names << n.clone
+      else
+        nil
+      end
+    end
+    if found.size > 1
+      err!(Checker.dg("E0508", "destructure one type at a time", span))
+      names.each { |x| poisoned << x.clone }
+      return false
+    end
+    if found.empty?
+      names.each { |x| poisoned << x.clone }
+      return false
+    end
+    i = found[0]
+    alt.idx << i
+    member = members[i]
+    h = @prog.head(target)
+    return false if h.nil?
+    t = h[0]
+    nfields = @prog.types[t.index].fields.size
+    if fields.size > nfields
+      names.each { |x| poisoned << x.clone }
+      tn = @prog.ty_name(target)
+      plural = nfields == 1 ? "" : "s"
+      err!(Checker.dg("E0508", "#{tn} has #{nfields} field#{plural}, but the pattern has #{fields.size}", span))
+      return false
+    end
+    pats = Patterns.wilds(nfields)
+    ok = true
+    k = 0
+    while k < fields.size
+      fi = k
+      skip = false
+      if l = fields[k].label
+        if x = field_index(t, l.text)
+          fi = x
+        else
+          unknown_field!(t, l.text, l.span)
+          ok = false
+          skip = true
+        end
+      end
+      if !skip
+        fspan = fields[k].pattern.span
+        case fields[k].pattern.kind
+        in Wildcard then nil
+        in Bind(n)
+          if single
+            binds << PatBind.new(name: n.clone, field: fi)
+          else
+            alternative_binds!(fspan, mut poisoned, n)
+          end
+        in Literal(lit)
+          fty = field_ty!(target, t, fi)
+          is_nil = false
+          case lit.value.kind
+          in NilLit then is_nil = true
+          else
+            nil
+          end
+          if is_nil
+            nil_ty = @prog.prim(Prim::Nil)
+            pats[fi] = pat_for!(fty, nil_ty, nil)
+          else
+            pats[fi] = lit_mpat(fty, lit.value)
+          end
+          alt.conds << AltCond.new(field: fi, lit: lit.value.clone)
+        else
+          alt.nested << AltNested.new(field: fi, pattern: fields[k].pattern.clone)
+        end
+      end
+      k += 1
+    end
+    alt.has_destructured = true
+    alt.d_member = member
+    alt.d_pats = pats
+    ok
+  end
+
+  # `part == lit`, as a `Bool`.
+  private def compare_lit!(own part : Expr, lit : Syntax::Expr) : Expr
+    b = @prog.prim(Prim::Bool)
+    eq = Syntax::Name.new(text: "==", span: lit.span)
+    c = method_call!(part, eq, [CallArg.new(value: ArgIn::Ast(lit.clone), span: lit.span)], lit.span)
+    coerce!(c, b, "a pattern's value")
+  end
+
+  # Matches pattern `p` against `part`, a lent place: pushes its tests and
+  # the names it binds, and returns what coverage sees.
+  private def sub_pattern!(own part : Expr, p : Syntax::AstPattern, single : Bool, mut sub : PatSub) : MatchPat
+    b = @prog.prim(Prim::Bool)
+    nil_ty = @prog.prim(Prim::Nil)
+    ty = part.ty
+    if ty == Ty::Error
+      sub.broken = true
+      return MatchPat::Wild
+    end
+    members = @prog.union_members(ty)
+    is_un = @prog.is_union(ty)
+    case p.kind
+    in Wildcard then return MatchPat::Wild
+    in Bind(n)
+      if single
+        sub.binds << PatBound.new(name: n.clone, part: part)
+      else
+        alternative_binds!(p.span, mut sub.poisoned, n)
+      end
+      return MatchPat::Wild
+    in Literal(lit)
+      is_nil = false
+      case lit.value.kind
+      in NilLit then is_nil = true
+      else
+        nil
+      end
+      if is_nil
+        return MatchPat::Wild if ty == nil_ty
+        found = members.index(nil_ty)
+        if is_un && !found.nil?
+          sub.tests << Bodies.ex(ExprKind::IsMember(Box.new(part), [found]), b, p.span)
+          return pat_for!(ty, nil_ty, nil)
+        end
+        useless_pattern!(p.span, ty, "nil")
+        sub.broken = true
+        return MatchPat::Wild
+      end
+      if is_un
+        unsupported_expr!(p.span, "value patterns on a union (narrow it with a type pattern first)", "a later milestone")
+        sub.broken = true
+        return MatchPat::Wild
+      end
+      m = lit_mpat(ty, lit.value)
+      c = compare_lit!(part, lit.value)
+      sub.tests << c
+      return m
+    in PathPat(path)
+      enum_subject = enum_among(ty)
+      if target = pattern_type!(path, enum_subject, members, p.span)
+        return sub_type_pattern!(part, target, members, mut sub, p.span)
+      end
+      sub.broken = true
+      return MatchPat::Wild
+    in Destructure(path, fields)
+      if is_generic_type_pattern!(path, fields, members, p.span)
+        if target = generic_type_pattern!(path, fields, members, p.span)
+          return sub_type_pattern!(part, target, members, mut sub, p.span)
+        end
+        panic("checked by the guard")
+      end
+      enum_subject = enum_among(ty)
+      if target = pattern_type!(path, enum_subject, members, p.span)
+        return sub_destructure!(part, target, fields, single, mut sub, p.span)
+      end
+      sub.broken = true
+      return MatchPat::Wild
+    in TuplePat(ps)
+      if tuple_size(ty) != ps.size
+        tn = @prog.ty_name(ty)
+        err!(Checker.dg("E0508", "this is #{tn}, not a tuple of #{ps.size} values", p.span))
+        sub.broken = true
+        return MatchPat::Wild
+      end
+      fields = [] of Syntax::PatternField
+      ps.each { |f| fields << Syntax::PatternField.new(label: nil, pattern: f.clone) }
+      return sub_destructure!(part, ty, fields, single, mut sub, p.span)
+    end
+  end
+
+  # A type pattern inside another pattern: the part is tested for the
+  # members `target` stands for when it's a union.
+  private def sub_type_pattern!(own part : Expr, target : Ty, members : Array(Ty), mut sub : PatSub, span : Diagnostics::Span) : MatchPat
+    b = @prog.prim(Prim::Bool)
+    ty = part.ty
+    is_un = @prog.is_union(ty)
+    found = pattern_members!(target, members, ty, span)
+    if found.empty?
+      sub.broken = true
+      return MatchPat::Wild
+    end
+    if is_un && found.size < members.size
+      sub.tests << Bodies.ex(ExprKind::IsMember(Box.new(part), found.clone), b, span)
+    end
+    ors = [] of MatchPat
+    found.each { |i| ors << pat_for!(ty, members[i], nil) }
+    MatchPat::Or(ors)
+  end
+
+  # A nested destructure: the part holds `target` (tested first when it's
+  # a union), then each field is matched.
+  private def sub_destructure!(own part : Expr, target : Ty, fields : Array(Syntax::PatternField), single : Bool, mut sub : PatSub, span : Diagnostics::Span) : MatchPat
+    b = @prog.prim(Prim::Bool)
+    ty = part.ty
+    members = @prog.union_members(ty)
+    is_un = @prog.is_union(ty)
+    found = pattern_members!(target, members, ty, span)
+    if found.size != 1
+      err!(Checker.dg("E0508", "destructure one type at a time", span)) if found.size > 1
+      sub.broken = true
+      return MatchPat::Wild
+    end
+    member = members[found[0]]
+    if is_un && members.size > 1
+      sub.tests << Bodies.ex(ExprKind::IsMember(Box.new(part.clone), found), b, span)
+    end
+    inner : Expr? = nil
+    if is_un
+      inner = view!(part, member)
+    else
+      inner = part
+    end
+    h = @prog.head(member)
+    if h.nil?
+      sub.broken = true
+      return MatchPat::Wild
+    end
+    t = h[0]
+    nfields = @prog.types[t.index].fields.size
+    if fields.size > nfields
+      tn = @prog.ty_name(member)
+      plural = nfields == 1 ? "" : "s"
+      err!(Checker.dg("E0508", "#{tn} has #{nfields} field#{plural}, but the pattern has #{fields.size}", span))
+      sub.broken = true
+      return MatchPat::Wild
+    end
+    pats = Patterns.wilds(nfields)
+    k = 0
+    while k < fields.size
+      fi = k
+      skip = false
+      if l = fields[k].label
+        if x = field_index(t, l.text)
+          fi = x
+        else
+          unknown_field!(t, l.text, l.span)
+          sub.broken = true
+          skip = true
+        end
+      end
+      if !skip
+        fty = field_ty!(member, t, fi)
+        fpart = Bodies.ex(ExprKind::Field(Box.new(inner.clone), fi), fty, fields[k].pattern.span)
+        pats[fi] = sub_pattern!(fpart, fields[k].pattern, single, mut sub)
+      end
+      k += 1
+    end
+    pat_for!(ty, member, pats)
+  end
+
+  # The number of values of a tuple type.
+  private def tuple_size(ty : Ty) : Int64?
+    h = @prog.head(ty)
+    return nil if h.nil?
+    t = h[0]
+    n = h[1].size
+    if cd = @prog.core_drop
+      if cd == @prog.types[t.index].drop && @prog.types[t.index].name == "Tuple#{n}"
+        return n
+      end
+    end
+    nil
+  end
+
+  # What coverage sees for a literal of type `ty`.
+  private def lit_mpat(ty : Ty, lit : Syntax::Expr) : MatchPat
+    case lit.kind
+    in BoolLit(v)
+      if ty == @prog.prim(Prim::Bool)
+        return MatchPat::Ctor(v ? 0 : 1, [] of MatchPat)
+      end
+    else
+      nil
+    end
+    MatchPat::Lit(Syntax::Print.expr(lit))
+  end
+
+  # The pattern for member `m` of a value of type `col` (`fields` when
+  # it's destructured): a variant, a union member wrapping it, or a
+  # struct's or tuple's only constructor.
+  private def pat_for!(col : Ty, m : Ty, own fields : Array(MatchPat)?) : MatchPat
+    cso = ctors!(col)
+    return MatchPat::Wild if cso.nil?
+    cs = cso
+    case cs.kind
+    in Enum
+      i = @prog.union_members(col).index(m)
+      return MatchPat::Wild if i.nil?
+      ii = i
+      n = cs.args[ii].size
+      if !fields.nil?
+        return MatchPat::Ctor(ii, fields)
+      end
+      return MatchPat::Ctor(ii, Patterns.wilds(n))
+    in Union
+      i = @prog.union_members(col).index(m)
+      return MatchPat::Wild if i.nil?
+      ii = i
+      inner = pat_for!(m, m, fields)
+      return MatchPat::Ctor(ii, [inner])
+    in Single, Tuple
+      if col == m
+        n = cs.args[0].size
+        if !fields.nil?
+          return MatchPat::Ctor(0, fields)
+        end
+        return MatchPat::Ctor(0, Patterns.wilds(n))
+      end
+      return MatchPat::Wild
+    else
+      return MatchPat::Wild
+    end
+  end
+
+  # The constructors of `ty`, for coverage.
+  private def ctors!(ty : Ty) : Ctors?
+    nil_ty = @prog.prim(Prim::Nil)
+    if e = @prog.enum_of(ty)
+      vs = @prog.types[e.index].variants
+      names = [] of String
+      args = [] of Array(Ty)
+      vs.each do |v|
+        names << pattern_name(Ty::Named(v))
+        fts = [] of Ty
+        @prog.types[v.index].fields.each { |f| fts << f.ty }
+        args << fts
+      end
+      return Ctors.new(kind: CtorKind::Enum, names: names, args: args)
+    end
+    if @prog.is_union(ty)
+      ms = @prog.union_members(ty)
+      names = [] of String
+      args = [] of Array(Ty)
+      ms.each do |m|
+        if m == nil_ty
+          names << "nil"
+        else
+          names << pattern_name(m)
+        end
+      end
+      ms.each { |m| args << [m] }
+      return Ctors.new(kind: CtorKind::Union, names: names, args: args)
+    end
+    if ty == @prog.prim(Prim::Bool)
+      return Ctors.new(kind: CtorKind::Bool, names: ["true", "false"], args: [[] of Ty, [] of Ty])
+    end
+    if ty == nil_ty
+      return Ctors.new(kind: CtorKind::Single, names: ["nil"], args: [[] of Ty])
+    end
+    h = @prog.head(ty)
+    return nil if h.nil?
+    t = h[0]
+    n = @prog.types[t.index].fields.size
+    return nil if n == 0
+    fargs = [] of Ty
+    i = 0
+    while i < n
+      fargs << field_ty!(ty, t, i)
+      i += 1
+    end
+    kind = tuple_size(ty).nil? ? CtorKind::Single : CtorKind::Tuple
+    Ctors.new(kind: kind, names: [pattern_name(ty)], args: [fargs])
+  end
+
+  # Whether `p` matches every value of type `ty`.
+  private def irrefutable!(p : MatchPat, ty : Ty) : Bool = witness!([[p.clone]], [ty]).nil?
+
+  # Whether a value matching `q` (of types `tys`) can reach past `rows`
+  # (Maranget's usefulness).
+  private def useful!(rows0 : Array(Array(MatchPat)), q : Array(MatchPat), tys : Array(Ty)) : Bool
+    return rows0.empty? if q.empty?
+    rows = Patterns.expand_heads(rows0)
+    case q[0]
+    in Or(alts)
+      alts.each do |a|
+        q2 = [a.clone]
+        i = 1
+        while i < q.size
+          q2 << q[i].clone
+          i += 1
+        end
+        return true if useful!(rows, q2, tys)
+      end
+      return false
+    in Ctor(c, args)
+      arg_tys = [] of Ty
+      if cs = ctors!(tys[0])
+        arg_tys = cs.args[c].clone
+      end
+      return true if arg_tys.size != args.size
+      spec = Patterns.specialize(rows, c, args.size)
+      q2 = args.clone
+      i = 1
+      while i < q.size
+        q2 << q[i].clone
+        i += 1
+      end
+      t2 = arg_tys
+      i = 1
+      while i < tys.size
+        t2 << tys[i]
+        i += 1
+      end
+      return useful!(spec, q2, t2)
+    in Lit(k)
+      return useful!(Patterns.specialize_lit(rows, k), Patterns.tail(q), Patterns.tail_tys(tys))
+    in Wild
+      hl = Patterns.heads(rows)
+      hs = hl[0]
+      lit = hl[1]
+      if cs = ctors!(tys[0])
+        if !lit && !cs.names.empty? && hs.size == cs.names.size
+          c = 0
+          while c < cs.names.size
+            n = cs.args[c].size
+            spec = Patterns.specialize(rows, c, n)
+            q2 = Patterns.wilds(n)
+            i = 1
+            while i < q.size
+              q2 << q[i].clone
+              i += 1
+            end
+            t2 = cs.args[c].clone
+            i = 1
+            while i < tys.size
+              t2 << tys[i]
+              i += 1
+            end
+            return true if useful!(spec, q2, t2)
+            c += 1
+          end
+          return false
+        end
+      end
+      return useful!(Patterns.default_rows(rows), Patterns.tail(q), Patterns.tail_tys(tys))
+    end
+  end
+
+  # A list of values (as patterns write them) that no row matches, if
+  # there is one: what a `case` doesn't handle.
+  private def witness!(rows0 : Array(Array(MatchPat)), tys : Array(Ty)) : Array(String)?
+    if tys.empty?
+      return [] of String if rows0.empty?
+      return nil
+    end
+    rows = Patterns.expand_heads(rows0)
+    hl = Patterns.heads(rows)
+    hs = hl[0]
+    lit = hl[1]
+    cso = ctors!(tys[0])
+    if cs = cso
+      if !lit && !cs.names.empty? && hs.size == cs.names.size
+        c = 0
+        while c < cs.names.size
+          n = cs.args[c].size
+          spec = Patterns.specialize(rows, c, n)
+          t2 = cs.args[c].clone
+          i = 1
+          while i < tys.size
+            t2 << tys[i]
+            i += 1
+          end
+          if w = witness!(spec, t2)
+            parts = [] of String
+            rest = [] of String
+            j = 0
+            while j < w.size
+              if j < n
+                parts << w[j]
+              else
+                rest << w[j]
+              end
+              j += 1
+            end
+            out = [Patterns.show(cs, c, parts, abbreviate: false)]
+            rest.each { |x| out << x }
+            return out
+          end
+          c += 1
+        end
+        return nil
+      end
+    end
+    wo = witness!(Patterns.default_rows(rows), Patterns.tail_tys(tys))
+    return nil if wo.nil?
+    head = "_"
+    if cs = cso
+      if !hs.empty? && !lit
+        c = 0
+        found = false
+        while c < cs.names.size && !found
+          if hs.includes?(c)
+            c += 1
+          else
+            found = true
+          end
+        end
+        c = 0 if !found
+        wild = [] of String
+        cs.args[c].size.times { wild << "_" }
+        head = Patterns.show(cs, c, wild, abbreviate: true)
+      end
+    end
+    out = [head]
+    if w = wo
+      w.each { |x| out << x }
+    end
+    out
+  end
+end

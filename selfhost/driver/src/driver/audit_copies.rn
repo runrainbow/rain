@@ -1,0 +1,87 @@
+# crates/driver/src/audit_copies.rs: `rain audit --copies` (SPEC §1): every
+# place the compiler copies a lent `String`, or a constant, because the
+# code keeps it. The copies aren't written in the code, so this is how to
+# find one that costs too much. Only the program's own code and its
+# dependencies' are listed, not the standard library's.
+#
+# How the port differs: Rust's `Program::copies` is a map in order of
+# place; the port's is a list, sorted here with one entry per place.
+
+require "diagnostics"
+require "mir"
+require "./drop"
+require "./iface"
+
+# A copy the compiler makes.
+@[Derive(Clone)]
+struct AuditCopy
+  property at : Diagnostics::Span
+  # The variable, for one a proc or a detached fiber captures there.
+  property captured : String?
+end
+
+# audit_copies.rs's functions.
+module AuditCopies
+  private def self.list(project : Project, p : Mir::Program) : Array(AuditCopy)
+    std = Set(Int64).new
+    p.drops.each do |d|
+      if d.core || project.drops.any? { |x| x.std && x.name == d.name }
+        d.files.each { |f| std << f }
+      end
+    end
+    all = [] of AuditCopy
+    p.copies.each { |c| all << AuditCopy.new(at: c[0], captured: c[1].clone) if !std.includes?(c[0].file) }
+    # Stable, so the last of one place is the last found (a map's insert).
+    order = [] of Int64
+    all.size.times { |i| order << i }
+    order.sort! { |a, b| AuditCopies.before(all[a].at, all[b].at, a, b) }
+    out = [] of AuditCopy
+    order.each do |i|
+      _ = out.pop! if !out.empty? && out[out.size - 1].at == all[i].at
+      out << all[i].clone
+    end
+    out
+  end
+
+  private def self.before(a : Diagnostics::Span, b : Diagnostics::Span, i : Int64, j : Int64) : Int32
+    return a.file <=> b.file if a.file != b.file
+    return a.start <=> b.start if a.start != b.start
+    return a.finish <=> b.finish if a.finish != b.finish
+    i <=> j
+  end
+
+  # The report as JSON (`--format=json`; version 1).
+  def self.json(project : Project, p : Mir::Program) : JsonValue
+    copies = [] of JsonValue
+    AuditCopies.list(project, p).each do |c|
+      lc = project.map.line_col(c.at.file, c.at.start)
+      copies << JsonValue::Obj([
+        {"file", JsonValue::Str(project.map.name(c.at.file))},
+        {"line", JsonValue::Int(lc.line)},
+        {"col", JsonValue::Int(lc.col)},
+        {"text", JsonValue::Str(project.map.snippet(c.at))},
+        {"captured", JsonValue.opt(c.captured)},
+      ])
+    end
+    JsonValue::Obj([{"version", JsonValue::Int(1)}, {"count", JsonValue::Int(copies.size)}, {"copies", JsonValue::Arr(copies)}])
+  end
+
+  # The report as text.
+  def self.text(project : Project, p : Mir::Program) : String
+    out = ""
+    list = AuditCopies.list(project, p)
+    list.each do |c|
+      lc = project.map.line_col(c.at.file, c.at.start)
+      lines = project.map.snippet(c.at).lines
+      first = lines.empty? ? "" : lines[0]
+      what = "`#{first}#{lines.size > 1 ? " ..." : ""}` is copied"
+      if name = c.captured
+        what = "`#{name}`, captured here, is copied"
+      end
+      out << "#{project.map.name(c.at.file)}:#{lc.line}:#{lc.col}: #{what}\n"
+    end
+    n = list.size
+    out << "#{n} automatic cop#{n == 1 ? "y" : "ies"} (written `.clone`s aren't listed)\n"
+    out
+  end
+end

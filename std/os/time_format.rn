@@ -1,0 +1,257 @@
+require "./time"
+require "../alloc/string"
+require "../alloc/array"
+require "./time_format/calendar"
+require "./time_format/found"
+require "./time_format/parser"
+require "./time_format/standards"
+require "./time_format/writer"
+
+# Writing times as text and reading them back: RFC 3339, RFC 2822 (RFC
+# 5322's dates), ISO 8601, and patterns of directives as `strftime` has.
+
+struct Time
+  # Month names, January first.
+  MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+  # Day names, Sunday first.
+  DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+  # The date, the time and the offset, `UTC` in UTC.
+  #
+  # ```rain
+  # Time.utc(2016, 2, 15, 10, 20, 30).to_s # => "2016-02-15 10:20:30 UTC"
+  # ```
+  def to_s : String
+    m = moment(self)
+    out = TimeWriter.with_room(32)
+    out.date!(m)
+    out.char!(' ')
+    out.clock!(m)
+    out.char!(' ')
+    if utc?
+      out.text!("UTC")
+    else
+      out.offset!(m.offset, TimeOffsetForm::Exact)
+    end
+    out.to_s
+  end
+
+  # Everything the time holds: the nanoseconds when there are any, the
+  # offset, and the location's name unless its offset is fixed.
+  #
+  # ```rain
+  # Time.utc(2016, 2, 15, 10, 20, 30, 5).inspect # => "2016-02-15 10:20:30.000000005Z"
+  # ```
+  def inspect : String
+    m = moment(self)
+    out = TimeWriter.with_room(64)
+    out.date!(m)
+    out.char!(' ')
+    out.clock!(m)
+    if m.nanosecond != 0
+      out.char!('.')
+      out.fraction!(m.nanosecond, 9)
+    end
+    if utc?
+      out.char!('Z')
+    else
+      out.offset!(m.offset, TimeOffsetForm::Exact)
+      if !location.fixed?
+        out.char!('[')
+        out.text!(location.name)
+        out.char!(']')
+      end
+    end
+    out.to_s
+  end
+
+  # RFC 3339, on the time's own clock, with 0, 3, 6 or 9 digits of the
+  # second's fraction: cut, not rounded. Panics for another number of
+  # digits. RFC 3339 has no place for an offset's seconds (some zones had
+  # them before about 1930), so they're left out; `to_utc` first keeps the
+  # instant exact.
+  #
+  # ```rain
+  # time = Time.utc(2016, 2, 15, 10, 20, 30, 987_654_321)
+  # time.to_rfc3339 # => "2016-02-15T10:20:30Z"
+  # time.to_rfc3339(3) # => "2016-02-15T10:20:30.987Z"
+  # ```
+  def to_rfc3339(fraction_digits : Int64 = 0) : String
+    if fraction_digits != 0 && fraction_digits != 3 && fraction_digits != 6 && fraction_digits != 9
+      panic("fraction_digits is 0, 3, 6 or 9, not #{fraction_digits}")
+    end
+    m = moment(self)
+    out = TimeWriter.with_room(40)
+    out.date!(m)
+    out.char!('T')
+    out.clock!(m)
+    if fraction_digits > 0
+      out.char!('.')
+      out.fraction!(m.nanosecond, fraction_digits)
+    end
+    if utc?
+      out.char!('Z')
+    else
+      out.offset!(m.offset, TimeOffsetForm::Extended)
+    end
+    out.to_s
+  end
+
+  # RFC 2822's date, as mail headers have it, in UTC.
+  #
+  # ```rain
+  # Time.utc(2016, 2, 5, 4, 35, 50).to_rfc2822 # => "Fri, 5 Feb 2016 04:35:50 +0000"
+  # ```
+  def to_rfc2822 : String
+    out = TimeWriter.with_room(40)
+    out.pattern!("%a, %-d %b %Y %H:%M:%S +0000", TimeMoment.of(self, 0), self)
+    out.to_s
+  end
+
+  # `time` written as `pattern` says. A `%` that starts no directive is
+  # written as it is, like all other text. The directives:
+  #
+  # - `%Y` year (four digits), `%C` century, `%y` year of the century
+  # - `%m` month, `%-m` without padding, `%_m` padded with a space; `%B`
+  #   its name, `%b` or `%h` its short name, `%^B`, `%^b` and `%^h` in
+  #   capitals
+  # - `%d` day of the month, `%-d` without padding, `%e` padded with a
+  #   space; `%j` day of the year
+  # - `%A` day name, `%a` short, `%^A` and `%^a` in capitals; `%u` day of the
+  #   week from 1 (Monday), `%w` from 0 (Sunday)
+  # - `%G` ISO 8601 week year, `%g` its last two digits, `%V` week
+  # - `%H` hour, `%k` padded with a space; `%I` and `%l` the same on a
+  #   12-hour clock, with `%p` (`am`) or `%P` (`AM`)
+  # - `%M` minute, `%S` second, `%L` milliseconds; `%N` nanoseconds, `%3N`,
+  #   `%6N` and `%9N` that many digits
+  # - `%z` offset (`+0100`), `%:z` (`+01:00`), `%::z` (`+01:00:00`); `%Z` the
+  #   location's name, `%^Z` its abbreviation then (`CET`), or the offset if
+  #   it has none; `%s` seconds since 1970
+  # - `%c` date and time, `%D` or `%x` `%m/%d/%y`, `%F` `%Y-%m-%d`, `%r`
+  #   `%I:%M:%S %P`, `%R` `%H:%M`, `%T` or `%X` `%H:%M:%S`
+  # - `%n` newline, `%t` tab, `%%` percent
+  #
+  # ```rain
+  # time = Time.utc(2016, 2, 15, 16, 5, 30)
+  # time.to_s("%a %e %b %Y, %l:%M%p") # => "Mon 15 Feb 2016,  4:05pm"
+  # time.to_s("100%, %F") # => "100%, 2016-02-15"
+  # ```
+  def to_s(pattern : String) : String
+    out = TimeWriter.with_room(pattern.bytesize + 32)
+    out.pattern!(pattern, moment(self), self)
+    out.to_s
+  end
+
+  # The time `text` holds, read with `pattern`, in `location` unless the text
+  # names a zone. The directives are `to_s`'s, and read leniently: numbers
+  # may leave out their padding, names may be in any case, short or long, and
+  # `%z` takes any form of offset, `Z` or `UTC`. `%I` and `%l` read an hour of
+  # a 12-hour clock, so 12 without `PM` is midnight; am or pm changes nothing
+  # for `%H` and `%k`. `%L` and `%N` read a fraction's digits, so `5` is half
+  # a second. `%s` sets the time by itself, whatever else is read. ASCII white
+  # space in the pattern matches any run of it, or none; other text must match.
+  # What the pattern doesn't ask for is January 1 of the year 1 at midnight, and
+  # text after it is ignored. A day's name isn't checked against the date. A
+  # time outside the years 1 to 9999, on its own clock or in UTC, is an error,
+  # and so is `Local` as a zone's name.
+  #
+  # Without a year or `%s` the date means nothing, only the clock time does.
+  # Don't turn such a time to UTC: east of it that can fall before year 1, where
+  # methods that work on days, such as `at_beginning_of_day`, panic.
+  #
+  # ```rain
+  # berlin = Time::Location.fixed(3600)
+  # time = Time.parse("5 feb 2016, 2:04 PM", "%d %b %Y, %I:%M %p", berlin)
+  # time.is_a?(Time) ? time.to_s : "" # => "2016-02-05 14:04:00 +01:00"
+  # ```
+  def self.parse(text : String, pattern : String, location : Time::Location) : Time | Time::ParseError
+    found = TimeFound.new
+    try read_pattern!(mut found, text, pattern)
+    case found.zone
+    in Missing then found.time(text, location.clone)
+    in Utc, Offset, Named then zoned(text, found)
+    end
+  end
+
+  # `parse` for a text that has to name its zone, with `%z`, `%Z` or one of
+  # their forms.
+  #
+  # ```rain
+  # time = Time.parse_zoned("2016-02-05 -0800", "%F %z")
+  # time.is_a?(Time) ? time.to_s : "" # => "2016-02-05 00:00:00 -08:00"
+  # Time.parse_zoned("2016-02-05", "%F").is_a?(Time::ParseError) # => true
+  # ```
+  def self.parse_zoned(text : String, pattern : String) : Time | Time::ParseError
+    found = TimeFound.new
+    try read_pattern!(mut found, text, pattern)
+    zoned(text, found)
+  end
+
+  # An RFC 3339 time. The letters may be small, a space may stand for the
+  # `T`, and digits of the second's fraction past the ninth are dropped.
+  #
+  # ```rain
+  # time = Time.parse_rfc3339("2016-02-15 04:35:50.5+01:00")
+  # time.is_a?(Time) ? time.to_rfc3339(3) : "" # => "2016-02-15T04:35:50.500+01:00"
+  # ```
+  def self.parse_rfc3339(text : String) : Time | Time::ParseError
+    found = TimeFound.new
+    try read_rfc3339!(mut found, text)
+    found.zoned_time(text)
+  end
+
+  # An ISO 8601 date and time with seconds and a zone, in the basic form
+  # (`20160215T043550Z`) or the extended one (`2016-02-15T04:35:50+01:00`).
+  #
+  # ```rain
+  # time = Time.parse_iso8601("20160215T043550.25-0330")
+  # time.is_a?(Time) ? time.to_rfc3339(3) : "" # => "2016-02-15T04:35:50.250-03:30"
+  # ```
+  def self.parse_iso8601(text : String) : Time | Time::ParseError
+    found = TimeFound.new
+    try read_iso8601!(mut found, text)
+    found.zoned_time(text)
+  end
+
+  # The date of a mail or an HTTP header, RFC 5322's (2822's before it) and
+  # its obsolete forms: the day's name and the seconds may be left out, years
+  # have two digits or more, and zones may be named (`GMT`, `EST`). Without a
+  # zone it's in UTC.
+  #
+  # ```rain
+  # time = Time.parse_rfc2822("Mon, 15 Feb 2016 04:35 EST (a comment)")
+  # time.is_a?(Time) ? time.to_rfc2822 : "" # => "Mon, 15 Feb 2016 09:35:00 +0000"
+  # ```
+  def self.parse_rfc2822(text : String) : Time | Time::ParseError
+    found = TimeFound.new
+    try read_rfc2822!(mut found, text)
+    found.zoned_time(text)
+  end
+
+  # `parse` in UTC.
+  #
+  # ```rain
+  # time = Time.parse_utc("2015-10-12 10:30:00", "%Y-%m-%d %H:%M:%S")
+  # time.is_a?(Time) ? time.to_s : "" # => "2015-10-12 10:30:00 UTC"
+  # ```
+  def self.parse_utc(text : String, pattern : String) : Time | Time::ParseError = Time.parse(text, pattern, Time::Location.utc)
+
+  # `parse` in the computer's own time zone.
+  #
+  # ```rain
+  # time = Time.parse_local("2015-10-12", "%F")
+  # time.is_a?(Time) ? time.year : 0 # => 2015
+  # ```
+  def self.parse_local(text : String, pattern : String) : Time | Time::ParseError = Time.parse(text, pattern, Time::Location.local)
+end
+
+# `time` taken apart as its own location's clock shows it.
+private def moment(time : Time) : TimeMoment = TimeMoment.of(time, time.utc? ? 0 : time.offset)
+
+# The time in the zone the text itself names, which it has to.
+private def zoned(text : String, found : TimeFound) : Time | Time::ParseError
+  case found.zone
+  in Named(from, size) then found.time(text, try named_location(text, from, size))
+  in Missing, Utc, Offset then found.zoned_time(text)
+  end
+end

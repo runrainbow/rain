@@ -1,0 +1,90 @@
+# Host names: which ones a certificate can be checked for exactly, and the
+# one form names are compared in.
+
+require "./error"
+
+# The name or address a client checks a server's certificate for.
+#
+# OpenSSL takes some odd names to mean something else: an empty one is "no
+# check at all", one with a leading dot is "any name under this". And what
+# connects isn't always what's checked: a resolver takes `0x7f.1` for
+# 127.0.0.1. So a name passes only when it has one meaning everywhere.
+private struct PeerName
+  private new
+
+  # The name in lower case without a final dot; "" for an address.
+  getter host : String
+  # The address's 4 or 16 bytes; empty for a name.
+  getter address : Array(UInt8)
+
+  # The longest name and label DNS has (RFC 1035 §2.3.4).
+  private MAX_NAME = 253_i64
+  private MAX_LABEL = 63_i64
+  # How much of a refused name an error shows.
+  private SHOWN = 80_i64
+
+  # The name or address `text` writes, or a `TlsError` when it isn't
+  # exactly one of them.
+  def self.parse(text : String) : PeerName | TlsError
+    # One final dot says the name is complete, and isn't part of it.
+    plain = text.ends_with?(".") ? text[0, text.size - 1] : text.clone
+    if plain.starts_with?("[") && plain.ends_with?("]") && plain.includes?(":")
+      plain = plain[1, plain.size - 2]
+    end
+    if ip = IpAddress.parse(plain)
+      # An address in brackets that isn't IPv6 never gets here: it has no ":".
+      return PeerName.new("", ip.bytes)
+    end
+    return PeerName.refuse(text) unless PeerName.name?(plain)
+    PeerName.new(plain.downcase, [] of UInt8)
+  end
+
+  # Whether `text` is a host name: labels of letters, digits, `-` and `_`,
+  # joined by dots. The last can't be a number: `1.2.3` and `0x7f.1` are
+  # addresses to some resolvers (WHATWG URL, "ends in a number").
+  private def self.name?(text : String) : Bool
+    return false if text.bytesize > MAX_NAME
+    label = 0
+    digits = true
+    first = 0_u8
+    second = 0_u8
+    text.each_byte do |b|
+      if b == 46_u8
+        return false if label == 0
+        label = 0
+        digits = true
+      else
+        lower = b >= 65_u8 && b <= 90_u8 ? b + 32_u8 : b
+        digit = lower >= 48_u8 && lower <= 57_u8
+        return false unless digit || (lower >= 97_u8 && lower <= 122_u8) || lower == 45_u8 || lower == 95_u8
+        first = lower if label == 0
+        second = lower if label == 1
+        digits = false unless digit
+        label += 1
+        return false if label > MAX_LABEL
+      end
+    end
+    # An empty text or label ends here too.
+    return false if label == 0 || digits
+    !(first == 48_u8 && second == 120_u8 && label > 1)
+  end
+
+  # The error for a name that can't be checked, shown so that control
+  # characters in it can't act.
+  private def self.refuse(text : String) : TlsError
+    shown = text.size > SHOWN ? "#{text[0, SHOWN].inspect}..." : text.inspect
+    hint = text.ascii_only? ? "" : " (write a name with other than ASCII letters in its xn-- form)"
+    TlsError.new("Invalid hostname for TLS: #{shown}#{hint}")
+  end
+end
+
+# A name as a client or a request wrote it, in the form a server compares:
+# lower case, without one final dot; nil when that leaves nothing, or when
+# it holds a byte that isn't a printable ASCII character. (Not `PeerName`'s
+# rules: a server answers a client that asks for an odd name with its
+# default certificate, and only has to know which name it was.)
+private def comparable_name(text : String) : String?
+  plain = text.ends_with?(".") ? text[0, text.size - 1] : text.clone
+  return nil if plain.empty? || plain.bytes.any? { |b| b <= 32_u8 || b >= 127_u8 }
+  plain.downcase
+end

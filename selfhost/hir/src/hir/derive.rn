@@ -1,0 +1,171 @@
+# `@[Derive(Eq, Hash, Debug, Clone, Compare)]` (SPEC §3, §11): the methods
+# each derive writes, built as syntax and checked like any other method,
+# so a field type without what a derive needs is reported at the derive.
+# Every generated node carries the annotation's span
+# (crates/hir/src/derive.rs).
+#
+# The free functions are `Derive`'s class methods; Rust's builder `B` is
+# `DeriveBuilder`, and its `def` is `def_of` (`def` is a keyword).
+
+require "diagnostics"
+require "syntax"
+
+# A field to derive over: its name and whether its type is copied.
+#
+# ```rain
+# DeriveField.new(name: "x", copy: true, union: false).copy # => true
+# ```
+@[Derive(Clone)]
+struct DeriveField
+  # Its name.
+  getter name : String
+  # Its type is copied.
+  getter copy : Bool
+  # A union field (`Int32?`): compared, hashed and cloned through a
+  # generated private helper (`derive_eq_NAME` and so on) that narrows
+  # it with `case` first.
+  getter union : Bool
+end
+
+# Builds nodes that all carry one span.
+private struct DeriveBuilder
+  getter span : Diagnostics::Span
+
+  private(drop) def name(s : String) : Syntax::Name = Syntax::Name.new(text: s.clone, span: @span)
+
+  private(drop) def e(own kind : Syntax::ExprKind) : Syntax::Expr = Syntax::Expr.new(kind: kind, span: @span)
+
+  private(drop) def field(f : String) : Syntax::Expr = e(Syntax::ExprKind::FieldRead(f.clone))
+
+  private(drop) def other_field(f : String) : Syntax::Expr = e(Syntax::ExprKind::OtherField(Box.new(ident("other")), name(f)))
+
+  private(drop) def ident(s : String) : Syntax::Expr = e(Syntax::ExprKind::Ident(s.clone))
+
+  private(drop) def bin(op : Syntax::BinOp, own l : Syntax::Expr, own r : Syntax::Expr) : Syntax::Expr = e(Syntax::ExprKind::Binary(op, Box.new(l), Box.new(r)))
+
+  private(drop) def call(own recv : Syntax::Expr?, name : String, own args : Array(Syntax::Arg)) : Syntax::Expr
+    r : Box(Syntax::Expr)? = nil
+    if x = recv
+      r = Box.new(x.clone)
+    end
+    e(Syntax::ExprKind::Call(r, name(name), args, parens: true, block: nil, style: Syntax::CallStyle::Normal))
+  end
+
+  private(drop) def param(name : String, mode : Syntax::Mode) : Syntax::Param = Syntax::Param.new(name: name(name), mode: mode, splat: false, type: nil, default: nil, span: @span)
+
+  private(drop) def def_of(name : String, own params : Array(Syntax::Param), own body : Array(Syntax::Expr)) : Syntax::Def
+    parens = !params.empty?
+    # Generated: no `end` keyword in the source to point at, so `one_line`.
+    Syntax::Def.new(annotations: [] of Syntax::Annotation, is_private: false, private_drop: false, is_abstract: false, is_override: false, class_method: false, name: name(name), parens: parens, params: params, block_param: nil, ret: nil, forall_params: [] of Syntax::TypeParam, body: body, one_line: true)
+  end
+end
+
+# The methods each derive writes.
+#
+# ```rain
+# sp = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+# Derive.ne(sp).name.text # => "!="
+# ```
+module Derive
+  # `def ==(other : Self) : Bool`: every field equal.
+  def self.eq(fields : Array(DeriveField), span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    body : Syntax::Expr? = nil
+    fields.each do |f|
+      c = if f.union
+            b.call(nil, "derive_eq_#{f.name}", [Syntax::Arg::Pos(b.ident("other"))])
+          else
+            b.bin(Syntax::BinOp::Eq, b.field(f.name), b.other_field(f.name))
+          end
+      if acc = body
+        body = b.bin(Syntax::BinOp::And, acc.clone, c)
+      else
+        body = c
+      end
+    end
+    result = b.e(Syntax::ExprKind::BoolLit(true))
+    if x = body
+      result = x.clone
+    end
+    b.def_of("==", [b.param("other", Syntax::Mode::Borrow)], [result])
+  end
+
+  # `def !=(other : Self) : Bool = !(self == other)`.
+  def self.ne(span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    eq = b.bin(Syntax::BinOp::Eq, b.e(Syntax::ExprKind::SelfValue), b.ident("other"))
+    body = b.e(Syntax::ExprKind::Unary(Syntax::UnOp::Not, Box.new(b.e(Syntax::ExprKind::Paren(Box.new(eq))))))
+    b.def_of("!=", [b.param("other", Syntax::Mode::Borrow)], [body])
+  end
+
+  # `def hash(mut h : Hasher)`: each field added to the hasher.
+  def self.hash(fields : Array(DeriveField), span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    body = [] of Syntax::Expr
+    fields.each do |f|
+      if f.union
+        body << b.call(nil, "derive_hash_#{f.name}", [Syntax::Arg::Mut(b.ident("h"))])
+      else
+        body << b.call(b.ident("h"), "add!", [Syntax::Arg::Pos(b.field(f.name))])
+      end
+    end
+    body << b.e(Syntax::ExprKind::NilLit) if body.empty?
+    b.def_of("hash", [b.param("h", Syntax::Mode::Mut)], body)
+  end
+
+  # `def clone : Self`: a new value from each field, copied or cloned.
+  def self.clone(type_path : Syntax::AstPath, fields : Array(DeriveField), span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    args = [] of Syntax::Arg
+    fields.each do |f|
+      v = if f.union
+            b.call(nil, "derive_clone_#{f.name}", [] of Syntax::Arg)
+          elsif f.copy
+            b.field(f.name)
+          else
+            b.call(b.field(f.name), "clone", [] of Syntax::Arg)
+          end
+      args << Syntax::Arg::Named(b.name(f.name), v)
+    end
+    body = b.call(b.e(Syntax::ExprKind::PathExpr(type_path.clone)), "new", args)
+    b.def_of("clone", [] of Syntax::Param, [body])
+  end
+
+  # `def <=>(other : Self) : Int32`: fields compared in order; the first
+  # that differs decides.
+  def self.compare(fields : Array(DeriveField), span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    body = [] of Syntax::Expr
+    i = 0_i64
+    while i < fields.size
+      cmp = b.bin(Syntax::BinOp::Cmp, b.field(fields[i].name), b.other_field(fields[i].name))
+      if i + 1 == fields.size
+        body << cmp
+        break
+      end
+      c = "c#{i}"
+      body << b.e(Syntax::ExprKind::Assign(Box.new(b.ident(c)), Box.new(cmp)))
+      cond = b.bin(Syntax::BinOp::Ne, b.ident(c), b.e(Syntax::ExprKind::IntLit("0")))
+      ret = b.e(Syntax::ExprKind::ReturnExpr(Box.new(b.ident(c))))
+      body << b.e(Syntax::ExprKind::IfExpr(Box.new(cond), [ret], [] of Syntax::Elsif, nil, suffix: true))
+      i += 1
+    end
+    body << b.e(Syntax::ExprKind::IntLit("0")) if body.empty?
+    b.def_of("<=>", [b.param("other", Syntax::Mode::Borrow)], body)
+  end
+
+  # `def to_s : String` (or `inspect`) for an enum whose members carry no
+  # data: the member's name (`Color::Red.to_s` is `"Red"`).
+  def self.enum_name(method : String, members : Array(String), span : Diagnostics::Span) : Syntax::Def
+    b = DeriveBuilder.new(span: span)
+    arms = [] of Syntax::InArm
+    members.each do |m|
+      path = Syntax::AstPath.new(global: false, names: [b.name(m)], span: span)
+      pattern = Syntax::AstPattern.new(kind: Syntax::PatternKind::PathPat(path), span: span)
+      text = b.e(Syntax::ExprKind::StrExpr(Syntax::StrLit.new(parts: [Syntax::StrPart::Text(m)])))
+      arms << Syntax::InArm.new(patterns: [pattern], guard: nil, body: [text], then_form: true, span: span)
+    end
+    body = b.e(Syntax::ExprKind::CaseIn(Box.new(b.e(Syntax::ExprKind::SelfValue)), arms, nil))
+    b.def_of(method, [] of Syntax::Param, [body])
+  end
+end

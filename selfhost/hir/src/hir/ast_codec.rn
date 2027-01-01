@@ -1,0 +1,1328 @@
+# The syntax tree's `serde::Serialize` and `serde::Deserialize` derives
+# (crates/syntax/src/ast.rs) with postcard (postcard.rn): what an
+# interface file keeps of a file's declarations (interface_file.rn,
+# `encode_tree`, `decode_tree`).
+#
+# Rain has no serde derives, so each type is written out here, in the
+# order serde's derives write it: a struct's fields in declaration order,
+# an enum's variant index then its fields (Rust's variant order; the port
+# renames some variants, `ExprKind::NilLit` for `Nil`, but keeps the
+# order), a `Box` as its value, a tuple as its parts. The port's `Elsif`,
+# `HashItem`, `HashOf`, `FunParam` and `PatternField` are Rust's tuples
+# `(Expr, Vec<Expr>)`, `(Expr, Expr)`, `(Type, Type)`, `(Option<Name>,
+# Type)` and `(Option<Name>, Pattern)`.
+#
+# Reading counts one level of nesting for each `Expr`, `Type` and
+# `Pattern` (Rust's `mod guarded`), so crafted bytes fail to load instead
+# of overflowing the stack.
+#
+# The writer's methods are `PostcardWriter#ast_*!` and the reader's
+# `PostcardReader#ast_*!`, reopening postcard.rn's types.
+
+require "diagnostics"
+require "syntax"
+require "./postcard"
+
+struct PostcardWriter
+  # A parsed file: its items, then its comments.
+  #
+  # ```rain
+  # p = Syntax::Parser.parse(0, "x = 1\n")
+  # w = PostcardWriter.new(spans: Diagnostics::SpanCodec.in_file(0, nil))
+  # w.ast_file!(p.file)
+  # w.bytes.size > 0 # => true
+  # ```
+  def ast_file!(f : Syntax::AstFile) : Nil
+    ast_exprs!(f.items)
+    len!(f.comments.size)
+    f.comments.each { |c| span!(c.span) }
+  end
+
+  private def ast_name!(n : Syntax::Name) : Nil
+    str!(n.text)
+    span!(n.span)
+  end
+
+  private def ast_opt_name!(n : Syntax::Name?) : Nil
+    if x = n
+      some!
+      ast_name!(x)
+    else
+      none!
+    end
+  end
+
+  private def ast_names!(ns : Array(Syntax::Name)) : Nil
+    len!(ns.size)
+    ns.each { |n| ast_name!(n) }
+  end
+
+  private def ast_path!(p : Syntax::AstPath) : Nil
+    bool!(p.global)
+    ast_names!(p.names)
+    span!(p.span)
+  end
+
+  private def ast_type!(t : Syntax::Type) : Nil
+    case t.kind
+    in Named(path, args)
+      variant!(0)
+      ast_path!(path)
+      ast_types!(args)
+    in Union(members)
+      variant!(1)
+      ast_types!(members)
+    in Nilable(inner)
+      variant!(2)
+      ast_type!(inner.value)
+    in PointerType(inner)
+      variant!(3)
+      ast_type!(inner.value)
+    in TupleType(members)
+      variant!(4)
+      ast_types!(members)
+    in ProcType(params, muts, ret)
+      variant!(5)
+      ast_types!(params)
+      len!(muts.size)
+      muts.each { |m| bool!(m) }
+      if r = ret
+        some!
+        ast_type!(r.value)
+      else
+        none!
+      end
+    in SelfType then variant!(6)
+    in IntArg(text)
+      variant!(7)
+      str!(text)
+    end
+    span!(t.span)
+  end
+
+  private def ast_opt_type!(t : Syntax::Type?) : Nil
+    if x = t
+      some!
+      ast_type!(x)
+    else
+      none!
+    end
+  end
+
+  private def ast_types!(ts : Array(Syntax::Type)) : Nil
+    len!(ts.size)
+    ts.each { |t| ast_type!(t) }
+  end
+
+  private def ast_exprs!(es : Array(Syntax::Expr)) : Nil
+    len!(es.size)
+    es.each { |e| ast_expr!(e) }
+  end
+
+  private def ast_opt_exprs!(es : Array(Syntax::Expr)?) : Nil
+    if x = es
+      some!
+      ast_exprs!(x)
+    else
+      none!
+    end
+  end
+
+  private def ast_opt_expr!(e : Syntax::Expr?) : Nil
+    if x = e
+      some!
+      ast_expr!(x)
+    else
+      none!
+    end
+  end
+
+  private def ast_opt_box!(e : Box(Syntax::Expr)?) : Nil
+    if x = e
+      some!
+      ast_expr!(x.value)
+    else
+      none!
+    end
+  end
+
+  private def ast_str_lit!(l : Syntax::StrLit) : Nil
+    len!(l.parts.size)
+    l.parts.each do |p|
+      case p
+      in Text(s)
+        variant!(0)
+        str!(s)
+      in Interp(e)
+        variant!(1)
+        ast_expr!(e.value)
+      end
+    end
+  end
+
+  private def ast_args!(args : Array(Syntax::Arg)) : Nil
+    len!(args.size)
+    args.each do |a|
+      case a
+      in Pos(e)
+        variant!(0)
+        ast_expr!(e)
+      in Named(n, e)
+        variant!(1)
+        ast_name!(n)
+        ast_expr!(e)
+      in Splat(e)
+        variant!(2)
+        ast_expr!(e)
+      in Mut(e)
+        variant!(3)
+        ast_expr!(e)
+      in TypeArg(t)
+        variant!(4)
+        ast_type!(t)
+      in ShortBlock(e)
+        variant!(5)
+        ast_expr!(e)
+      in BlockPass(e)
+        variant!(6)
+        ast_expr!(e)
+      end
+    end
+  end
+
+  private def ast_mode!(m : Syntax::Mode) : Nil
+    case m
+    in Borrow then variant!(0)
+    in Mut then variant!(1)
+    in Own then variant!(2)
+    end
+  end
+
+  private def ast_param!(p : Syntax::Param) : Nil
+    ast_name!(p.name)
+    ast_mode!(p.mode)
+    bool!(p.splat)
+    ast_opt_type!(p.type)
+    ast_opt_expr!(p.default)
+    span!(p.span)
+  end
+
+  private def ast_params!(ps : Array(Syntax::Param)) : Nil
+    len!(ps.size)
+    ps.each { |p| ast_param!(p) }
+  end
+
+  private def ast_type_params!(ps : Array(Syntax::TypeParam)) : Nil
+    len!(ps.size)
+    ps.each do |p|
+      ast_name!(p.name)
+      ast_types!(p.constraints)
+    end
+  end
+
+  private def ast_annotations!(anns : Array(Syntax::Annotation)) : Nil
+    len!(anns.size)
+    anns.each do |a|
+      ast_path!(a.path)
+      if args = a.args
+        some!
+        ast_args!(args)
+      else
+        none!
+      end
+      span!(a.span)
+    end
+  end
+
+  private def ast_def!(d : Syntax::Def) : Nil
+    ast_annotations!(d.annotations)
+    bool!(d.is_private)
+    bool!(d.private_drop)
+    bool!(d.is_abstract)
+    bool!(d.is_override)
+    bool!(d.class_method)
+    ast_name!(d.name)
+    bool!(d.parens)
+    ast_params!(d.params)
+    if bp = d.block_param
+      some!
+      ast_opt_name!(bp.name)
+      ast_opt_type!(bp.type)
+      span!(bp.span)
+    else
+      none!
+    end
+    ast_opt_type!(d.ret)
+    ast_type_params!(d.forall_params)
+    ast_exprs!(d.body)
+    bool!(d.one_line)
+    ast_exprs!(d.contracts)
+  end
+
+  private def ast_type_decl!(t : Syntax::TypeDecl) : Nil
+    ast_annotations!(t.annotations)
+    case t.keyword
+    in Struct then variant!(0)
+    in Class then variant!(1)
+    in Module then variant!(2)
+    end
+    bool!(t.is_private)
+    bool!(t.is_abstract)
+    ast_name!(t.name)
+    ast_type_params!(t.params)
+    ast_opt_type!(t.parent)
+    ast_exprs!(t.body)
+  end
+
+  private def ast_pattern!(p : Syntax::AstPattern) : Nil
+    case p.kind
+    in Wildcard then variant!(0)
+    in Bind(n)
+      variant!(1)
+      ast_name!(n)
+    in Literal(e)
+      variant!(2)
+      ast_expr!(e.value)
+    in PathPat(path)
+      variant!(3)
+      ast_path!(path)
+    in Destructure(path, fields)
+      variant!(4)
+      ast_path!(path)
+      len!(fields.size)
+      fields.each do |f|
+        ast_opt_name!(f.label)
+        ast_pattern!(f.pattern)
+      end
+    in TuplePat(items)
+      variant!(5)
+      len!(items.size)
+      items.each { |x| ast_pattern!(x) }
+    end
+    span!(p.span)
+  end
+
+  private def ast_bin_op!(op : Syntax::BinOp) : Nil
+    i = case op
+        in Add then 0
+        in Sub then 1
+        in Mul then 2
+        in Div then 3
+        in FloorDiv then 4
+        in Mod then 5
+        in Pow then 6
+        in WrapAdd then 7
+        in WrapSub then 8
+        in WrapMul then 9
+        in WrapPow then 10
+        in Shl then 11
+        in Shr then 12
+        in BitAnd then 13
+        in BitOr then 14
+        in BitXor then 15
+        in Lt then 16
+        in Le then 17
+        in Gt then 18
+        in Ge then 19
+        in Cmp then 20
+        in Eq then 21
+        in Ne then 22
+        in CaseEq then 23
+        in Match then 24
+        in NotMatch then 25
+        in And then 26
+        in Or then 27
+        end
+    variant!(i)
+  end
+
+  private def ast_un_op!(op : Syntax::UnOp) : Nil
+    i = case op
+        in Not then 0
+        in BitNot then 1
+        in Neg then 2
+        in Plus then 3
+        in WrapNeg then 4
+        end
+    variant!(i)
+  end
+
+  # An expression: its kind, then its span.
+  def ast_expr!(e : Syntax::Expr) : Nil
+    ast_expr_kind!(e.kind)
+    span!(e.span)
+  end
+
+  private def ast_expr_kind!(k : Syntax::ExprKind) : Nil
+    case k
+    in NilLit then variant!(0)
+    in BoolLit(v)
+      variant!(1)
+      bool!(v)
+    in IntLit(text)
+      variant!(2)
+      str!(text)
+    in FloatLit(text)
+      variant!(3)
+      str!(text)
+    in CharLit(c)
+      variant!(4)
+      char!(c)
+    in StrExpr(lit)
+      variant!(5)
+      ast_str_lit!(lit)
+    in Heredoc(lit, body)
+      variant!(6)
+      ast_str_lit!(lit)
+      span!(body)
+    in Symbol(name)
+      variant!(7)
+      str!(name)
+    in RegexLit(source, flags)
+      variant!(8)
+      str!(source)
+      str!(flags)
+    in ArrayLit(elems, of_type)
+      variant!(9)
+      ast_exprs!(elems)
+      ast_opt_type!(of_type)
+    in HashLit(entries, of_type)
+      variant!(10)
+      len!(entries.size)
+      entries.each do |en|
+        ast_expr!(en.key)
+        ast_expr!(en.value)
+      end
+      if o = of_type
+        some!
+        ast_type!(o.key)
+        ast_type!(o.value)
+      else
+        none!
+      end
+    in TupleLit(elems)
+      variant!(11)
+      ast_exprs!(elems)
+    in RangeExpr(from, to, exclusive)
+      variant!(12)
+      ast_opt_box!(from)
+      ast_opt_box!(to)
+      bool!(exclusive)
+    in Ident(name)
+      variant!(13)
+      str!(name)
+    in FieldRead(name)
+      variant!(14)
+      str!(name)
+    in OtherField(recv, name)
+      variant!(15)
+      ast_expr!(recv.value)
+      ast_name!(name)
+    in PathExpr(path)
+      variant!(16)
+      ast_path!(path)
+    in SelfValue then variant!(17)
+    in ImplicitObj then variant!(18)
+    in Call(recv, name, args, parens, block, style)
+      variant!(19)
+      ast_opt_box!(recv)
+      ast_name!(name)
+      ast_args!(args)
+      bool!(parens)
+      if b = block
+        some!
+        len!(b.value.params.size)
+        b.value.params.each do |p|
+          ast_name!(p.name)
+          bool!(p.mutable)
+        end
+        ast_exprs!(b.value.body)
+        bool!(b.value.brace)
+        span!(b.value.span)
+      else
+        none!
+      end
+      case style
+      in Normal then variant!(0)
+      in Command then variant!(1)
+      end
+    in Index(recv, args, nilable)
+      variant!(20)
+      ast_expr!(recv.value)
+      ast_args!(args)
+      bool!(nilable)
+    in Binary(op, lhs, rhs)
+      variant!(21)
+      ast_bin_op!(op)
+      ast_expr!(lhs.value)
+      ast_expr!(rhs.value)
+    in Unary(op, expr)
+      variant!(22)
+      ast_un_op!(op)
+      ast_expr!(expr.value)
+    in Ternary(cond, then_expr, els)
+      variant!(23)
+      ast_expr!(cond.value)
+      ast_expr!(then_expr.value)
+      ast_expr!(els.value)
+    in Assign(target, value)
+      variant!(24)
+      ast_expr!(target.value)
+      ast_expr!(value.value)
+    in OpAssign(target, op, value)
+      variant!(25)
+      ast_expr!(target.value)
+      str!(op)
+      ast_expr!(value.value)
+    in LocalDecl(name, type, value)
+      variant!(26)
+      ast_name!(name)
+      ast_type!(type)
+      ast_expr!(value.value)
+    in MultiAssign(targets, values)
+      variant!(27)
+      ast_exprs!(targets)
+      ast_exprs!(values)
+    in IfExpr(cond, then_body, elsifs, els, suffix)
+      variant!(28)
+      ast_expr!(cond.value)
+      ast_exprs!(then_body)
+      len!(elsifs.size)
+      elsifs.each do |ei|
+        ast_expr!(ei.cond)
+        ast_exprs!(ei.body)
+      end
+      ast_opt_exprs!(els)
+      bool!(suffix)
+    in UnlessExpr(cond, then_body, els, suffix)
+      variant!(29)
+      ast_expr!(cond.value)
+      ast_exprs!(then_body)
+      ast_opt_exprs!(els)
+      bool!(suffix)
+    in WhileExpr(cond, body, is_until)
+      variant!(30)
+      ast_expr!(cond.value)
+      ast_exprs!(body)
+      bool!(is_until)
+    in CaseWhen(subject, whens, els)
+      variant!(31)
+      ast_opt_box!(subject)
+      len!(whens.size)
+      whens.each do |w|
+        ast_exprs!(w.values)
+        ast_exprs!(w.body)
+        bool!(w.then_form)
+        span!(w.span)
+      end
+      ast_opt_exprs!(els)
+    in CaseIn(subject, arms, els)
+      variant!(32)
+      ast_expr!(subject.value)
+      len!(arms.size)
+      arms.each do |a|
+        len!(a.patterns.size)
+        a.patterns.each { |p| ast_pattern!(p) }
+        ast_opt_box!(a.guard)
+        ast_exprs!(a.body)
+        bool!(a.then_form)
+        span!(a.span)
+      end
+      ast_opt_exprs!(els)
+    in ReturnExpr(value)
+      variant!(33)
+      ast_opt_box!(value)
+    in NextExpr(value)
+      variant!(34)
+      ast_opt_box!(value)
+    in BreakExpr(value)
+      variant!(35)
+      ast_opt_box!(value)
+    in YieldExpr(args, parens)
+      variant!(36)
+      ast_args!(args)
+      bool!(parens)
+    in TryExpr(expr)
+      variant!(37)
+      ast_expr!(expr.value)
+    in UnsafeExpr(body)
+      variant!(38)
+      ast_exprs!(body)
+    in SuperCall(args)
+      variant!(39)
+      ast_args!(args)
+    in ProcLit(params, ret, body, brace)
+      variant!(40)
+      ast_params!(params)
+      ast_opt_type!(ret)
+      ast_exprs!(body)
+      bool!(brace)
+    in Paren(expr)
+      variant!(41)
+      ast_expr!(expr.value)
+    in Magic(name)
+      variant!(42)
+      str!(name)
+    in Require(path, path_span)
+      variant!(43)
+      str!(path)
+      span!(path_span)
+    in DefItem(decl)
+      variant!(44)
+      ast_def!(decl.value)
+    in TypeItem(decl)
+      variant!(45)
+      ast_type_decl!(decl.value)
+    in EnumItem(decl)
+      variant!(46)
+      ast_annotations!(decl.value.annotations)
+      bool!(decl.value.is_private)
+      ast_name!(decl.value.name)
+      ast_opt_type!(decl.value.base)
+      ast_exprs!(decl.value.body)
+    in MemberItem(member)
+      variant!(47)
+      ast_name!(member.value.name)
+      ast_opt_expr!(member.value.value)
+      if fs = member.value.fields
+        some!
+        ast_params!(fs)
+      else
+        none!
+      end
+    in FieldDecl(field)
+      variant!(48)
+      ast_annotations!(field.value.annotations)
+      if acc = field.value.accessor
+        some!
+        case acc
+        in Getter then variant!(0)
+        in Setter then variant!(1)
+        in Property then variant!(2)
+        end
+      else
+        none!
+      end
+      bool!(field.value.private_drop)
+      ast_name!(field.value.name)
+      ast_type!(field.value.type)
+      ast_opt_expr!(field.value.default)
+    in Include(type)
+      variant!(49)
+      ast_type!(type)
+    in Contract(c)
+      variant!(50)
+      case c.value.kind
+      in Expects then variant!(0)
+      in Ensures then variant!(1)
+      in Invariant then variant!(2)
+      end
+      bool!(c.value.dev)
+      ast_expr!(c.value.cond)
+      ast_opt_expr!(c.value.message)
+      str!(c.value.text)
+    in Delegate(methods, to)
+      variant!(51)
+      ast_names!(methods)
+      ast_expr!(to.value)
+    in PrivateNew(drop)
+      variant!(52)
+      bool!(drop)
+    in PrivateConst(expr)
+      variant!(53)
+      ast_expr!(expr.value)
+    in Test(kind, name, name_span, params, body)
+      variant!(54)
+      case kind
+      in Test then variant!(0)
+      in Property then variant!(1)
+      in Fuzz then variant!(2)
+      end
+      str!(name)
+      span!(name_span)
+      ast_params!(params)
+      ast_exprs!(body)
+    in Alias(name, type, is_private)
+      variant!(55)
+      ast_name!(name)
+      ast_type!(type)
+      bool!(is_private)
+    in Lib(annotations, name, funs, items)
+      variant!(56)
+      ast_annotations!(annotations)
+      ast_name!(name)
+      len!(funs.size)
+      funs.each do |f|
+        ast_annotations!(f.annotations)
+        ast_name!(f.name)
+        ast_opt_name!(f.c_name)
+        len!(f.params.size)
+        f.params.each do |fp|
+          ast_opt_name!(fp.name)
+          ast_type!(fp.type)
+        end
+        bool!(f.variadic)
+        ast_opt_type!(f.ret)
+      end
+      ast_exprs!(items)
+    in ErrorNode then variant!(57)
+    end
+  end
+end
+
+struct PostcardReader
+  # A parsed file, as `PostcardWriter#ast_file!` wrote it.
+  #
+  # ```rain
+  # p = Syntax::Parser.parse(0, "x = 1\n")
+  # w = PostcardWriter.new(spans: Diagnostics::SpanCodec.in_file(0, nil))
+  # w.ast_file!(p.file)
+  # r = PostcardReader.new(bytes: w.bytes.clone, spans: Diagnostics::SpanCodec.in_file(0, "x = 1\n"))
+  # f = r.ast_file!
+  # f.is_a?(Syntax::AstFile) # => true
+  # ```
+  def ast_file! : Syntax::AstFile | PostcardError
+    items = try ast_exprs!
+    n = try len!
+    comments = [] of Syntax::Comment
+    i = 0
+    while i < n
+      comments << Syntax::Comment.new(span: try span!)
+      i += 1
+    end
+    Syntax::AstFile.new(items: items, comments: comments)
+  end
+
+  private def bad_variant : PostcardError = PostcardReader.error("an enum variant past the last")
+
+  private def ast_name! : Syntax::Name | PostcardError
+    text = try str!
+    span = try span!
+    Syntax::Name.new(text: text, span: span)
+  end
+
+  private def ast_opt_name! : Syntax::Name? | PostcardError
+    return nil if !(try option!)
+    try ast_name!
+  end
+
+  private def ast_names! : Array(Syntax::Name) | PostcardError
+    n = try len!
+    out = [] of Syntax::Name
+    i = 0
+    while i < n
+      out << (try ast_name!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_path! : Syntax::AstPath | PostcardError
+    global = try bool!
+    names = try ast_names!
+    span = try span!
+    Syntax::AstPath.new(global: global, names: names, span: span)
+  end
+
+  private def ast_type! : Syntax::Type | PostcardError
+    try nest!
+    kind = try ast_type_kind!
+    span = try span!
+    unnest!
+    Syntax::Type.new(kind: kind, span: span)
+  end
+
+  private def ast_type_kind! : Syntax::TypeKind | PostcardError
+    v = try variant!
+    case v
+    when 0
+      path = try ast_path!
+      Syntax::TypeKind::Named(path, try ast_types!)
+    when 1 then Syntax::TypeKind::Union(try ast_types!)
+    when 2 then Syntax::TypeKind::Nilable(Box.new(try ast_type!))
+    when 3 then Syntax::TypeKind::PointerType(Box.new(try ast_type!))
+    when 4 then Syntax::TypeKind::TupleType(try ast_types!)
+    when 5
+      params = try ast_types!
+      muts = [] of Bool
+      n = try len!
+      i = 0
+      while i < n
+        muts << (try bool!)
+        i += 1
+      end
+      # One for each parameter, as they're read.
+      return bad_variant if muts.size != params.size
+      ret : Box(Syntax::Type)? = nil
+      ret = Box.new(try ast_type!) if try option!
+      Syntax::TypeKind::ProcType(params, muts, ret)
+    when 6 then Syntax::TypeKind::SelfType
+    when 7 then Syntax::TypeKind::IntArg(try str!)
+    else
+      bad_variant
+    end
+  end
+
+  private def ast_opt_type! : Syntax::Type? | PostcardError
+    return nil if !(try option!)
+    try ast_type!
+  end
+
+  private def ast_types! : Array(Syntax::Type) | PostcardError
+    n = try len!
+    out = [] of Syntax::Type
+    i = 0
+    while i < n
+      out << (try ast_type!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_exprs! : Array(Syntax::Expr) | PostcardError
+    n = try len!
+    out = [] of Syntax::Expr
+    i = 0
+    while i < n
+      out << (try ast_expr!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_opt_exprs! : Array(Syntax::Expr)? | PostcardError
+    return nil if !(try option!)
+    try ast_exprs!
+  end
+
+  private def ast_opt_expr! : Syntax::Expr? | PostcardError
+    return nil if !(try option!)
+    try ast_expr!
+  end
+
+  private def ast_box! : Box(Syntax::Expr) | PostcardError
+    e = try ast_expr!
+    Box.new(e)
+  end
+
+  private def ast_opt_box! : Box(Syntax::Expr)? | PostcardError
+    return nil if !(try option!)
+    try ast_box!
+  end
+
+  private def ast_str_lit! : Syntax::StrLit | PostcardError
+    n = try len!
+    parts = [] of Syntax::StrPart
+    i = 0
+    while i < n
+      v = try variant!
+      if v == 0
+        parts << Syntax::StrPart::Text(try str!)
+      elsif v == 1
+        parts << Syntax::StrPart::Interp(try ast_box!)
+      else
+        return bad_variant
+      end
+      i += 1
+    end
+    Syntax::StrLit.new(parts: parts)
+  end
+
+  private def ast_args! : Array(Syntax::Arg) | PostcardError
+    n = try len!
+    out = [] of Syntax::Arg
+    i = 0
+    while i < n
+      v = try variant!
+      case v
+      when 0 then out << Syntax::Arg::Pos(try ast_expr!)
+      when 1
+        name = try ast_name!
+        out << Syntax::Arg::Named(name, try ast_expr!)
+      when 2 then out << Syntax::Arg::Splat(try ast_expr!)
+      when 3 then out << Syntax::Arg::Mut(try ast_expr!)
+      when 4 then out << Syntax::Arg::TypeArg(try ast_type!)
+      when 5 then out << Syntax::Arg::ShortBlock(try ast_expr!)
+      when 6 then out << Syntax::Arg::BlockPass(try ast_expr!)
+      else
+        return bad_variant
+      end
+      i += 1
+    end
+    out
+  end
+
+  private def ast_mode! : Syntax::Mode | PostcardError
+    v = try variant!
+    return Syntax::Mode::Borrow if v == 0
+    return Syntax::Mode::Mut if v == 1
+    return Syntax::Mode::Own if v == 2
+    bad_variant
+  end
+
+  private def ast_param! : Syntax::Param | PostcardError
+    name = try ast_name!
+    mode = try ast_mode!
+    splat = try bool!
+    type = try ast_opt_type!
+    default = try ast_opt_expr!
+    span = try span!
+    Syntax::Param.new(name: name, mode: mode, splat: splat, type: type, default: default, span: span)
+  end
+
+  private def ast_params! : Array(Syntax::Param) | PostcardError
+    n = try len!
+    out = [] of Syntax::Param
+    i = 0
+    while i < n
+      out << (try ast_param!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_type_params! : Array(Syntax::TypeParam) | PostcardError
+    n = try len!
+    out = [] of Syntax::TypeParam
+    i = 0
+    while i < n
+      name = try ast_name!
+      out << Syntax::TypeParam.new(name: name, constraints: try ast_types!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_annotations! : Array(Syntax::Annotation) | PostcardError
+    n = try len!
+    out = [] of Syntax::Annotation
+    i = 0
+    while i < n
+      path = try ast_path!
+      args : Array(Syntax::Arg)? = nil
+      args = try ast_args! if try option!
+      span = try span!
+      out << Syntax::Annotation.new(path: path, args: args, span: span)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_def! : Syntax::Def | PostcardError
+    annotations = try ast_annotations!
+    is_private = try bool!
+    private_drop = try bool!
+    is_abstract = try bool!
+    is_override = try bool!
+    class_method = try bool!
+    name = try ast_name!
+    parens = try bool!
+    params = try ast_params!
+    block_param : Syntax::BlockParam? = nil
+    if try option!
+      bname = try ast_opt_name!
+      btype = try ast_opt_type!
+      bspan = try span!
+      block_param = Syntax::BlockParam.new(name: bname, type: btype, span: bspan)
+    end
+    ret = try ast_opt_type!
+    forall_params = try ast_type_params!
+    body = try ast_exprs!
+    one_line = try bool!
+    contracts = try ast_exprs!
+    Syntax::Def.new(annotations: annotations, is_private: is_private, private_drop: private_drop, is_abstract: is_abstract, is_override: is_override, class_method: class_method, name: name, parens: parens, params: params, block_param: block_param, ret: ret, forall_params: forall_params, body: body, one_line: one_line, contracts: contracts)
+  end
+
+  private def ast_pattern! : Syntax::AstPattern | PostcardError
+    try nest!
+    kind = try ast_pattern_kind!
+    span = try span!
+    unnest!
+    Syntax::AstPattern.new(kind: kind, span: span)
+  end
+
+  private def ast_patterns! : Array(Syntax::AstPattern) | PostcardError
+    n = try len!
+    out = [] of Syntax::AstPattern
+    i = 0
+    while i < n
+      out << (try ast_pattern!)
+      i += 1
+    end
+    out
+  end
+
+  private def ast_pattern_kind! : Syntax::PatternKind | PostcardError
+    v = try variant!
+    case v
+    when 0 then Syntax::PatternKind::Wildcard
+    when 1 then Syntax::PatternKind::Bind(try ast_name!)
+    when 2 then Syntax::PatternKind::Literal(try ast_box!)
+    when 3 then Syntax::PatternKind::PathPat(try ast_path!)
+    when 4
+      path = try ast_path!
+      n = try len!
+      fields = [] of Syntax::PatternField
+      i = 0
+      while i < n
+        label = try ast_opt_name!
+        fields << Syntax::PatternField.new(label: label, pattern: try ast_pattern!)
+        i += 1
+      end
+      Syntax::PatternKind::Destructure(path, fields)
+    when 5 then Syntax::PatternKind::TuplePat(try ast_patterns!)
+    else
+      bad_variant
+    end
+  end
+
+  private def ast_bin_op! : Syntax::BinOp | PostcardError
+    v = try variant!
+    case v
+    when 0 then Syntax::BinOp::Add
+    when 1 then Syntax::BinOp::Sub
+    when 2 then Syntax::BinOp::Mul
+    when 3 then Syntax::BinOp::Div
+    when 4 then Syntax::BinOp::FloorDiv
+    when 5 then Syntax::BinOp::Mod
+    when 6 then Syntax::BinOp::Pow
+    when 7 then Syntax::BinOp::WrapAdd
+    when 8 then Syntax::BinOp::WrapSub
+    when 9 then Syntax::BinOp::WrapMul
+    when 10 then Syntax::BinOp::WrapPow
+    when 11 then Syntax::BinOp::Shl
+    when 12 then Syntax::BinOp::Shr
+    when 13 then Syntax::BinOp::BitAnd
+    when 14 then Syntax::BinOp::BitOr
+    when 15 then Syntax::BinOp::BitXor
+    when 16 then Syntax::BinOp::Lt
+    when 17 then Syntax::BinOp::Le
+    when 18 then Syntax::BinOp::Gt
+    when 19 then Syntax::BinOp::Ge
+    when 20 then Syntax::BinOp::Cmp
+    when 21 then Syntax::BinOp::Eq
+    when 22 then Syntax::BinOp::Ne
+    when 23 then Syntax::BinOp::CaseEq
+    when 24 then Syntax::BinOp::Match
+    when 25 then Syntax::BinOp::NotMatch
+    when 26 then Syntax::BinOp::And
+    when 27 then Syntax::BinOp::Or
+    else
+      bad_variant
+    end
+  end
+
+  private def ast_un_op! : Syntax::UnOp | PostcardError
+    v = try variant!
+    case v
+    when 0 then Syntax::UnOp::Not
+    when 1 then Syntax::UnOp::BitNot
+    when 2 then Syntax::UnOp::Neg
+    when 3 then Syntax::UnOp::Plus
+    when 4 then Syntax::UnOp::WrapNeg
+    else
+      bad_variant
+    end
+  end
+
+  # An expression, one level deeper.
+  def ast_expr! : Syntax::Expr | PostcardError
+    try nest!
+    kind = try ast_expr_kind!
+    span = try span!
+    unnest!
+    Syntax::Expr.new(kind: kind, span: span)
+  end
+
+  private def ast_expr_kind! : Syntax::ExprKind | PostcardError
+    v = try variant!
+    case v
+    when 0 then Syntax::ExprKind::NilLit
+    when 1 then Syntax::ExprKind::BoolLit(try bool!)
+    when 2 then Syntax::ExprKind::IntLit(try str!)
+    when 3 then Syntax::ExprKind::FloatLit(try str!)
+    when 4 then Syntax::ExprKind::CharLit(try char!)
+    when 5 then Syntax::ExprKind::StrExpr(try ast_str_lit!)
+    when 6
+      lit = try ast_str_lit!
+      Syntax::ExprKind::Heredoc(lit, try span!)
+    when 7 then Syntax::ExprKind::Symbol(try str!)
+    when 8
+      source = try str!
+      Syntax::ExprKind::RegexLit(source, try str!)
+    when 9
+      elems = try ast_exprs!
+      Syntax::ExprKind::ArrayLit(elems, try ast_opt_type!)
+    when 10
+      n = try len!
+      entries = [] of Syntax::HashItem
+      i = 0
+      while i < n
+        key = try ast_expr!
+        entries << Syntax::HashItem.new(key: key, value: try ast_expr!)
+        i += 1
+      end
+      of_type : Syntax::HashOf? = nil
+      if try option!
+        kt = try ast_type!
+        of_type = Syntax::HashOf.new(key: kt, value: try ast_type!)
+      end
+      Syntax::ExprKind::HashLit(entries, of_type)
+    when 11 then Syntax::ExprKind::TupleLit(try ast_exprs!)
+    when 12
+      from = try ast_opt_box!
+      to = try ast_opt_box!
+      Syntax::ExprKind::RangeExpr(from, to, try bool!)
+    when 13 then Syntax::ExprKind::Ident(try str!)
+    when 14 then Syntax::ExprKind::FieldRead(try str!)
+    when 15
+      recv = try ast_box!
+      Syntax::ExprKind::OtherField(recv, try ast_name!)
+    when 16 then Syntax::ExprKind::PathExpr(try ast_path!)
+    when 17 then Syntax::ExprKind::SelfValue
+    when 18 then Syntax::ExprKind::ImplicitObj
+    when 19
+      crecv = try ast_opt_box!
+      name = try ast_name!
+      args = try ast_args!
+      parens = try bool!
+      block : Box(Syntax::Block)? = nil
+      if try option!
+        bparams = [] of Syntax::BlockName
+        n = try len!
+        i = 0
+        while i < n
+          pname = try ast_name!
+          bparams << Syntax::BlockName.new(name: pname, mutable: try bool!)
+          i += 1
+        end
+        bbody = try ast_exprs!
+        brace = try bool!
+        bspan = try span!
+        block = Box.new(Syntax::Block.new(params: bparams, body: bbody, brace: brace, span: bspan))
+      end
+      sv = try variant!
+      style = Syntax::CallStyle::Normal
+      if sv == 1
+        style = Syntax::CallStyle::Command
+      elsif sv != 0
+        return bad_variant
+      end
+      Syntax::ExprKind::Call(crecv, name, args, parens, block, style)
+    when 20
+      recv = try ast_box!
+      args = try ast_args!
+      Syntax::ExprKind::Index(recv, args, try bool!)
+    when 21
+      bop = try ast_bin_op!
+      lhs = try ast_box!
+      Syntax::ExprKind::Binary(bop, lhs, try ast_box!)
+    when 22
+      uop = try ast_un_op!
+      Syntax::ExprKind::Unary(uop, try ast_box!)
+    when 23
+      cond = try ast_box!
+      then_expr = try ast_box!
+      Syntax::ExprKind::Ternary(cond, then_expr, try ast_box!)
+    when 24
+      target = try ast_box!
+      Syntax::ExprKind::Assign(target, try ast_box!)
+    when 25
+      target = try ast_box!
+      sop = try str!
+      Syntax::ExprKind::OpAssign(target, sop, try ast_box!)
+    when 26
+      name = try ast_name!
+      type = try ast_type!
+      Syntax::ExprKind::LocalDecl(name, type, try ast_box!)
+    when 27
+      targets = try ast_exprs!
+      Syntax::ExprKind::MultiAssign(targets, try ast_exprs!)
+    when 28
+      cond = try ast_box!
+      then_body = try ast_exprs!
+      n = try len!
+      elsifs = [] of Syntax::Elsif
+      i = 0
+      while i < n
+        c = try ast_expr!
+        elsifs << Syntax::Elsif.new(cond: c, body: try ast_exprs!)
+        i += 1
+      end
+      els = try ast_opt_exprs!
+      Syntax::ExprKind::IfExpr(cond, then_body, elsifs, els, try bool!)
+    when 29
+      cond = try ast_box!
+      then_body = try ast_exprs!
+      els = try ast_opt_exprs!
+      Syntax::ExprKind::UnlessExpr(cond, then_body, els, try bool!)
+    when 30
+      cond = try ast_box!
+      body = try ast_exprs!
+      Syntax::ExprKind::WhileExpr(cond, body, try bool!)
+    when 31
+      wsubject = try ast_opt_box!
+      n = try len!
+      whens = [] of Syntax::When
+      i = 0
+      while i < n
+        values = try ast_exprs!
+        body = try ast_exprs!
+        then_form = try bool!
+        whens << Syntax::When.new(values: values, body: body, then_form: then_form, span: try span!)
+        i += 1
+      end
+      Syntax::ExprKind::CaseWhen(wsubject, whens, try ast_opt_exprs!)
+    when 32
+      subject = try ast_box!
+      n = try len!
+      arms = [] of Syntax::InArm
+      i = 0
+      while i < n
+        patterns = try ast_patterns!
+        guard = try ast_opt_box!
+        body = try ast_exprs!
+        then_form = try bool!
+        arms << Syntax::InArm.new(patterns: patterns, guard: guard, body: body, then_form: then_form, span: try span!)
+        i += 1
+      end
+      Syntax::ExprKind::CaseIn(subject, arms, try ast_opt_exprs!)
+    when 33 then Syntax::ExprKind::ReturnExpr(try ast_opt_box!)
+    when 34 then Syntax::ExprKind::NextExpr(try ast_opt_box!)
+    when 35 then Syntax::ExprKind::BreakExpr(try ast_opt_box!)
+    when 36
+      args = try ast_args!
+      Syntax::ExprKind::YieldExpr(args, try bool!)
+    when 37 then Syntax::ExprKind::TryExpr(try ast_box!)
+    when 38 then Syntax::ExprKind::UnsafeExpr(try ast_exprs!)
+    when 39 then Syntax::ExprKind::SuperCall(try ast_args!)
+    when 40
+      params = try ast_params!
+      ret = try ast_opt_type!
+      body = try ast_exprs!
+      Syntax::ExprKind::ProcLit(params, ret, body, try bool!)
+    when 41 then Syntax::ExprKind::Paren(try ast_box!)
+    when 42 then Syntax::ExprKind::Magic(try str!)
+    when 43
+      path = try str!
+      Syntax::ExprKind::Require(path, try span!)
+    when 44 then Syntax::ExprKind::DefItem(Box.new(try ast_def!))
+    when 45
+      annotations = try ast_annotations!
+      kv = try variant!
+      keyword = Syntax::TypeKeyword::Struct
+      if kv == 1
+        keyword = Syntax::TypeKeyword::Class
+      elsif kv == 2
+        keyword = Syntax::TypeKeyword::Module
+      elsif kv != 0
+        return bad_variant
+      end
+      is_private = try bool!
+      is_abstract = try bool!
+      name = try ast_name!
+      tparams = try ast_type_params!
+      parent = try ast_opt_type!
+      body = try ast_exprs!
+      Syntax::ExprKind::TypeItem(Box.new(Syntax::TypeDecl.new(annotations: annotations, keyword: keyword, is_private: is_private, is_abstract: is_abstract, name: name, params: tparams, parent: parent, body: body)))
+    when 46
+      annotations = try ast_annotations!
+      is_private = try bool!
+      name = try ast_name!
+      base = try ast_opt_type!
+      body = try ast_exprs!
+      Syntax::ExprKind::EnumItem(Box.new(Syntax::EnumDecl.new(annotations: annotations, is_private: is_private, name: name, base: base, body: body)))
+    when 47
+      name = try ast_name!
+      value = try ast_opt_expr!
+      fields : Array(Syntax::Param)? = nil
+      fields = try ast_params! if try option!
+      Syntax::ExprKind::MemberItem(Box.new(Syntax::EnumMember.new(name: name, value: value, fields: fields)))
+    when 48
+      annotations = try ast_annotations!
+      accessor : Syntax::AccessorKind? = nil
+      if try option!
+        av = try variant!
+        if av == 0
+          accessor = Syntax::AccessorKind::Getter
+        elsif av == 1
+          accessor = Syntax::AccessorKind::Setter
+        elsif av == 2
+          accessor = Syntax::AccessorKind::Property
+        else
+          return bad_variant
+        end
+      end
+      private_drop = try bool!
+      name = try ast_name!
+      type = try ast_type!
+      default = try ast_opt_expr!
+      Syntax::ExprKind::FieldDecl(Box.new(Syntax::Field.new(annotations: annotations, accessor: accessor, private_drop: private_drop, name: name, type: type, default: default)))
+    when 49 then Syntax::ExprKind::Include(try ast_type!)
+    when 50
+      cv = try variant!
+      ckind = Syntax::ClauseKind::Expects
+      if cv == 1
+        ckind = Syntax::ClauseKind::Ensures
+      elsif cv == 2
+        ckind = Syntax::ClauseKind::Invariant
+      elsif cv != 0
+        return bad_variant
+      end
+      cdev = try bool!
+      ccond = try ast_expr!
+      cmessage = try ast_opt_expr!
+      Syntax::ExprKind::Contract(Box.new(Syntax::Clause.new(kind: ckind, dev: cdev, cond: ccond, message: cmessage, text: try str!)))
+    when 51
+      methods = try ast_names!
+      Syntax::ExprKind::Delegate(methods, try ast_box!)
+    when 52 then Syntax::ExprKind::PrivateNew(try bool!)
+    when 53 then Syntax::ExprKind::PrivateConst(try ast_box!)
+    when 54
+      tv = try variant!
+      kind = Syntax::TestKind::Test
+      if tv == 1
+        kind = Syntax::TestKind::Property
+      elsif tv == 2
+        kind = Syntax::TestKind::Fuzz
+      elsif tv != 0
+        return bad_variant
+      end
+      tname = try str!
+      name_span = try span!
+      params = try ast_params!
+      Syntax::ExprKind::Test(kind, tname, name_span, params, try ast_exprs!)
+    when 55
+      name = try ast_name!
+      type = try ast_type!
+      Syntax::ExprKind::Alias(name, type, try bool!)
+    when 56
+      annotations = try ast_annotations!
+      name = try ast_name!
+      n = try len!
+      funs = [] of Syntax::Fun
+      i = 0
+      while i < n
+        fanns = try ast_annotations!
+        fname = try ast_name!
+        c_name = try ast_opt_name!
+        pn = try len!
+        fparams = [] of Syntax::FunParam
+        k = 0
+        while k < pn
+          pname = try ast_opt_name!
+          fparams << Syntax::FunParam.new(name: pname, type: try ast_type!)
+          k += 1
+        end
+        variadic = try bool!
+        fret = try ast_opt_type!
+        funs << Syntax::Fun.new(annotations: fanns, name: fname, c_name: c_name, params: fparams, variadic: variadic, ret: fret)
+        i += 1
+      end
+      Syntax::ExprKind::Lib(annotations, name, funs, try ast_exprs!)
+    when 57 then Syntax::ExprKind::ErrorNode
+    else
+      bad_variant
+    end
+  end
+end

@@ -1,0 +1,705 @@
+require "./errors"
+require "./bytes"
+require "./columns"
+require "./text_form"
+require "./value"
+
+# Where a cell's bytes are in its batch, and the column it's in. `size` is
+# -1 for NULL.
+private struct Cell
+  getter from : Int64
+  getter size : Int64
+  getter column : Int64
+  getter form : Form
+end
+
+# A whole number as read: 64 bits and a sign, enough for both kinds.
+private struct Whole
+  getter magnitude : UInt64
+  getter negative : Bool
+end
+
+# The rows that came in one read, still as the server sent them. Rows
+# point into the batch they came in, so a row costs no memory of its own,
+# and a value is read out when it's asked for.
+private struct Batch
+  getter data : Array(UInt8)
+  # Two numbers for each cell of each row: where its bytes start, and how
+  # many they are (-1 for NULL).
+  getter cells : Array(Int32)
+  # The columns' names, and what their values are.
+  getter heading : Shared(Heading)
+  getter forms : Array(Form)
+  # Whether the values are in the binary form of a prepared statement.
+  getter binary : Bool
+
+  # The cell of the row whose cells start at `first`; an error when the
+  # result has no such column.
+  def cell(first : Int64, column : Int64 | String) : Cell | MysqlError
+    count = @forms.size
+    i = 0
+    case column
+    in Int64
+      return MysqlError.of(MysqlError::Kind::Value, "there's no column #{column}: the row has #{count}, counted from 0") if column < 0 || column >= count
+      i = column
+    in String
+      i = @heading.borrow.index(column) || return MysqlError.of(MysqlError::Kind::Value, "there's no column named #{printable(column, 100).inspect}")
+    end
+    at = (first + i) * 2
+    Cell.new(@cells[at].to_i64, @cells[at + 1].to_i64, i, @forms[i])
+  end
+
+  # How many bytes the values of the row whose cells start at `first` have.
+  def row_bytes(first : Int64) : Int64
+    total = 0
+    i = first
+    while i < first + @forms.size
+      size = @cells[i * 2 + 1].to_i64
+      total += size if size > 0
+      i += 1
+    end
+    total
+  end
+
+  # Whether the cell holds text (or bytes) rather than a binary number or
+  # date.
+  private def as_text?(cell : Cell) : Bool = !@binary || cell.form.shape == SHAPE_COUNTED
+
+  # The error for a cell that isn't `wanted`; a long value isn't quoted
+  # whole.
+  private def mismatch(cell : Cell, wanted : String) : MysqlError
+    named = printable(@heading.borrow.columns[cell.column].name, 100)
+    MysqlError.of(MysqlError::Kind::Value, "column #{cell.column} (#{named.inspect}) isn't #{wanted}")
+  end
+
+  # The cell's whole number; nil when it isn't one that 64 bits hold.
+  private def whole(cell : Cell) : Whole?
+    type_code = cell.form.type_code
+    if type_code == TYPE_BIT
+      # The highest byte first.
+      return nil if cell.size > 8
+      v = 0_u64
+      i = 0
+      while i < cell.size
+        v = (v << 8) | @data[cell.from + i].to_u64
+        i += 1
+      end
+      return Whole.new(v, negative: false)
+    end
+    return parse_whole(@data, cell.from, cell.size) if as_text?(cell)
+    if cell.form.whole
+      raw = little(@data, cell.from, cell.size)
+      width = (cell.size * 8).to_u64
+      negative = !cell.form.unsigned && (raw >> (width - 1)) == 1_u64
+      return Whole.new(raw, negative: false) if !negative
+      # The distance to the next power of two, which is the size of a
+      # two's complement negative.
+      mask = width == 64 ? UInt64::MAX : (1_u64 << width) - 1
+      return Whole.new(((raw ^ mask) &+ 1_u64) & mask, negative: true)
+    end
+    text = formatted(cell).bytes
+    parse_whole(text, 0, text.size)
+  end
+
+  # The server's text for a cell that holds a binary number or date.
+  private def formatted(cell : Cell) : String
+    shape = cell.form.shape
+    return date_text(@data, cell.from, cell.size, cell.form) if shape == SHAPE_DATE
+    return time_text(@data, cell.from, cell.size, cell.form) if shape == SHAPE_TIME
+    case cell.form.type_code
+    when TYPE_FLOAT
+      float_text(Float32.from_bits(little(@data, cell.from, 4).to_u32).to_f64, single: true, decimals: cell.form.decimals)
+    when TYPE_DOUBLE
+      float_text(Float64.from_bits(little(@data, cell.from, 8)), single: false, decimals: cell.form.decimals)
+    else
+      if n = whole(cell)
+        whole_text(n.magnitude, n.negative, cell.form.padded)
+      else
+        ""
+      end
+    end
+  end
+
+  def int64(first : Int64, column : Int64 | String) : Int64 | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    n = whole(cell) || return mismatch(cell, "a whole number that fits in 64 bits")
+    if n.negative
+      return Int64::MIN if n.magnitude == 9_223_372_036_854_775_808_u64
+      return -n.magnitude.to_i64 if n.magnitude < 9_223_372_036_854_775_808_u64
+    elsif n.magnitude < 9_223_372_036_854_775_808_u64
+      return n.magnitude.to_i64
+    end
+    mismatch(cell, "a number that fits in an Int64")
+  end
+
+  def uint64(first : Int64, column : Int64 | String) : UInt64 | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    n = whole(cell) || return mismatch(cell, "a whole number that fits in 64 bits")
+    return mismatch(cell, "a number that fits in a UInt64") if n.negative
+    n.magnitude
+  end
+
+  def bool(first : Int64, column : Int64 | String) : Bool | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    n = whole(cell) || return mismatch(cell, "a whole number, which a Bool is read from")
+    n.magnitude != 0_u64
+  end
+
+  def float64(first : Int64, column : Int64 | String) : Float64 | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    type_code = cell.form.type_code
+    if type_code == TYPE_BIT
+      if n = whole(cell)
+        return n.magnitude.to_f64
+      end
+    elsif as_text?(cell)
+      if x = parse_float(@data, cell.from, cell.size)
+        return x
+      end
+    elsif type_code == TYPE_DOUBLE && cell.form.decimals > 30
+      # With fixed decimals the text form is rounded, so that's read back.
+      return Float64.from_bits(little(@data, cell.from, 8))
+    else
+      text = formatted(cell).bytes
+      if x = parse_float(text, 0, text.size)
+        return x
+      end
+    end
+    mismatch(cell, "a number")
+  end
+
+  def string(first : Int64, column : Int64 | String) : String | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    return formatted(cell) if !as_text?(cell)
+    text = String.from_bytes(@data, cell.from, cell.size)
+    # The server converts text to UTF-8, but bytes are whatever they are,
+    # and making a string replaces those that aren't UTF-8.
+    return mismatch(cell, "UTF-8 text; read it with `bytes`") if !same_bytes?(text, cell)
+    text
+  end
+
+  # Whether `text` still has the cell's bytes. ASCII needs no comparing,
+  # and most text is that.
+  private def same_bytes?(text : String, cell : Cell) : Bool
+    return false if text.bytesize != cell.size
+    return true if ascii_run?(@data, cell.from, cell.size)
+    text.bytes == slice_run(@data, cell.from, cell.size)
+  end
+
+  def bytes(first : Int64, column : Int64 | String) : Array(UInt8) | Nil | MysqlError
+    cell = try cell(first, column)
+    return nil if cell.size < 0
+    return formatted(cell).bytes if !as_text?(cell)
+    slice_run(@data, cell.from, cell.size)
+  end
+
+  def value(first : Int64, column : Int64 | String) : Value | MysqlError
+    cell = try cell(first, column)
+    if cell.form.whole
+      return cell.form.unsigned ? try uint64(first, cell.column) : try int64(first, cell.column)
+    end
+    case cell.form.type_code
+    when TYPE_FLOAT, TYPE_DOUBLE then try float64(first, cell.column)
+    else
+      cell.form.binary ? try bytes(first, cell.column) : try string(first, cell.column)
+    end
+  end
+end
+
+# The whole number written in decimal digits, after a `-` if it's
+# negative; nil for anything else and for one that 64 bits can't hold.
+private def parse_whole(data : Array(UInt8), from : Int64, size : Int64) : Whole?
+  at = from
+  stop = from + size
+  negative = at < stop && data[at] == 45_u8
+  at += 1 if negative
+  return nil if at == stop
+  v = 0_u64
+  while at < stop
+    d = data[at] &- 48_u8
+    return nil if d > 9_u8
+    # Below this, ten times as much and a digit more still fits.
+    if v < 1_844_674_407_370_955_161_u64
+      v = v &* 10_u64 &+ d.to_u64
+    else
+      tens = v.checked_mul(10_u64) || return nil
+      v = tens.checked_add(d.to_u64) || return nil
+    end
+    at += 1
+  end
+  Whole.new(v, negative && v > 0_u64)
+end
+
+private POWERS_OF_TEN = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+# The number written as the server writes FLOAT, DOUBLE and DECIMAL
+# values; nil for anything else. When the digits fit in 53 bits and the
+# power of ten is exact too, one division gives the nearest Float64;
+# otherwise the standard library's slower reading does.
+private def parse_float(data : Array(UInt8), from : Int64, size : Int64) : Float64?
+  at = from
+  stop = from + size
+  negative = at < stop && data[at] == 45_u8
+  at += 1 if negative
+  digits = 0
+  places = 0
+  pointed = false
+  mantissa = 0_u64
+  while at < stop
+    d = data[at] &- 48_u8
+    if d <= 9_u8
+      mantissa = mantissa &* 10_u64 &+ d.to_u64
+      digits += 1
+      places += 1 if pointed
+    elsif data[at] == 46_u8 && !pointed
+      pointed = true
+    else
+      break
+    end
+    at += 1
+  end
+  return nil if digits == 0
+  if at < stop
+    # An exponent: an `e`, maybe a sign, and digits to the end.
+    return nil if data[at] != 101_u8 && data[at] != 69_u8
+    at += 1
+    at += 1 if at < stop && (data[at] == 45_u8 || data[at] == 43_u8)
+    return nil if at == stop
+    while at < stop
+      return nil if data[at] < 48_u8 || data[at] > 57_u8
+      at += 1
+    end
+  elsif digits <= 15 && places <= 22
+    x = mantissa.to_f64 / POWERS_OF_TEN[places]
+    return negative ? -x : x
+  end
+  String.from_bytes(data, from, size).to_f64
+end
+
+# Notes where each of the `count` cells of a text row is, the row being
+# `data` from `from` up to `stop`; false when it isn't a row.
+private def split_text_row(data : Array(UInt8), from : Int64, stop : Int64, count : Int64, mut cells : Array(Int32)) : Bool
+  at = from
+  i = 0
+  while i < count
+    return false if at >= stop
+    size = data[at].to_i64
+    if size < 251
+      at += 1
+    elsif size == 251
+      at += 1
+      size = -1
+    else
+      walk = Scan.new(at: at, stop: stop)
+      size = walk.length!(data)
+      return false if walk.failed
+      at = walk.at
+    end
+    return false if size > stop - at
+    cells << at.to_i32
+    cells << size.to_i32
+    at += size if size > 0
+    i += 1
+  end
+  at == stop
+end
+
+# The same for a row in the binary form: a zero byte, a bit for each
+# column that's NULL, then the other columns' values.
+private def split_binary_row(data : Array(UInt8), from : Int64, stop : Int64, forms : Array(Form), mut cells : Array(Int32)) : Bool
+  count = forms.size
+  nulls = from + 1
+  at = nulls + (count + 9) // 8
+  return false if at > stop
+  i = 0
+  while i < count
+    # The first two bits aren't used.
+    bit = i + 2
+    if (data[nulls + (bit >> 3)] >> (bit & 7).to_u8) & 1_u8 == 1_u8
+      cells << at.to_i32
+      cells << -1_i32
+    else
+      size = forms[i].shape
+      if size <= 0
+        return false if size <= SHAPE_NULL || at >= stop
+        first = data[at].to_i64
+        if size == SHAPE_DATE
+          return false if first != 0 && first != 4 && first != 7 && first != 11
+          size = first
+          at += 1
+        elsif size == SHAPE_TIME
+          return false if first != 0 && first != 8 && first != 12
+          size = first
+          at += 1
+        elsif first < 251
+          size = first
+          at += 1
+        else
+          walk = Scan.new(at: at, stop: stop)
+          size = walk.length!(data)
+          return false if walk.failed
+          at = walk.at
+        end
+      end
+      return false if size > stop - at
+      cells << at.to_i32
+      cells << size.to_i32
+      at += size
+    end
+    i += 1
+  end
+  at == stop
+end
+
+# One row of a result. Columns are named by number, from 0, or by name
+# (the first column with that name, in the same case).
+#
+# Each reading method gives a `MysqlError` of kind `Value` when the column
+# isn't there, holds something else, or is NULL; its `_or_nil` twin gives
+# nil for NULL. A value reads the same whether it came from a text query
+# or a prepared statement. Nothing is ever cut short to fit.
+#
+# A row keeps the bytes of the read it came in, up to 64 KiB (or its own
+# size when it's larger), as long as it's kept.
+#
+# ```rain
+# require "mysql"
+#
+# c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+# if c.is_a?(Mysql::Connection)
+#   _ = c.query!("select 42 as answer")
+#   row = c.next_row!
+#   if row.is_a?(Mysql::Row)
+#     row.int64("answer") # => 42
+#   end
+# end
+# ```
+struct Row
+  private(drop) new
+
+  @batch : Shared(Batch)
+  # The number of its first cell in the batch.
+  @first : Int64
+
+  # About how much memory it takes: its bytes, where each cell is, and
+  # itself.
+  private(drop) def cost : Int64
+    @batch.borrow.row_bytes(@first) + size * 8 + 32
+  end
+
+  # How many columns it has.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.size # => 1
+  #   end
+  # end
+  # ```
+  def size : Int64 = @batch.borrow.forms.size
+
+  # The number of the first column named `name`; nil when there's none.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.column_index("answer") # => 0
+  #   end
+  # end
+  # ```
+  def column_index(name : String) : Int64? = @batch.borrow.heading.borrow.index(name)
+
+  # The name of column `index`; "" when there's no such column.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.column_name(0) # => "answer"
+  #   end
+  # end
+  # ```
+  def column_name(index : Int64) : String
+    return "" if index < 0 || index >= size
+    @batch.borrow.heading.borrow.columns[index].name.clone
+  end
+
+  # Whether the column is NULL; true too when there's no such column,
+  # since there's no value to read.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.null?("answer") # => true
+  #   end
+  # end
+  # ```
+  def null?(column : Int64 | String) : Bool
+    cell = @batch.borrow.cell(@first, column)
+    case cell
+    in Cell then cell.size < 0
+    in MysqlError then true
+    end
+  end
+
+  private def null_error(column : Int64 | String) : MysqlError
+    shown = case column
+            in Int64 then column.to_s
+            in String then printable(column, 100).inspect
+            end
+    MysqlError.of(MysqlError::Kind::Value, "column #{shown} is NULL")
+  end
+
+  # The column as an `Int64`: a whole number from -2^63 up to 2^63 - 1.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.int64("answer") # => 42
+  #   end
+  # end
+  # ```
+  def int64(column : Int64 | String) : Int64 | MysqlError
+    @batch.borrow.int64(@first, column) || null_error(column)
+  end
+
+  # The column as an `Int64`, as `int64` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.int64_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def int64_or_nil(column : Int64 | String) : Int64 | Nil | MysqlError = @batch.borrow.int64(@first, column)
+
+  # The column as a `UInt64`: a whole number from 0 up to 2^64 - 1.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 18446744073709551615 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.uint64("answer") # => 18446744073709551615
+  #   end
+  # end
+  # ```
+  def uint64(column : Int64 | String) : UInt64 | MysqlError
+    @batch.borrow.uint64(@first, column) || null_error(column)
+  end
+
+  # The column as a `UInt64`, as `uint64` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.uint64_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def uint64_or_nil(column : Int64 | String) : UInt64 | Nil | MysqlError = @batch.borrow.uint64(@first, column)
+
+  # The column as a `Float64`: any number, the nearest one a `Float64`
+  # has.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 1.5 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.float64("answer") # => 1.5
+  #   end
+  # end
+  # ```
+  def float64(column : Int64 | String) : Float64 | MysqlError
+    @batch.borrow.float64(@first, column) || null_error(column)
+  end
+
+  # The column as a `Float64`, as `float64` reads it, or nil when it's
+  # NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.float64_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def float64_or_nil(column : Int64 | String) : Float64 | Nil | MysqlError = @batch.borrow.float64(@first, column)
+
+  # The column as a `Bool`: a whole number, false when it's 0.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select true as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.bool("answer") # => true
+  #   end
+  # end
+  # ```
+  def bool(column : Int64 | String) : Bool | MysqlError
+    found = @batch.borrow.bool(@first, column)
+    found.nil? ? null_error(column) : found
+  end
+
+  # The column as a `Bool`, as `bool` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.bool_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def bool_or_nil(column : Int64 | String) : Bool | Nil | MysqlError = @batch.borrow.bool(@first, column)
+
+  # The column as text: what the server writes for it in a text query,
+  # such as `2026-01-31 10:20:30` for a DATETIME. Bytes that aren't UTF-8
+  # are an error; `bytes` reads them.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.string("answer") # => "42"
+  #   end
+  # end
+  # ```
+  def string(column : Int64 | String) : String | MysqlError
+    @batch.borrow.string(@first, column) || null_error(column)
+  end
+
+  # The column as text, as `string` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.string_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def string_or_nil(column : Int64 | String) : String | Nil | MysqlError = @batch.borrow.string(@first, column)
+
+  # The column as bytes: a binary column's own, or those of the text
+  # `string` gives.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.bytes("answer") # => [52, 50]
+  #   end
+  # end
+  # ```
+  def bytes(column : Int64 | String) : Array(UInt8) | MysqlError
+    @batch.borrow.bytes(@first, column) || null_error(column)
+  end
+
+  # The column as bytes, as `bytes` reads it, or nil when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select null as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.bytes_or_nil("answer") # => nil
+  #   end
+  # end
+  # ```
+  def bytes_or_nil(column : Int64 | String) : Array(UInt8) | Nil | MysqlError = @batch.borrow.bytes(@first, column)
+
+  # The column as the kind of value its type has (`Value` says which); nil
+  # when it's NULL.
+  #
+  # ```rain
+  # require "mysql"
+  #
+  # c = Mysql.connect(Mysql::Options.new(socket: "/nonexistent"))
+  # if c.is_a?(Mysql::Connection)
+  #   _ = c.query!("select 42 as answer")
+  #   row = c.next_row!
+  #   if row.is_a?(Mysql::Row)
+  #     row.value("answer") # => 42
+  #   end
+  # end
+  # ```
+  def value(column : Int64 | String) : Value | MysqlError
+    @batch.borrow.value(@first, column)
+  end
+end

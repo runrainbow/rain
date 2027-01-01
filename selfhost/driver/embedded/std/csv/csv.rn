@@ -1,0 +1,383 @@
+require "./builder"
+require "./defaults"
+require "./error"
+require "./lexer"
+require "./parser"
+require "./token"
+
+# Reads and writes CSV, rows of cells as text. It reads what RFC 4180
+# describes and more: a row may end in `\n`, `\r\n` or `\r`, rows may have
+# different numbers of cells, and any characters may stand between and
+# around cells.
+#
+# `parse` and `each_row` give plain rows. A reader made by `from` goes
+# through them one at a time and finds cells by their column's name.
+# `build` and `Builder` write.
+#
+# ```rain
+# require "csv"
+#
+# csv = Csv.from("name,city\nAda,London\n", headers: true)
+# csv.next! # => true
+# csv["city"] # => "London"
+# csv.next! # => false
+# ```
+struct Csv
+  @parser : Parser
+  @strip : Bool
+  # The columns' names; nil when the first row is a row like the others.
+  @headers : Array(String)? = nil
+  @indices : Hash(String, Int64) = {} of String => Int64
+  # The row `next!` moved to.
+  @row : Array(String)? = nil
+  # Whether `next!` has returned a problem.
+  @failed : Bool = false
+
+  # Every row of `text`, or the first problem in it. An empty line is a
+  # row without cells.
+  #
+  # The rows can take many times the memory `text` does: 16 MiB of commas
+  # takes over 400 MB. `each_row` keeps only one row at a time.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.parse("a,b\n1,\"x, y\"") # => [["a", "b"], ["1", "x, y"]]
+  # Csv.parse("a;b\n\nc", separator: ';') # => [["a", "b"], [], ["c"]]
+  # ```
+  def self.parse(text : String, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR) : MalformedCsvError | Array(Array(String))
+    parser = Parser.from(text, separator, quote_char)
+    rows = parser.rest!
+    if e = parser.malformed
+      return e
+    end
+    rows
+  end
+
+  # Every row of what `io` gives, or the first problem in it. Bytes that
+  # aren't UTF-8 read as U+FFFD.
+  #
+  # A row of more than `max_row` bytes is a problem, but the number of rows
+  # has no limit, and they can take many times the memory their text does.
+  # `each_row_io` keeps only one at a time. Panics when `max_row` isn't more
+  # than 0.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.parse_io(Io::Memory.from("a,b\n1,2")) # => [["a", "b"], ["1", "2"]]
+  # ```
+  def self.parse_io(own io : Io, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, max_row : Int64 = MAX_ROW) : IoError | MalformedCsvError | Array(Array(String))
+    Parser.from_io(io, separator, quote_char, max_row).parse!
+  end
+
+  # Runs the block with each row of `text`. It stops at the first problem
+  # and returns it.
+  #
+  # Only one row is kept at a time, but one of very many cells can still
+  # take many times the memory its text does.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # total = 0
+  # Csv.each_row("2,a\n3,b") { |row| total += row[0].to_i64 || 0 } # => nil
+  # total # => 5
+  # ```
+  def self.each_row(text : String, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, & : Array(String) -> Nil) : MalformedCsvError?
+    parser = Parser.from(text, separator, quote_char)
+    parser.each_row! { |row| yield row }
+    parser.malformed
+  end
+
+  # Runs the block with each row of what `io` gives, as `each_row` does. It
+  # holds one row and 64 KiB of the text at a time, so the text may be
+  # larger than memory.
+  #
+  # A row of more than `max_row` bytes, without its line end, is a problem,
+  # and no more is read. That stops a quote that's never closed from making
+  # all the rest one cell. A row within the limit takes more memory than its
+  # text, many times more when it's mostly separators, so give a lower
+  # limit where the rows are known to be short. Panics when `max_row` isn't
+  # more than 0.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # names = [] of String
+  # Csv.each_row_io(Io::Memory.from("a,1\nb,2")) { |row| names << row[0] } # => nil
+  # names # => ["a", "b"]
+  #
+  # e = Csv.each_row_io(Io::Memory.from("a,1\nlonger,2"), max_row: 4) { |row| names << row[0] }
+  # e.is_a?(Csv::MalformedCsvError) ? e.message.clone : "" # => "Row over the limit of 4 bytes at line 2, column 1"
+  # ```
+  def self.each_row_io(own io : Io, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, max_row : Int64 = MAX_ROW, & : Array(String) -> Nil) : IoError | MalformedCsvError | Nil
+    parser = Parser.from_io(io, separator, quote_char, max_row)
+    parser.each_row! { |row| yield row }
+    parser.problem
+  end
+
+  # The rows as text, each ended by `\n`. By default a cell is written in
+  # quotes only when it needs them.
+  #
+  # A row whose only cell is empty is written as an empty line, which reads
+  # back as a row without cells; `Quoting::All` keeps the two apart.
+  #
+  # Some spreadsheet programs run a cell that starts with `=`, `+`, `-` or
+  # `@` as a formula, quoted or not. Nothing here changes such cells. When
+  # they come from people you don't trust and the file will be opened in a
+  # spreadsheet, write something before them, such as `'`.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.build([["id", "text"], ["1", "a, b"]]) # => "id,text\n1,\"a, b\"\n"
+  # Csv.build([["a", ""]], quoting: Csv::Builder::Quoting::All) # => "\"a\",\"\"\n"
+  # ```
+  def self.build(rows : Array(Array(String)), separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, quoting : Builder::Quoting = Builder::Quoting::Rfc) : String
+    builder = Builder.new(separator: separator, quote_char: quote_char, quoting: quoting)
+    rows.each { |row| builder.row!(row) }
+    builder.into_text
+  end
+
+  # A reader of `text`. With `headers`, the first row names the columns,
+  # and spaces around the names are dropped; with `strip`, they are around
+  # every cell. It keeps one row at a time, besides the text.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("id, name\n7, Ada", headers: true, strip: true)
+  # csv.headers # => ["id", "name"]
+  # csv.next! # => true
+  # csv.row # => ["7", "Ada"]
+  # ```
+  def self.from(text : String, headers : Bool = false, strip : Bool = false, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR) : Csv
+    Csv.over(Parser.from(text, separator, quote_char), headers, strip)
+  end
+
+  # A reader of what `io` gives, a piece at a time. With `headers`, the
+  # first row is read at once. A row of more than `max_row` bytes is a
+  # problem, as for `each_row_io`. Panics when `max_row` isn't more than 0.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from_io(Io::Memory.from("id\n7"), headers: true)
+  # csv.next! # => true
+  # csv["id"] # => "7"
+  # ```
+  def self.from_io(own io : Io, headers : Bool = false, strip : Bool = false, separator : Char = DEFAULT_SEPARATOR, quote_char : Char = DEFAULT_QUOTE_CHAR, max_row : Int64 = MAX_ROW) : Csv
+    Csv.over(Parser.from_io(io, separator, quote_char, max_row), headers, strip)
+  end
+
+  private def self.over(own parser : Parser, headers : Bool, strip : Bool) : Csv
+    csv = Csv.new(parser: parser, strip: strip)
+    csv.name_columns! if headers
+    csv
+  end
+
+  # Takes the next row as the columns' names. A problem in it is kept by
+  # the parser, which gives it to the first `next!`.
+  private def name_columns! : Nil
+    names = [] of String
+    _ = @parser.read!(mut names)
+    names = names.map { |name| name.strip }
+    @indices = {} of String => Int64
+    names.each_with_index do |name, i|
+      @indices[name] = i if !@indices.has_key?(name)
+    end
+    @headers = names
+  end
+
+  # Moves to the next row: true, or false when there are no more, or what
+  # is wrong with it. A problem is returned once and nothing after it is
+  # read: from then on it's false, so a loop that goes on after a problem
+  # ends too.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a\nb\"")
+  # csv.next! # => true
+  # csv.next!.is_a?(Csv::MalformedCsvError) # => true
+  # csv.next! # => false
+  # ```
+  def next! : Bool | IoError | MalformedCsvError
+    @row = nil
+    return false if @failed
+    row = [] of String
+    if !@parser.read!(mut row)
+      e = @parser.problem
+      return false if e.nil?
+      @failed = true
+      return e
+    end
+    row = row.map { |cell| cell.strip } if @strip
+    @row = row
+    true
+  end
+
+  # The cells of the row `next!` moved to. Panics before the first `next!`,
+  # and after one that didn't return true.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b")
+  # csv.next! # => true
+  # csv.row # => ["a", "b"]
+  # ```
+  def row : Array(String)
+    row = @row
+    panic(NO_ROW) if row.nil?
+    row.clone
+  end
+
+  # The cell in the column named `header`, "" when the row is too short to
+  # have it. Panics when there's no such column, and where `row` does.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b\n1", headers: true)
+  # csv.next! # => true
+  # csv["a"] # => "1"
+  # csv["b"] # => ""
+  # ```
+  def [](header : String) : String
+    self[header]? || panic("there's no CSV column named #{header.inspect}")
+  end
+
+  # The same, but nil when there's no such column.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b\n1", headers: true)
+  # csv.next! # => true
+  # csv["c"]? # => nil
+  # ```
+  def []?(header : String) : String?
+    index = @indices[header]?
+    index.nil? ? nil : cell(index)
+  end
+
+  # The cell at `index`, counted from 0. A negative one counts from the
+  # end: with `headers` -1 is the last column that has a name, however many
+  # cells the row has, and without them the row's last cell. A column that
+  # has a name but that the row is too short for is ""; any other cell that
+  # isn't there is nil. Panics where `row` does.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b,c\n1,2", headers: true)
+  # csv.next! # => true
+  # csv.cell(0) # => "1"
+  # csv.cell(2) # => ""
+  # csv.cell(-1) # => ""
+  # csv.cell(-2) # => "2"
+  # csv.cell(3) # => nil
+  # ```
+  def cell(index : Int64) : String?
+    row = @row
+    panic(NO_ROW) if row.nil?
+    names = @headers
+    at = index
+    at += names.nil? ? row.size : names.size if index < 0
+    return nil if at < 0
+    return row[at].clone if at < row.size
+    !names.nil? && at < names.size ? "" : nil
+  end
+
+  # The cells of the columns named, in that order, each as `[]` gives it.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b,c\n1,2,3", headers: true)
+  # csv.next! # => true
+  # csv.values_at(["c", "a"]) # => ["3", "1"]
+  # ```
+  def values_at(headers : Array(String)) : Array(String) = headers.map { |header| self[header] }
+
+  # The row's cells by their columns' names, as `[]` finds them: the first
+  # column of a repeated name, and "" for one the row is too short for.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("a,b\n1,2", headers: true)
+  # csv.next! # => true
+  # csv.to_h # => {"a" => "1", "b" => "2"}
+  # ```
+  def to_h : Hash(String, String)
+    cells = {} of String => String
+    @indices.each { |name, index| cells[name] = cell(index) || "" }
+    cells
+  end
+
+  # The columns' names in order, without spaces around them; none when it
+  # wasn't made with `headers`.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.from(" a ,b", headers: true).headers # => ["a", "b"]
+  # ```
+  def headers : Array(String)
+    names = @headers
+    names.nil? ? [] of String : names.clone
+  end
+
+  # Whether the first row names the columns.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.from("a,b").headers? # => false
+  # ```
+  def headers? : Bool = !@headers.nil?
+
+  # Each column name's place, counted from 0; the first for a repeated
+  # name.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.from("a,b,a", headers: true).indices # => {"a" => 0, "b" => 1}
+  # ```
+  def indices : Hash(String, Int64) = @indices.clone
+
+  # Whether spaces around cells are dropped.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # Csv.from("a", strip: true).strip? # => true
+  # ```
+  def strip? : Bool = @strip
+
+  # Goes back to before the first row (the first after the names, with
+  # `headers`). Panics over an `Io`, which can't be read again.
+  #
+  # ```rain
+  # require "csv"
+  #
+  # csv = Csv.from("id\n7\n8", headers: true)
+  # csv.next! # => true
+  # csv.next! # => true
+  # csv.rewind!
+  # csv.next! # => true
+  # csv["id"] # => "7"
+  # ```
+  def rewind!
+    @parser.rewind!
+    @row = nil
+    @failed = false
+    name_columns! if headers?
+  end
+end
+
+private NO_ROW = "there's no CSV row to read: `next!` hasn't been called, or didn't return true"

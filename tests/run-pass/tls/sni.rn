@@ -1,0 +1,89 @@
+# timeout: 120
+# Picking the server's certificate by the name the client asks for (SNI):
+# the server-name proc gives a.test's and b.test's contexts (b.test's chain
+# has an intermediate), and keeps the default (localhost) for other names.
+# A client that sends no name (checking only that the certificate is
+# trusted) gets the default without the proc being asked; one asking for a name nobody serves gets the default certificate,
+# which fails its name check.
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+def show(s : String?) : String
+  if t = s
+    t.clone
+  else
+    "none"
+  end
+end
+
+def serve(listener : TcpListener, ctx : Tls::Context, count : Int64) : Nil | IoError | Cancelled
+  count.times do
+    tcp = try listener.accept
+    tls = Tls::Socket.server(tcp, ctx)
+    case tls
+    in Tls::Socket
+      line = try tls.read!(100)
+      try tls.write!("#{line.strip} served for #{show(tls.hostname)}\n")
+    in Tls::TlsError then puts "  server: the client refused the certificate"
+    in Cancelled then return Cancelled.new
+    end
+  end
+  nil
+end
+
+def ask(port : Int64, ctx : Tls::Context, name : String?) : Nil | IoError | Cancelled
+  puts "client asking for #{show(name)}:"
+  tcp = try TcpStream.connect("127.0.0.1", port)
+  # With no name the client checks only that the certificate is trusted
+  # (`verify_name: false`): a nil name is refused otherwise (H-57).
+  tls = Tls::Socket.client(tcp, ctx, name, verify_name: !name.nil?)
+  case tls
+  in Tls::Socket
+    try tls.write!("hello\n")
+    puts "  #{(try tls.read!(100)).strip}"
+  in Tls::TlsError then puts "  client: #{tls.message.downcase.includes?("hostname mismatch") ? "the certificate isn't for that name" : tls.message.clone}"
+  in Cancelled then return Cancelled.new
+  end
+  nil
+end
+
+# The default context, with the proc that picks the others.
+def server_context(asked : Shared(Atomic(Int64))) : Tls::Context | Tls::TlsError | IoError
+  main = try Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+  a = try Tls::Context.server(FIXTURES + "a.test.pem", FIXTURES + "a.test.key")
+  b = try Tls::Context.server(FIXTURES + "b.test.pem", FIXTURES + "b.test.key")
+  counter = asked.share
+  main.on_server_name!(->(name : String) : Tls::Context? {
+    counter.borrow.add(1)
+    if name == "a.test"
+      a.share
+    elsif name == "b.test"
+      b.share
+    else
+      nil
+    end
+  })
+  main
+end
+
+asked = Shared.new(Atomic(Int64).new(0))
+main = server_context(asked)
+client = Tls::Context.client
+listener = TcpListener.bind("127.0.0.1", 0)
+if main.is_a?(Tls::Context) && client.is_a?(Tls::Context) && listener.is_a?(TcpListener)
+  # Without the CA every handshake below fails, which the test prints.
+  _ = client.ca_certificates!(FIXTURES + "ca.pem")
+  port = listener.port
+  names = ["a.test", "b.test", "localhost", "c.test"]
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { serve(listener, main, 5) }
+    s.spawn(port) do |p|
+      names.each { |n| try ask(p, client, n.clone) }
+      ask(p, client, nil)
+    end
+    nil
+  end
+  puts r.nil? ? "done" : "failed"
+  puts "the proc was asked #{asked.borrow.get} times"
+end

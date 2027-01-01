@@ -1,0 +1,359 @@
+# Logging in, against a fake server: what's sent, and what isn't.
+require "postgres"
+require "./helper"
+require "./fake"
+require "base64"
+require "digest"
+
+# Connects as "ada" with the password "secret".
+def ada(o : Options, mode : SslMode, ca : String? = "ca") : String
+  options = o.clone
+  options.password = "secret"
+  options.ssl_mode = mode
+  options.ssl_ca = ca.nil? || mode == SslMode::Required ? nil : FIXTURES + ca + ".pem"
+  outcome(options)
+end
+
+# Everything a login sends says nothing of who logs in before TLS, and
+# never the password.
+def quiet?(t : Talk) : Bool = !t.sent?("ada") && !t.sent?("secret")
+
+def challenge(iterations : Int64 = 4096) : Step = Step::Challenge("r=NONCEtheirs,s=#{SALT},i=#{iterations}")
+
+CHECKED = [SslMode::Required, SslMode::VerifyCa, SslMode::VerifyIdentity]
+
+# ----- 1. TLS, or no connection -----
+
+test "no TLS on offer ends it before anything is said" do
+  CHECKED.each do |mode|
+    t = talk([Step::Read, Step::Send("N".bytes), Step::Wait]) { |o| ada(o, mode) }
+    assert_eq(t.said, "Postgres TLS error: the server doesn't offer TLS, which sslmode requires")
+    assert(quiet?(t) && t.messages.size == 1)
+    assert_eq(t.messages[0].body, number(80_877_103, 4))
+  end
+end
+
+test "sslmode=prefer goes on without TLS, with SCRAM and not the password" do
+  steps = [Step::Read, Step::Send("N".bytes), Step::Read, Step::Send(scram_offer), Step::Read, challenge, Step::Read, Step::Prove("secret", ""), Step::Send(let_in), Step::Wait]
+  t = talk(steps) { |o| ada(o, SslMode::Preferred) }
+  assert_eq(t.said, "in")
+  assert_eq(t.letters, "--pp")
+  assert(!t.sent?("secret"))
+  # It could tie the login to nothing, and says so.
+  assert(t.text(2).includes?("n,,n=,r="))
+end
+
+test "any other answer about TLS ends it, and isn't shown" do
+  ["E", "EFATAL: call 555-1234\0", "s", "\0", "SS", "NN", "S\u{16}\u{3}", "HTTP/1.1 400"].each do |answer|
+    [SslMode::Preferred, SslMode::Required, SslMode::VerifyIdentity].each do |mode|
+      t = talk([Step::Read, Step::Send(answer.bytes), Step::Wait]) { |o| ada(o, mode) }
+      assert(t.said.starts_with?("Postgres protocol error: the server"))
+      assert(!t.said.includes?("555") && quiet?(t) && t.messages.size == 1)
+    end
+  end
+  t = talk([Step::Read]) { |o| ada(o, SslMode::Required) }
+  assert(t.said.starts_with?("Postgres connection error: "))
+end
+
+test "bytes put in with the S are never taken for the server's" do
+  # A whole login and an answer, waiting to be read once TLS is up.
+  t = talk([Step::Read, Step::Send("S".bytes + let_in + rows_of(["forged"])), Step::Secure("server"), Step::Wait]) { |o| ada(o, SslMode::VerifyIdentity) }
+  assert_eq(t.said, "Postgres protocol error: the server sent more than its answer about TLS before TLS began")
+  assert(quiet?(t))
+end
+
+test "a connection that must have TLS never goes without" do
+  # The server says yes, then talks on in the clear.
+  t = talk([Step::Read, Step::Send("S".bytes), Step::Send(let_in), Step::Wait]) { |o| ada(o, SslMode::Required) }
+  assert(t.said.starts_with?("Postgres TLS error: ") || t.said.starts_with?("Postgres protocol error: "))
+  assert(quiet?(t))
+end
+
+# ----- 2. whose certificate -----
+
+test "certificates are checked as far as sslmode says" do
+  [
+    ["server", "ca", "verify-full", "yes"],
+    ["elsewhere", "ca", "verify-full", "no"],
+    ["elsewhere", "ca", "verify-ca", "yes"],
+    ["elsewhere", "other", "verify-ca", "no"],
+    ["no_names", "ca", "verify-full", "no"],
+    ["no_names", "ca", "verify-ca", "yes"],
+    ["server", "other", "verify-full", "no"],
+    ["server", "", "verify-full", "no"],
+    ["server", "other", "require", "yes"],
+  ].each do |c|
+    steps = [Step::Read, Step::Send("S".bytes), Step::Secure(c[0]), Step::Read, Step::Send(scram_offer), Step::Read, challenge, Step::Read, Step::Prove("secret", ""), Step::Send(let_in), Step::Wait]
+    mode = SslMode.parse(c[2]) || panic("no such mode")
+    ca = c[1].clone
+    t = talk(steps) { |o| ada(o, mode, ca.empty? ? nil : ca.clone) }
+    if c[3] == "yes"
+      assert_eq("#{c}: #{t.said}", "#{c}: in")
+    else
+      assert(t.said.starts_with?("Postgres TLS error: "))
+      assert(quiet?(t) && t.messages.size == 1)
+    end
+    assert(!t.sent?("secret"))
+  end
+end
+
+test "verify-ca is for an authority of one's own, and require with one is verify-ca" do
+  o = Options.new(host: "localhost", port: 1, ssl_mode: SslMode::VerifyCa)
+  assert(outcome(o).starts_with?("Postgres usage error: sslmode=verify-ca needs sslrootcert"))
+  steps = [Step::Read, Step::Send("S".bytes), Step::Secure("server"), Step::Read]
+  t = talk(steps) do |given|
+    p = given.clone
+    p.ssl_mode = SslMode::Required
+    p.ssl_ca = FIXTURES + "other.pem"
+    outcome(p)
+  end
+  assert(t.said.starts_with?("Postgres TLS error: ") && t.messages.size == 1)
+end
+
+# ----- 3. SCRAM -----
+
+def scram(steps : Array(Step)) : Talk
+  all_steps = [Step::Read, Step::Send(scram_offer), Step::Read] + steps + [Step::Wait]
+  talk(all_steps) { |o| ada(o, SslMode::Disabled) }
+end
+
+test "a challenge that isn't an answer to ours is refused" do
+  [
+    ["r=theirs,s=#{SALT},i=4096", "login error: the server's login challenge doesn't go on"],
+    ["r=NONCE,s=#{SALT},i=4096", "login error: the server's login challenge doesn't go on"],
+    ["r=xNONCEx,s=#{SALT},i=4096", "login error: the server's login challenge doesn't go on"],
+    ["r=,s=#{SALT},i=4096", "login error: the server's login challenge doesn't go on"],
+    ["r=NONCE\u{E9},s=#{SALT},i=4096", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=,i=4096", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=!!!!,i=4096", "protocol error: the server's login challenge can't"],
+    ["m=new,r=NONCEx,s=#{SALT},i=4096", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=#{SALT}", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=#{SALT},i=", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=#{SALT},i=-4096", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=#{SALT},i=99999999999999999999", "protocol error: the server's login challenge can't"],
+    ["r=NONCEx,s=#{SALT},i=1", "login error: the server wants the password hashed 1 times"],
+    ["r=NONCEx,s=#{SALT},i=4095", "login error: the server wants the password hashed 4095 times"],
+    ["r=NONCEx,s=#{SALT},i=2000001", "login error: the server wants the password hashed 2000001 times"],
+    ["r=NONCEx,s=#{SALT},i=2147483647", "login error: the server wants the password hashed 2147483647 times"],
+    ["", "protocol error: the server's login challenge can't"],
+  ].each do |c|
+    t = scram([Step::Challenge(c[0])])
+    assert(t.said.starts_with?("Postgres " + c[1]))
+    # Nothing made from the password was sent.
+    assert_eq(t.letters, "-p")
+  end
+end
+
+test "the server must prove that it knows the password" do
+  refusal = "Postgres login error: the server didn't prove that it knows the password: it may not be the server it says it is"
+  assert_eq(scram([challenge, Step::Read, Step::Prove("secret", ""), Step::Send(let_in)]).said, "in")
+  assert_eq(scram([challenge, Step::Read, Step::Prove("other", ""), Step::Send(let_in)]).said, refusal)
+  ["v=", "v=AAAA", "", "x", "v=!!"].each do |ending|
+    assert_eq(scram([challenge, Step::Read, Step::Send(login_step(12, ending.bytes)), Step::Send(let_in)]).said, refusal)
+  end
+  assert_eq(scram([challenge, Step::Read, Step::Send(login_step(12, "e=other-error\e[31m".bytes))]).said, "Postgres login error: the server refused the login: other-error?[31m")
+end
+
+test "being let in early is refused" do
+  early = "Postgres login error: the server let the user in without proving that it knows the password: it may not be the server it says it is"
+  assert_eq(scram([Step::Send(let_in)]).said, early)
+  assert_eq(scram([challenge, Step::Read, Step::Send(let_in)]).said, early)
+  t = talk([Step::Read, Step::Send(let_in), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+  assert(t.said.starts_with?("Postgres login error: the server let the user in without asking for the password"))
+  # After the proof there's still the word that the login is done.
+  assert(scram([challenge, Step::Read, Step::Prove("secret", ""), Step::Send(ready)]).said.starts_with?("Postgres protocol error: "))
+end
+
+# ----- channel binding -----
+
+# The certificate itself, out of its PEM text.
+def certificate(name : String) : Array(UInt8)
+  pem = File.read(FIXTURES + name + ".pem")
+  return [] of UInt8 if !pem.is_a?(String)
+  body = pem.lines.reject { |line| line.starts_with?("-") || line.empty? }.join("")
+  der = Base64.decode(body)
+  der.is_a?(Array(UInt8)) ? der : [] of UInt8
+end
+
+def tls_scram(cert : String, names : Array(String), mode : SslMode, ca : String = "ca") : Talk
+  steps = [Step::Read, Step::Send("S".bytes), Step::Secure(cert.clone), Step::Read, Step::Send(scram_offer(names)), Step::Read, challenge, Step::Read, Step::Prove("secret", ""), Step::Send(let_in), Step::Wait]
+  ca_copy = ca.clone
+  talk(steps) { |o| ada(o, mode, ca_copy) }
+end
+
+BOTH = ["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]
+
+test "a login is tied to the certificate the client saw" do
+  hashes = {
+    "server" => Digest::Sha256.digest_bytes(certificate("server")),
+    "sha384" => Digest::Sha384.digest_bytes(certificate("sha384")),
+    "sha512" => Digest::Sha512.digest_bytes(certificate("sha512")),
+  }
+  hashes.each do |name, hash|
+    t = tls_scram(name, BOTH, SslMode::Required)
+    assert_eq(t.said, "in")
+    assert(t.text(2).starts_with?("SCRAM-SHA-256-PLUS\0"))
+    assert(t.text(2).includes?("p=tls-server-end-point,,n=,r="))
+    bound = Base64.strict_encode_bytes("p=tls-server-end-point,,".bytes + hash)
+    assert(t.text(3).starts_with?("c=#{bound},r="))
+  end
+  assert_eq(tls_scram("server", ["SCRAM-SHA-256-PLUS"], SslMode::Required).said, "in")
+end
+
+test "taking away the offer to tie the login shows" do
+  # "y" tells a server that did offer it, and the proof covers it.
+  t = tls_scram("server", ["SCRAM-SHA-256"], SslMode::VerifyIdentity)
+  assert_eq(t.said, "in")
+  assert(t.text(2).starts_with?("SCRAM-SHA-256\0") && t.text(2).includes?("y,,n=,r="))
+  assert(t.text(3).starts_with?("c=#{Base64.strict_encode_bytes("y,,".bytes)},r="))
+  # Without TLS the offer makes no sense.
+  u = talk([Step::Read, Step::Send(scram_offer(BOTH)), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+  assert(u.said.starts_with?("Postgres login error: the server offers a login tied to TLS on a connection without TLS"))
+  assert_eq(u.letters, "-")
+end
+
+test "a certificate that can't tie a login must be a checked one" do
+  t = tls_scram("ed25519", BOTH, SslMode::Required)
+  assert(t.said.starts_with?("Postgres login error: the server's certificate has a signature without a hash"))
+  assert_eq(t.letters, "--")
+  t = tls_scram("ed25519", BOTH, SslMode::VerifyIdentity, "ed")
+  assert_eq(t.said, "in")
+  assert(t.text(2).includes?("n,,n=,r="))
+  assert(tls_scram("ed25519", ["SCRAM-SHA-256-PLUS"], SslMode::VerifyIdentity, "ed").said.starts_with?("Postgres login error: "))
+end
+
+# ----- 4. weaker logins -----
+
+test "the server can't ask for less than SCRAM where someone may listen" do
+  t = talk([Step::Read, Step::Send(login_step(3)), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+  assert(t.said.starts_with?("Postgres login error: the server asks for the password in the clear"))
+  assert_eq(t.letters, "-")
+  t = talk([Step::Read, Step::Send("N".bytes), Step::Read, Step::Send(login_step(3)), Step::Wait]) { |o| ada(o, SslMode::Preferred) }
+  assert_eq(t.letters, "--")
+  t = talk([Step::Read, Step::Send("S".bytes), Step::Secure("server"), Step::Read, Step::Send(login_step(3)), Step::Wait]) { |o| ada(o, SslMode::Required) }
+  assert(t.said.starts_with?("Postgres login error: the server asks for the password in the clear"))
+  assert_eq(t.letters, "--")
+  # With a certificate that's been checked it's sent.
+  t = talk([Step::Read, Step::Send("S".bytes), Step::Secure("server"), Step::Read, Step::Send(login_step(3)), Step::Read, Step::Send(let_in), Step::Wait]) { |o| ada(o, SslMode::VerifyIdentity) }
+  assert_eq(t.said, "in")
+  assert_eq(t.text(2), "secret\0")
+  # After SCRAM has begun it's too late to ask for something else.
+  [login_step(3), login_step(5, [1_u8, 2_u8, 3_u8, 4_u8]), scram_offer].each do |bytes|
+    t = scram([Step::Send(bytes.clone), Step::Read])
+    assert(t.said.starts_with?("Postgres protocol error: "))
+    assert_eq(t.letters, "-p")
+  end
+end
+
+test "logins the driver doesn't have are refused by name" do
+  names = {2 => "Kerberos V5", 5 => "MD5", 7 => "GSSAPI", 9 => "SSPI", 6 => "number 6", 13 => "number 13", 4_294_967_295 => "number 4294967295"}
+  names.each do |n, name|
+    t = talk([Step::Read, Step::Send(login_step(n, n == 5 ? [1_u8, 2_u8, 3_u8, 4_u8] : [] of UInt8)), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+    assert(t.said.starts_with?("Postgres login error: ") && t.said.includes?(name))
+    assert_eq(t.letters, "-")
+  end
+  t = talk([Step::Read, Step::Send(scram_offer(["OAUTHBEARER", "X\e"])), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+  assert_eq(t.said, "Postgres login error: the server asks for a login method this driver doesn't have: OAUTHBEARER, X?")
+end
+
+# ----- 5. lengths before the login -----
+
+test "messages before the login's end are small" do
+  [scram_offer(["x" * 9000]), lying("R", 8193), lying("R", 4_294_967_291), failure("28000", "x" * 9000), lying("S", 1_000_000)].each do |bytes|
+    before = peak_memory
+    t = talk([Step::Read, Step::Send(bytes.clone), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+    assert_eq(t.said, "Postgres size limit: the server sent a message larger than a login has (8192 bytes)")
+    assert(peak_memory - before < 8_000_000)
+  end
+  # The length counts itself, so less than 4 can't be.
+  [0, 3].each do |n|
+    t = talk([Step::Read, Step::Send("R".bytes + number(n, 4) + number(0, 4)), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+    assert_eq(t.said, "Postgres protocol error: the server sent a message with a length that can't be")
+  end
+end
+
+test "logins that are cut short or make no sense" do
+  [
+    msg("R"),
+    msg("R", [0_u8]),
+    login_step(0, [1_u8]),
+    login_step(3, [1_u8]),
+    login_step(10),
+    login_step(10, "SCRAM-SHA-256".bytes),
+    login_step(10, ended("SCRAM-SHA-256")),
+    login_step(10, ended("SCRAM-SHA-256") + [0_u8, 0_u8]),
+    msg("Z", "I".bytes),
+    msg("D", number(0, 2)),
+    msg("E"),
+    msg("E", [0_u8]),
+    msg("E", "Mx".bytes),
+    msg("v", number(196_608, 4) + number(0, 4)),
+  ].each do |bytes|
+    t = talk([Step::Read, Step::Send(bytes.clone), Step::Wait]) { |o| ada(o, SslMode::Disabled) }
+    assert(t.said.starts_with?("Postgres protocol error: "))
+    assert_eq(t.letters, "-")
+  end
+end
+
+test "what follows the login must make sense" do
+  after = [
+    setting("client_encoding", "LATIN1") + ready,
+    msg("S", ended("a")) + ready,
+    msg("S", ended("a") + ended("b") + [0_u8]) + ready,
+    msg("K", number(1, 4)) + ready,
+    msg("K", number(1, 4) + ("k" * 300).bytes) + ready,
+    ready("T"),
+    ready("x"),
+    msg("Z"),
+    row(["x"]),
+    msg("G", [0_u8, 0_u8, 0_u8]),
+  ]
+  after.each do |bytes|
+    t = talk([Step::Read, Step::Send(login_step(0) + bytes.clone), Step::Wait]) { |o| outcome(o) }
+    assert(t.said.starts_with?("Postgres protocol error: "))
+  end
+  # Without a key, or with the longer one newer servers can give.
+  assert_eq(talk([Step::Read, Step::Send(login_step(0) + ready), Step::Wait]) { |o| outcome(o) }.said, "in")
+  assert_eq(talk([Step::Read, Step::Send(login_step(0) + notice("hi") + msg("K", number(1, 4) + ("k" * 256).bytes) + ready), Step::Wait]) { |o| outcome(o) }.said, "in")
+end
+
+# ----- 6. zero bytes -----
+
+test "zero bytes in names are refused before connecting" do
+  o = Options.new(host: "localhost", port: 1)
+  [0, 1, 2, 3].each do |i|
+    p = o.clone
+    p.user = "ada\0database\0other" if i == 0
+    p.password = "se\0cret" if i == 1
+    p.database = "a\0b" if i == 2
+    p.application_name = "a\0b" if i == 3
+    said = outcome(p)
+    assert(said.starts_with?("Postgres usage error: "))
+    assert(!said.includes?("cret"))
+  end
+end
+
+# ----- 8. what errors show -----
+
+test "the password is in no error" do
+  # A server that was sent it says it back.
+  steps = [Step::Read, Step::Send("S".bytes), Step::Secure("server"), Step::Read, Step::Send(login_step(3)), Step::Read, Step::Send(failure("28P01", "wrong: secret, secret")), Step::Wait]
+  assert_eq(talk(steps) { |o| ada(o, SslMode::VerifyIdentity) }.said, "Postgres server error 28P01: wrong: ***, ***")
+  t = scram([Step::Send(failure("28P01", "password authentication failed for user \"ada\"", "FATAL"))])
+  assert_eq(t.said, "Postgres server error 28P01: password authentication failed for user \"ada\"")
+end
+
+test "what a server says is made safe to print" do
+  t = talk([Step::Read, Step::Send(failure("28000", "a\e[2Jb\r\nc\u{202E}d\u{9B}e\u{200B}" + "y" * 4000)), Step::Wait]) { |o| outcome(o) }
+  assert(t.said.starts_with?("Postgres server error 28000: a?[2Jb  c?d?e?yyy") && t.said.size < 600)
+  t = talk([Step::Read, Step::Send(failure("2;0\e0", "x")), Step::Wait]) { |o| outcome(o) }
+  assert_eq(t.said, "Postgres server error: x")
+  # Bytes that aren't UTF-8.
+  t = talk([Step::Read, Step::Send(msg("E", field("S", "ERROR") + "M".bytes + [255_u8, 254_u8, 0_u8, 0_u8])), Step::Wait]) { |o| outcome(o) }
+  assert(t.said.starts_with?("Postgres server error: "))
+  t = talk([Step::Read, Step::Send(login_step(0) + setting("server_version", "17\e]0;x") + ready), Step::Wait]) do |o|
+    c = Postgres.connect(o)
+    c.is_a?(Connection) ? c.server_version.clone : "no"
+  end
+  assert_eq(t.said, "17?]0;x")
+end

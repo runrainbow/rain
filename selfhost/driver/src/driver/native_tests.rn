@@ -1,0 +1,510 @@
+# crates/driver/src/native_tests.rs: running tests natively (`rain test`,
+# and `--release`).
+#
+# The test binary (built by `Native.build_with_tests`) runs as a test
+# server: each case is a line on its stdin, and the server forks a child
+# that runs that one test from a clean start. This file drives it: it
+# sends a case, collects what the child printed, and turns its exit into
+# a result, rendering a panic's raw report from the source (a dev build's
+# sites count from their functions' starts). Seeds, case generation,
+# shrinking and fuzzing stay in property.rn.
+#
+# How the port differs: Rust reads the server's stderr on a thread of
+# its own, so a case that prints a lot there can't block on a full pipe
+# while stdout is read. The port reads stdout and stderr each on a fiber
+# of their own, in one scope per exchange (`TestServer#pump!`), up to the
+# marker each stream ends that exchange with; what comes after a marker's
+# line stays in the stream's buffer for the next exchange. Rust's
+# `Server` is `TestServer` (gap 19's kind of clash avoided), its `Case`
+# is `TestCase`. main.rs's `NativeRunner` (property.rs's `Runner`, the
+# only one) is here too, as a concrete struct: property.rn calls it
+# directly (Rain has no trait objects to stand for Rust's `dyn Runner`).
+# Rust's `Drop for Server` (kill and wait) is `TestServer#stop!`, called
+# when the tests are done.
+require "diagnostics"
+require "mir"
+require "./main_build"
+
+# What one case did (Rust's `Case`).
+struct TestCase
+  # What it printed to stdout.
+  property output : String
+  # Its panic, if it failed.
+  property panic : RawPanic? = nil
+end
+
+# What the test binary needs to know of the world its tests see
+# (runtime/rain_rt.c, "the files a test sees"; Rust's `World`).
+@[Derive(Clone)]
+struct TestWorld
+  # The folder whose real files a test can read: its canonical path first,
+  # then other spellings of it.
+  property roots : Array(String) = [] of String
+  # The places (indexes) of the tests that have the real files from their
+  # start.
+  property real_files : Array(Int64) = [] of Int64
+end
+
+# What reading one stream up to a marker gave.
+@[Derive(Clone)]
+struct PipeRead
+  # The bytes before the marker (stdout with OK counting: after the last
+  # OK line).
+  property data : Array(UInt8) = [] of UInt8
+  # Which marker was found (its place in the list), or -1 when the
+  # stream ended first.
+  property found : Int64 = -1
+  # The rest of the marker's line, after the marker.
+  property after : String = ""
+  # OK lines seen (stdout of a batch).
+  property passed : Int64 = 0
+  # Bytes read past the marker's line, for the next read.
+  property rest : Array(UInt8) = [] of UInt8
+end
+
+# A running test server (Rust's `Server`).
+struct TestServer
+  @process : Process
+  # Bytes read from stdout and stderr past the last marker line.
+  @out_buf : Array(UInt8) = [] of UInt8
+  @err_buf : Array(UInt8) = [] of UInt8
+  # The test a worker child is running, if one is.
+  @worker : Int64? = nil
+  # Each function's span by symbol, for a dev build's panic sites.
+  @spans : Hash(String, Diagnostics::Span)
+  # What cases printed to stderr, other than panic reports, since
+  # `take_stderr!` last took it.
+  @passed_on : String = ""
+  # The real paths cases read through their in-memory files since
+  # `take_files!` last took them (`KIND PATH` each).
+  @files : Set(String) = Set(String).new
+
+  # A real path a test read through its in-memory files
+  # (runtime/rain_rt.c, "the files a test sees").
+  def self.file_mark : String = "\u001erain-file "
+
+  # The end of a case's output.
+  def self.end_mark : String = "\u001erain-case-end"
+
+  # One batch or worker input passed.
+  def self.ok_mark : String = "\u001erain-batch-ok"
+
+  # The exit status of a panicking native program.
+  PANIC_EXIT = 101
+
+  # Starts the test binary `bin` as a server. `spans` are the program's
+  # functions' spans by symbol (`TestServer.function_spans`).
+  def self.start(bin : String, spans : Hash(String, Diagnostics::Span), world : TestWorld) : TestServer | String
+    real = world.real_files.map { |i| i.to_s }
+    env = {"RAIN_TEST_SERVER" => "1", "RAIN_PANIC_RAW" => "1", "RAIN_TEST_FILES_ROOT" => world.roots.join("\n"), "RAIN_TEST_REAL_FILES" => real.join(",")}
+    p = Process.start(bin, env: env, input: :pipe, output: :pipe, error: :pipe)
+    if p.is_a?(IoError)
+      return "can't run #{bin}: #{p.message}"
+    end
+    TestServer.new(process: p, spans: spans.clone)
+  end
+
+  # panic.rs's `function_spans`: the span of each function of `mir` by
+  # symbol, which a raw report's frame keys name when its sites count
+  # from their function's start.
+  def self.function_spans(mir : Mir::Program) : Hash(String, Diagnostics::Span)
+    out = {} of String => Diagnostics::Span
+    mir.funcs.each do |f|
+      out[f.symbol] = f.span if !f.check_only
+    end
+    out
+  end
+
+  # What the cases run since the last call printed to stderr, other than
+  # their panic reports.
+  def take_stderr! : String = replace(mut @passed_on, "")
+
+  # The real paths the cases run since the last call read through their
+  # in-memory files, as `KIND PATH`, sorted (`CachedTests.file_inputs`).
+  def take_files! : Array(String)
+    seen = replace(mut @files, Set(String).new)
+    out = [] of String
+    seen.each { |x| out << x }
+    out.sort!
+    out
+  end
+
+  # Takes the lines that report a path a test read out of a case's
+  # stderr; what came before one on its line is the test's own.
+  #
+  # ```rain
+  # seen = Set(String).new
+  # rest = TestServer.split_files("a\u001erain-file f /x\nb\n".bytes, mut seen)
+  # String.from_bytes(rest) # => "ab\n"
+  # seen.includes?("f /x") # => true
+  # ```
+  def self.split_files(data : Array(UInt8), mut seen : Set(String)) : Array(UInt8)
+    mark = TestServer.file_mark.bytes
+    return data.clone if TestServer.find(data, mark).nil?
+    out = [] of UInt8
+    start = 0
+    while start < data.size
+      stop = start
+      while stop < data.size && data[stop] != 10_u8
+        stop += 1
+      end
+      stop += 1 if stop < data.size
+      line = data[start, stop - start]
+      start = stop
+      if i = TestServer.find(line, mark)
+        out.concat!(line[0, i])
+        from = i + mark.size
+        text = String.from_bytes(line[from, line.size - from])
+        text = text.byte_slice(0, text.bytesize - 1) if text.ends_with?("\n")
+        seen << text
+      else
+        out.concat!(line)
+      end
+    end
+    out
+  end
+
+  # Runs test `index` (its place in the test binary's list) with
+  # `choices`. `at` is the test's span, where a crash is reported.
+  def run!(map : Diagnostics::SourceMap, index : Int64, choices : Array(Int64), at : Diagnostics::Span) : TestCase | String
+    if e = stop_worker!
+      return e
+    end
+    cmd = "#{index} #{choices.size}"
+    choices.each { |c| cmd << " #{c}" }
+    cmd << "\n"
+    if e = send!(cmd)
+      return e
+    end
+    r = pump!([TestServer.end_mark], count_ok: true, err_marks: [TestServer.end_mark])
+    return r if r.is_a?(String)
+    finish!(map, r[0].data, TestServer.status_of(r[0].after), r[1].data.clone, at)
+  end
+
+  # Whether test `index` fails with `choices`, run in a worker child that
+  # stays up while inputs pass (for shrinking).
+  def fails!(map : Diagnostics::SourceMap, index : Int64, choices : Array(Int64)) : Bool | String
+    if @worker != index
+      if e = stop_worker!
+        return e
+      end
+      if e = send!("worker #{index}\n")
+        return e
+      end
+      @worker = index
+    end
+    cmd = "#{choices.size}"
+    choices.each { |c| cmd << " #{c}" }
+    cmd << "\n"
+    if e = send!(cmd)
+      return e
+    end
+    marks = [TestServer.ok_mark, TestServer.end_mark]
+    r = pump!(marks, count_ok: false, err_marks: marks)
+    return r if r.is_a?(String)
+    return false if r[0].found == 0
+    @worker = nil
+    at = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+    f = finish!(map, [] of UInt8, 1, r[1].data.clone, at)
+    return f if f.is_a?(String)
+    true
+  end
+
+  # Ends the worker child, if there is one; an error message if the
+  # binary stopped.
+  private def stop_worker! : String?
+    return nil if @worker.nil?
+    @worker = nil
+    if e = send!("end\n")
+      return e
+    end
+    r = pump!([TestServer.end_mark], count_ok: false, err_marks: [TestServer.end_mark])
+    return r if r.is_a?(String)
+    nil
+  end
+
+  # Writes `text` to the server's stdin.
+  private def send!(text : String) : String?
+    w = @process.input.write(text.bytes)
+    return "the test binary stopped: #{w.message}" if w.is_a?(IoError)
+    nil
+  end
+
+  # Reads stdout up to one of `out_marks` (counting and skipping OK lines
+  # when `count_ok`) and stderr up to one of `err_marks`, each on a fiber
+  # of its own.
+  private def pump!(out_marks : Array(String), count_ok : Bool, err_marks : Array(String)) : {PipeRead, PipeRead} | String
+    ob = replace(mut @out_buf, [] of UInt8)
+    eb = replace(mut @err_buf, [] of UInt8)
+    both = TestServer.read_both(@process, ob, eb, out_marks, count_ok, err_marks)
+    @out_buf = both[0].rest.clone
+    @err_buf = both[1].rest.clone
+    if both[0].found < 0 || both[1].found < 0
+      return "the test binary stopped"
+    end
+    said = both[1].clone
+    said.data = TestServer.split_files(said.data, mut @files)
+    {both[0].clone, said}
+  end
+
+  # Reads `p`'s stdout and stderr, each on a fiber of its own.
+  def self.read_both(p : Process, own ob : Array(UInt8), own eb : Array(UInt8), out_marks : Array(String), count_ok : Bool, err_marks : Array(String)) : {PipeRead, PipeRead}
+    scope do |s|
+      a = s.spawn(ob) { |b| TestServer.read_to(p, stdout: true, buf: b, marks: out_marks, count_ok: count_ok) }
+      e = s.spawn(eb) { |b| TestServer.read_to(p, stdout: false, buf: b, marks: err_marks, count_ok: false) }
+      {a.wait, e.wait}
+    end
+  end
+
+  # Reads one stream of `p` line by line up to a line holding one of
+  # `marks` (Rust's `stdout_line` loops and `stderr_until`).
+  def self.read_to(p : Process, stdout : Bool, own buf : Array(UInt8), marks : Array(String), count_ok : Bool) : PipeRead
+    out = PipeRead.new
+    ok = TestServer.ok_mark.bytes
+    marks_b = marks.map { |m| m.bytes }
+    while true
+      line = TestServer.next_line(p, stdout, mut buf)
+      if line.nil?
+        out.rest = buf
+        return out
+      end
+      ln = line
+      if count_ok && !TestServer.find(ln, ok).nil?
+        out.passed += 1
+        out.data = [] of UInt8
+        next
+      end
+      k = 0
+      while k < marks_b.size
+        if i = TestServer.find(ln, marks_b[k])
+          out.data.concat!(ln[0, i])
+          start = i + marks_b[k].size
+          out.after = String.from_bytes(ln[start, ln.size - start])
+          out.found = k
+          out.rest = buf
+          return out
+        end
+        k += 1
+      end
+      out.data.concat!(ln)
+    end
+    out
+  end
+
+  # The next line of a stream (with its newline, or what's left at its
+  # end), or nil at its end; `buf` holds what was read past it.
+  def self.next_line(p : Process, stdout : Bool, mut buf : Array(UInt8)) : Array(UInt8)?
+    while true
+      if i = buf.index(10_u8)
+        line = buf[0, i + 1]
+        buf = buf[i + 1, buf.size - i - 1]
+        return line
+      end
+      chunk = stdout ? p.output.read_bytes(65536) : p.error.read_bytes(65536)
+      if !chunk.is_a?(Array(UInt8)) || chunk.empty?
+        return nil if buf.empty?
+        line = buf.clone
+        buf = [] of UInt8
+        return line
+      end
+      buf.concat!(chunk)
+    end
+    nil
+  end
+
+  # The exit status after a case's end marker (` 101`), 1 if unreadable.
+  def self.status_of(after : String) : Int64
+    if n = after.strip.to_i64
+      return n
+    end
+    1
+  end
+
+  # Makes a case's result from its stdout, exit status and stderr (Rust's
+  # `finish`, after reading stderr to the case's end).
+  private def finish!(map : Diagnostics::SourceMap, out : Array(UInt8), status : Int64, own err : Array(UInt8), at : Diagnostics::Span) : TestCase | String
+    ok = TestServer.ok_mark.bytes
+    # A batch's inputs that passed: only what the failing one printed.
+    while true
+      i = TestServer.find(err, ok)
+      break if i.nil?
+      cut = i + ok.size + 1
+      cut = err.size if cut > err.size
+      err = err[cut, err.size - cut]
+    end
+    text = String.from_bytes(err)
+    panic : RawPanic? = nil
+    rest = ""
+    prefix = "\u001erain-panic "
+    lines = TestServer.split_inclusive(text)
+    li = 0
+    while li < lines.size
+      line = lines[li]
+      li += 1
+      if line.starts_with?(prefix) && panic.nil?
+        raw = line.byte_slice(prefix.bytesize, line.bytesize - prefix.bytesize)
+        while raw.ends_with?("\n")
+          raw = raw.byte_slice(0, raw.bytesize - 1)
+        end
+        panic = BuildCmd.parse_raw_panic_at(map, raw, @spans)
+      else
+        rest << line
+      end
+    end
+    output = String.from_bytes(out)
+    if status != 0 && panic.nil?
+      # No Rain report: a signal, a sanitizer's report or some other exit.
+      output << rest
+      rest = ""
+      message = if status > 128
+                  "the test process was killed by signal #{status - 128}"
+                elsif status == TestServer::PANIC_EXIT
+                  "the test process panicked without a report"
+                else
+                  "the test process exited with status #{status}"
+                end
+      panic = NativeRunner.crash(at, message)
+    end
+    @passed_on << rest
+    TestCase.new(output: output, panic: panic)
+  end
+
+  # Runs test `index` on each of `inputs` in turn, in one process: the
+  # first input that fails and what it did, or nil when all pass.
+  def run_batch!(map : Diagnostics::SourceMap, index : Int64, inputs : Array(Array(Int64)), at : Diagnostics::Span) : {Int64, TestCase}? | String
+    if e = stop_worker!
+      return e
+    end
+    cmd = "batch #{index} #{inputs.size}\n"
+    inputs.each do |choices|
+      cmd << "#{choices.size}"
+      choices.each { |c| cmd << " #{c}" }
+      cmd << "\n"
+    end
+    if e = send!(cmd)
+      return e
+    end
+    r = pump!([TestServer.end_mark], count_ok: true, err_marks: [TestServer.end_mark])
+    return r if r.is_a?(String)
+    status = TestServer.status_of(r[0].after)
+    c = finish!(map, r[0].data, status, r[1].data.clone, at)
+    return c if c.is_a?(String)
+    return nil if status == 0
+    last = inputs.size - 1
+    last = 0 if last < 0
+    passed = r[0].passed < last ? r[0].passed : last
+    {passed, c}
+  end
+
+  # Stops the server (Rust's `Drop`: kill and wait).
+  def stop! : Nil
+    _ = @process.terminate(graceful: false)
+    _ = @process.wait
+    nil
+  end
+
+  # Where `needle` first occurs in `hay`.
+  #
+  # ```rain
+  # TestServer.find([1_u8, 2_u8, 3_u8], [2_u8, 3_u8]) # => 1
+  # ```
+  def self.find(hay : Array(UInt8), needle : Array(UInt8)) : Int64?
+    n = needle.size
+    return nil if n == 0 || hay.size < n
+    i = 0
+    while i + n <= hay.size
+      j = 0
+      while j < n && hay[i + j] == needle[j]
+        j += 1
+      end
+      return i if j == n
+      i += 1
+    end
+    nil
+  end
+
+  # Rust's `split_inclusive('\n')`: lines with their newlines.
+  #
+  # ```rain
+  # TestServer.split_inclusive("a\nb") # => ["a\n", "b"]
+  # ```
+  def self.split_inclusive(text : String) : Array(String)
+    out = [] of String
+    start = 0
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byte_at(i) == 10_u8
+        out << text.byte_slice(start, i + 1 - start)
+        start = i + 1
+      end
+      i += 1
+    end
+    out << text.byte_slice(start, n - start) if start < n
+    out
+  end
+end
+
+# `rain test`'s runner (main.rs's `NativeRunner`, property.rs's
+# `Runner`): cases run in a native test binary's server.
+struct NativeRunner
+  property server : TestServer
+  # What the binary's `rain_run_test(i)` runs (tests, then `describe`
+  # functions), with each test's span.
+  property index : Array({Mir::FnId, Diagnostics::Span}) = [] of {Mir::FnId, Diagnostics::Span}
+
+  # A crash with no Rain report, as a panic (R0113).
+  def self.crash(at : Diagnostics::Span, message : String) : RawPanic
+    RawPanic.new(code: "R0113", message: message.clone, span: at)
+  end
+
+  # Where `func` is in `index`.
+  private def position(func : Mir::FnId) : Int64?
+    i = 0
+    while i < @index.size
+      return i if @index[i][0].index == func.index
+      i += 1
+    end
+    nil
+  end
+
+  # Whether `func` fails with `choices`, for shrinking.
+  def fails!(map : Diagnostics::SourceMap, func : Mir::FnId, choices : Array(Int64)) : Bool
+    i = position(func)
+    return false if i.nil?
+    r = @server.fails!(map, i, choices)
+    return true if r.is_a?(String)
+    r
+  end
+
+  # Runs `func` on each of `inputs` until one fails: its place, or nil.
+  def run_batch!(map : Diagnostics::SourceMap, func : Mir::FnId, inputs : Array(Array(Int64))) : Int64?
+    i = position(func)
+    return nil if i.nil?
+    at = @index[i][1]
+    r = @server.run_batch!(map, i, inputs, at)
+    # The binary is gone: blame the first input; running it alone
+    # reports what happened.
+    return 0 if r.is_a?(String)
+    if x = r
+      return x[0]
+    end
+    nil
+  end
+
+  # Runs `func` with `choices`: its output and panic.
+  def run!(map : Diagnostics::SourceMap, func : Mir::FnId, choices : Array(Int64)) : {String, RawPanic?}
+    i = position(func)
+    return NativeRunner.result("", nil) if i.nil?
+    at = @index[i][1]
+    r = @server.run!(map, i, choices, at)
+    return NativeRunner.result("", NativeRunner.crash(at, r)) if r.is_a?(String)
+    NativeRunner.result(r.output, r.panic)
+  end
+
+  # An output and a panic as one value (gap 29: a tuple literal can't
+  # take a nilable value narrowed either way).
+  def self.result(output : String, panic : RawPanic?) : {String, RawPanic?}
+    {output.clone, panic.clone}
+  end
+end

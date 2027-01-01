@@ -1,0 +1,93 @@
+require "../bytes"
+require "./label"
+require "./record"
+require "./storage"
+
+# The sizes of the records at an archive's end, before what may follow in
+# them.
+private END_SIZE = 22
+private END64_SIZE = 56
+private LOCATOR_SIZE = 20
+
+# What the end of an archive says about its directory.
+private struct Ending
+  # Where the directory is, how large it is, and how many headers it has.
+  getter offset : Int64
+  getter size : Int64
+  getter count : Int64
+  getter comment : String
+
+  # Finds and checks the end of an archive. The directory it returns lies in
+  # the archive, up to the first of the records after it.
+  def self.read(storage : Storage) : Ending | IoError
+    # One read gets the Zip64 locator too, if there is one.
+    size = Math.min(storage.size, LOCATOR_SIZE + END_SIZE + LONGEST)
+    tail_at = storage.size - size
+    tail = try storage.piece(tail_at, size)
+    at = find(tail) || return bad_archive("it has no end record")
+    disk = little(tail, at + 4, 2)
+    directory_disk = little(tail, at + 6, 2)
+    here = little(tail, at + 8, 2)
+    count = little(tail, at + 10, 2)
+    length = little(tail, at + 12, 4)
+    offset = little(tail, at + 16, 4)
+    # Where the directory has to end.
+    stop = tail_at + at
+
+    if at >= LOCATOR_SIZE && little(tail, at - LOCATOR_SIZE, 4) == LOCATOR_SIGNATURE
+      locator = at - LOCATOR_SIZE
+      return several_disks if little(tail, locator + 4, 4) != 0_u64 || little(tail, locator + 16, 4) > 1_u64
+      found = little(tail, locator + 8, 8)
+      locator_at = tail_at + locator
+      return bad_archive("its Zip64 end record isn't where it says") if locator_at < END64_SIZE || found > (locator_at - END64_SIZE).to_u64
+      stop = found.to_i64
+      big = try storage.piece(stop, END64_SIZE)
+      # The record says its size without its first 12 bytes, and ends where
+      # the locator begins.
+      right = little(big, 0, 4) == END64_SIGNATURE && little(big, 4, 8) == (END64_SIZE - 12).to_u64 && stop == locator_at - END64_SIZE
+      return bad_archive("its Zip64 end record isn't where it says") if !right
+      # The larger fields count only for what didn't fit in the smaller, and
+      # may not say anything else of the rest.
+      disk = agreed(disk, MAX16, little(big, 16, 4)) || return two_ends
+      directory_disk = agreed(directory_disk, MAX16, little(big, 20, 4)) || return two_ends
+      here = agreed(here, MAX16, little(big, 24, 8)) || return two_ends
+      count = agreed(count, MAX16, little(big, 32, 8)) || return two_ends
+      length = agreed(length, MAX32, little(big, 40, 8)) || return two_ends
+      offset = agreed(offset, MAX32, little(big, 48, 8)) || return two_ends
+    end
+
+    return several_disks if disk != 0_u64 || directory_disk != 0_u64 || here != count
+    limit = stop.to_u64
+    # Nothing may lie between the directory and what ends it: a reader that
+    # counts back from the end would find another directory there.
+    return bad_archive("its directory isn't where it says") if length > limit || offset != limit - length
+    return bad_archive("its directory has no room for #{count} entries") if count > length // CENTRAL_SIZE.to_u64
+    comment = String.from_bytes(tail, at + END_SIZE, tail.size - at - END_SIZE)
+    Ending.new(offset.to_i64, length.to_i64, count.to_i64, comment)
+  end
+
+  # Where the end record is in the archive's last bytes: the last one there
+  # is whose comment takes up exactly the rest.
+  private def self.find(tail : Array(UInt8)) : Int64?
+    at = tail.size - END_SIZE
+    while at >= 0
+      if tail[at] == 0x50_u8 && little(tail, at, 4) == END_SIGNATURE
+        # Many readers take the last signature there is, whatever its comment.
+        # If that's another than ours, they see another archive.
+        return little(tail, at + 20, 2) == (tail.size - at - END_SIZE).to_u64 ? at : nil
+      end
+      at -= 1
+    end
+    nil
+  end
+
+  # A field's value, given what the plain record and the Zip64 one say. Nil
+  # if they contradict each other.
+  private def self.agreed(plain : UInt64, max : UInt64, big : UInt64) : UInt64?
+    plain == max || plain == big ? big : nil
+  end
+
+  private def self.two_ends : IoError = bad_archive("its two end records disagree")
+
+  private def self.several_disks : IoError = bad_archive("it's a part of one on several disks")
+end

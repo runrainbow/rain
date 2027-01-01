@@ -1,0 +1,1217 @@
+# crates/codegen_llvm/src/ir.rs, part 4 of 7: `FnGen`'s methods. Rust
+# lines 2880-3957: value and label names, the landing pad, the body,
+# exit plans and shared drops, places and operands, sites, panic paths,
+# and statements (`statement`, `mark_assigned`, `statement_code`).
+#
+# As ir.rn's header says: Rust's `FnGen` state is `Gen`'s, its `self.f`
+# the `f` parameter and its `m` the `Gen` itself with the program `p`.
+# Rust's local `p` (a place, or a pointer's name) is `pl` or `ap`.
+
+require "diagnostics"
+require "hir"
+require "mir"
+require "./lib"
+require "./ir"
+require "./sum_loop"
+
+struct Gen
+  def fresh! : String
+    @n += 1
+    "%v#{@n}"
+  end
+
+  def label!(base : String) : String
+    @n += 1
+    "#{base}#{@n}"
+  end
+
+  # Turns each call in the body that may unwind into an `invoke` whose
+  # landing pad (`lpad`) ends the scopes the function began, drops what
+  # it owns (a `borrow_mut` guard poisons its value), leaves its arena
+  # blocks, then its explicit `Arena`s go, and the panic goes on.
+  def landing_pad!(p : Mir::Program, f : Mir::Function) : Nil
+    body = replace(mut @out, "")
+    out = ""
+    pos : {Int64, Int64}? = nil
+    unwinds = replace(mut @unwinds, [] of {Int64, Int64})
+    Ir.each_line(body) do |line|
+      if line.starts_with?("; @pos ")
+        pos = Gen.parse_pos(line.byte_slice(7, line.bytesize - 7))
+      else
+        t = line.lstrip
+        lhs = ""
+        rest = ""
+        is_call = false
+        if t.starts_with?("call ")
+          rest = t.byte_slice(5, t.bytesize - 5)
+          is_call = true
+        elsif i = t.byte_index(" = call ")
+          lhs = t.byte_slice(0, i + 3)
+          rest = t.byte_slice(i + 8, t.bytesize - i - 8)
+          is_call = true
+        end
+        if !is_call
+          out << line
+          out << "\n"
+        elsif Gen.nounwind_call(@known, @c_functions, rest)
+          out << line
+          out << "\n"
+        else
+          if at = pos
+            unwinds << at
+          end
+          @n += 1
+          k = @n
+          out << "  #{lhs}invoke #{rest} to label %uw#{k} unwind label %lpad\nuw#{k}:\n"
+        end
+      end
+    end
+    unwinds.sort! { |x, y| x[0] != y[0] ? x[0] <=> y[0] : x[1] <=> y[1] }
+    sorted = [] of {Int64, Int64}
+    unwinds.each do |u|
+      if sorted.empty? || sorted[sorted.size - 1] != u
+        sorted << u
+      end
+    end
+    live = Ir.live_at(p, f, sorted)
+    out << "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n"
+    if Gen.has_stmt(f, "scope_enter")
+      out << "  call void @rain_scope_unwind(ptr %scope_mark)\n"
+    end
+    # Drops that run `finalize` read the depth (as a panic report does).
+    out << "  store i64 %depth1, ptr @rain_depth\n"
+    owned = Ir.owned_drops(p, f)
+    k = owned.size - 1
+    while k >= 0
+      i = owned[k]
+      lpad_drop!(p, f, i, live[i], mut out)
+      k -= 1
+    end
+    if Gen.has_stmt(f, "arena_enter")
+      out << "  call void @rain_arena_unwind(i64 %arena_top, i64 %alloc_level)\n"
+    end
+    k = owned.size - 1
+    while k >= 0
+      i = owned[k]
+      if f.locals[i].ty == Mir::Ty::Arena
+        h = drop_helper!(p, Mir::Ty::Arena)
+        out << "  call void #{h}(ptr %l#{i})\n"
+      end
+      k -= 1
+    end
+    out << "  resume { ptr, i32 } %lp\n"
+    @out = out
+  end
+
+  # One owned local's drop in the landing pad.
+  private def lpad_drop!(p : Mir::Program, f : Mir::Function, i : Int64, live : Bool, mut out : String) : Nil
+    ty = f.locals[i].ty.clone
+    return if ty == Mir::Ty::Arena
+    # Zero wherever the function may unwind: nothing to drop.
+    return if !live
+    if ty == Mir::Ty::Guard
+      out << "  %lpg#{i} = load ptr, ptr %l#{i}\n  call void @rain_unborrow_unwind(ptr %lpg#{i})\n  store ptr null, ptr %l#{i}\n"
+      return
+    end
+    bp = by_pointer(f, Mir::Local.new(i))
+    if big(p, ty) || bp
+      # A big value, or a parameter the caller passed a copy of
+      # (`Abi::Owned`): dropped where it is.
+      h = drop_helper!(p, ty)
+      at = bp ? "%a#{i}" : "%l#{i}"
+      out << "  call void #{h}(ptr #{at}) noinline cold\n"
+      return
+    end
+    # The value is copied to a slot of the landing pad's own, which the
+    # drop gets: the local's address goes nowhere, so LLVM still keeps it
+    # in registers. And landing pads are cold: the drop stays a call.
+    #
+    h = drop_helper!(p, ty)
+    lty = ty(p, ty)
+    @allocas << "  %lpt#{i} = alloca #{lty}\n"
+    out << "  %lpv#{i} = load #{lty}, ptr %l#{i}\n  store #{lty} %lpv#{i}, ptr %lpt#{i}\n  call void #{h}(ptr %lpt#{i}) noinline cold\n"
+  end
+
+  # A `; @pos B I` mark's position (nil for `; @pos -`).
+  def self.parse_pos(text : String) : {Int64, Int64}?
+    if sp = text.byte_index(" ")
+      if b = text.byte_slice(0, sp).to_i64
+        if i = text.byte_slice(sp + 1, text.bytesize - sp - 1).to_i64
+          return {b, i}
+        end
+      end
+    end
+    nil
+  end
+
+  # Whether the call whose text after `call ` is `rest` can't unwind.
+  def self.nounwind_call(known : Set(String), c_functions : Set(String), rest : String) : Bool
+    if c = Ir.callee_of(rest)
+      return Ir.call_nounwind(known, c_functions, c)
+    end
+    false
+  end
+
+  # Whether any statement of `f` is a `ScopeEnter` (`"scope_enter"`), an
+  # `ArenaEnter` (`"arena_enter"`) or an `AllocAt` (`"alloc_at"`).
+  def self.has_stmt(f : Mir::Function, kind : String) : Bool
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        return true if Gen.stmt_kind(st.s) == kind
+      end
+    end
+    false
+  end
+
+  # The kinds `has_stmt` asks about.
+  def self.stmt_kind(s : Mir::Statement) : String
+    case s
+    in Mir::Statement::ScopeEnter(_, _, _) then return "scope_enter"
+    in Mir::Statement::ArenaEnter(_) then return "arena_enter"
+    in Mir::Statement::AllocAt(_) then return "alloc_at"
+    else
+    end
+    ""
+  end
+
+  def line!(s : String) : Nil
+    @out << "  "
+    @out << s
+    @out << "\n"
+  end
+
+  def start_block!(label : String) : Nil
+    @out << label
+    @out << ":\n"
+  end
+
+  # Whether the statement being generated has a check of this kind
+  # (`Mir::Proven::FITS` and the others) that can't fail, so is left out.
+  def proven(check : UInt8) : Bool
+    b = @pos[0]
+    i = @pos[1]
+    if pr = @proof
+      if b < pr.size && i < pr[b].size
+        return pr[b][i] & check != 0_u8
+      end
+    end
+    false
+  end
+
+  # Code for MIR statement `i` of block `b` (its terminator if `i` is the
+  # block's length) starts here.
+  def mark!(b : Int64, i : Int64) : Nil
+    @pos = {b, i}
+    if @marks
+      @out << "; @pos #{b} #{i}\n"
+    end
+  end
+
+  # Whether a local is a parameter received by pointer.
+  def by_pointer(f : Mir::Function, l : Mir::Local) : Bool
+    return false if l.index >= f.params
+    @fabi[l.index] == Abi::Pointer || @fabi[l.index] == Abi::Owned
+  end
+
+  def body!(p : Mir::Program, f : Mir::Function) : Nil
+    # Locals.
+    i = 0
+    while i < f.locals.size
+      if !by_pointer(f, Mir::Local.new(i)) && !@glocals.has_key?(i)
+        lty = ty(p, f.locals[i].ty)
+        @allocas << "  %l#{i} = alloca #{lty}\n"
+        if i < f.params
+          @allocas << "  store #{lty} %a#{i}, ptr %l#{i}\n"
+        elsif p.needs_drop(f.locals[i].ty) || (@inspect && !f.locals[i].name.nil?)
+          # `rain dev --api` reads named locals at any time: one not
+          # assigned yet shows its zero value, not old stack contents.
+          @allocas << "  #{zero_line(p, f.locals[i].ty, "%l#{i}")}\n"
+        end
+      end
+      i += 1
+    end
+    # Dev builds keep loops as written: they're compiled at -O1, and
+    # `rain dev --api` stops at loop ends.
+    sums = [] of SumLoop
+    if !(@dev || @inspect || !@patch.nil?)
+      sums = SumLoops.find(p, f)
+    end
+    # A summing loop's fast path writes the index and the total but not
+    # the body's other locals: keep every check there.
+    @proof = nil if !sums.empty?
+    exits = exit_plan(p, f)
+    b = 0
+    while b < f.blocks.size
+      if @reachable[b]
+        start_block!("bb#{b}")
+        mark!(b, 0)
+        k = 0
+        while k < sums.size
+          if sums[k].header == b
+            sum_fast_path!(p, f, sums[k])
+            break
+          end
+          k += 1
+        end
+        x : ExitBlock? = nil
+        if exits.blocks.has_key?(b)
+          x = exits.blocks[b].clone
+        end
+        i = 0
+        while i < f.blocks[b].stmts.size
+          skip = false
+          if xb = x
+            skip = i >= xb.tail && (exits.shared || !xb.kept.includes?(i))
+          end
+          if !skip
+            mark!(b, i)
+            statement!(p, f, f.blocks[b].stmts[i].s, f.blocks[b].stmts[i].span)
+          end
+          i += 1
+        end
+        mark!(b, f.blocks[b].stmts.size)
+        # A loop's end is a safe point for `rain dev --api`.
+        if @inspect && Ir.jumps_back(f.blocks[b].term, b)
+          safe_point!(p, f, f.blocks[b].term_span)
+        end
+        jumped = false
+        if xb = x
+          if exits.shared
+            exit_jump!(p, f, exits, xb, f.blocks[b].term)
+            jumped = true
+          end
+        end
+        terminator!(p, f, f.blocks[b].term) if !jumped
+      end
+      b += 1
+    end
+    exit_drops!(p, f, exits) if exits.shared
+  end
+
+  # Where the function returns, and what each return drops: the drops
+  # that end a returning block (lowering drops every owned local there),
+  # less those of locals that can't hold a value there (`Ir.live_sets`).
+  # When two or more returns drop something, they share their drops:
+  # each return jumps into one chain of drop blocks (`exit_drops!`),
+  # where returns whose drops end the same way share that end, as rustc's
+  # drop ladders do.
+  def exit_plan(p : Mir::Program, f : Mir::Function) : ExitPlan
+    rty = ty(p, f.ret)
+    at = [] of {Int64, Int64}
+    b = 0
+    while b < f.blocks.size
+      if @reachable[b]
+        if tail = exit_tail(p, f, b, rty)
+          at << {b, tail}
+        end
+      end
+      b += 1
+    end
+    live = Ir.live_sets(p, f, at)
+    plan = ExitPlan.new
+    seqs = [] of Int64
+    k = 0
+    while k < at.size
+      bb = at[k][0]
+      tail = at[k][1]
+      bits = live[k].clone
+      kept = [] of Int64
+      i = tail
+      while i < f.blocks[bb].stmts.size
+        case f.blocks[bb].stmts[i].s
+        in Mir::Statement::Drop(pl, dty, _)
+          l = pl.local.index
+          if p.needs_drop(dty) && (bits[l // 64] >> (l % 64).to_u64) & 1_u64 == 1_u64
+            kept << i
+            # Dropping it zeroes it.
+            bits[l // 64] = bits[l // 64] & ~(1_u64 << (l % 64).to_u64)
+          end
+        else
+          panic("an exit's drop")
+        end
+        i += 1
+      end
+      seqs << bb if !kept.empty?
+      plan.blocks[bb] = ExitBlock.new(tail: tail, kept: kept, entry: nil, index: 0)
+      k += 1
+    end
+    return plan if seqs.size < 2
+    plan.shared = true
+    # Nodes by (local, next node): the chains, shared from their ends.
+    by_key = {} of String => Int64
+    seqs.each do |sb|
+      index = plan.count
+      plan.count = plan.count + 1
+      x = plan.blocks[sb].clone
+      x.index = index
+      next_n : Int64? = nil
+      j = x.kept.size - 1
+      while j >= 0
+        i = x.kept[j]
+        case f.blocks[sb].stmts[i].s
+        in Mir::Statement::Drop(pl, dty, _)
+          key = "#{pl.local.index} #{Gen.opt_text(next_n)}"
+          node = -1_i64
+          if found = by_key[key]?
+            node = found
+          else
+            plan.nodes << ExitNode.new(local: pl.local, ty: dty.clone, next_node: next_n, sites: [] of {Int64, Diagnostics::Span})
+            node = plan.nodes.size - 1
+            by_key[key] = node
+          end
+          plan.nodes[node].sites << {index, f.blocks[sb].stmts[i].span}
+          next_n = node
+        else
+          panic("an exit's drop")
+        end
+        j -= 1
+      end
+      x.entry = next_n
+      plan.blocks[sb] = x
+    end
+    indexed = false
+    plan.nodes.each do |n|
+      seen = [] of Int64
+      indexed = true if n.many_sites && Ir.may_finalize(p, n.ty, mut seen)
+    end
+    plan.indexed = indexed
+    plan
+  end
+
+  # An optional index as a key's text.
+  def self.opt_text(v : Int64?) : String
+    if x = v
+      return x.to_s
+    end
+    "-"
+  end
+
+  # `exit_plan`'s look at block `b`: where its trailing exit drops start,
+  # if it returns a value (not `Never`) and ends with some.
+  private def exit_tail(p : Mir::Program, f : Mir::Function, b : Int64, rty : String) : Int64?
+    case f.blocks[b].term
+    in Mir::Terminator::Return(op)
+      # A return of a `Never` value is `unreachable`.
+      return nil if ty(p, operand_ty(p, f, op)) != rty
+      ret_local = -1_i64
+      if r = op.place
+        ret_local = r.local.index
+      end
+      tail = f.blocks[b].stmts.size
+      while tail > 0 && Gen.exit_drop(f.blocks[b].stmts[tail - 1].s, ret_local)
+        tail -= 1
+      end
+      return tail if tail < f.blocks[b].stmts.size
+    else
+    end
+    nil
+  end
+
+  # Whether a statement is an exit's drop of a whole local other than
+  # the one returned.
+  def self.exit_drop(s : Mir::Statement, ret_local : Int64) : Bool
+    case s
+    in Mir::Statement::Drop(pl, _, reason)
+      return reason == Mir::DropReason::Exit && pl.fields.empty? && pl.local.index != ret_local
+    else
+    end
+    false
+  end
+
+  # The end of a returning block whose drops are shared: the value goes
+  # where the return will take it from, then the block jumps to its first
+  # drop.
+  def exit_jump!(p : Mir::Program, f : Mir::Function, plan : ExitPlan, x : ExitBlock, term : Mir::Terminator) : Nil
+    entry = -1_i64
+    if e = x.entry
+      entry = e
+    else
+      terminator!(p, f, term)
+      return
+    end
+    case term
+    in Mir::Terminator::Return(op)
+      if ret_out(p, f)
+        copy_into!(p, f, op, "%out")
+      else
+        rty = ty(p, f.ret)
+        v = value!(p, f, op)[1]
+        line!("store #{rty} #{v}, ptr %exit.ret")
+      end
+    else
+      panic("an exit returns")
+    end
+    if plan.indexed
+      line!("store i32 #{x.index}, ptr %exit.index")
+    end
+    line!("br label %exit#{entry}")
+  end
+
+  # The shared drops of `exit_plan`: a block per node, which drops its
+  # local and goes on to the next node or the return. A `finalize` that
+  # panics there reports the return it came from: from a table by return
+  # when the node is shared by returns at different places.
+  def exit_drops!(p : Mir::Program, f : Mir::Function, plan : ExitPlan) : Nil
+    if !ret_out(p, f)
+      rty = ty(p, f.ret)
+      @allocas << "  %exit.ret = alloca #{rty}\n"
+    end
+    if plan.indexed
+      @allocas << "  %exit.index = alloca i32\n"
+    end
+    k = 0
+    while k < plan.nodes.size
+      start_block!("exit#{k}")
+      place = Mir::Place.local(plan.nodes[k].local)
+      h = drop_helper!(p, plan.nodes[k].ty)
+      a = addr!(p, f, place)
+      seen = [] of Int64
+      if Ir.may_finalize(p, plan.nodes[k].ty, mut seen)
+        labels = Mir.drop_labels(p, f, place, Mir::DropReason::Exit)
+        site = ""
+        if !plan.nodes[k].many_sites
+          site = site!(p, f, plan.nodes[k].sites[0][1], labels[0], labels[1])
+        else
+          table = [] of String
+          plan.count.times { table << "null" }
+          made = [] of {Diagnostics::Span, String}
+          plan.nodes[k].sites.each do |es|
+            s = ""
+            found = false
+            made.each do |md|
+              if !found && md[0] == es[1]
+                s = md[1]
+                found = true
+              end
+            end
+            if !found
+              s = site!(p, f, es[1], labels[0], labels[1])
+              made << {es[1], s}
+            end
+            table[es[0]] = s
+          end
+          name = exit_sites!(p, table)
+          e = fresh!
+          pp = fresh!
+          s = fresh!
+          line!("#{e} = load i32, ptr %exit.index")
+          line!("#{pp} = getelementptr inbounds [#{plan.count} x ptr], ptr #{name}, i32 0, i32 #{e}")
+          line!("#{s} = load ptr, ptr #{pp}")
+          site = s
+        end
+        line!("store ptr #{site}, ptr %slot")
+        line!("store i64 %depth1, ptr @rain_depth")
+      end
+      line!("call void #{h}(ptr #{a})")
+      if nx = plan.nodes[k].next_node
+        line!("br label %exit#{nx}")
+      else
+        line!("br label %exit.return")
+      end
+      k += 1
+    end
+    start_block!("exit.return")
+    if ret_out(p, f)
+      line!("ret void")
+    else
+      rty = ty(p, f.ret)
+      v = fresh!
+      line!("#{v} = load #{rty}, ptr %exit.ret")
+      line!("ret #{rty} #{v}")
+    end
+  end
+
+  # ----- places and operands -----
+
+  def place_ty(p : Mir::Program, f : Mir::Function, pl : Mir::Place) : Mir::Ty = p.place_ty(f, pl)
+
+  # The address of a place.
+  def addr!(p : Mir::Program, f : Mir::Function, pl : Mir::Place) : String
+    base = ""
+    if by_pointer(f, pl.local)
+      base = "%a#{pl.local.index}"
+    elsif g = @glocals[pl.local.index]?
+      base = g
+    else
+      base = "%l#{pl.local.index}"
+    end
+    ty = f.locals[pl.local.index].ty.clone
+    idx = 0
+    pl.fields.each do |i|
+      if i == Mir::INDEX
+        # An array element: the buffer plus the index (checked); a static
+        # array's is inside the value.
+        l = pl.indices[idx]
+        idx += 1
+        ia = addr!(p, f, Mir::Place.local(l))
+        iv = fresh!
+        line!("#{iv} = load i64, ptr #{ia}")
+        res = addr_elem!(p, f, base, ty, iv)
+        base = res[0]
+        ty = res[1].clone
+      elsif i == Mir::DEREF
+        # A `Shared` value is in its control block, behind the handle.
+        inner = Gen.shared_inner(ty)
+        block = shared_block(p, inner)[0]
+        h = fresh!
+        v = fresh!
+        line!("#{h} = load ptr, ptr #{base}")
+        line!("#{v} = getelementptr inbounds #{block}, ptr #{h}, i32 0, i32 3")
+        base = v
+        ty = inner
+      else
+        heap = -1_i64
+        is_union = false
+        case ty
+        in Mir::Ty::Struct(s)
+          heap = s if p.structs[s].heap
+        in Mir::Ty::Union(_)
+          is_union = true
+        else
+        end
+        if heap >= 0
+          # A class's fields are in its object, behind the pointer.
+          obj = fresh!
+          line!("#{obj} = load ptr, ptr #{base}")
+          body = body_ty(p, heap)
+          v = fresh!
+          line!("#{v} = getelementptr inbounds #{body}, ptr #{obj}, i32 0, i32 #{i}")
+          base = v
+        else
+          lty = ty(p, ty)
+          v = fresh!
+          # A union member lives in the payload, whichever member it is.
+          index = is_union ? 1_i64 : i
+          line!("#{v} = getelementptr inbounds #{lty}, ptr #{base}, i32 0, i32 #{index}")
+          base = v
+        end
+        ty = p.field_ty(ty, i)
+      end
+    end
+    base
+  end
+
+  # `addr!`'s step into an array element at index `iv`: its address and
+  # type.
+  private def addr_elem!(p : Mir::Program, f : Mir::Function, base : String, ty : Mir::Ty, iv : String) : {String, Mir::Ty}
+    case ty
+    in Mir::Ty::Array(e)
+      return {elem_ptr!(p, f, base, e.value, iv), e.value.clone}
+    in Mir::Ty::StaticArray(e, _)
+      return {static_elem_ptr!(p, f, base, ty, iv), e.value.clone}
+    else
+      panic("indexing a non-array")
+    end
+    {"", Mir::Ty::Guard}
+  end
+
+  # The type inside a `Shared`.
+  def self.shared_inner(ty : Mir::Ty) : Mir::Ty
+    case ty
+    in Mir::Ty::Shared(inner) then return inner.value.clone
+    else
+      panic("deref of a non-Shared value")
+    end
+    Mir::Ty::Guard
+  end
+
+  def const_value!(p : Mir::Program, f : Mir::Function, c : Mir::Const) : {String, String}
+    case c
+    in Mir::Const::Int(v, pr)
+      # Written as the signed value of the same bits.
+      bits = 64_i64
+      if ib = pr.int_bits
+        bits = ib[0]
+      end
+      return {"i#{bits}", Gen.signed_text(v, bits)}
+    in Mir::Const::Float(v, pr)
+      if pr == Mir::Prim::Float32
+        return {"float", "0x#{v.to_f32.to_f64.to_bits.to_s(16, precision: 16, upcase: true)}"}
+      end
+      return {"double", "0x#{v.to_bits.to_s(16, precision: 16, upcase: true)}"}
+    in Mir::Const::Bool(b)
+      return {"i1", b ? "true" : "false"}
+    in Mir::Const::DevBuild
+      return {"i1", @dev ? "true" : "false"}
+    in Mir::Const::Char(ch)
+      return {"i32", ch.ord.to_s}
+    in Mir::Const::Nil
+      return {"{}", "zeroinitializer"}
+    in Mir::Const::Str(s)
+      full = lit!(p, s)
+      return {Ir::STR, full.byte_slice(Ir::STR.bytesize + 1, full.bytesize - Ir::STR.bytesize - 1)}
+    end
+    {"", ""}
+  end
+
+  # The value of `v`'s low `bits` bits, read as a signed integer of that
+  # width (Rust's `i128` masking in `const_value`).
+  def self.signed_text(v : Hir::I128, bits : Int64) : String
+    lo = v.negative ? (0_u64 &- v.magnitude) : v.magnitude
+    mask = 18446744073709551615_u64
+    if bits < 64
+      mask = (1_u64 << bits.to_u64) &- 1_u64
+    end
+    lo = lo & mask
+    half = 1_u64 << (bits - 1).to_u64
+    if lo >= half
+      return "-#{(mask - lo) + 1_u64}"
+    end
+    lo.to_s
+  end
+
+  def operand_ty(p : Mir::Program, f : Mir::Function, op : Mir::Operand) : Mir::Ty
+    case op
+    in Mir::Operand::Const(c)
+      return Mir::Ty::Prim(Gen.const_prim(c))
+    in Mir::Operand::Copy(pl) then return place_ty(p, f, pl)
+    in Mir::Operand::Move(pl, _) then return place_ty(p, f, pl)
+    in Mir::Operand::Ref(pl) then return place_ty(p, f, pl)
+    in Mir::Operand::RefMut(pl) then return place_ty(p, f, pl)
+    end
+    Mir::Ty::Guard
+  end
+
+  # A constant's primitive type.
+  def self.const_prim(c : Mir::Const) : Mir::Prim
+    case c
+    in Mir::Const::Int(_, pr) then return pr
+    in Mir::Const::Float(_, pr) then return pr
+    in Mir::Const::Bool(_) then return Mir::Prim::Bool
+    in Mir::Const::Char(_) then return Mir::Prim::Char
+    in Mir::Const::Nil then return Mir::Prim::Nil
+    in Mir::Const::Str(_) then return Mir::Prim::String
+    in Mir::Const::DevBuild then return Mir::Prim::Bool
+    end
+    Mir::Prim::Nil
+  end
+
+  # An operand's value: `{llvm type, value}`. Moving zeroes the old place
+  # if its type needs dropping.
+  def value!(p : Mir::Program, f : Mir::Function, op : Mir::Operand) : {String, String}
+    case op
+    in Mir::Operand::Const(c) then return const_value!(p, f, c)
+    in Mir::Operand::Copy(pl) then return value_at!(p, f, pl, moved: false)
+    in Mir::Operand::Ref(pl) then return value_at!(p, f, pl, moved: false)
+    in Mir::Operand::RefMut(pl) then return value_at!(p, f, pl, moved: false)
+    in Mir::Operand::Move(pl, _) then return value_at!(p, f, pl, moved: true)
+    end
+    {"", ""}
+  end
+
+  # `value!` of a place.
+  private def value_at!(p : Mir::Program, f : Mir::Function, pl : Mir::Place, moved : Bool) : {String, String}
+    ty = place_ty(p, f, pl)
+    lty = ty(p, ty)
+    a = addr!(p, f, pl)
+    v = fresh!
+    tag = Ir.place_tag(pl, ty)
+    line!("#{v} = load #{lty}, ptr #{a}#{tag}")
+    if moved && p.needs_drop(ty)
+      line!(zero_line(p, ty, a))
+    end
+    {lty, v}
+  end
+
+  # The pointer a read-only parameter (`Abi::Pointer`) gets for `op`, one
+  # of the call's `args`. A copy-type place is passed in place unless
+  # another argument of the same call may change it while the callee
+  # reads it: lent `mut` or moved. The callee then gets a copy, as LLVM's
+  # `noalias` on the parameter assumes.
+  #
+  def read_pointer!(p : Mir::Program, f : Mir::Function, op : Mir::Operand, args : Array(Mir::Operand)) : String
+    case op
+    in Mir::Operand::Copy(pl)
+      if args.any? { |o| Gen.changes(o, pl) }
+        return owned_copy!(p, f, op)
+      end
+    else
+    end
+    pointer!(p, f, op)
+  end
+
+  # Whether an argument lends `pl` (or what overlaps it) `mut`, or moves
+  # it.
+  def self.changes(o : Mir::Operand, pl : Mir::Place) : Bool
+    case o
+    in Mir::Operand::RefMut(q) then return q.overlaps(pl)
+    in Mir::Operand::Move(q, _) then return q.overlaps(pl)
+    else
+    end
+    false
+  end
+
+  # A pointer to an operand's value: the place itself for borrows, or a
+  # temporary holding a constant.
+  def pointer!(p : Mir::Program, f : Mir::Function, op : Mir::Operand) : String
+    case op
+    in Mir::Operand::Ref(pl) then return addr!(p, f, pl)
+    in Mir::Operand::RefMut(pl) then return addr!(p, f, pl)
+    in Mir::Operand::Copy(pl) then return addr!(p, f, pl)
+    else
+    end
+    v = value!(p, f, op)
+    t = temp_slot!(v[0])
+    line!("store #{v[0]} #{v[1]}, ptr #{t}")
+    t
+  end
+
+  # `memcpy(dest, src, size)`.
+  def memcpy!(dest : String, src : String, size : UInt64) : Nil
+    line!("call void @llvm.memcpy.p0.p0.i64(ptr #{dest}, ptr #{src}, i64 #{size}, i1 false)")
+  end
+
+  # A copy of an operand's value in a fresh slot, for a callee that owns
+  # it (`Abi::Owned`): copied byte for byte, and a moved value's old
+  # place zeroed, as `value!` does.
+  def owned_copy!(p : Mir::Program, f : Mir::Function, op : Mir::Operand) : String
+    ty = operand_ty(p, f, op)
+    lty = ty(p, ty)
+    t = temp_slot!(lty)
+    copy_into!(p, f, op, t)
+    t
+  end
+
+  # Writes an operand's value at `dest` without making it an LLVM value:
+  # `memcpy` from its place (zeroing a moved value's old place, as
+  # `value!` does), for big inline arrays (`big`).
+  def copy_into!(p : Mir::Program, f : Mir::Function, op : Mir::Operand, dest : String) : Nil
+    ty = operand_ty(p, f, op)
+    moved = false
+    case op
+    in Mir::Operand::Move(_, _) then moved = true
+    else
+    end
+    if pl = op.place
+      size = size_align(p, ty)[0]
+      a = addr!(p, f, pl)
+      memcpy!(dest, a, size)
+      if moved && p.needs_drop(ty)
+        line!("call void @llvm.memset.p0.i64(ptr #{a}, i8 0, i64 #{size}, i1 false)")
+      end
+    else
+      v = value!(p, f, op)
+      line!("store #{v[0]} #{v[1]}, ptr #{dest}")
+    end
+  end
+
+  # A fresh stack slot (in the entry block).
+  def temp_slot!(lty : String) : String
+    @n += 1
+    name = "%s#{@n}"
+    @allocas << "  #{name} = alloca #{lty}\n"
+    name
+  end
+
+  # The source name of an operand that reads a named variable or field,
+  # as a C string pointer or `null` (as the interpreter shows values).
+  def operand_name!(p : Mir::Program, f : Mir::Function, op : Mir::Operand) : String
+    if pl = op.place
+      name = ""
+      if n = f.locals[pl.local.index].name
+        name = n
+      else
+        return "null"
+      end
+      ty = f.locals[pl.local.index].ty.clone
+      pl.fields.each do |fi|
+        return "null" if fi == Mir::INDEX
+        s = -1_i64
+        case ty
+        in Mir::Ty::Struct(x) then s = x
+        else
+        end
+        return "null" if s < 0
+        fname = p.structs[s].fields[fi][0]
+        name = name == "self" ? "@#{fname}" : "#{name}.@#{fname}"
+        ty = p.structs[s].fields[fi][1].clone
+      end
+      return cstr!(p, name)
+    end
+    "null"
+  end
+
+  # Records the current statement's site in this frame's slot.
+  def set_site!(p : Mir::Program, f : Mir::Function, span : Diagnostics::Span) : Nil
+    @cur_site = site!(p, f, span, nil, nil)
+  end
+
+  # Writes the current statement's site to the frame's slot.
+  def store_site! : Nil
+    if s = @cur_site
+      line!("store ptr #{s}, ptr %slot")
+    end
+  end
+
+  # Branches to a cold block that calls `fail` (a noreturn runtime
+  # function) when `cond` is true, and continues otherwise.
+  def fail_if!(cond : String, fail : String) : Nil
+    ok = fail_branch!(cond)
+    fail_end!(ok, fail)
+  end
+
+  # The first half of `fail_if!`: branches on `cond` and starts the cold
+  # block, where the caller may compute the panic's values (without
+  # calls). Returns the label to pass to `fail_end!`.
+  def fail_branch!(cond : String) : String
+    bad = label!("fail")
+    ok = label!("ok")
+    line!("br i1 #{cond}, label %#{bad}, label %#{ok}")
+    start_block!(bad)
+    @cold = bad
+    ok
+  end
+
+  # Ends the cold block started by `fail_branch!`: stores the site and
+  # calls `fail`, or, in a function with a landing pad, branches to the
+  # function's one call of it (`fail_blocks!`). Continues at `ok`. Every
+  # `rain_fail_*` takes this frame's `%depth` first.
+  def fail_end!(ok : String, fail : String) : Nil
+    @unwinds << @pos
+    # The site is stored in the check's own cold block either way.
+    store_site!
+    paren = 0_i64
+    if pi = fail.byte_index("(")
+      paren = pi
+    end
+    callee = fail.byte_slice(0, paren)
+    args = fail.byte_slice(paren + 1, fail.bytesize - paren - 1)
+    if !@marks
+      sep = args.starts_with?(")") ? "" : ", "
+      line!("call void #{callee}(i64 %depth#{sep}#{args}")
+      line!("unreachable")
+      start_block!(ok)
+      return
+    end
+    inner = args.byte_slice(0, args.bytesize - 1)
+    tys = [] of String
+    vals = [] of String
+    if !inner.empty?
+      inner.split_str(", ").each do |a|
+        sp = 0_i64
+        if x = a.byte_index(" ")
+          sp = x
+        end
+        tys << a.byte_slice(0, sp)
+        vals << a.byte_slice(sp + 1, a.bytesize - sp - 1)
+      end
+    end
+    g = -1_i64
+    k = 0
+    while k < @fails.size
+      if g < 0 && @fails[k].callee == callee && @fails[k].tys == tys
+        g = k
+      end
+      k += 1
+    end
+    if g < 0
+      @fails << FailGroup.new(callee: callee, tys: tys)
+      g = @fails.size - 1
+    end
+    @fails[g].from << {@cold, vals}
+    line!("br label %panic#{g}")
+    start_block!(ok)
+  end
+
+  # In a function with a landing pad, its panic paths: one block per
+  # runtime function (and argument types), which every check's cold block
+  # that panics through it branches to, passing its values as phis.
+  #
+  def fail_blocks! : Nil
+    groups = replace(mut @fails, [] of FailGroup)
+    if @marks && !groups.empty?
+      # Their statements were recorded by `fail_end!`.
+      @out << "; @pos -\n"
+    end
+    g = 0
+    while g < groups.size
+      @out << "panic#{g}:\n"
+      args = ""
+      k = 0
+      while k < groups[g].tys.size
+        ty = groups[g].tys[k]
+        first = groups[g].from[0][1][k]
+        same = groups[g].from.all? { |fr| fr[1][k] == first }
+        v = ""
+        if same
+          v = first
+        else
+          v = "%panic#{g}.#{k}"
+          @out << "  #{v} = phi #{ty} "
+          j = 0
+          while j < groups[g].from.size
+            sep = j == 0 ? "" : ", "
+            @out << "#{sep}[ #{groups[g].from[j][1][k]}, %#{groups[g].from[j][0]} ]"
+            j += 1
+          end
+          @out << "\n"
+        end
+        args << ", #{ty} #{v}"
+        k += 1
+      end
+      @out << "  call void #{groups[g].callee}(i64 %depth#{args})\n  unreachable\n"
+      g += 1
+    end
+  end
+
+  # Before a call that may switch fibers (and may report a deadlock):
+  # records this statement's site and publishes the depth.
+  def before_blocking!(p : Mir::Program, f : Mir::Function, span : Diagnostics::Span) : Nil
+    set_site!(p, f, span)
+    store_site!
+    line!("store i64 %depth1, ptr @rain_depth")
+  end
+
+  # Before a drop helper that may run `finalize` (which reads the depth
+  # from the global, like a panic report): publishes this frame's depth.
+  def publish_depth!(p : Mir::Program, f : Mir::Function, ty : Mir::Ty) : Nil
+    seen = [] of Int64
+    if Ir.may_finalize(p, ty, mut seen)
+      store_site!
+      line!("store i64 %depth1, ptr @rain_depth")
+    end
+  end
+
+  # Starts a constant initializer or `finalize` call: panics inside are
+  # reported at this statement (the outermost such statement wins).
+  def barrier_begin! : String
+    old = fresh!
+    none = fresh!
+    nb = fresh!
+    line!("#{old} = load i64, ptr @rain_barrier")
+    line!("#{none} = icmp slt i64 #{old}, 0")
+    line!("#{nb} = select i1 #{none}, i64 %depth1, i64 #{old}")
+    line!("store i64 #{nb}, ptr @rain_barrier")
+    fail_if!("%toodeep", "@rain_fail_depth(i32 1)")
+    old
+  end
+
+  def barrier_end!(old : String) : Nil
+    line!("store i64 #{old}, ptr @rain_barrier")
+  end
+
+  # ----- statements -----
+
+  def statement!(p : Mir::Program, f : Mir::Function, s : Mir::Statement, span : Diagnostics::Span) : Nil
+    statement_code!(p, f, s, span)
+    if @inspect
+      mark_assigned!(f, s)
+    end
+  end
+
+  # For `rain dev --api`: sets the frame table's byte of each named local
+  # the statement assigns as a whole, so `/inspect` leaves out one that
+  # isn't assigned yet (`frame_table!`).
+  def mark_assigned!(f : Mir::Function, s : Mir::Statement) : Nil
+    case s
+    in Mir::Statement::Assign(pl, _) then mark_one!(f, pl)
+    in Mir::Statement::ScopeEnter(pl, _, _) then mark_one!(f, pl)
+    in Mir::Statement::ScopeLeave(_, status, failed)
+      mark_one!(f, status)
+      failed.each do |fp|
+        if q = fp
+          mark_one!(f, q)
+        end
+      end
+    else
+    end
+  end
+
+  # `mark_assigned!` of one place.
+  private def mark_one!(f : Mir::Function, pl : Mir::Place) : Nil
+    return if !pl.fields.empty?
+    i = pl.local.index
+    locals = Codegen.inspect_locals(f)
+    k = 0
+    while k < locals.size
+      if locals[k] == i
+        line!("store i8 1, ptr %dev.a#{k}")
+        return
+      end
+      k += 1
+    end
+  end
+
+  def statement_code!(p : Mir::Program, f : Mir::Function, s : Mir::Statement, span : Diagnostics::Span) : Nil
+    case s
+    in Mir::Statement::ScopeEnter(place, timeout, parallel)
+      has = "0"
+      ns = "0"
+      if op = timeout
+        has = "1"
+        ns = value!(p, f, op)[1]
+      end
+      par = parallel ? 1 : 0
+      sv = fresh!
+      line!("#{sv} = call ptr @rain_scope_enter(i64 #{has}, i64 #{ns}, i64 #{par})")
+      a = addr!(p, f, place)
+      line!("store ptr #{sv}, ptr #{a}")
+    in Mir::Statement::ScopeCancel(op)
+      sv = value!(p, f, op)[1]
+      line!("call void @rain_scope_cancel(ptr #{sv})")
+    in Mir::Statement::ScopeLeave(sc, status, failed)
+      scope_leave!(p, f, sc, status, failed, span)
+    in Mir::Statement::FiberFail
+      line!("call void @rain_fiber_fail()")
+    in Mir::Statement::Detach(id, args)
+      packed = spawn_pack!(p, f, id, args)
+      rty = ty(p, p.funcs[id.index].ret)
+      line!("call void @rain_detach(ptr #{packed[1]}, ptr #{packed[0]}, i64 ptrtoint (ptr getelementptr (#{rty}, ptr null, i32 1) to i64), ptr #{packed[2]})")
+    in Mir::Statement::Assign(place, rv)
+      assign!(p, f, place, rv, span)
+    in Mir::Statement::Puts(op)
+      ap = pointer!(p, f, op)
+      line!("call void @rain_puts(ptr #{ap})")
+    in Mir::Statement::Panic(op)
+      set_site!(p, f, span)
+      ap = pointer!(p, f, op)
+      fail_if!("true", "@rain_fail_panic(ptr #{ap})")
+    in Mir::Statement::Contract(cond, message)
+      # Proved: only the check goes, what computed `cond` stays.
+      return if proven(Mir::Proven::HOLDS)
+      set_site!(p, f, span)
+      v = value!(p, f, cond)[1]
+      ap = pointer!(p, f, message)
+      bad = fresh!
+      line!("#{bad} = xor i1 #{v}, true")
+      fail_if!(bad, "@rain_fail_contract(ptr #{ap})")
+    in Mir::Statement::Assert(op)
+      set_site!(p, f, span)
+      v = value!(p, f, op)[1]
+      bad = fresh!
+      line!("#{bad} = xor i1 #{v}, true")
+      fail_if!(bad, "@rain_fail_assert()")
+    in Mir::Statement::AssertEq(cond, actual, expected, quote)
+      set_site!(p, f, span)
+      c = value!(p, f, cond)[1]
+      a = pointer!(p, f, actual)
+      e = pointer!(p, f, expected)
+      bad = fresh!
+      line!("#{bad} = xor i1 #{c}, true")
+      fail_if!(bad, "@rain_fail_assert_eq(ptr #{a}, ptr #{e}, i32 #{quote ? 1 : 0})")
+    in Mir::Statement::CheckIndex(arr, index)
+      return if proven(Mir::Proven::IN_BOUNDS)
+      set_site!(p, f, span)
+      aty = operand_ty(p, f, arr)
+      ap = pointer!(p, f, arr)
+      i = value!(p, f, index)[1]
+      len = index_len!(ap, aty)
+      ok = in_range!(i, len, end_ok: false)
+      bad = fresh!
+      line!("#{bad} = xor i1 #{ok}, true")
+      fail_if!(bad, "@rain_fail_index(i64 #{i}, i64 #{len})")
+    in Mir::Statement::ArenaEnter(a)
+      ap = "null"
+      if op = a
+        ap = value!(p, f, op)[1]
+      end
+      line!("call void @rain_arena_enter(ptr #{ap})")
+    in Mir::Statement::ArenaLeave
+      line!("call void @rain_arena_leave()")
+    in Mir::Statement::Hold, Mir::Statement::HandOut, Mir::Statement::HandBack
+      # Only for the ownership check.
+    in Mir::Statement::AllocAt(d)
+      line!("call void @rain_alloc_at(i64 #{d}, i64 %arena_top, i64 %alloc_level)")
+    in Mir::Statement::CheckKey(index)
+      set_site!(p, f, span)
+      i = value!(p, f, index)[1]
+      bad = fresh!
+      line!("#{bad} = icmp slt i64 #{i}, 0")
+      fail_if!(bad, "@rain_fail_key()")
+    in Mir::Statement::Drop(place, ty, reason)
+      return if !p.needs_drop(ty)
+      labels = Mir.drop_labels(p, f, place, reason)
+      @cur_site = site!(p, f, span, labels[0], labels[1])
+      h = drop_helper!(p, ty)
+      a = addr!(p, f, place)
+      publish_depth!(p, f, ty)
+      line!("call void #{h}(ptr #{a})")
+    end
+  end
+
+  # `ScopeLeave`: waits for the scope's fibers, then its status and which
+  # fiber failed, if any.
+  private def scope_leave!(p : Mir::Program, f : Mir::Function, sc : Mir::Operand, status : Mir::Place, failed : Array(Mir::Place?), span : Diagnostics::Span) : Nil
+    before_blocking!(p, f, span)
+    sv = value!(p, f, sc)[1]
+    fp = temp_slot!("ptr")
+    sp = temp_slot!("i64")
+    st = fresh!
+    line!("#{st} = call i64 @rain_scope_leave(ptr #{sv}, ptr #{fp}, ptr #{sp})")
+    a = addr!(p, f, status)
+    line!("store i64 #{st}, ptr #{a}")
+    if failed.any? { |x| !x.nil? }
+      fv = fresh!
+      site = fresh!
+      line!("#{fv} = load ptr, ptr #{fp}")
+      line!("#{site} = load i64, ptr #{sp}")
+      i = 0
+      while i < failed.size
+        if q = failed[i]
+          c = fresh!
+          v = fresh!
+          line!("#{c} = icmp eq i64 #{site}, #{i}")
+          line!("#{v} = select i1 #{c}, ptr #{fv}, ptr null")
+          qa = addr!(p, f, q)
+          line!("store ptr #{v}, ptr #{qa}")
+        end
+        i += 1
+      end
+    end
+  end
+
+  # What `Detach` and `Spawn` share: the arguments packed for the fiber
+  # (`rain_spawn_args`), its thunk, and the drop of its result: `{args,
+  # thunk, drop}`. Rust repeats this in both.
+  def spawn_pack!(p : Mir::Program, f : Mir::Function, id : Mir::FnId, args : Array(Mir::Operand)) : {String, String, String}
+    use_fn!(p, id)
+    cabi = abi(p, p.funcs[id.index])
+    ptys = signature(p, p.funcs[id.index])[1].clone
+    inline = spawn_inline(p, id, cabi)
+    fields = [] of String
+    k = 0
+    while k < ptys.size
+      if v = inline[k]
+        fields << v
+      else
+        fields << ptys[k]
+      end
+      k += 1
+    end
+    sty = "{ #{fields.join(", ")} }"
+    args_p = spawn_args!(p, f, sty, ptys, inline, cabi, args)
+    thunk = spawn_thunk!(p, id, sty, ptys, inline)
+    drop = "null"
+    if p.needs_drop(p.funcs[id.index].ret)
+      drop = drop_helper!(p, p.funcs[id.index].ret)
+    end
+    {args_p, thunk, drop}
+  end
+
+  # The packed arguments of a spawn, and the code that fills them.
+  private def spawn_args!(p : Mir::Program, f : Mir::Function, sty : String, ptys : Array(String), inline : Array(String?), cabi : Array(Abi), args : Array(Mir::Operand)) : String
+    args_p = fresh!
+    line!("#{args_p} = call ptr @rain_spawn_args(i64 ptrtoint (ptr getelementptr (#{sty}, ptr null, i32 1) to i64))")
+    i = 0
+    while i < args.size
+      if !inline[i].nil?
+        # A copy-type value, copied as it's spawned.
+        fp = fresh!
+        line!("#{fp} = getelementptr inbounds #{sty}, ptr #{args_p}, i32 0, i32 #{i}")
+        copy_into!(p, f, args[i], fp)
+      else
+        v = ""
+        case cabi[i]
+        in Abi::Pointer then v = pointer!(p, f, args[i])
+        in Abi::Value then v = value!(p, f, args[i])[1]
+        in Abi::Owned then panic("spawned blocks take values")
+        end
+        fp = fresh!
+        line!("#{fp} = getelementptr inbounds #{sty}, ptr #{args_p}, i32 0, i32 #{i}")
+        line!("store #{ptys[i]} #{v}, ptr #{fp}")
+      end
+      i += 1
+    end
+    args_p
+  end
+end

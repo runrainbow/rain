@@ -1,0 +1,1008 @@
+# crates/driver/src/main.rs, `rain test`: `TestOptions`, `test_jobs`,
+# `test`, `report_test_errors` (`NativeRunner` is in native_tests.rn,
+# `panic_diagnostic` in main_build.rn), and panic.rs's `Pin` for the
+# test binary.
+#
+# How the port differs:
+# - Rust analyzes with `rain test`'s check cache (`CheckCache::open_for_tests`
+#   and `analyze_with`, reloading the project, doc tests included, when the
+#   cache says to: `TestCmd.analyze_cached!`), or for `--std-docs` with a
+#   `Fingerprint` body cache that leaves out no body and only records the
+#   declarations' fingerprint (`TestCmd.analyze_probe!`; the port has no
+#   separate body cache type for it, so it computes the print from the
+#   program after its signatures are resolved, where Rust's `start` does).
+# - `--cached` and rain.yml's `test: cached: true` keep their results in
+#   the definition index (test_cache.rn).
+# - Rust runs tests at once on threads, each with its own test server,
+#   taking the next test until none are left. The port does the same with
+#   fibers in one scope (`TestCmd.run_parallel`), each server's fiber
+#   taking the next test from an `Atomic` counter; results and stderr come
+#   out in the tests' order, as Rust's do.
+# - `announce_std`'s line isn't printed (no `isatty`, gap 52).
+require "diagnostics"
+require "syntax"
+require "hir"
+require "mir"
+require "codegen"
+require "./drop"
+require "./paths"
+require "./cache"
+require "./native"
+require "./main_build"
+require "./main_cmds"
+require "./check_cmd"
+require "./check_cache"
+require "./analyze"
+require "./caps"
+require "./native_tests"
+require "./property"
+require "./testing"
+require "./dump"
+require "./main_fmt"
+require "./test_cache"
+
+# `rain test`'s options (Rust's `TestOptions`).
+struct TestOptions
+  property filter : String? = nil
+  property affected : Bool = false
+  # `--cached` (true), `--no-cache` (false), else rain.yml's.
+  property cached : Bool? = nil
+  property json : Bool = false
+  property std_docs : String? = nil
+  property seed : UInt64? = nil
+  # `--fuzz`'s budget in seconds.
+  property fuzz : Int64? = nil
+  # How many tests run at once (`--jobs`), if given.
+  property jobs : Int64? = nil
+end
+
+# A test chosen to run.
+@[Derive(Clone)]
+struct SelectedTest
+  property name : String
+  property func : Mir::FnId
+  property span : Diagnostics::Span
+  property reach : String
+  property kind : Syntax::TestKind
+end
+
+# What one test did: its output, its panic, how many fuzz inputs ran, and
+# what it printed to stderr other than panic reports.
+@[Derive(Clone)]
+struct TestOutcome
+  property output : String = ""
+  property panic : RawPanic? = nil
+  property fuzz_inputs : Int64? = nil
+  property stderr : String = ""
+  # The real files it read through its in-memory ones.
+  property files : Array(String) = [] of String
+end
+
+# What the tests share while they run.
+struct TestRun
+  property seed : UInt64 = 0_u64
+  property fuzz : Int64? = nil
+  property corpus_root : String = ""
+end
+
+# One test's result, as printed.
+struct TestResult
+  property name : String
+  property file : String
+  property line : Int64
+  property output : String
+  property panic : Diagnostics::Diagnostic? = nil
+  property fuzz_inputs : Int64? = nil
+  # Its place among the program's tests, and whether its result was
+  # cached (`--cached`).
+  property place : Int64 = 0
+  property hit : Bool = false
+end
+
+# What `--cached` decided (main.rs's `cached_mode` and its tables).
+struct CachedRun
+  property on : Bool = false
+  # Per test by its place: how the cache treated it.
+  property notes : Hash(Int64, String) = {} of Int64 => String
+  property hits : Int64 = 0
+  # The kinds of outside-world use that kept tests running, and how
+  # many tests.
+  property outside_seen : Array(String) = [] of String
+  property outside_tests : Int64 = 0
+end
+
+# What `rain test PATH` runs when the path is a folder that isn't part of a
+# drop.
+struct TestFolder
+  # The files with tests, each a program of its own, as `rain test FILE`
+  # runs it.
+  property files : Array(String) = [] of String
+  # Folders in it with a `rain.yml`: their tests run with their drop.
+  property drops : Array(String) = [] of String
+  # Whether it has any `.rn` file.
+  property any : Bool = false
+
+  # The folder at `path`, unless it's (in) a drop's own code: the drop's
+  # folder, its `src/` or its `test/`. Without a path (`given` is false) the
+  # drop the current directory is in is tested, if there is one.
+  def self.at(path : String, given : Bool) : TestFolder?
+    return nil if !Paths.dir?(path)
+    in_drop = false
+    if m = Drops.find_manifest(path)
+      in_drop = true
+      return nil if !given
+      up = Paths.parent(m)
+      return nil if up.nil?
+      root = Paths.canonicalize(up)
+      real = Paths.canonicalize(path)
+      return nil if root.nil? || real.nil?
+      return nil if real == root || Paths.starts_with?(real, "#{root}/src") || Paths.starts_with?(real, "#{root}/test")
+    end
+    out = TestFolder.new
+    out.find!(path)
+    # Without a program in it, it's a drop's folder with no rain.yml.
+    out.any || !out.drops.empty? || in_drop ? out : nil
+  end
+
+  # Adds what `dir` holds.
+  def find!(dir : String) : Nil
+    entries = Dir.children(dir)
+    return if !entries.is_a?(Array(String))
+    names = entries
+    names.sort!
+    names.each do |n|
+      p = Paths.join(dir, n)
+      if Paths.dir?(p)
+        # Hidden folders hold no code (`.git`), `corpus` holds fuzz
+        # inputs, and a link could lead back here.
+        next if n.starts_with?(".") || n == "corpus" || File.symlink?(p)
+        if Paths.file?(Paths.join(p, "rain.yml"))
+          @drops << p
+        else
+          find!(p)
+        end
+      elsif Paths.extension(p) == "rn"
+        @any = true
+        @files << p if TestFolder.tests_in?(p)
+      end
+    end
+  end
+
+  # Whether the file has a test. One that can't be read or doesn't parse
+  # may have: its errors are reported.
+  def self.tests_in?(path : String) : Bool
+    text = File.read(path)
+    return true if !text.is_a?(String)
+    parsed = Syntax::Parser.parse(0, text)
+    return true if !parsed.errors.empty?
+    parsed.file.items.any? do |i|
+      case i.kind
+      in Syntax::ExprKind::Test then true
+      else
+        false
+      end
+    end
+  end
+end
+
+# What the programs `rain test` ran found: one, or a folder's files.
+struct TestReport
+  # JSON: each test, and each compile error, joined by commas.
+  property tests : String = ""
+  property diagnostics : String = ""
+  # The failing tests' output and panics, shown after all the results.
+  property details : String = ""
+  # Tests that ran, passed and failed, that `--affected` left out, and (with
+  # `--cached`) whose results were reused.
+  property ran : Int64 = 0
+  property passed : Int64 = 0
+  property failed : Int64 = 0
+  property skipped : Int64 = 0
+  property cached : Int64? = nil
+  # Tests that always run (`--cached`), and why.
+  property outside_tests : Int64 = 0
+  property outside_seen : Array(String) = [] of String
+  # Whether some program compiled, and whether one couldn't be tested.
+  property any : Bool = false
+  property errors : Bool = false
+end
+
+# `rain test`.
+module TestCmd
+  # How many tests run at once: `--jobs`, else the main drop's `test:
+  # jobs` in rain.yml, else one per core.
+  def self.test_jobs(flag : Int64?, project : Project) : Int64
+    if f = flag
+      return f
+    end
+    if d = project.drops[0]?
+      if m = d.manifest
+        if j = m.test_jobs
+          return j
+        end
+      end
+    end
+    c = System.cpu_count
+    c > 0 ? c : 1
+  end
+
+  # Rust's `CheckCache::open_for_tests` and `analyze_with`: clean bodies
+  # loaded from the cache of the last `rain test`; a reload adds the doc
+  # tests again (`docs` changes then). Whether the program can run, with
+  # the typed program and the MIR, and the declarations' fingerprint for
+  # the reach hashes in `print`.
+  def self.analyze_cached!(mut project : Project, path : String, mut docs : DocTests?, mut hir : Hir::Program, mut mir : Mir::Program, mut print : String) : Bool
+    skip : Int64? = nil
+    if d = docs
+      skip = d.file
+    end
+    cache = CheckCache.open_for_tests(path, project, skip)
+    again : DocTests? = nil
+    reloaded = false
+    ok = CheckCmd.analyze_with!(mut project, mut cache, mut hir, mut mir) do |source|
+      p = source ? Drops.load_from_source(path, tests: true) : Drops.load_tests_with_interfaces(path)
+      again = Testing.add_doc_tests!(mut p)
+      reloaded = true
+      p
+    end
+    docs = again if reloaded
+    print = cache.tests_print_text
+    ok
+  end
+
+  # `--std-docs`: Rust's `analyze_both` with a `Fingerprint` probe, which
+  # leaves out no body and records the declarations' fingerprint (without
+  # the doc tests' file `skip`) once every signature is resolved.
+  def self.analyze_probe!(mut project : Project, skip : Int64?, mut hir : Hir::Program, mut mir : Mir::Program, mut print : String) : Bool
+    return false if !Analyze.checks?(project)
+    pp = ProjectPrint.project_print(project)
+    had_core = !project.core.nil?
+    core = Analyze.take_core!(mut project)
+    stripped = Analyze.stripped_of(project, core)
+    input = Analyze.hir_input!(mut project, mut core)
+    ck = Hir::Check.begin(input)
+    print = ProjectPrint.hash("#{pp}\n#{ProjectPrint.declarations(ck.prog, input.map, skip)}")
+    bc = Hir::BodyCache.new
+    bc.stripped = stripped
+    checked = Hir::Check.bodies(mut ck, bc)
+    Analyze.give_back!(mut input, mut project, mut core)
+    checked.diagnostics.each { |d| project.diagnostics << d.clone }
+    project.core = core if had_core
+    program = replace(mut checked.program, Hir::Program.new)
+    return false if Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+    back = Hir::Program.new
+    lowered = Mir::Lower.lower_keep(program, mut back)
+    found = CheckCmd.borrowck(project, project.map, mut back, lowered)
+    diags = [] of Diagnostics::Diagnostic
+    found.each { |x| diags << x[1].clone }
+    lowered.diags.each { |d| diags << d.clone }
+    Caps.check(Analyze.listing_projects(project), lowered).each { |d| diags << d.clone }
+    ok = Diagnostics::Render.count(diags, Diagnostics::Severity::Error) == 0
+    Driver.sort_by_span(diags).each { |d| project.diagnostics << d.clone }
+    hir = back
+    mir = lowered
+    ok
+  end
+
+  # For a `.rn` file in a drop's `test/` folder: the drop's folder and the
+  # file's canonical path (Rust's `test_file_root`).
+  def self.test_file_root(path : String) : {String, String}?
+    return nil if Paths.extension(path) != "rn" || !Paths.file?(path)
+    m = Drops.find_manifest(path)
+    return nil if m.nil?
+    root = Paths.parent(m)
+    return nil if root.nil?
+    file = Paths.canonicalize(path)
+    return nil if file.nil?
+    croot = Paths.canonicalize(root)
+    return nil if croot.nil?
+    return nil if !Paths.starts_with?(file, croot)
+    Paths.starts_with?(file, "#{croot}/test") ? {root, file} : nil
+  end
+
+  # The folder whose real files a test reads through its in-memory ones
+  # (runtime/rain_rt.c, "the files a test sees"): the repository the drop
+  # is in (the nearest folder above it with a `.git` or another version-control
+  # folder, or a workspace inside one), so a test can read fixtures beside
+  # its drop. With none below the home folder (a repository downloaded as
+  # a ZIP has neither), it's the outermost folder with a `rain.yml`, which
+  # is the drop's own unless it's inside another (main.rs's `files_root`).
+  def self.files_root(drop : String) : String
+    start = Paths.absolute(drop)
+    if c = Paths.canonicalize(drop)
+      start = c
+    end
+    home = ""
+    if h = ENV["HOME"]?
+      home = h
+    end
+    dir = start
+    outermost = start
+    while true
+      up = Paths.parent(dir)
+      break if dir == home || up.nil?
+      workspace = false
+      if Paths.file_name(up) == "workspaces"
+        if above = Paths.parent(up)
+          workspace = Paths.file_name(above) == ".lit"
+        end
+      end
+      return dir if workspace || File.exists?(Paths.join(dir, ".git")) || Paths.dir?(Paths.join(dir, ".lit"))
+      outermost = dir if File.file?(Paths.join(dir, "rain.yml"))
+      dir = up
+    end
+    outermost
+  end
+
+  # `rain test`: the drop, file or folder of test files at `path` (the
+  # current directory if none was given); its exit status.
+  def self.test(path : String, given : Bool, o : TestOptions, s : BuildSettings) : Int64
+    report = TestReport.new
+    folder : TestFolder? = nil
+    folder = TestFolder.at(path, given) if o.std_docs.nil?
+    if f = folder
+      if f.files.empty?
+        help = "pass a drop's folder, a file, or a folder of files with `test \"name\" do ... end` blocks"
+        if d = f.drops[0]?
+          help = "its drops are tested on their own: `rain test #{d}`"
+        end
+        none = Project.new
+        e = Diagnostics::Diagnostic.new(Diagnostics::Codes::E0001, "no tests found in `#{path}`")
+        e.help = help
+        none.diagnostics << e
+        TestCmd.cant_run(none, o.json, nil, mut report)
+      else
+        f.files.each { |x| TestCmd.test_program(x, x, o, s.clone, mut report) }
+        if !o.json
+          f.drops.each { |d| STDERR.puts("note: `#{d}` is a drop of its own; `rain test #{d}` runs its tests") }
+        end
+      end
+    else
+      TestCmd.test_program(path, nil, o, s.clone, mut report)
+    end
+    TestCmd.finish(report, o.json)
+  end
+
+  # Runs the tests of one program: a drop, or a file (`shown` if it's one
+  # of a folder's). Results are printed as the program's tests end; what's
+  # said after them all goes to `report`.
+  def self.test_program(given : String, shown : String?, o : TestOptions, own s : BuildSettings, mut report : TestReport) : Nil
+    # A file in a drop's `test/` folder runs with its drop, loaded as `rain
+    # test` loads it, so it sees the drop's namespace; only its tests run.
+    path = given.clone
+    only_file : String? = nil
+    if tfr = TestCmd.test_file_root(given)
+      path = tfr[0]
+      only_file = tfr[1]
+    end
+    _ = Native.cache_dir
+    # Where fuzz inputs are saved: the drop's (or file's) folder, above a
+    # `test/` folder the path is in.
+    dir = path
+    if Paths.file?(path)
+      dir = "."
+      if pp = Paths.parent(path)
+        dir = pp
+      end
+    end
+    if Paths.file_name(dir) == "test"
+      if up = Paths.parent(dir)
+        dir = up
+      end
+    end
+    corpus_root = dir
+    project = Project.new
+    docs : DocTests? = nil
+    if name = o.std_docs
+      docs = Testing.std_doc_project(name, mut project)
+      if docs.nil?
+        STDERR.puts("error: `#{name}` has no doc examples, or isn't part of the standard library")
+        report.errors = true
+        return
+      end
+    else
+      t = Os.clock_mono
+      project = Drops.load_tests_with_interfaces(path)
+      t = Native.timing("load", t)
+      docs = Testing.add_doc_tests!(mut project)
+      Native.timing("doc tests", t)
+    end
+    MainCmds.settle_panic(project, mut s)
+    # Tests of the main drop and of its `test/` folder.
+    test_drop : Int64? = nil
+    if m = project.drops[0]?
+      tn = Drops.test_drop_name(m.name)
+      i = 0
+      while i < project.drops.size
+        if project.drops[i].name == tn
+          test_drop = i
+          break
+        end
+        i += 1
+      end
+    end
+    hir = Hir::Program.new
+    mir = Mir::Program.new
+    print = ""
+    ok = false
+    if o.std_docs.nil?
+      ok = TestCmd.analyze_cached!(mut project, path, mut docs, mut hir, mut mir, mut print)
+    else
+      skip : Int64? = nil
+      if d = docs
+        skip = d.file
+      end
+      ok = TestCmd.analyze_probe!(mut project, skip, mut hir, mut mir, mut print)
+    end
+    if d = docs
+      moved = [] of Diagnostics::Diagnostic
+      project.diagnostics.each do |x|
+        y = x.clone
+        d.map_diagnostic(project.map, mut y)
+        moved << y
+      end
+      project.diagnostics = moved
+    end
+    Driver.mark_root_causes(mut project.diagnostics)
+    compile_errors = Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error) > 0
+    if !ok || compile_errors
+      TestCmd.cant_run(project, o.json, shown, mut report)
+      return
+    end
+    # `--cached` (docs/testing.md, "Cached tests"): the definition index.
+    cached_mode = false
+    if o.std_docs.nil?
+      if !o.cached.nil?
+        cached_mode = o.cached == true
+      elsif d0 = project.drops[0]?
+        if mf = d0.manifest
+          cached_mode = mf.test_cached
+        end
+      end
+    end
+    cr = CachedRun.new(on: cached_mode && o.std_docs.nil?)
+    outside_ok = [] of String
+    if d0 = project.drops[0]?
+      if mf = d0.manifest
+        outside_ok = mf.test_cache_outside.clone
+      end
+    end
+    co = BuildCmd.codegen_options(s)
+    target = "host"
+    if tr = co.triple
+      target = tr
+    end
+    flags = "#{co.dev ? "dev" : "release"}#{co.sanitize_address ? "+asan" : ""} panic=#{co.panic_abort ? "abort" : "unwind"} target=#{target}"
+    hir_keys = [] of String
+    hir_keys = hir.func_keys if cr.on
+    # What each test reaches: for `--cached`, and to know which tests have
+    # the real files from their start.
+    inputs_of = CachedTests.inputs(hir, project, flags)
+    world = TestWorld.new
+    if o.std_docs.nil?
+      root = TestCmd.files_root(corpus_root)
+      if canon = Paths.canonicalize(root)
+        world.roots << canon
+      end
+      abs = Paths.absolute(root)
+      world.roots << abs if !world.roots.includes?(abs)
+    end
+    results_db = TestResults.new
+    results_db = CachedTests.open(path) if cr.on
+    # Per test that runs, by its place: its key, flags and inputs, to
+    # record; per cached one, its place, name, span and stored output.
+    to_record = {} of Int64 => {String, String, TestInputs}
+    hits = [] of {Int64, String, Diagnostics::Span, String}
+    order = [] of Int64
+    cache = TestCache.open(path)
+    selected = [] of SelectedTest
+    skipped = 0
+    started = Os.clock_mono
+    reach_of = Reach.make(hir, print)
+    place = -1_i64
+    mir.tests.each do |t|
+      place += 1
+      next if t.drop != 0 && (test_drop.nil? || test_drop != t.drop)
+      if f = o.filter
+        next if !t.name.includes?(f)
+      end
+      if ofile = only_file
+        next if Paths.canonicalize(project.map.name(t.span.file)) != ofile
+      end
+      found : Int64? = nil
+      i = 0
+      while i < hir.tests.size
+        if hir.tests[i].name == t.name && hir.tests[i].span == t.span
+          found = i
+          break
+        end
+        i += 1
+      end
+      reach = ""
+      kind = Syntax::TestKind::Test
+      if fi = found
+        reach = reach_of.hash!(hir, project.map, hir.tests[fi].func)
+        kind = hir.tests[fi].kind
+      end
+      if o.affected && !cache.affected(t.name, reach)
+        skipped += 1
+        next
+      end
+      # All it reaches for `--cached`; else only whether it has the real
+      # files from its start.
+      reached : TestInputs? = nil
+      if fi = found
+        hf = hir.tests[fi].func.index
+        from_start : String? = nil
+        if cr.on
+          all = CachedTests.of(mut inputs_of, hir, project, hf)
+          from_start = all.real_files_from_start.clone
+          reached = all
+        else
+          from_start = CachedTests.real_files_from_start(mut inputs_of, hir, project, hf)
+        end
+        world.real_files << place if !from_start.nil?
+      end
+      if ti = reached
+        if fi = found
+          if kind == Syntax::TestKind::Fuzz
+            cr.notes[place] = "fuzz"
+          else
+            hf = hir.tests[fi].func.index
+            key = hir_keys[hf]
+            test_flags = flags
+            if kind == Syntax::TestKind::Property
+              sd = 0_u64
+              if x = o.seed
+                sd = x
+              end
+              test_flags = "#{flags} seed=#{sd}"
+            end
+            blocked = [] of String
+            ti.outside.each { |k| blocked << k if !outside_ok.includes?(k) }
+            if !blocked.empty?
+              blocked.each { |k| cr.outside_seen << k if !cr.outside_seen.includes?(k) }
+              cr.outside_tests += 1
+              cr.notes[place] = "outside world: #{blocked.join(", ")}"
+              if !ENV["RAIN_TIMINGS"]?.nil?
+                blocked.each do |k|
+                  path_text = ""
+                  if pv = ti.via[k]?
+                    path_text = pv.join(" -> ")
+                  end
+                  CheckCmd.timing_note("#{t.name} reaches #{k}: #{path_text}")
+                end
+              end
+            elsif out = CachedTests.cached(results_db, key, test_flags, ti)
+              cr.notes[place] = "hit"
+              hits << {place, t.name, t.span, out}
+              next
+            else
+              cr.notes[place] = "miss"
+              to_record[place] = {key, test_flags, ti.clone}
+            end
+          end
+        end
+      end
+      order << place
+      selected << SelectedTest.new(name: t.name, func: t.func, span: t.span, reach: reach, kind: kind)
+    end
+    Native.timing("test selection", started)
+    if !ENV["RAIN_TIMINGS"]?.nil?
+      CheckCmd.timing_note("#{world.real_files.size} of #{selected.size} tests have the real files from their start (exec, ffi or Unix sockets)")
+    end
+    run = TestRun.new(seed: 0_u64, fuzz: o.fuzz, corpus_root: corpus_root)
+    if sd = o.seed
+      run.seed = sd
+    end
+    outcomes = [] of TestOutcome
+    pin = ""
+    if !selected.empty?
+      test_drops = [0_i64]
+      if td = test_drop
+        test_drops << td
+      end
+      opts = BuildCmd.codegen_options(s)
+      # A dev build's panic sites count from their functions' starts, and
+      # the reports are made here from the source.
+      opts.relative_sites = opts.dev
+      what = ""
+      if sdn = o.std_docs
+        what = "std-docs #{sdn}"
+      else
+        what = path
+        if canon = Paths.canonicalize(path)
+          what = canon
+        end
+      end
+      slot = Paths.join(Paths.join(Native.cache_dir, "test"), Native.slot("test", what, opts))
+      Cache.used(slot)
+      bin_name = MainCmds.main_name(project)
+      latest = Paths.join(slot, bin_name)
+      # The servers start from a link of this run's own.
+      pin = TestCmd.pin(slot, bin_name)
+      built = Native.build_with_tests(hir, mir, project.map, latest, opts, test_drops, pin)
+      if built.is_a?(BuildFail)
+        missing = BuildCmd.missing_c_functions(mir.externs, mir.links, built.message)
+        if !missing.empty?
+          missing.each { |d| project.diagnostics << d.clone }
+          _ = File.delete(pin)
+          TestCmd.cant_run(project, o.json, shown, mut report)
+          return
+        end
+        _ = File.delete(pin)
+        STDERR.print("error: #{built.message}\n")
+        report.errors = true
+        return
+      end
+      index = [] of {Mir::FnId, Diagnostics::Span}
+      mir.tests.each { |t| index << {t.func, t.span} }
+      mir.test_describe.each do |td|
+        span = Diagnostics::Span.new(file: 0, start: 0, finish: 0)
+        mir.tests.each do |t|
+          if t.func.index == td[0].index
+            span = t.span
+            break
+          end
+        end
+        index << {td[1], span}
+      end
+      # A property test's describe function sees the files its test does.
+      j = 0
+      while j < mir.test_describe.size
+        tp = 0
+        while tp < mir.tests.size
+          if mir.tests[tp].func.index == mir.test_describe[j][0].index
+            world.real_files << mir.tests.size + j if world.real_files.includes?(tp)
+            break
+          end
+          tp += 1
+        end
+        j += 1
+      end
+      jobs = TestCmd.test_jobs(o.jobs, project)
+      started = Os.clock_mono
+      spans = TestServer.function_spans(mir)
+      nservers = jobs < selected.size ? jobs : selected.size
+      # Start every server first, as Rust does.
+      runners = [] of NativeRunner
+      k = 0
+      while k < nservers
+        srv = TestServer.start(pin, spans, world)
+        if srv.is_a?(String)
+          runners.each { |r| r.server.stop! }
+          _ = File.delete(pin)
+          STDERR.print("error: #{srv}\n")
+          report.errors = true
+          return
+        end
+        runners << NativeRunner.new(server: srv, index: index.clone)
+        k += 1
+      end
+      Native.timing("test server start", started)
+      started = Os.clock_mono
+      if runners.size <= 1
+        # One at a time: each test's stderr is passed on as it ends.
+        if one = runners.pop!
+          r = one
+          selected.each do |sel|
+            oc = TestCmd.run_one(mut r, project.map, mir, run, sel)
+            STDERR.print(oc.stderr)
+            outcomes << oc
+          end
+          r.server.stop!
+        end
+      else
+        outcomes = TestCmd.run_parallel(runners, project.map, mir, run, selected)
+        outcomes.each { |oc| STDERR.print(oc.stderr) }
+      end
+    end
+    started = Os.clock_mono if selected.empty?
+    results = [] of TestResult
+    records = [] of {String, String, Bool}
+    recorded = [] of SavedResult
+    passed = 0
+    failed = 0
+    k = 0
+    while k < selected.size
+      sel = selected[k].clone
+      oc = outcomes[k]
+      at = sel.span
+      if d = docs
+        at = d.map(project.map, sel.span)
+      end
+      fname = project.map.name(at.file)
+      line = project.map.line_col(at.file, at.start).line
+      panic : Diagnostics::Diagnostic? = nil
+      if p = oc.panic
+        raw = p.clone
+        if d = docs
+          d.map_panic(project.map, mut raw)
+        end
+        panic = BuildCmd.panic_diagnostic(project.map, raw)
+        failed += 1
+      else
+        passed += 1
+      end
+      records << {sel.name, sel.reach, panic.nil?}
+      if rec = to_record[order[k]]?
+        # A result whose real files can't all be named isn't kept.
+        if files = CachedTests.file_inputs(oc.files)
+          recorded << SavedResult.new(test: rec[0], flags: rec[1], inputs: rec[2].clone, passed: panic.nil?, output: oc.output, files: files)
+        end
+      end
+      results << TestResult.new(name: sel.name, file: fname, line: line, output: oc.output, panic: panic, fuzz_inputs: oc.fuzz_inputs, place: order[k])
+      k += 1
+    end
+    cr.hits = hits.size
+    hits.each do |h|
+      hat = h[2]
+      if d = docs
+        hat = d.map(project.map, h[2])
+      end
+      passed += 1
+      results << TestResult.new(name: h[1], file: project.map.name(hat.file), line: project.map.line_col(hat.file, hat.start).line, output: h[3], place: h[0], hit: true)
+    end
+    # In the tests' order, cached ones among the others.
+    results.sort! { |a, b| a.place <=> b.place }
+    Native.timing("running tests", started)
+    _ = File.delete(pin) if !pin.empty?
+    if o.std_docs.nil?
+      t = Os.clock_mono
+      cache.save!(records)
+      Native.timing("test cache", t)
+    end
+    if cr.on
+      t = Os.clock_mono
+      CachedTests.save(results_db, recorded)
+      Native.timing("test results", t)
+    end
+    # The standard library's doc-example lint: every public declaration
+    # has an example.
+    missing = [] of Diagnostics::Diagnostic
+    if !o.std_docs.nil?
+      project.diagnostics.each { |d| missing << d.clone if d.code == "L0004" }
+    end
+    if !missing.empty?
+      STDERR.print(Diagnostics::Render.human(project.map, missing))
+      STDERR.puts("error: #{missing.size} public declarations have no doc example")
+      failed += 1
+    end
+    if o.json
+      TestCmd.add_json(project.map, results, cr, mut report)
+    else
+      TestCmd.print_results(project.map, results, mut report)
+    end
+    report.any = true
+    report.ran += results.size
+    report.passed += passed
+    report.failed += failed
+    report.skipped += skipped
+    if cr.on
+      before = 0_i64
+      if n = report.cached
+        before = n
+      end
+      report.cached = before + cr.hits
+    end
+    report.outside_tests += cr.outside_tests
+    cr.outside_seen.each { |k| report.outside_seen << k if !report.outside_seen.includes?(k) }
+  end
+
+  # Runs one test on `r`.
+  def self.run_one(mut r : NativeRunner, map : Diagnostics::SourceMap, mir : Mir::Program, run : TestRun, sel : SelectedTest) : TestOutcome
+    out = TestOutcome.new
+    case sel.kind
+    in Test
+      got = r.run!(map, sel.func, [] of Int64)
+      out.output = got[0]
+      out.panic = got[1].clone
+    in Property
+      describe : Mir::FnId? = nil
+      mir.test_describe.each do |td|
+        if td[0].index == sel.func.index
+          describe = td[1]
+          break
+        end
+      end
+      po = PropertyRun.run_property(mut r, map, sel.func, describe, run.seed, sel.name)
+      out.output = po.output
+      out.panic = po.panic.clone
+    in Fuzz
+      dir = PropertyRun.corpus_dir(run.corpus_root, sel.name)
+      po = PropertyRun.run_fuzz(mut r, map, sel.func, sel.name, dir, run.fuzz, run.seed)
+      out.output = po.output
+      out.panic = po.panic.clone
+      out.fuzz_inputs = po.fuzz_inputs
+    end
+    out.stderr = r.server.take_stderr!
+    out.files = r.server.take_files!
+    out
+  end
+
+  # The tests run at once, one fiber per server, each taking the next
+  # test until none are left; the outcomes in the tests' order.
+  def self.run_parallel(own runners : Array(NativeRunner), map : Diagnostics::SourceMap, mir : Mir::Program, run : TestRun, selected : Array(SelectedTest)) : Array(TestOutcome)
+    next_test = Atomic(Int64).new(0)
+    parts = scope do |s|
+      fibers = [] of Fiber(Array({Int64, TestOutcome}))
+      while !runners.empty?
+        one = runners.pop!
+        break if one.nil?
+        fibers << s.spawn(one) do |runner|
+          mine = runner
+          got = [] of {Int64, TestOutcome}
+          while true
+            i = next_test.add(1)
+            break if i >= selected.size
+            got << {i, TestCmd.run_one(mut mine, map, mir, run, selected[i])}
+          end
+          mine.server.stop!
+          got
+        end
+      end
+      all = [] of {Int64, TestOutcome}
+      while !fibers.empty?
+        if f = fibers.pop!
+          f.wait.each { |x| all << x.clone }
+        end
+      end
+      all
+    end
+    slots = [] of TestOutcome?
+    selected.size.times { slots << nil }
+    parts.each { |x| slots[x[0]] = x[1].clone }
+    out = [] of TestOutcome
+    slots.each do |x|
+      if y = x
+        out << y.clone
+      else
+        out << TestOutcome.new
+      end
+    end
+    out
+  end
+
+  # `rain test`'s own link to the test binary (`NAME.PID.pin` beside
+  # it), removed when the run ends; pins of runs that ended without
+  # removing theirs are removed now (main.rs's `Pin`).
+  def self.pin(slot : String, name : String) : String
+    entries = Dir.children(slot)
+    if entries.is_a?(Array(String))
+      entries.each do |n|
+        if n.ends_with?(".pin")
+          stem = n.byte_slice(0, n.bytesize - 4)
+          if k = stem.byte_rindex(".")
+            pid = stem.byte_slice(k + 1, stem.bytesize - k - 1).to_i64
+            if p = pid
+              _ = File.delete(Paths.join(slot, n)) if !Process.exists?(p)
+            end
+          end
+        end
+      end
+    end
+    Paths.join(slot, "#{name}.#{Process.pid}.pin")
+  end
+
+  # The human report's lines, one per test.
+  private def self.print_results(map : Diagnostics::SourceMap, results : Array(TestResult), mut report : TestReport) : Nil
+    out = ""
+    results.each do |r|
+      status = r.panic.nil? ? "ok" : "FAILED"
+      inputs = ""
+      if n = r.fuzz_inputs
+        inputs = " (#{n} fuzz inputs)"
+      end
+      hit = r.hit ? " (cached)" : ""
+      out << "test #{r.file}:#{r.line} #{r.name} ... #{status}#{inputs}#{hit}\n"
+      if d = r.panic
+        report.details = "#{report.details}\n---- #{r.name} (#{r.file}:#{r.line}) ----\n#{r.output}#{Diagnostics::Render.human(map, [d.clone])}"
+      end
+    end
+    print out
+    nil
+  end
+
+  # Adds the tests to the JSON report (serde_json's `json!`, keys sorted).
+  private def self.add_json(map : Diagnostics::SourceMap, results : Array(TestResult), cr : CachedRun, mut report : TestReport) : Nil
+    out = ""
+    results.each do |r|
+      out << "," if !out.empty? || !report.tests.empty?
+      out << "{"
+      if cr.on
+        note = "null"
+        if nt = cr.notes[r.place]?
+          note = Diagnostics::Render.json_string(nt)
+        end
+        out << "\"cache\":#{note},\"cached\":#{r.hit},"
+      end
+      out << "\"file\":#{Diagnostics::Render.json_string(r.file)},\"fuzz_inputs\":"
+      if n = r.fuzz_inputs
+        out << "#{n}"
+      else
+        out << "null"
+      end
+      out << ",\"line\":#{r.line},\"name\":#{Diagnostics::Render.json_string(r.name)},\"output\":#{Diagnostics::Render.json_string(r.output)},\"panic\":"
+      if d = r.panic
+        out << TestCmd.diagnostic_json(map, d)
+      else
+        out << "null"
+      end
+      out << ",\"passed\":#{r.panic.nil?}}"
+    end
+    report.tests = "#{report.tests}#{out}"
+  end
+
+  # Prints what follows the results; the exit status.
+  private def self.finish(report : TestReport, json : Bool) : Int64
+    failed = report.failed
+    if json
+      cached = ""
+      if n = report.cached
+        cached = "\"cached\":#{n},"
+      end
+      print "{\"diagnostics\":[#{report.diagnostics}],\"summary\":{#{cached}\"failed\":#{failed},\"passed\":#{report.passed},\"skipped\":#{report.skipped}},\"tests\":[#{report.tests}],\"version\":1}\n"
+    elsif report.any && report.ran == 0 && report.skipped == 0
+      print "no tests found\n"
+    elsif report.any
+      out = report.details
+      s = report.ran == 1 ? "" : "s"
+      rest = report.skipped > 0 ? ", #{report.skipped} not affected" : ""
+      hits = ""
+      if n = report.cached
+        hits = " (#{n} cached)"
+      end
+      out << "\n#{report.ran} test#{s}: #{report.passed} passed#{hits}, #{failed} failed#{rest}\n"
+      if report.outside_tests > 0
+        kinds = report.outside_seen.clone
+        kinds.sort!
+        one = report.outside_tests == 1
+        out << "#{report.outside_tests} test#{one ? "" : "s"} #{one ? "reaches" : "reach"} the world outside the program (#{kinds.join(", ")}) and always #{one ? "runs" : "run"}; rain.yml's `test: cache_outside` lets #{one ? "it" : "them"} be cached\n"
+      end
+      print out
+    end
+    failed > 0 || report.errors ? 1_i64 : 0_i64
+  end
+
+  # One diagnostic as JSON with its keys sorted, as serde_json's `Value`
+  # prints `render::json`'s object.
+  private def self.diagnostic_json(map : Diagnostics::SourceMap, d : Diagnostics::Diagnostic) : String
+    sorted = SortedJson.sort(Diagnostics::Render.json(map, [d.clone]))
+    TestCmd.between(sorted, "{\"diagnostics\":[", "],\"summary\":")
+  end
+
+  # The text of `s` after `head` and before the last `tail`.
+  private def self.between(s : String, head : String, tail : String) : String
+    start = s.starts_with?(head) ? head.bytesize : 0
+    stop = s.bytesize
+    if k = s.byte_rindex(tail)
+      stop = k
+    end
+    s.byte_slice(start, stop - start)
+  end
+
+  # Reports a program whose tests can't run: compile errors (or only
+  # warnings, with no program to test). `file` names it among a folder's.
+  def self.cant_run(project : Project, json : Bool, file : String?, mut report : TestReport) : Nil
+    errors = Diagnostics::Render.count(project.diagnostics, Diagnostics::Severity::Error)
+    report.errors = true if errors > 0
+    if json
+      sorted = SortedJson.sort(Diagnostics::Render.json(project.map, project.diagnostics))
+      diags = TestCmd.between(sorted, "{\"diagnostics\":[", "],\"summary\":")
+      sep = report.diagnostics.empty? || diags.empty? ? "" : ","
+      report.diagnostics = "#{report.diagnostics}#{sep}#{diags}"
+    else
+      STDERR.print(Diagnostics::Render.human(project.map, project.diagnostics))
+      if errors > 0
+        s = errors == 1 ? "" : "s"
+        tests = "the tests"
+        if f = file
+          tests = "the tests in `#{f}`"
+        end
+        STDERR.puts("error: #{errors} error#{s}; #{tests} didn't run")
+      else
+        report.any = true
+      end
+    end
+  end
+end

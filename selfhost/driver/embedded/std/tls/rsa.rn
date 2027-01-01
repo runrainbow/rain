@@ -1,0 +1,222 @@
+# Public-key encryption through libcrypto's EVP_PKEY calls: what MySQL's
+# caching_sha2_password and sha256_password plugins need to send a
+# password without TLS (RSA with OAEP padding, as MySQL's client does).
+#
+
+require "./lib"
+require "./error"
+
+# A public key read from PEM (`-----BEGIN PUBLIC KEY-----`, the form of
+# MySQL's `public_key.pem`), for encrypting a small secret that only the
+# private key's holder can read.
+#
+#     key = try Tls::PublicKey.from_file("public_key.pem")
+#     sealed = try key.encrypt_oaep("secret".bytes)
+#
+# ```rain
+# require "tls"
+#
+# Tls::PublicKey.from_pem("not a key").is_a?(Tls::TlsError) # => true
+# ```
+struct PublicKey
+  # Made only from PEM: a key holds an `EVP_PKEY *` it frees.
+  private new
+
+  # RSA_PKCS1_OAEP_PADDING: OAEP with SHA-1 and MGF1, as MySQL uses.
+  # Drop-private: only the drop's OpenSSL calls use it (SPEC §3).
+  private OAEP_PADDING = 4_i32
+  # EVP_PKEY_RSA.
+  private RSA_KEY = 6_i32
+
+  @key : UInt64
+
+  # The key in PEM text.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PublicKey.from_pem("").is_a?(Tls::TlsError) # => true
+  # ```
+  def self.from_pem(pem : String) : PublicKey | TlsError
+    key = try tls_read_key(pem, public: true)
+    PublicKey.new(key)
+  end
+
+  # The key in a PEM file.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PublicKey.from_file("missing.pem").is_a?(IoError) # => true
+  # ```
+  def self.from_file(path : String) : PublicKey | TlsError | IoError
+    text = try File.read(path)
+    PublicKey.from_pem(text)
+  end
+
+  # The key's size in bits (2048 for MySQL's).
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PublicKey.from_pem("x").is_a?(Tls::PublicKey) # => false
+  # ```
+  def bits : Int64
+    n = 0_i32
+    unsafe do
+      n = LibCrypto.evp_pkey_get_bits(@key)
+    end
+    n.to_i64
+  end
+
+  # Whether it's an RSA key (the only kind `encrypt_oaep` works with).
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PublicKey.from_pem("x").is_a?(Tls::TlsError) # => true
+  # ```
+  def rsa? : Bool
+    id = 0_i32
+    unsafe do
+      id = LibCrypto.evp_pkey_get_base_id(@key)
+    end
+    id == PublicKey::RSA_KEY
+  end
+
+  # `data` encrypted with RSA and OAEP padding (SHA-1, MGF1), as
+  # MySQL's server expects. `data` must be shorter than the key's size
+  # less 41 bytes (214 for a 2048-bit key); each call gives a different
+  # result.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PublicKey.from_pem("x").is_a?(Tls::PublicKey) # => false
+  # ```
+  def encrypt_oaep(data : Array(UInt8)) : Array(UInt8) | TlsError
+    tls_crypt(@key, data, encrypt: true)
+  end
+
+  def finalize
+    unsafe do
+      LibCrypto.evp_pkey_free(@key)
+    end
+  end
+end
+
+# A private key read from PEM, for decrypting what its public key
+# encrypted (and for tests of `PublicKey`).
+#
+# ```rain
+# require "tls"
+#
+# Tls::PrivateKey.from_pem("not a key").is_a?(Tls::TlsError) # => true
+# ```
+struct PrivateKey
+  # Made only from PEM: a key holds an `EVP_PKEY *` it frees.
+  private new
+
+  @key : UInt64
+
+  # The key in PEM text (`-----BEGIN PRIVATE KEY-----`).
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PrivateKey.from_pem("").is_a?(Tls::TlsError) # => true
+  # ```
+  def self.from_pem(pem : String) : PrivateKey | TlsError
+    key = try tls_read_key(pem, public: false)
+    PrivateKey.new(key)
+  end
+
+  # The key in a PEM file.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PrivateKey.from_file("missing.key").is_a?(IoError) # => true
+  # ```
+  def self.from_file(path : String) : PrivateKey | TlsError | IoError
+    text = try File.read(path)
+    PrivateKey.from_pem(text)
+  end
+
+  # `data` decrypted with RSA and OAEP padding: what
+  # `PublicKey#encrypt_oaep` sealed.
+  #
+  # ```rain
+  # require "tls"
+  #
+  # Tls::PrivateKey.from_pem("x").is_a?(Tls::PrivateKey) # => false
+  # ```
+  def decrypt_oaep(data : Array(UInt8)) : Array(UInt8) | TlsError
+    tls_crypt(@key, data, encrypt: false)
+  end
+
+  def finalize
+    unsafe do
+      LibCrypto.evp_pkey_free(@key)
+    end
+  end
+end
+
+# ----- the drop's own key calls (raw `EVP_PKEY *` handles stay inside it) -----
+
+# Reads a public or private key from PEM text: an `EVP_PKEY *`.
+private def tls_read_key(pem : String, public : Bool) : UInt64 | TlsError
+  bio = 0_u64
+  key = 0_u64
+  unsafe do
+    LibCrypto.err_clear_error
+    bio = LibCrypto.bio_new(LibCrypto.bio_s_mem)
+    if bio != 0
+      if pem.empty? || LibCrypto.bio_write(bio, pem, pem.bytesize.to_i32) > 0
+        key = public ? LibCrypto.pem_read_pubkey(bio, 0_u64, 0_u64, "") : LibCrypto.pem_read_private_key(bio, 0_u64, 0_u64, "")
+      end
+      LibCrypto.bio_free(bio)
+    end
+    # Decoders may leave entries even when they succeed; nothing stays in
+    # this thread's error queue (SPEC §9).
+    LibCrypto.err_clear_error if key != 0
+  end
+  return TlsError.from_queue(public ? "Reading the public key" : "Reading the private key") if key == 0
+  key
+end
+
+# Encrypts with a public key or decrypts with a private one, with OAEP
+# padding.
+private def tls_crypt(key : UInt64, data : Array(UInt8), encrypt : Bool) : Array(UInt8) | TlsError
+  what = encrypt ? "RSA encryption" : "RSA decryption"
+  return TlsError.new("#{what} failed: no key") if key == 0
+  input = data.clone
+  out = [] of UInt8
+  ok = false
+  unsafe do
+    LibCrypto.err_clear_error
+    size = LibCrypto.evp_pkey_get_size(key)
+    ctx = LibCrypto.evp_pkey_ctx_new(key, 0_u64)
+    if ctx != 0 && size > 0
+      started = encrypt ? LibCrypto.evp_pkey_encrypt_init(ctx) : LibCrypto.evp_pkey_decrypt_init(ctx)
+      if started == 1 && LibCrypto.evp_pkey_ctx_set_rsa_padding(ctx, PublicKey::OAEP_PADDING) == 1
+        out.resize!(size.to_i64, 0_u8)
+        written = size.to_u64
+        n = input.size.to_u64
+        done = 0_i32
+        if encrypt
+          done = LibCrypto.evp_pkey_encrypt(ctx, out.to_unsafe, pointerof(written), input.to_unsafe, n)
+        else
+          done = LibCrypto.evp_pkey_decrypt(ctx, out.to_unsafe, pointerof(written), input.to_unsafe, n)
+        end
+        if done == 1
+          out.resize!(written.to_i64, 0_u8)
+          ok = true
+        end
+      end
+    end
+    LibCrypto.evp_pkey_ctx_free(ctx) if ctx != 0
+  end
+  return TlsError.from_queue(what) unless ok
+  out
+end

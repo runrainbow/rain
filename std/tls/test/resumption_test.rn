@@ -1,0 +1,237 @@
+# Clients that come back with a session (tickets), `openssl s_client`
+# being the client: it gets in, resumed where that's right and by a full
+# handshake where it isn't, and the server knows as much as after the first.
+require "tls"
+require "./support"
+
+VERSIONS = ["-tls1_2", "-tls1_3"]
+
+# A server with contexts of their own for a.test and b.test.
+def three_names : Tls::Context
+  main = serving("localhost")
+  a = serving("a.test")
+  b = serving("b.test")
+  main.on_server_name!(->(name : String) : Tls::Context? {
+    if name == "a.test"
+      a.share
+    elsif name == "b.test"
+      b.share
+    else
+      nil
+    end
+  })
+  main
+end
+
+test "a client that comes back is resumed, under the same name and context" do
+  dir = scratch("back")
+  main = three_names
+  listener = listening
+  VERSIONS.each do |version|
+    ["localhost", "a.test", "b.test"].each do |name|
+      file = "#{dir}/#{name}#{version}"
+      first = visit(listener, main, [version, "-servername", name, "-sess_out", file])
+      assert first.new?
+      assert first.server.starts_with?("name=#{name} ")
+      again = visit(listener, main, [version, "-servername", name, "-sess_in", file])
+      puts again.client unless again.resumed?
+      assert again.resumed?
+      assert_eq(again.server, first.server)
+    end
+  end
+  tidy(dir)
+end
+
+test "a session is no use once its name has another context" do
+  dir = scratch("replaced")
+  main = serving("localhost")
+  old = serving("a.test")
+  main.on_server_name!(->(name : String) : Tls::Context? { old.share })
+  listener = listening
+  _ = visit(listener, main, ["-tls1_3", "-servername", "a.test", "-sess_out", dir + "/s"])
+  assert visit(listener, main, ["-tls1_3", "-servername", "a.test", "-sess_in", dir + "/s"]).resumed?
+  renewed = serving("a.test")
+  main.on_server_name!(->(name : String) : Tls::Context? { renewed.share })
+  assert visit(listener, main, ["-tls1_3", "-servername", "a.test", "-sess_in", dir + "/s"]).new?
+  tidy(dir)
+end
+
+test "each name's connections are on its own context, resumed too" do
+  dir = scratch("contexts")
+  main = three_names
+  listener = listening
+  handles = ["localhost", "a.test", "b.test"].map do |name|
+    _ = visit(listener, main, ["-tls1_3", "-servername", name, "-sess_out", dir + "/" + name])
+    again = visit(listener, main, ["-tls1_3", "-servername", name, "-sess_in", dir + "/" + name])
+    assert again.resumed?
+    again.server.split(" ")[1]
+  end
+  assert_eq(handles[0], "context=#{main.handle}")
+  assert handles[1] != handles[0] && handles[2] != handles[0] && handles[1] != handles[2]
+  tidy(dir)
+end
+
+test "a session is no use under another name, on the same context or not" do
+  dir = scratch("other")
+  main = three_names
+  listener = listening
+  # The default context answers for x.test, y.test and for no name.
+  names = ["x.test", "y.test", "a.test", ""]
+  VERSIONS.each do |version|
+    names.each do |made_for|
+      file = "#{dir}/session#{version}#{made_for}"
+      asked = made_for.empty? ? ["-noservername"] : ["-servername", made_for]
+      asked.concat!([version, "-sess_out", file])
+      assert visit(listener, main, asked).new?
+      names.each do |used_for|
+        again = used_for.empty? ? ["-noservername"] : ["-servername", used_for]
+        again.concat!([version, "-sess_in", file])
+        got = visit(listener, main, again)
+        assert_eq(got.resumed?, made_for == used_for)
+        assert_eq(got.new?, made_for != used_for)
+        assert got.server.starts_with?("name=#{used_for.empty? ? "-" : used_for} ")
+      end
+    end
+  end
+  tidy(dir)
+end
+
+test "a client without tickets gets in again by a full handshake" do
+  dir = scratch("ids")
+  main = three_names
+  listener = listening
+  file = dir + "/session"
+  2.times do
+    got = visit(listener, main, ["-tls1_2", "-no_ticket", "-servername", "a.test", "-sess_out", file])
+    assert got.new?
+    assert got.server.starts_with?("name=a.test ")
+    # The server gives its session no id, so the client keeps none.
+    assert !File.exists?(file)
+  end
+  tidy(dir)
+end
+
+test "a session doesn't outlive its context" do
+  dir = scratch("renewed")
+  listener = listening
+  VERSIONS.each do |version|
+    file = dir + "/session" + version
+    _ = visit(listener, serving("a.test"), [version, "-servername", "a.test", "-sess_out", file])
+    # The same certificate and key, as after a restart or a renewal.
+    again = visit(listener, serving("a.test"), [version, "-servername", "a.test", "-sess_in", file])
+    assert again.new?
+    assert again.server.starts_with?("name=a.test ")
+  end
+  tidy(dir)
+end
+
+CLIENT = ["-cert", FIXTURES + "client.pem", "-key", FIXTURES + "client.key"]
+
+def with_client(args : Array(String)) : Array(String)
+  all = CLIENT
+  all.concat!(args.clone)
+  all
+end
+
+test "a server that checks clients lets them back in, by a full handshake each time" do
+  dir = scratch("checked")
+  listener = listening
+  [Tls::VerifyMode::Peer, Tls::VerifyMode::ForcePeer].each do |mode|
+    main = serving("localhost")
+    main.verify_mode = mode
+    ok(main.ca_certificates!(FIXTURES + "ca.pem"))
+    VERSIONS.each do |version|
+      file = "#{dir}/session#{version}#{mode}"
+      first = visit(listener, main, with_client([version, "-servername", "localhost", "-sess_out", file]))
+      assert first.server.starts_with?("name=localhost ")
+      if File.exists?(file)
+        # TLS 1.2 has a session to keep even when the server gives no ticket.
+        again = visit(listener, main, with_client([version, "-servername", "localhost", "-sess_in", file]))
+        assert_eq(again.server, first.server)
+        assert again.new?
+      end
+      # The certificate counts each time: none, or one of another authority.
+      stranger = [version, "-servername", "localhost", "-cert", FIXTURES + "untrusted.pem", "-key", FIXTURES + "untrusted.key"]
+      assert visit(listener, main, stranger).server.starts_with?("TLS handshake failed: certificate verify failed (")
+      nobody = visit(listener, main, [version, "-servername", "localhost"]).server
+      assert_eq(nobody.starts_with?("name="), mode == Tls::VerifyMode::Peer)
+    end
+  end
+  tidy(dir)
+end
+
+test "a session from before clients were checked doesn't get past the check" do
+  dir = scratch("later")
+  listener = listening
+  VERSIONS.each do |version|
+    main = serving("localhost")
+    file = dir + "/session" + version
+    _ = visit(listener, main, [version, "-servername", "localhost", "-sess_out", file])
+    # So far it's good for coming back.
+    assert visit(listener, main, [version, "-servername", "localhost", "-sess_in", file]).resumed?
+    ok(main.ca_certificates!(FIXTURES + "ca.pem"))
+    main.verify_mode = Tls::VerifyMode::ForcePeer
+    refused = visit(listener, main, [version, "-servername", "localhost", "-sess_in", file])
+    assert refused.server.includes?("peer did not return a certificate")
+    # With a certificate it gets in, by a full handshake.
+    known = visit(listener, main, with_client([version, "-servername", "localhost", "-sess_in", file]))
+    assert known.new? && known.server.starts_with?("name=localhost ")
+    # Even a server that asks but doesn't insist gives a full one.
+    main.verify_mode = Tls::VerifyMode::Peer
+    assert visit(listener, main, [version, "-servername", "localhost", "-sess_in", file]).new?
+  end
+  tidy(dir)
+end
+
+test "whom a server trusts can change between two connections" do
+  dir = scratch("trust")
+  listener = listening
+  VERSIONS.each do |version|
+    main = serving("localhost")
+    main.verify_mode = Tls::VerifyMode::ForcePeer
+    ok(main.ca_certificates!(FIXTURES + "ca.pem"))
+    file = dir + "/session" + version
+    first = visit(listener, main, with_client([version, "-servername", "localhost", "-sess_out", file]))
+    assert first.server.starts_with?("name=")
+    ok(main.clear_ca_certificates!)
+    ok(main.ca_certificates!(FIXTURES + "other-ca.pem"))
+    args = with_client([version, "-servername", "localhost"])
+    args.concat!(["-sess_in", file]) if File.exists?(file)
+    assert visit(listener, main, args).server.starts_with?("TLS handshake failed: certificate verify failed (")
+  end
+  tidy(dir)
+end
+
+test "a name whose context checks clients isn't reached with another name's session" do
+  dir = scratch("inner")
+  listener = listening
+  main = serving("localhost")
+  inner = serving("a.test")
+  inner.verify_mode = Tls::VerifyMode::ForcePeer
+  ok(inner.ca_certificates!(FIXTURES + "ca.pem"))
+  picked = inner.share
+  main.on_server_name!(->(name : String) : Tls::Context? { name == "a.test" ? picked.share : nil })
+  VERSIONS.each do |version|
+    file = dir + "/session" + version
+    _ = visit(listener, main, [version, "-servername", "localhost", "-sess_out", file])
+    # However the name is written, the check is there.
+    ["a.test", "A.TEST", "a.Test."].each do |name|
+      got = visit(listener, main, [version, "-servername", name, "-sess_in", file])
+      assert got.server.includes?("peer did not return a certificate")
+    end
+    got = visit(listener, main, with_client([version, "-servername", "A.TEST", "-sess_in", file]))
+    assert got.server.starts_with?("name=a.test context=#{inner.handle} ")
+    # And the other way: the default context's check doesn't fall on it.
+  end
+  tidy(dir)
+end
+
+test "a client told to start over is still on its name's context" do
+  # The first group isn't one the server has, so it asks for a key of the
+  # second: a second first message (HelloRetryRequest).
+  listener = listening
+  main = three_names
+  got = visit(listener, main, ["-tls1_3", "-servername", "a.test", "-groups", "ffdhe3072:P-256", "-msg"])
+  assert_eq(got.client.split(", ClientHello").size, 3)
+  assert got.server.starts_with?("name=a.test ")
+end

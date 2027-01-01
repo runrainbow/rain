@@ -1,0 +1,315 @@
+# Reading and writing: the parts, the messages, and what `to_s`, `inspect`,
+# `==` and JSON make of them.
+require "uri"
+require "json"
+
+private def uri(text : String) : Uri
+  r = Uri.parse(text)
+  r.is_a?(Uri) ? r : panic("#{text.inspect}: #{r.message}")
+end
+
+private def problem(text : String) : String
+  r = Uri.parse(text)
+  r.is_a?(Uri) ? panic("#{text.inspect} parsed as #{r.inspect}") : r.message.clone
+end
+
+test "every part of a URI" do
+  u = uri("HTTP://a+b:c%20d:e@Example.COM:8080/p%20q/r?s=%41&t?#u#v")
+  assert_eq(u, Uri.new(scheme: "http", host: "example.com", port: 8080, path: "/p%20q/r", query: "s=%41&t?", user: "a b", password: "c d:e", fragment: "u#v"))
+  assert_eq(uri(""), Uri.new)
+  assert_eq(uri("?"), Uri.new(query: ""))
+  assert_eq(uri("#"), Uri.new(fragment: ""))
+  assert_eq(uri("file:///etc"), Uri.new(scheme: "file", host: "", path: "/etc"))
+  assert_eq(uri("//h?q"), Uri.new(host: "h", query: "q"))
+  assert_eq(uri("//h#f?g"), Uri.new(host: "h", fragment: "f?g"))
+  assert_eq(uri("mailto:a@b.example?subject=x"), Uri.new(scheme: "mailto", path: "a@b.example", query: "subject=x"))
+  assert_eq(uri("a/b:c"), Uri.new(path: "a/b:c"))
+  assert_eq(uri("/a//b"), Uri.new(path: "/a//b"))
+end
+
+test "user information" do
+  assert_eq(uri("//u:@h").password.clone, "")
+  assert_eq(uri("//u@h").password.clone, nil)
+  assert_eq(uri("//@h").user.clone, "")
+  assert_eq(uri("//:p@h").user.clone, "")
+  assert_eq(uri("//:p@h").password.clone, "p")
+  # It's no longer there once the path starts.
+  assert_eq(uri("//h/a@b").user.clone, nil)
+  assert_eq(uri("//a+b:c%20d@h").to_s, "//a+b:c+d@h")
+  assert_eq(Uri.new(host: "h", user: "a:b", password: "c:d@").to_s, "//a%3Ab:c%3Ad%40@h")
+end
+
+test "a scheme starts with a letter; anything else before a colon is a path" do
+  assert_eq(uri("a+b-c.1:x").scheme.clone, "a+b-c.1")
+  ["1a:b", "+a:b", ":b", "a_b:c", "é:b", "%41:b"].each do |text|
+    u = uri(text)
+    assert(u.scheme.nil?)
+    assert_eq(u.path, text)
+    # Written out, it still isn't one.
+    assert_eq(uri(u.to_s).scheme.clone, nil)
+  end
+  # U+212A, the Kelvin sign, is a `k` in lowercase.
+  assert(uri("\u{212a}:b").scheme.nil?)
+end
+
+test "messages say what and where" do
+  assert_eq(problem("http://a\\b"), "Invalid URI: backslash at byte 8 (some programs read it as a slash)")
+  assert_eq(problem("  /a\tb"), "Invalid URI: control character at byte 4")
+  assert_eq(problem("http://h:99999/"), "Invalid URI: port 99999 is past 65535")
+  assert_eq(problem("http://h%zz/"), "Invalid URI: host \"h%zz\" holds '%'")
+  assert_eq(problem("http://h%2Fx/"), "Invalid URI: host \"h%2Fx\" holds '/'")
+  assert_eq(problem("http://%FF/"), "Invalid URI: host \"%FF\" isn't UTF-8 once decoded")
+  assert_eq(problem("http://[x]/"), "Invalid URI: \"[x]\" isn't an IPv6 address")
+  assert_eq(problem("http://[::1/"), "Invalid URI: bracket at byte 7 isn't closed")
+  assert_eq(problem("http://[::1]x/"), "Invalid URI: something other than a port follows the address, at byte 12")
+end
+
+test "messages are short, and keep passwords to themselves" do
+  long = problem("http://" + "a" * 10_000 + "%/")
+  assert(long.bytesize < 200)
+  assert(problem("http://h:" + "9" * 10_000).bytesize < 200)
+  assert(problem("http://[" + "9" * 10_000 + "]").bytesize < 200)
+  # With a `/` in it, a password reads as a port.
+  ["http://user:hunter2/x@h/", "http://user:hunter2@h%/", "http://user:hunter2\\@h/", "http://user:hunter2@h:x/"].each do |text|
+    assert(!problem(text).includes?("hunter2"))
+  end
+end
+
+test "every control character and space, anywhere" do
+  code = 0
+  while code < 33
+    c = code.to_i32.chr
+    # Dropped at the ends.
+    assert_eq(uri("#{c}//h/a#{c}"), Uri.new(host: "h", path: "/a"))
+    if code < 32
+      assert(problem("//h/a#{c}b").includes?("control character"))
+      assert(problem("//h/?a#{c}b").includes?("control character"))
+      assert(problem("//h/#a#{c}b").includes?("control character"))
+      assert(problem("//u#{c}@h").includes?("control character"))
+    end
+    assert(Uri.parse("//h#{c}i").is_a?(Uri::ParseError))
+    # One a program put in a part never comes out as it is.
+    u = Uri.new(scheme: "a#{c}", host: "h#{c}", path: "/#{c}", query: "#{c}", user: "#{c}", password: "#{c}", fragment: "#{c}")
+    u.to_s.each_byte { |b| assert(b > 32_u8) }
+    code += 1
+  end
+  # Leading blanks don't hide a scheme from a check on it (CVE-2023-24329).
+  assert_eq(uri("\u{1} \u{1f}https://evil.example").scheme.clone, "https")
+end
+
+test "a host can't become another one later (CVE-2019-9636, CVE-2019-10160)" do
+  # NFKC, which looking up a name may apply, makes these `/`, `a/c`, `#`,
+  # `?`, `@`, `:`, `[` and so on.
+  "⁇⁈⁉℀℁℅℆⩴︓︖﹇﹈﹕﹖﹟﹤﹥﹨﹪﹫＃％／：＜＞？＠［＼］＾｜".each_char do |c|
+    assert(problem("https://evil.example#{c}.good.example/").includes?("holds"))
+    assert(problem("https://#{Uri.encode_path_segment(c.to_s)}.good.example/").includes?("holds"))
+  end
+  # Full stops in other scripts only separate labels.
+  assert_eq(uri("https://evil。example").host, "evil。example")
+end
+
+test "a bracket is an address's or nobody's (CVE-2024-22243's class)" do
+  ["http://a[@h/", "http://a[b@h/"].each { |text| assert_eq(uri(text).host, "h") }
+  ["http://h[/", "http://[/", "http://]/", "http://[]/", "http://[[::1]]/", "http://[::1]@h:1[/", "http://[::1", "http://%5B::1%5D/", "http://[::1]:1:2/", "http://[::1%]/", "http://[::1%%en0]/", "http://[::1%e/n]/", "http://[::1%25%25en0]/", "http://[%en0]/", "http://[127.0.0.1%en0]/", "http://[::1%25en0%25]/", "http://[::1%25]/", "http://::1/", "http://[1:2:3:4:5:6:7:8:9]/", "http://[1::2::3]/", "http://[:::]/", "http://[12345::]/", "http://[::1 ]/", "http://[::256.1.1.1]/"].each do |text|
+    assert(Uri.parse(text).is_a?(Uri::ParseError))
+  end
+  # With an `@`, what's before it is a name and password.
+  assert_eq(uri("http://[::1]@evil.example/").host, "evil.example")
+end
+
+test "IPv6 hosts are kept in brackets and gain them" do
+  u = uri("http://[2001:DB8::1]:80/")
+  assert_eq(u.host, "[2001:db8::1]")
+  assert_eq(u.hostname, "2001:db8::1")
+  assert_eq(u.to_s, "http://[2001:db8::1]:80/")
+  assert_eq(Uri.new(host: "::1").host, "[::1]")
+  assert_eq(Uri.new(host: "::1").to_s, "//[::1]")
+  assert_eq(Uri.new(host: "::1"), Uri.new(host: "[::1]"))
+  assert_eq({Uri.new(host: "::1") => 1}[Uri.new(host: "[::1]")]?, 1)
+  v = Uri.new
+  v.host = "fe80::1%en0"
+  assert_eq(v.host, "[fe80::1%en0]")
+  assert_eq(v.to_s, "//[fe80::1%25en0]")
+  assert_eq(uri(v.to_s), v)
+  v.host = nil
+  assert_eq(v.host, nil)
+  # A zone's percent sign may be bare. `%25` is the encoded one.
+  assert_eq(uri("http://[fe80::1%en0]:8080/").host, "[fe80::1%en0]")
+  assert_eq(uri("http://[fe80::1%en0]:8080/").to_s, "http://[fe80::1%25en0]:8080/")
+  assert_eq(uri("http://[fe80::1%2]/").hostname, "fe80::1%2")
+  assert_eq(uri("http://[fe80::1%253]/").hostname, "fe80::1%3")
+  assert_eq(uri(Uri.new(host: "fe80::1%25").to_s).hostname, "fe80::1%25")
+  # Not addresses: escaped, so they can't pass for one.
+  assert_eq(Uri.new(host: "a:80").to_s, "//a%3A80")
+  assert_eq(Uri.new(host: "[::1]/x]").to_s, "//%5B%3A%3A1%5D%2Fx%5D")
+  assert_eq(Uri.unwrap_ipv6("[::1]"), "::1")
+  assert_eq(Uri.unwrap_ipv6("[x"), "[x")
+end
+
+test "a web URI's host is read in lowercase, and nothing else of it" do
+  ["http", "https", "ws", "wss", "ftp", "HTTP", "Wss"].each do |scheme|
+    assert_eq(uri(scheme + "://LocalHost/A").host, "localhost")
+  end
+  assert_eq(uri("http://Us%45r:Pa%53s@EXAMPLE.com:80/A/%7E?B=C#D").to_s, "http://UsEr:PaSs@example.com:80/A/%7E?B=C#D")
+  # The final dot stays.
+  assert_eq(uri("http://LocalHost./").host, "localhost.")
+  # A capital may be encoded.
+  assert_eq(uri("http://%4C%6Fcalhost/").host, "localhost")
+  # Only `A` to `Z`: the Kelvin sign and `Ü` stay what they are.
+  assert_eq(uri("http://\u{212A}.example/").host, "\u{212A}.example")
+  assert_eq(uri("http://BÜCHER.example/").host, "bÜcher.example")
+  # An IPv6 address, but not its zone.
+  assert_eq(uri("http://[FE80::A%25En0]/").host, "[fe80::a%En0]")
+end
+
+test "other URIs' hosts keep their capitals; normalize lowers them" do
+  assert_eq(uri("s3://MyBucket/File").host, "MyBucket")
+  assert_eq(uri("redis://Cache.Example/0").host, "Cache.Example")
+  assert_eq(uri("redis://Cache.Example/0").normalize.host, "cache.example")
+  # Without a scheme there's no telling yet.
+  assert_eq(uri("//LocalHost/A").host, "LocalHost")
+  # What a program makes itself is kept as it was given.
+  assert_eq(Uri.new(scheme: "http", host: "LocalHost").host, "LocalHost")
+end
+
+test "authority, and the slash after it" do
+  assert_eq(uri("http://u:p@h:1/x").authority, "u:p@h:1")
+  assert_eq(uri("http://u:p@h:1/x").userinfo, "u:p")
+  assert_eq(uri("/x").authority, nil)
+  assert_eq(uri("///x").authority, "")
+  assert_eq(uri("//h").userinfo, nil)
+  # A user or port is written without a host too.
+  u = Uri.new(scheme: "s", user: "u", port: 5)
+  assert_eq(u.authority, "u@:5")
+  assert_eq(u.to_s, "s://u@:5")
+  assert_eq(uri(u.to_s).to_s, "s://u@:5")
+  assert_eq(Uri.new(port: 5).authority, ":5")
+  assert_eq(Uri.new(port: 5, path: "x").to_s, "//:5/x")
+  assert_eq(Uri.new(user: "", path: "//x").to_s, "//@//x")
+  # A password isn't, without a user.
+  p = Uri.new(password: "p", path: "/x")
+  assert_eq(p.authority, nil)
+  assert_eq(p.userinfo, nil)
+  assert_eq(p.to_s, "/x")
+  assert_eq(Uri.new(host: "h", password: "p").to_s, "//h")
+  assert_eq(Uri.new(host: "h", path: "x").to_s, "//h/x")
+  assert_eq(Uri.new(host: "bücher.example").to_s, "//b%C3%BCcher.example")
+  assert_eq(Uri.new(scheme: "a b", path: "x").to_s, "a%20b:x")
+end
+
+test "request_target" do
+  assert_eq(uri("http://h").request_target, "/")
+  assert_eq(uri("http://h?a").request_target, "/?a")
+  assert_eq(uri("http://h/a?#x").request_target, "/a")
+  assert_eq(uri("http://h/a b?c d").request_target, "/a%20b?c%20d")
+  assert_eq(uri("mailto:a").request_target, "a")
+  assert_eq(Uri.new(host: "h", path: "x").request_target, "/x")
+  assert_eq(uri("/é?é").request_target, "/%C3%A9?%C3%A9")
+  code = 0
+  while code < 256
+    text = String.from_bytes([97_u8, code.to_u8])
+    line = Uri.new(path: "/" + text, query: text).request_target
+    assert(line.ascii_only? && !line.includes?(" ") && line.count("?") == (code == 63 ? 2 : 1))
+    line.each_byte { |b| assert(b > 32_u8 && b < 127_u8) }
+    code += 1
+  end
+end
+
+test "which kind of URI it is" do
+  assert(uri("mailto:a").opaque? && uri("mailto:a").absolute?)
+  assert(!uri("http://h").opaque? && !uri("file:/a").opaque? && !uri("a").opaque?)
+  assert(uri("a").relative? && !uri("a").absolute?)
+end
+
+test "inspect, == and hash" do
+  assert_eq(uri("http://h/").inspect, "Uri(scheme: \"http\", host: \"h\", port: nil, path: \"/\", query: nil, user: nil, password: nil, fragment: nil)")
+  full = uri("a://b:c@d:1/e?f#g")
+  assert_eq(full, full.clone)
+  ["x://b:c@d:1/e?f#g", "a://x:c@d:1/e?f#g", "a://b:x@d:1/e?f#g", "a://b:c@x:1/e?f#g", "a://b:c@d:2/e?f#g", "a://b:c@d:1/x?f#g", "a://b:c@d:1/e?x#g", "a://b:c@d:1/e?f#x", "a://b:c@d:1/e?f", "a://b:c@d:1/e#g", "a://b:c@d/e?f#g", "a://b@d:1/e?f#g"].each do |text|
+    other = uri(text)
+    assert(full != other && !(other == full))
+    assert({full.clone => 1}[other]?.nil?)
+  end
+  assert_eq({full.clone => 1}[full]?, 1)
+end
+
+test "query_params" do
+  u = uri("/a?b=1&b=2")
+  p = u.query_params
+  assert(p.is_a?(Uri::Params) && p.fetch_all("b") == ["1", "2"])
+  assert(uri("/").query_params.is_a?(Uri::Params))
+  assert(uri("/?" + "a&" * 10_001).query_params.is_a?(Uri::TooManyFields))
+  u.query_params = Uri::Params.from({"x y" => ["&"]})
+  assert_eq(u.to_s, "/a?x+y=%26")
+  u.query_params = Uri::Params.new
+  assert_eq(u.query, "")
+  assert_eq(u.to_s, "/a?")
+end
+
+test "default ports" do
+  {"http" => 80, "WS" => 80, "https" => 443, "wss" => 443, "ftp" => 21, "ftps" => 990, "sftp" => 22, "ssh" => 22, "scp" => 22, "telnet" => 23, "gopher" => 70, "pop" => 110, "nfs" => 111, "imap" => 143, "snmp" => 161, "ldap" => 389, "ldaps" => 636, "rtsp" => 554, "Redis" => 6379}.each do |scheme, port|
+    assert_eq(Uri.default_port(scheme), port)
+  end
+  assert_eq(Uri.default_port("gemini"), nil)
+  assert_eq(Uri.default_port(""), nil)
+end
+
+test "JSON" do
+  u = uri("http://h/a?b=\"é\"")
+  assert_eq(u.to_json, "\"http://h/a?b=\\\"é\\\"\"")
+  back = Uri.from_json(u.to_json)
+  assert(back.is_a?(Uri) && back == u)
+  ["1", "null", "{}", "\"http://h:x\"", "\"", ""].each do |text|
+    assert(Uri.from_json(text).is_a?(Json::ParseError))
+  end
+end
+
+# Whatever a program puts in the parts, the text reads back with the same
+# host, user and so on: no part can reach into another.
+property "parts set by a program stay apart" do |host : String, port : UInt8?, path : String, query : String?, user : String?, password : String?, fragment : String?|
+  u = Uri.new(scheme: "http", host: host, port: port.nil? ? nil : port.to_i64, path: path, query: query, user: user, password: password, fragment: fragment)
+  back = Uri.parse(u.to_s)
+  # Not every string is a host.
+  if back.is_a?(Uri)
+    # `parse` puts an `http` host in lowercase.
+    assert_eq(back.host, u.normalize.host)
+    assert_eq(back.port, u.port)
+    assert_eq(back.user, u.user)
+    # A password isn't written without a user.
+    if u.user.nil?
+      assert_eq(back.password, nil)
+    else
+      assert_eq(back.password, u.password)
+    end
+    assert_eq(back.query.nil?, u.query.nil?)
+    assert_eq(back.fragment.nil?, u.fragment.nil?)
+    u.host = u.normalize.host
+    assert(back.to_s == u.to_s)
+  else
+    assert(back.message.includes?("host"))
+  end
+  true
+end
+
+property "parts without a host stay apart too" do |scheme : Bool, path : String, query : String?, fragment : String?|
+  ["", "/", "//", "a:", "./", "../", "//a@"].each do |start|
+    u = Uri.new(scheme: scheme ? "x" : nil, path: start + path, query: query.clone, fragment: fragment.clone)
+    back = uri(u.to_s)
+    assert_eq(back.scheme, u.scheme)
+    assert_eq(back.host, nil)
+    assert_eq(back.query.nil?, u.query.nil?)
+    assert_eq(back.fragment.nil?, u.fragment.nil?)
+    assert_eq(back.to_s, u.to_s)
+  end
+  true
+end
+
+test "reading takes linear time" do
+  ["@", ":", "/", "?", "#", "[", "]", "%", "%41", " ", "a", "é", ".", "//", "&"].each do |piece|
+    text = piece * 400_000
+    ["", "//", "//[", "//h:", "//u@", "a:", "/", "?"].each do |start|
+      r = Uri.parse(start + text)
+      _ = r.is_a?(Uri) ? r.normalize.to_s.bytesize : r.message.bytesize
+    end
+  end
+end

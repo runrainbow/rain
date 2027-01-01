@@ -1,0 +1,822 @@
+# A double-ended queue: values go in and come out at both ends in constant
+# time, and any of them can be read by index. It owns its elements;
+# indexing lends them, counts from the first element, and panics out of
+# range (`[]?` gives nil).
+#
+# The elements stand in a ring of slots. The first may be in any slot, and
+# the one after the last slot is in slot 0, so neither end ever has to move
+# the rest. When the ring is full it doubles.
+#
+# ```rain
+# d = Deque.of([2, 3])
+# d.unshift!(1)
+# d.push!(4)
+# d.shift! # => 1
+# d # => Deque{2, 3, 4}
+# ```
+struct Deque(T)
+  # The most slots a deque may have: more than any machine has memory for,
+  # and few enough that sums of slot numbers can't overflow.
+  private MAX_CAPACITY = 1_i64 << 48
+
+  # The ring. A slot without an element is nil.
+  @buf : Array(T?) = [] of T?
+  # The first element's slot.
+  @start : Int64 = 0
+  @size : Int64 = 0
+
+  # An empty deque with room for `capacity` elements before it has to grow.
+  # Panics if `capacity` is negative.
+  #
+  # ```rain
+  # d = Deque(String).with_capacity(100)
+  # d.size # => 0
+  # d.capacity # => 100
+  # ```
+  def self.with_capacity(capacity : Int64) : Deque(T)
+    d = Deque(T).new
+    d.reserve!(capacity)
+    d
+  end
+
+  # A deque of `size` copies of `value`. Panics if `size` is negative.
+  #
+  # ```rain
+  # Deque.filled(3, "a") # => Deque{"a", "a", "a"}
+  # ```
+  def self.filled(size : Int64, value : T) : Deque(T) forall T : Clone
+    Deque(T).build(size) { |_i| value.clone }
+  end
+
+  # A deque of the block's values for the indices from 0 up to `size`.
+  # Panics if `size` is negative.
+  #
+  # ```rain
+  # Deque(Int64).build(4) { |i| i * i } # => Deque{0, 1, 4, 9}
+  # ```
+  def self.build(size : Int64, & : Int64 -> T) : Deque(T)
+    panic("negative deque size: #{size}") if size < 0
+    d = Deque(T).with_capacity(size)
+    i = 0
+    while i < size
+      d.push!(yield(i))
+      i += 1
+    end
+    d
+  end
+
+  # A deque of an array's elements, moved out of it.
+  #
+  # ```rain
+  # Deque.of(["a", "b"]) # => Deque{"a", "b"}
+  # ```
+  def self.of(own items : Array(T)) : Deque(T)
+    d = Deque(T).new
+    d.concat!(items)
+    d
+  end
+
+  # How many elements it holds.
+  #
+  # ```rain
+  # Deque.of([1, 2, 3]).size # => 3
+  # ```
+  def size : Int64 = @size
+
+  # Whether it holds no elements.
+  #
+  # ```rain
+  # Deque(Int64).new.empty? # => true
+  # ```
+  def empty? : Bool = @size == 0
+
+  # How many elements it has room for before it has to grow.
+  #
+  # ```rain
+  # Deque(Int64).with_capacity(8).capacity # => 8
+  # ```
+  def capacity : Int64 = @buf.size
+
+  # The element at `index`. Panics if it's out of range.
+  #
+  # ```rain
+  # Deque.of([7, 8])[1] # => 8
+  # ```
+  @[Intrinsic]
+  def [](index : Int64) : T
+  end
+
+  # The element at `index`, or nil if it's out of range.
+  #
+  # ```rain
+  # Deque.of([7, 8])[2]?.nil? # => true
+  # ```
+  @[Intrinsic]
+  def []?(index : Int64) : T?
+  end
+
+  # An iterator over the elements, first to last.
+  #
+  # ```rain
+  # Deque.of([1, 2, 3]).each.map { |x| x * 2 }.to_a # => [2, 4, 6]
+  # ```
+  @[Intrinsic]
+  def each : DequeIterator(T)
+  end
+
+  # Moves the element out of a slot, which is left nil.
+  @[Intrinsic]
+  private def take_slot!(slot : Int64) : T
+  end
+
+  # Replaces the element at `index`. Panics if it's out of range.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # d[0] = 9
+  # d # => Deque{9, 2}
+  # ```
+  def []=(index : Int64, own value : T)
+    @buf[slot_at(index)] = value
+  end
+
+  # Adds a value at the end.
+  #
+  # ```rain
+  # d = Deque.of([1])
+  # d.push!(2)
+  # d # => Deque{1, 2}
+  # ```
+  def push!(own value : T)
+    grow!(@size + 1) if @size == @buf.size
+    @buf[wrap(@start + @size)] = value
+    @size += 1
+  end
+
+  # Adds a value at the end.
+  #
+  # ```rain
+  # d = Deque.of([1])
+  # d << 2
+  # d # => Deque{1, 2}
+  # ```
+  def <<(own value : T)
+    push!(value)
+  end
+
+  # Adds a value at the start.
+  #
+  # ```rain
+  # d = Deque.of([2])
+  # d.unshift!(1)
+  # d # => Deque{1, 2}
+  # ```
+  def unshift!(own value : T)
+    grow!(@size + 1) if @size == @buf.size
+    @start = slot_before(@start)
+    @buf[@start] = value
+    @size += 1
+  end
+
+  # Removes and returns the last element, or nil if it's empty.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # d.pop! # => 2
+  # d # => Deque{1}
+  # ```
+  def pop! : T?
+    return nil if @size == 0
+    @size -= 1
+    @buf[wrap(@start + @size)].take!
+  end
+
+  # Drops the last `count` elements, or all of them if there are fewer.
+  # Panics if `count` is negative.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3])
+  # d.pop!(2)
+  # d # => Deque{1}
+  # ```
+  def pop!(count : Int64)
+    panic("can't pop a negative count: #{count}") if count < 0
+    n = count < @size ? count : @size
+    while n > 0
+      @size -= 1
+      @buf[wrap(@start + @size)] = nil
+      n -= 1
+    end
+  end
+
+  # Removes and returns the first element, or nil if it's empty.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # d.shift! # => 1
+  # d # => Deque{2}
+  # ```
+  def shift! : T?
+    return nil if @size == 0
+    slot = @start
+    @start = wrap(slot + 1)
+    @size -= 1
+    @buf[slot].take!
+  end
+
+  # Drops the first `count` elements, or all of them if there are fewer.
+  # Panics if `count` is negative.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3])
+  # d.shift!(2)
+  # d # => Deque{3}
+  # ```
+  def shift!(count : Int64)
+    panic("can't shift a negative count: #{count}") if count < 0
+    n = count < @size ? count : @size
+    while n > 0
+      @buf[@start] = nil
+      @start = wrap(@start + 1)
+      @size -= 1
+      n -= 1
+    end
+  end
+
+  # Inserts a value before `index`, which may be the size. It moves the
+  # elements before or after that place, whichever are fewer. Panics if
+  # `index` is out of range.
+  #
+  # ```rain
+  # d = Deque.of([1, 3])
+  # d.insert!(1, 2)
+  # d # => Deque{1, 2, 3}
+  # ```
+  def insert!(index : Int64, own value : T)
+    out_of_range(index) if index < 0 || index > @size
+    # The new value goes in at the nearer end, then trades places with one
+    # neighbour after another.
+    if index < @size - index
+      unshift!(value)
+      i = 0
+      while i < index
+        exchange!(i, i + 1)
+        i += 1
+      end
+    else
+      push!(value)
+      i = @size - 1
+      while i > index
+        exchange!(i, i - 1)
+        i -= 1
+      end
+    end
+  end
+
+  # Removes and returns the element at `index`. It moves the elements
+  # before or after it, whichever are fewer. Panics if `index` is out of
+  # range.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3])
+  # d.delete_at!(1) # => 2
+  # d # => Deque{1, 3}
+  # ```
+  def delete_at!(index : Int64) : T
+    out_of_range(index) if index < 0 || index >= @size
+    i = index
+    if index < @size - index
+      while i > 0
+        exchange!(i, i - 1)
+        i -= 1
+      end
+      slot = @start
+      @start = wrap(slot + 1)
+    else
+      while i < @size - 1
+        exchange!(i, i + 1)
+        i += 1
+      end
+      slot = wrap(@start + i)
+    end
+    @size -= 1
+    take_slot!(slot)
+  end
+
+  # Removes every element equal to `value`, and says whether there was one.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 1])
+  # d.delete!(1) # => true
+  # d # => Deque{2}
+  # ```
+  def delete!(value : T) : Bool forall T : Equatable
+    before = @size
+    reject! { |x| x == value }
+    @size < before
+  end
+
+  # Keeps the elements the block is true for, in order, and drops the rest.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3, 4])
+  # d.select! { |x| x.even? }
+  # d # => Deque{2, 4}
+  # ```
+  def select!(& : T -> Bool)
+    # Elements to keep trade places with those to drop, which gather behind
+    # them. So every slot in use holds an element whenever the block runs,
+    # and a block that panics leaves a whole deque.
+    kept = 0
+    i = 0
+    while i < @size
+      keep = false
+      lend(i) { |x| keep = yield(x) }
+      if keep
+        exchange!(kept, i) if kept < i
+        kept += 1
+      end
+      i += 1
+    end
+    pop!(@size - kept)
+  end
+
+  # Drops the elements the block is true for and keeps the rest, in order.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3, 4])
+  # d.reject! { |x| x.even? }
+  # d # => Deque{1, 3}
+  # ```
+  def reject!(& : T -> Bool)
+    select! { |x| !yield(x) }
+  end
+
+  # Drops every element. The capacity stays.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # d.clear!
+  # d.empty? # => true
+  # ```
+  def clear!
+    pop!(@size)
+    @start = 0
+  end
+
+  # Exchanges the elements at `i` and `j`. Panics if either is out of range.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3])
+  # d.swap!(0, 2)
+  # d # => Deque{3, 2, 1}
+  # ```
+  def swap!(i : Int64, j : Int64)
+    @buf.swap!(slot_at(i), slot_at(j))
+  end
+
+  # Moves the first `count` elements to the end, in order; a negative count
+  # moves that many from the end to the start. It may be larger than the
+  # size: turning by the size changes nothing.
+  #
+  # ```rain
+  # d = Deque.of([1, 2, 3, 4])
+  # d.rotate!
+  # d # => Deque{2, 3, 4, 1}
+  # d.rotate!(-2)
+  # d # => Deque{4, 1, 2, 3}
+  # ```
+  def rotate!(count : Int64 = 1)
+    return if @size == 0
+    n = count % @size
+    if @size == @buf.size
+      # With no free slot between the ends, only the start has to move.
+      @start = wrap(@start + n)
+    elsif n <= @size - n
+      while n > 0
+        @buf.swap!(@start, wrap(@start + @size))
+        @start = wrap(@start + 1)
+        n -= 1
+      end
+    else
+      n = @size - n
+      while n > 0
+        @start = slot_before(@start)
+        @buf.swap!(@start, wrap(@start + @size))
+        n -= 1
+      end
+    end
+  end
+
+  # Moves every element of an array to the end.
+  #
+  # ```rain
+  # d = Deque.of([1])
+  # d.concat!([2, 3])
+  # d # => Deque{1, 2, 3}
+  # ```
+  def concat!(own other : Array(T))
+    added = other.size
+    reserve!(@size + added)
+    # From the last to the first, since an array gives its elements up from
+    # the end.
+    i = @size + added
+    @size = i
+    while added > 0
+      i -= 1
+      @buf[wrap(@start + i)] = other.pop!
+      added -= 1
+    end
+  end
+
+  # Makes room for `capacity` elements in all, those it holds included. It
+  # may make more, so that adding a little room again and again stays
+  # cheap, and never less than there is. Panics if `capacity` is negative.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # d.reserve!(50)
+  # d.capacity >= 50 # => true
+  # ```
+  def reserve!(capacity : Int64)
+    panic("negative deque capacity: #{capacity}") if capacity < 0
+    grow!(capacity) if capacity > @buf.size
+  end
+
+  # Runs the block with each element, lent, from the first to the last.
+  #
+  # ```rain
+  # total = 0
+  # Deque.of([1, 2, 3]).each { |x| total += x }
+  # total # => 6
+  # ```
+  def each(& : T -> Nil)
+    each_index { |i| lend(i) { |x| yield x } }
+  end
+
+  # Runs the block with each element, lent, and its index.
+  #
+  # ```rain
+  # out = [] of Int64
+  # Deque.of([10, 20]).each_with_index { |x, i| out << x + i }
+  # out # => [10, 21]
+  # ```
+  def each_with_index(& : (T, Int64) -> Nil)
+    each_index { |i| lend(i) { |x| yield(x, i) } }
+  end
+
+  # Runs the block with each index, from 0.
+  #
+  # ```rain
+  # out = [] of Int64
+  # Deque.of(["a", "b"]).each_index { |i| out << i }
+  # out # => [0, 1]
+  # ```
+  def each_index(& : Int64 -> Nil)
+    i = 0
+    while i < @size
+      yield i
+      i += 1
+    end
+  end
+
+  # Runs the block with each element, lent, from the last to the first.
+  #
+  # ```rain
+  # out = [] of Int64
+  # Deque.of([1, 2, 3]).reverse_each { |x| out << x }
+  # out # => [3, 2, 1]
+  # ```
+  def reverse_each(& : T -> Nil)
+    i = @size - 1
+    while i >= 0
+      lend(i) { |x| yield x }
+      i -= 1
+    end
+  end
+
+  # The elements as an array, moved. The deque is used up.
+  #
+  # ```rain
+  # Deque.of(["a", "b"]).into_a # => ["a", "b"]
+  # ```
+  def into_a : Array(T)
+    out = [] of T
+    each_index { |i| out << take_slot!(wrap(@start + i)) }
+    out
+  end
+
+  # An iterator that owns the elements and moves them out one by one, from
+  # the first to the last. The deque is used up.
+  #
+  # ```rain
+  # it = Deque.of(["a", "b"]).into_iter
+  # it.next! # => "a"
+  # ```
+  def into_iter : ArrayIntoIterator(T)
+    into_a.into_iter
+  end
+
+  # The elements as an array, cloned.
+  #
+  # ```rain
+  # Deque.of([1, 2]).to_a # => [1, 2]
+  # ```
+  def to_a : Array(T) forall T : Clone
+    map { |x| x.clone }
+  end
+
+  # A copy of the first element, or nil if it's empty.
+  #
+  # ```rain
+  # Deque.of([4, 5]).first # => 4
+  # ```
+  def first : T? forall T : Clone
+    @size == 0 ? nil : @buf[@start].clone
+  end
+
+  # A copy of the last element, or nil if it's empty.
+  #
+  # ```rain
+  # Deque.of([4, 5]).last # => 5
+  # ```
+  def last : T? forall T : Clone
+    @size == 0 ? nil : @buf[wrap(@start + @size - 1)].clone
+  end
+
+  # Whether it holds an element equal to `value`.
+  #
+  # ```rain
+  # Deque.of([1, 2]).includes?(2) # => true
+  # ```
+  def includes?(value : T) : Bool forall T : Equatable
+    any? { |x| x == value }
+  end
+
+  # The index of the first element equal to `value`, or nil.
+  #
+  # ```rain
+  # Deque.of(["a", "b"]).index("b") # => 1
+  # ```
+  def index(value : T) : Int64? forall T : Equatable
+    index { |x| x == value }
+  end
+
+  # The index of the first element the block is true for, or nil.
+  #
+  # ```rain
+  # Deque.of([5, 6, 7]).index { |x| x > 5 } # => 1
+  # ```
+  def index(& : T -> Bool) : Int64?
+    each_with_index { |x, i| return i if yield(x) }
+    nil
+  end
+
+  # How many elements the block is true for.
+  #
+  # ```rain
+  # Deque.of([1, 2, 3, 4]).count { |x| x.even? } # => 2
+  # ```
+  def count(& : T -> Bool) : Int64
+    n = 0
+    each { |x| n += 1 if yield(x) }
+    n
+  end
+
+  # Whether the block is true for any element.
+  #
+  # ```rain
+  # Deque.of([1, 2]).any? { |x| x > 1 } # => true
+  # ```
+  def any?(& : T -> Bool) : Bool
+    each { |x| return true if yield(x) }
+    false
+  end
+
+  # Whether the block is true for every element.
+  #
+  # ```rain
+  # Deque.of([1, 2]).all? { |x| x > 1 } # => false
+  # ```
+  def all?(& : T -> Bool) : Bool
+    each { |x| return false unless yield(x) }
+    true
+  end
+
+  # An array of the block's values for each element.
+  #
+  # ```rain
+  # Deque.of([1, 2]).map { |x| x * 10 } # => [10, 20]
+  # ```
+  def map(& : T -> U) : Array(U) forall U
+    out = [] of U
+    each { |x| out << yield(x) }
+    out
+  end
+
+  # Whether both have the same size and the block is true for every element
+  # and the one at the same index of `other`.
+  #
+  # ```rain
+  # words = Deque.of(["a", "bc"])
+  # words.equals?(Deque.of([1, 2])) { |w, n| w.size == n } # => true
+  # ```
+  def equals?(other : Deque(U), & : (T, U) -> Bool) : Bool forall U
+    return false if @size != other.size
+    each_with_index do |x, i|
+      other.lend(i) { |y| return false unless yield(x, y) }
+    end
+    true
+  end
+
+  # Whether both have the same size and equal elements in order.
+  #
+  # ```rain
+  # Deque.of([1, 2]) == Deque.of([1, 2]) # => true
+  # ```
+  def ==(other : Deque(T)) : Bool forall T : Equatable
+    equals?(other) { |x, y| x == y }
+  end
+
+  # Whether they differ in size or in any element.
+  #
+  # ```rain
+  # Deque.of([1]) != Deque.of([2]) # => true
+  # ```
+  def !=(other : Deque(T)) : Bool forall T : Equatable
+    !(self == other)
+  end
+
+  # Adds the size and the elements to `h`.
+  #
+  # ```rain
+  # h = Hasher.start
+  # Deque.of([1, 2]).hash(mut h)
+  # h.value == Deque.of([1, 2]).hash # => true
+  # ```
+  def hash(mut h : Hasher) forall T : Hashable
+    h.write!(@size)
+    each { |x| x.hash(mut h) }
+  end
+
+  # The hash of the elements: equal deques have equal hashes.
+  #
+  # ```rain
+  # Deque.of([1, 2]).hash == Deque.of([1, 2]).hash # => true
+  # ```
+  def hash : Int64 forall T : Hashable
+    h = Hasher.start
+    hash(mut h)
+    h.value
+  end
+
+  # A deque of copies of the elements, with no more capacity than it needs.
+  #
+  # ```rain
+  # d = Deque.of([1, 2])
+  # e = d.clone
+  # e.push!(3)
+  # d # => Deque{1, 2}
+  # ```
+  def clone : Deque(T) forall T : Clone
+    # The run up to the last slot, then the one from slot 0.
+    buf = @buf[@start, @size]
+    buf.concat!(@buf[0, @size - buf.size])
+    Deque(T).new(buf: buf, size: @size)
+  end
+
+  # The elements of both, cloned, this deque's first.
+  #
+  # ```rain
+  # Deque.of([1, 2]) + Deque.of([3]) # => Deque{1, 2, 3}
+  # ```
+  def +(other : Deque(T)) : Deque(T) forall T : Clone
+    out = Deque(T).with_capacity(@size + other.size)
+    each { |x| out.push!(x.clone) }
+    other.each { |x| out.push!(x.clone) }
+    out
+  end
+
+  # The elements, each written like Rain code.
+  #
+  # ```rain
+  # Deque.of(["a", "b"]).inspect # => "Deque{\"a\", \"b\"}"
+  # ```
+  def inspect : String forall T : Inspectable
+    out = "Deque{"
+    each_with_index do |x, i|
+      out << ", " if i > 0
+      out << x.inspect
+    end
+    out << "}"
+    out
+  end
+
+  # The same as `inspect`.
+  #
+  # ```rain
+  # Deque.of([1, 2, 3]).to_s # => "Deque{1, 2, 3}"
+  # ```
+  def to_s : String forall T : Inspectable
+    inspect
+  end
+
+  # Runs the block with the element at `index`, lent. Every method that
+  # reads elements it can't clone does it here.
+  private(drop) def lend(index : Int64, & : T -> Nil)
+    yield self[index]
+  end
+
+  # The slot of the element at `index`. Panics if it's out of range.
+  private def slot_at(index : Int64) : Int64
+    out_of_range(index) if index < 0 || index >= @size
+    wrap(@start + index)
+  end
+
+  # The slot of the element at `index`, or -1 if it's out of range.
+  private def find_slot(index : Int64) : Int64
+    index < 0 || index >= @size ? -1 : wrap(@start + index)
+  end
+
+  private def out_of_range(index : Int64)
+    panic("index #{index} is out of range for a deque of size #{@size}")
+  end
+
+  # The slot for a number counted on past the last slot, up to once round.
+  private def wrap(slot : Int64) : Int64
+    slot < @buf.size ? slot : slot - @buf.size
+  end
+
+  # The slot before `slot`, the last one for slot 0.
+  private def slot_before(slot : Int64) : Int64
+    slot == 0 ? @buf.size - 1 : slot - 1
+  end
+
+  # Exchanges two slots by index. The caller knows both are in use.
+  private def exchange!(i : Int64, j : Int64) : Nil
+    @buf.swap!(wrap(@start + i), wrap(@start + j))
+  end
+
+  # Adds slots, at least up to `capacity` in all and at least doubling.
+  private def grow!(capacity : Int64) : Nil
+    panic("a deque can't hold #{capacity} elements") if capacity > MAX_CAPACITY
+    old = @buf.size
+    grown = capacity > old * 2 ? capacity : old * 2
+    while @buf.size < grown
+      @buf << nil
+    end
+    # The new slots follow the last one. If the elements ran on from there
+    # to slot 0, those before the gap move to its far side, last first, so
+    # that each goes into a free slot.
+    if @start + @size > old
+      from = old - 1
+      to = grown - 1
+      while from >= @start
+        @buf.swap!(from, to)
+        from -= 1
+        to -= 1
+      end
+      @start = to + 1
+    end
+  end
+end
+
+# An iterator over a deque's elements, from the first to the last: what
+# `each` without a block gives. `next!` gives copies.
+#
+# ```rain
+# Deque.of([1, 2, 3]).each.select { |x| x.odd? }.to_a # => [1, 3]
+# ```
+struct DequeIterator(T)
+  include Iterator(T)
+  private(drop) new
+  @deque : Deque(T)
+  # The index of the element `next!` gives.
+  @index : Int64
+
+  # A copy of the next element, or nil after the last.
+  #
+  # ```rain
+  # Deque.of([7, 8]).each.next! # => 7
+  # ```
+  def next! : T? forall T : Clone
+    return nil if @index >= @deque.size
+    @index += 1
+    @deque[@index - 1].clone
+  end
+
+  # Runs the block with each element left, lent.
+  #
+  # ```rain
+  # total = 0
+  # Deque.of([1, 2, 3]).each.each { |x| total += x }
+  # total # => 6
+  # ```
+  def each(& : T -> Nil)
+    while @index < @deque.size
+      i = @index
+      @index += 1
+      @deque.lend(i) { |x| yield x }
+    end
+  end
+end

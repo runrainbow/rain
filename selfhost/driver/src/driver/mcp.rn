@@ -1,0 +1,1250 @@
+# crates/driver/src/mcp.rs: `rain mcp`, Rain's agent tools over the Model
+# Context Protocol on stdin and stdout (docs/mcp.md). Each tool call runs
+# this same `rain` binary as `rain COMMAND ... --format=json` in the
+# drop's folder and returns what it printed, byte for byte; the `dev_`
+# tools send one request to the drop's `rain dev --api` instead. Both
+# eras of MCP are served (`_meta` naming 2026-07-28, or `initialize`).
+#
+# How the port differs:
+# - Rust's threads are fibers: the main one reads stdin (waiting until
+#   it's readable, then reading what's there, so the others run
+#   meanwhile), and each tool call runs in a detached fiber. The calls in
+#   progress are a `Shared` map from their id's JSON text to whether they
+#   were cancelled; the four slots are a `Shared` counter.
+# - A child's output is read from its pipes in the call's own loop
+#   (they're non-blocking), and its exit asked without waiting
+#   (`Os.process_wait`), every 5 ms; Rust waits on reader threads. The
+#   child is started with `detach` (`setsid`): a session of its own is a
+#   process group of its own, as Rust's `process_group(0)` makes.
+# - Each message is printed and flushed (`STDOUT.flush`), so it shows at
+#   once though other fibers are working; output is written under one
+#   lock, so a message is never split.
+# - `.rain`'s and `dev-api.json`'s owner is read with `lstat` through a C
+#   import (cache_trim.rn's), at `st_uid`'s offset for macOS or Linux
+#   (PORTING.md gap 44: `File::Info` has no owner).
+# - A panic in a tool call is caught with `call_catching` (SPEC §7) and
+#   answered "rain mcp failed while running this tool", as Rust's
+#   `catch_unwind` does.
+# - The tools' texts are generated from the Rust compiler (mcp_tools.rn).
+require "diagnostics"
+require "syntax"
+require "./mcp_json"
+require "./mcp_tools"
+require "./paths"
+require "./lock"
+require "./sys"
+require "./cache_trim"
+require "./native"
+require "./query"
+require "llvm"
+require "./help"
+
+# What a tool call runs (Rust's `Invocation`): `rain ARGV`, or (with
+# `dev`) a request to the drop's `rain dev --api`.
+struct McpInvocation
+  property argv : Array(String) = [] of String
+  property dev : Bool = false
+  property method : String = ""
+  property path : String = ""
+  property body : McpJson? = nil
+end
+
+# `rain mcp`'s server (Rust's `Server`).
+struct McpServer
+  property root : String
+  property exe : String
+  property allow_writes : Bool
+  # Seconds; 0 for none.
+  property timeout : Int64
+  # Tool calls in progress, by their id's JSON text: 1 when cancelled.
+  property running : Shared(Hash(String, Int64)) = Shared.new({} of String => Int64)
+  # How many tool calls are running a command.
+  property slots : Shared(Atomic(Int64)) = Shared.new(Atomic(Int64).new(0_i64))
+
+  # Another handle to the same server.
+  def share : McpServer = McpServer.new(root: @root, exe: @exe, allow_writes: @allow_writes, timeout: @timeout, running: @running.share, slots: @slots.share)
+
+  # Whether call `key` was cancelled (or is no longer running).
+  def cancelled?(key : String) : Bool
+    if v = @running.borrow[key]?
+      return v != 0
+    end
+    true
+  end
+end
+
+# A call's wait for its answer (Rust's `Waiting`): cancellation,
+# `--timeout` and progress.
+struct McpWaiting
+  property shown : String
+  property progress : McpJson? = nil
+  property start : Int64
+  # Nanoseconds after `start` the next progress is due.
+  property next_progress : Int64 = 2000000000_i64
+  property reported : Int64 = 0
+end
+
+# mcp.rs's functions.
+module Mcp
+  MODERN = "2026-07-28"
+  PARSE_ERROR = -32700_i64
+  INVALID_REQUEST = -32600_i64
+  METHOD_NOT_FOUND = -32601_i64
+  INVALID_PARAMS = -32602_i64
+  INTERNAL_ERROR = -32603_i64
+  UNSUPPORTED_VERSION = -32022_i64
+  # A longer message is answered with a parse error and skipped.
+  MAX_LINE = 16777216_i64
+  # Tool calls running at once.
+  MAX_CALLS = 4_i64
+  # Nanoseconds between progress notes.
+  PROGRESS_EVERY = 2000000000_i64
+
+  # The versions served after `initialize`, newest first.
+  def self.legacy : Array(String) = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+  # `rain mcp [PATH] [--allow-writes] [--timeout SECS]`: serves until
+  # stdin closes.
+  def self.serve(path : String, allow_writes : Bool, timeout : Int64) : Int64
+    found = Mcp.find_root(path)
+    if found.is_a?(QueryError)
+      STDERR.puts("error: #{found.message}")
+      return 1
+    end
+    exe = Process.executable_path
+    if exe.nil?
+      STDERR.puts("error: can't find the rain binary to run tools with")
+      return 1
+    end
+    server = McpServer.new(root: found, exe: exe, allow_writes: allow_writes, timeout: timeout)
+    buf = [] of UInt8
+    skipping = false
+    while true
+      _ = Net.wait_readable(0)
+      data = Os.pipe_read(0, 65536)
+      break if data.empty? && Os.error != -2
+      data.each do |b|
+        if b == 10_u8
+          if skipping
+            skipping = false
+          else
+            Mcp.line(server, buf)
+          end
+          buf = [] of UInt8
+        elsif !skipping
+          buf << b
+          if buf.size > Mcp::MAX_LINE
+            Mcp.send(Mcp.error(McpJson::Null, Mcp::PARSE_ERROR, "message longer than 16 MiB"))
+            buf = [] of UInt8
+            skipping = true
+          end
+        end
+      end
+    end
+    # The last line, with no newline after it.
+    Mcp.line(server, buf) if !buf.empty? && !skipping
+    # stdin closed: stop what's still running.
+    running = server.running.borrow.size
+    if running > 0
+      s = running == 1 ? "" : "s"
+      STDERR.puts("rain mcp: stdin closed, so #{running} tool call#{s} still running were stopped without an answer")
+    end
+    keys = [] of String
+    server.running.borrow.each { |k, _| keys << k }
+    keys.each { |k| server.running.borrow_mut[k] = 1 }
+    while server.running.borrow.size > 0
+      _ = sleep(5.milliseconds)
+    end
+    0
+  end
+
+  # One line of stdin, without its line ending.
+  private def self.line(server : McpServer, bytes : Array(UInt8)) : Nil
+    b = bytes.clone
+    _ = b.pop! if !b.empty? && b[b.size - 1] == 13_u8
+    Mcp.handle(server, String.from_bytes(b))
+  end
+
+  # The drop's folder, with every symlink resolved.
+  def self.find_root(start : String) : String | QueryError
+    full = Paths.canonicalize(start)
+    if full.nil?
+      info = File.info(start)
+      why = "no such file"
+      why = Paths.io_reason(info) if info.is_a?(IoError)
+      return QueryError.new("#{Paths.display(start)}: #{why}")
+    end
+    dir = full
+    if !Paths.dir?(dir)
+      if p = Paths.parent(dir)
+        dir = p
+      end
+    end
+    cur = dir
+    while true
+      return cur if Paths.file?(Paths.join(cur, "rain.yml"))
+      up = Paths.parent(cur)
+      break if up.nil? || cur == "/"
+      # `up` is narrowed to a `String` here (PORTING.md gap 25).
+      cur = up.empty? ? "/" : up
+    end
+    dir
+  end
+
+  # Writes one message as a line of stdout.
+  def self.send(message : McpJson) : Nil
+    print message.to_s + "\n"
+    STDOUT.flush
+  end
+
+  # A JSON-RPC error.
+  def self.error(id : McpJson, code : Int64, message : String) : McpJson
+    McpJson::Obj([{"jsonrpc", McpJson.s("2.0")}, {"id", id.clone}, {"error", McpJson::Obj([{"code", McpJson.int(code)}, {"message", McpJson.s(message)}])}])
+  end
+
+  # A JSON-RPC result.
+  def self.reply(id : McpJson, result : McpJson) : McpJson
+    McpJson::Obj([{"jsonrpc", McpJson.s("2.0")}, {"id", id.clone}, {"result", result.clone}])
+  end
+
+  # A text block.
+  def self.text(s : String) : McpJson = McpJson::Obj([{"type", McpJson.s("text")}, {"text", McpJson.s(s)}])
+
+  # The first line of a failing call's stderr block.
+  #
+  # ```rain
+  # Mcp.stderr_label("check") # => "stderr of rain check:"
+  # ```
+  def self.stderr_label(command : String) : String
+    return "stderr of rain test (includes what the drop's tests printed):" if command == "test"
+    "stderr of rain #{command}:"
+  end
+
+  # A tool call's result with one text: a refusal or a bad argument.
+  def self.tool_error(message : String) : McpJson
+    McpJson::Obj([{"content", McpJson::Arr([Mcp.text(message)])}, {"isError", McpJson::Boolean(true)}])
+  end
+
+  # Answers one message.
+  def self.handle(server : McpServer, line : String) : Nil
+    blank = true
+    line.each_byte { |b| blank = false if b != 32_u8 && b != 9_u8 && b != 10_u8 && b != 13_u8 && b != 12_u8 }
+    return if blank
+    parsed = McpJsonParser.parse(line)
+    if parsed.is_a?(McpJsonError)
+      Mcp.send(Mcp.error(McpJson::Null, Mcp::PARSE_ERROR, "parse error: #{parsed.message}"))
+      return
+    end
+    message = parsed
+    if message.array?
+      Mcp.send(Mcp.error(McpJson::Null, Mcp::INVALID_REQUEST, "batches aren't supported: send one message per line"))
+      return
+    end
+    if !message.object?
+      Mcp.send(Mcp.error(McpJson::Null, Mcp::INVALID_REQUEST, "a message is a JSON object"))
+      return
+    end
+    id = message.get("id")
+    id_ok = false
+    reply_id = McpJson::Null
+    if i = id
+      id_ok = !i.str.nil? || i.integer?
+      reply_id = i.clone if id_ok
+    end
+    jsonrpc_ok = false
+    if j = message.get("jsonrpc")
+      jsonrpc_ok = j.str?("2.0")
+    end
+    if !jsonrpc_ok
+      Mcp.send(Mcp.error(reply_id, Mcp::INVALID_REQUEST, "\"jsonrpc\" must be \"2.0\""))
+      return
+    end
+    method = ""
+    if m = message.get("method")
+      if s = m.str
+        method = s
+      else
+        Mcp.send(Mcp.error(reply_id, Mcp::INVALID_REQUEST, "\"method\" must be a string"))
+        return
+      end
+    else
+      # A response: this server sends no requests, so it's ignored.
+      return if message.has?("result") || message.has?("error")
+      Mcp.send(Mcp.error(reply_id, Mcp::INVALID_REQUEST, "no \"method\""))
+      return
+    end
+    params : McpJson? = McpJson::Obj([] of {String, McpJson})
+    if p = message.get("params")
+      params = p.object? ? p.clone : nil
+    end
+    if id.nil?
+      if pn = params
+        Mcp.notification(server, method, pn)
+      end
+      return
+    end
+    if !id_ok
+      Mcp.send(Mcp.error(McpJson::Null, Mcp::INVALID_REQUEST, "\"id\" must be a string or an integer"))
+      return
+    end
+    if params.nil?
+      Mcp.send(Mcp.error(reply_id, Mcp::INVALID_PARAMS, "\"params\" must be an object"))
+      return
+    end
+    # `params` is narrowed to an object here (PORTING.md gap 25).
+    pr = params.clone
+    if method == "initialize"
+      r = Mcp.initialize(server, pr)
+      if r.is_a?(String)
+        Mcp.send(Mcp.error(reply_id, Mcp::INVALID_PARAMS, r))
+      else
+        Mcp.send(Mcp.reply(reply_id, r))
+      end
+      return
+    end
+    era = Mcp.era(pr)
+    if era.is_a?(McpJson)
+      Mcp.send(McpJson.with(era, "id", reply_id))
+      return
+    end
+    modern = era == "modern"
+    result = McpJson::Obj([] of {String, McpJson})
+    if method == "ping"
+    elsif method == "server/discover" && modern
+      result = McpJson.with(Mcp.discover, "instructions", McpJson.s(McpTools.instructions(server.allow_writes)))
+    elsif method == "server/discover"
+      Mcp.send(Mcp.error(reply_id, Mcp::INVALID_PARAMS, "server/discover needs `_meta` with io.modelcontextprotocol/protocolVersion and clientCapabilities"))
+      return
+    elsif method == "tools/list"
+      result = McpJson::Obj([{"tools", McpJson::Arr(Mcp.list(server))}])
+      if modern
+        result = McpJson.with(result, "ttlMs", McpJson.int(3600000))
+        result = McpJson.with(result, "cacheScope", McpJson.s("private"))
+      end
+    elsif method == "tools/call"
+      Mcp.start_call(server, reply_id, pr, modern)
+      return
+    else
+      Mcp.send(Mcp.error(reply_id, Mcp::METHOD_NOT_FOUND, "method not found: #{method}"))
+      return
+    end
+    Mcp.send(Mcp.reply(reply_id, Mcp.finish(result, modern)))
+  end
+
+  private def self.notification(server : McpServer, method : String, params : McpJson) : Nil
+    if method == "notifications/cancelled"
+      if id = params.get("requestId")
+        key = id.to_s
+        server.running.borrow_mut[key] = 1 if server.running.borrow.has_key?(key)
+      end
+    end
+  end
+
+  # The `initialize` handshake of the versions before 2026-07-28.
+  private def self.initialize(server : McpServer, params : McpJson) : McpJson | String
+    asked = ""
+    if v = params.get("protocolVersion")
+      if s = v.str
+        asked = s
+      else
+        return "initialize needs a \"protocolVersion\""
+      end
+    else
+      return "initialize needs a \"protocolVersion\""
+    end
+    version = Mcp.legacy[0]
+    Mcp.legacy.each { |l| version = l if l == asked }
+    McpJson::Obj([
+      {"protocolVersion", McpJson.s(version)},
+      {"capabilities", McpJson::Obj([{"tools", McpJson::Obj([{"listChanged", McpJson::Boolean(false)}])}])},
+      {"serverInfo", Mcp.server_info},
+      {"instructions", McpJson.s(McpTools.instructions(server.allow_writes))},
+    ])
+  end
+
+  private def self.versions : McpJson
+    vs = [McpJson.s(Mcp::MODERN)]
+    Mcp.legacy.each { |l| vs << McpJson.s(l) }
+    McpJson::Arr(vs)
+  end
+
+  private def self.discover : McpJson
+    McpJson::Obj([
+      {"supportedVersions", Mcp.versions},
+      {"capabilities", McpJson::Obj([{"tools", McpJson::Obj([{"listChanged", McpJson::Boolean(false)}])}])},
+      {"ttlMs", McpJson.int(3600000)},
+      {"cacheScope", McpJson.s("private")},
+    ])
+  end
+
+  # `tools/list`: the tools this server offers, in a fixed order.
+  def self.list(server : McpServer) : Array(McpJson)
+    out = [] of McpJson
+    McpTools.all.each do |t|
+      if server.allow_writes || !t.writes
+        description = t.description
+        if t.name == "fix" && !server.allow_writes
+          description << "\nThis server is read-only, so only dry_run: true works here."
+        end
+        annotations = Mcp.annotations(t)
+        if t.name == "query" && server.allow_writes
+          annotations = McpJson.with(annotations, "readOnlyHint", McpJson::Boolean(false))
+          annotations = McpJson.with(annotations, "destructiveHint", McpJson::Boolean(false))
+          annotations = McpJson.with(annotations, "idempotentHint", McpJson::Boolean(true))
+        end
+        out << McpJson::Obj([
+          {"name", McpJson.s(t.name)},
+          {"title", McpJson.s(t.title)},
+          {"description", McpJson.s(description)},
+          {"inputSchema", Mcp.schema(t)},
+          {"annotations", annotations},
+        ])
+      end
+    end
+    out
+  end
+
+  # A tool's annotations.
+  def self.annotations(t : McpTool) : McpJson
+    e = [{"title", McpJson.s(t.title)}, {"readOnlyHint", McpJson::Boolean(t.read_only)}, {"openWorldHint", McpJson::Boolean(t.open_world)}]
+    if !t.read_only
+      e << {"destructiveHint", McpJson::Boolean(t.name == "fix" || t.name == "dev_eval" || t.name == "dev_rollback")}
+      e << {"idempotentHint", McpJson::Boolean(!(t.name == "test" || t.name == "dev_eval" || t.name == "dev_snapshot"))}
+    end
+    McpJson::Obj(e)
+  end
+
+  # The JSON Schema of a tool's arguments.
+  def self.schema(t : McpTool) : McpJson
+    props = [] of {String, McpJson}
+    t.props.each do |p|
+      s = [] of {String, McpJson}
+      if p.kind == "Str" || p.kind == "Path"
+        s = [{"type", McpJson.s("string")}, {"minLength", McpJson.int(1)}]
+      elsif p.kind == "Int"
+        s = [{"type", McpJson.s("integer")}, {"minimum", McpJson.int(p.min)}]
+      elsif p.kind == "Bool"
+        s = [{"type", McpJson.s("boolean")}]
+      elsif p.kind == "OneOf"
+        vs = [] of McpJson
+        p.values.each { |v| vs << McpJson.s(v) }
+        s = [{"type", McpJson.s("string")}, {"enum", McpJson::Arr(vs)}]
+      else
+        s = [{"type", McpJson.s("array")}, {"items", McpJson::Obj([{"type", McpJson.s("string")}, {"minLength", McpJson.int(1)}])}, {"minItems", McpJson.int(1)}]
+      end
+      s << {"description", McpJson.s(p.description)}
+      props << {p.name, McpJson::Obj(s)}
+    end
+    req = [] of McpJson
+    t.required.each { |r| req << McpJson.s(r) }
+    McpJson::Obj([{"type", McpJson.s("object")}, {"properties", McpJson::Obj(props)}, {"required", McpJson::Arr(req)}, {"additionalProperties", McpJson::Boolean(false)}])
+  end
+
+  # Adds what a 2026-07-28 result carries.
+  def self.finish(result : McpJson, modern : Bool) : McpJson
+    return result.clone if !modern
+    r = McpJson.with(result, "resultType", McpJson.s("complete"))
+    McpJson.with(r, "_meta", McpJson::Obj([{"io.modelcontextprotocol/serverInfo", Mcp.server_info}]))
+  end
+
+  # The server's name and version.
+  def self.server_info : McpJson = McpJson::Obj([{"name", McpJson.s("rain")}, {"title", McpJson.s("Rain")}, {"version", McpJson.s(Help::NUMBER)}])
+
+  # Which era a request is served by ("modern" or "legacy"), or the error
+  # that refuses it.
+  def self.era(params : McpJson) : String | McpJson
+    meta = params.get("_meta")
+    return "legacy" if meta.nil?
+    m = meta.clone
+    return "legacy" if !m.object?
+    version = m.get("io.modelcontextprotocol/protocolVersion")
+    return "legacy" if version.nil?
+    v = version.clone
+    if !v.str?(Mcp::MODERN)
+      return McpJson::Obj([
+        {"jsonrpc", McpJson.s("2.0")},
+        {"id", McpJson::Null},
+        {"error", McpJson::Obj([{"code", McpJson.int(Mcp::UNSUPPORTED_VERSION)}, {"message", McpJson.s("Unsupported protocol version")}, {"data", McpJson::Obj([{"supported", Mcp.versions}, {"requested", v}])}])},
+      ])
+    end
+    caps_ok = false
+    if c = m.get("io.modelcontextprotocol/clientCapabilities")
+      caps_ok = c.object?
+    end
+    if !caps_ok
+      return Mcp.error(McpJson::Null, Mcp::INVALID_PARAMS, "`_meta` needs io.modelcontextprotocol/clientCapabilities (an object)")
+    end
+    "modern"
+  end
+
+  # The tool named `name`, or nil.
+  def self.tool(name : String) : McpTool?
+    McpTools.all.each { |t| return t.clone if t.name == name }
+    nil
+  end
+
+  # Starts a tool call in a fiber of its own.
+  private def self.start_call(server : McpServer, id : McpJson, params : McpJson, modern : Bool) : Nil
+    name = ""
+    if n = params.get("name")
+      if s = n.str
+        name = s
+      end
+    end
+    if name.empty? && !Mcp.name_given?(params)
+      Mcp.send(Mcp.error(id, Mcp::INVALID_PARAMS, "tools/call needs the tool's \"name\""))
+      return
+    end
+    found = Mcp.tool(name)
+    if found.nil?
+      Mcp.send(Mcp.error(id, Mcp::INVALID_PARAMS, "Unknown tool: #{name}"))
+      return
+    end
+    tool = found
+    args = McpJson::Obj([] of {String, McpJson})
+    if a = params.get("arguments")
+      if a.object?
+        args = a.clone
+      elsif !a.null?
+        Mcp.send(Mcp.error(id, Mcp::INVALID_PARAMS, "\"arguments\" must be an object"))
+        return
+      end
+    end
+    progress : McpJson? = nil
+    if meta = params.get("_meta")
+      if t = meta.get("progressToken")
+        progress = t.clone if !t.str.nil? || t.integer?
+      end
+    end
+    key = id.to_s
+    if server.running.borrow.has_key?(key)
+      Mcp.send(Mcp.error(id, Mcp::INVALID_REQUEST, "a call with this id is still running; give each request its own id"))
+      return
+    end
+    server.running.borrow_mut[key] = 0
+    srv = server.share
+    reply_id = id.clone
+    spawn_detached do
+      # A panic in the tool is caught (SPEC §7, `call_catching`) and
+      # answered, as Rust's `catch_unwind` does.
+      srv_copy = srv.share
+      key_copy = key
+      run = ->{ Mcp.call_tool(srv_copy, tool, args, key_copy, progress) }
+      result = run.call_catching
+      cancelled = srv.cancelled?(key)
+      _ = srv.running.borrow_mut.delete!(key)
+      if !cancelled
+        if result.is_a?(Panic)
+          Mcp.send(Mcp.error(reply_id, Mcp::INTERNAL_ERROR, "rain mcp failed while running this tool"))
+        elsif r = result
+          Mcp.send(Mcp.reply(reply_id, Mcp.finish(r, modern)))
+        end
+      end
+      nil
+    end
+  end
+
+  # Whether `params` names a tool as a string.
+  private def self.name_given?(params : McpJson) : Bool
+    if n = params.get("name")
+      return !n.str.nil?
+    end
+    false
+  end
+
+  # Runs a tool: nil when it was cancelled.
+  def self.call_tool(server : McpServer, tool : McpTool, given : McpJson, key : String, progress : McpJson?) : McpJson?
+    if tool.writes && !server.allow_writes
+      return Mcp.tool_error("`#{tool.name}` #{tool.why_writes}, so this server only offers it when started as `rain mcp --allow-writes`; it was started read-only. Ask the user to restart it with --allow-writes if you need it.")
+    end
+    # `null` is taken as leaving the argument out.
+    kept = [] of {String, McpJson}
+    given.entries.each { |e| kept << e.clone if !e[1].null? }
+    args = McpJson::Obj(kept)
+    if why = Mcp.validate(tool, args)
+      return Mcp.tool_error(why)
+    end
+    inv = Mcp.invoke(server, tool.name, args)
+    return Mcp.tool_error(inv) if inv.is_a?(String)
+    # Wait for a turn to run a command.
+    while true
+      return nil if server.cancelled?(key)
+      if server.slots.borrow.get < Mcp::MAX_CALLS
+        _ = server.slots.borrow.add(1)
+        break
+      end
+      _ = sleep(50.milliseconds)
+    end
+    result : McpJson? = nil
+    if inv.dev
+      result = Mcp.dev_request(server, inv.method, inv.path, inv.body, key, progress)
+    else
+      result = Mcp.run(server, inv.argv, key, progress)
+    end
+    _ = server.slots.borrow.sub(1)
+    if tool.name == "ripple" && Mcp.flag(args, "check")
+      if r = result
+        return Mcp.ripple_check(r)
+      end
+    end
+    result
+  end
+
+  # Argument `k`'s text.
+  def self.str_arg(args : McpJson, k : String) : String?
+    if v = args.get(k)
+      return v.str
+    end
+    nil
+  end
+
+  # Argument `k` as a flag.
+  def self.flag(args : McpJson, k : String) : Bool
+    if v = args.get(k)
+      return v.bool == true
+    end
+    false
+  end
+
+  # Argument `k`, a whole number, as text.
+  def self.int_arg(args : McpJson, k : String) : String?
+    if v = args.get(k)
+      return v.u64_text
+    end
+    nil
+  end
+
+  # Checks arguments against the tool's properties: why they don't fit,
+  # or nil.
+  def self.validate(tool : McpTool, args : McpJson) : String?
+    names = [] of String
+    tool.props.each { |p| names << "`#{p.name}`" }
+    entries = args.entries
+    McpJson.sorted_keys(entries).each do |i|
+      k = entries[i][0]
+      v = entries[i][1].clone
+      found : McpProp? = nil
+      tool.props.each { |p| found = p.clone if found.nil? && p.name == k }
+      if found.nil?
+        return "`#{tool.name}` takes no arguments (got `#{k}`)" if tool.props.empty?
+        return "unknown argument `#{k}`; `#{tool.name}` takes #{names.join(", ")}"
+      end
+      if true
+        p = found
+        if !Mcp.fits?(p, v)
+          want = "a non-empty string"
+          if p.kind == "Int"
+            want = "a whole number, #{p.min} or more"
+          elsif p.kind == "Bool"
+            want = "true or false"
+          elsif p.kind == "OneOf"
+            want = "one of #{p.values.join(", ")}"
+          elsif p.kind == "Strs"
+            want = "a non-empty list of non-empty strings"
+          end
+          return "`#{k}` must be #{want} (got #{v.to_s})"
+        end
+      end
+    end
+    tool.required.each do |r|
+      return "`#{tool.name}` needs `#{r}`" if !args.has?(r)
+    end
+    nil
+  end
+
+  private def self.fits?(p : McpProp, v : McpJson) : Bool
+    if p.kind == "Str" || p.kind == "Path"
+      if s = v.str
+        return !s.empty?
+      end
+      return false
+    end
+    if p.kind == "Int"
+      if t = v.u64_text
+        if n = t.to_u64
+          return n >= p.min.to_u64
+        end
+      end
+      return false
+    end
+    return !v.bool.nil? if p.kind == "Bool"
+    if p.kind == "OneOf"
+      if s = v.str
+        return p.values.includes?(s)
+      end
+      return false
+    end
+    return false if !v.array?
+    items = v.items
+    return false if items.empty?
+    items.each do |x|
+      if s = x.str
+        return false if s.empty?
+      else
+        return false
+      end
+    end
+    true
+  end
+
+  # The path argument `k`, checked to be inside the drop: nil when it
+  # isn't given, or the refusal.
+  def self.path_arg(server : McpServer, args : McpJson, k : String) : String? | QueryError
+    if s = Mcp.str_arg(args, k)
+      return Mcp.inside(server, k, s)
+    end
+    nil
+  end
+
+  # What a call runs, from valid arguments, or why it's refused.
+  def self.invoke(server : McpServer, name : String, a : McpJson) : McpInvocation | String
+    argv = [] of String
+    pos = [] of String
+    if name == "context"
+      argv = ["context", "--format=json"]
+      if n = Mcp.int_arg(a, "budget")
+        argv << "--budget=#{n}"
+      end
+      argv << "--prelude" if Mcp.flag(a, "prelude")
+      f = Mcp.path_arg(server, a, "file")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "check" || name == "doc" || name == "audit"
+      argv = [name.clone]
+      argv << "--brief" if name == "doc"
+      argv << "--format=json"
+      argv << "--panics" if name == "audit" && Mcp.flag(a, "panics")
+      f = Mcp.path_arg(server, a, "path")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "fix"
+      dry_run = Mcp.flag(a, "dry_run")
+      if !dry_run && !server.allow_writes
+        return "`fix` changes source files, and this server was started read-only; pass dry_run: true to see the diff, or ask the user to restart it as `rain mcp --allow-writes`"
+      end
+      argv = ["fix", "--format=json"]
+      argv << "--dry-run" if dry_run
+      argv << "--copies" if Mcp.flag(a, "copies")
+      f = Mcp.path_arg(server, a, "path")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "test"
+      argv = ["test", "--format=json"]
+      if s = Mcp.str_arg(a, "filter")
+        argv << "--filter=#{s}"
+      end
+      argv << "--affected" if Mcp.flag(a, "affected")
+      argv << "--cached" if a.has?("cached") && Mcp.flag(a, "cached")
+      argv << "--no-cache" if a.has?("cached") && !Mcp.flag(a, "cached")
+      if n = Mcp.int_arg(a, "seed")
+        argv << "--seed=#{n}"
+      end
+      argv << "--release" if Mcp.flag(a, "release")
+      f = Mcp.path_arg(server, a, "path")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "query"
+      return Mcp.query_argv(server, a)
+    elsif name == "ripple"
+      if a.has?("since") && !server.allow_writes
+        return "`since` moves the ripple list's start, and this server was started read-only; leave it out, or ask the user to restart it as `rain mcp --allow-writes`"
+      end
+      argv = ["ripple", "--format=json"]
+      argv << "--check" if Mcp.flag(a, "check")
+      sn = Mcp.path_arg(server, a, "since")
+      return sn.message.clone if sn.is_a?(QueryError)
+      argv << "--since=#{sn}" if sn.is_a?(String)
+      f = Mcp.path_arg(server, a, "path")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "ripple_done"
+      names = [] of String
+      if v = a.get("names")
+        v.items.each do |x|
+          if s = x.str
+            names << s
+          end
+        end
+      end
+      all = Mcp.flag(a, "all")
+      return "`ripple_done` needs either `names` or all: true" if names.empty? == !all
+      argv = ["ripple", "--format=json"]
+      argv << "--done-all" if all
+      names.each { |n| argv << "--done=#{n}" }
+      f = Mcp.path_arg(server, a, "path")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    elsif name == "explain"
+      argv = ["explain", "--format=json"]
+      if s = Mcp.str_arg(a, "code")
+        pos << s
+      end
+    elsif name == "dev_inspect"
+      return McpInvocation.new(dev: true, method: "GET", path: "/inspect")
+    elsif name == "dev_eval"
+      code = ""
+      if s = Mcp.str_arg(a, "code")
+        code = s
+      end
+      body = [{"code", McpJson.s(code)}]
+      if v = a.get("frame")
+        if t = v.u64_text
+          body << {"frame", McpJson::Num(t, int: true)}
+        end
+      end
+      return McpInvocation.new(dev: true, method: "POST", path: "/eval", body: McpJson::Obj(body))
+    elsif name == "dev_snapshot"
+      return McpInvocation.new(dev: true, method: "POST", path: "/snapshot")
+    else
+      id = ""
+      if s = Mcp.str_arg(a, "id")
+        id = s
+      end
+      return McpInvocation.new(dev: true, method: "POST", path: "/rollback", body: McpJson::Obj([{"id", McpJson.s(id)}]))
+    end
+    McpInvocation.new(argv: Mcp.done(argv, pos))
+  end
+
+  # Options, then `--` and the positional arguments (Rust's `Argv::done`).
+  private def self.done(argv : Array(String), pos : Array(String)) : Array(String)
+    out = argv.clone
+    if !pos.empty?
+      out << "--"
+      pos.each { |p| out << p }
+    end
+    out
+  end
+
+  # `query`: which arguments each kind takes, and the `rain query` call.
+  def self.query_argv(server : McpServer, a : McpJson) : McpInvocation | String
+    kind = ""
+    if s = Mcp.str_arg(a, "kind")
+      kind = s
+    end
+    needs = [] of String
+    takes = [] of String
+    if kind == "signatures" || kind == "affected" || kind == "embeds"
+      takes = ["path"]
+    elsif kind == "type"
+      needs = ["file", "line", "col"]
+    elsif kind == "refs" || kind == "expand"
+      needs = ["name"]
+      takes = ["path"]
+    elsif kind == "definitions"
+      takes = ["path", "from_index"]
+    elsif kind == "dependents" || kind == "callers"
+      needs = ["name"]
+      takes = ["all", "path", "from_index"]
+    elsif kind == "changed"
+      needs = ["old"]
+      takes = ["new", "path"]
+    elsif kind == "snapshot"
+      needs = ["file"]
+      takes = ["path"]
+    else
+      return "unknown query kind `#{kind}`"
+    end
+    if kind == "snapshot" && !server.allow_writes
+      return "query kind `snapshot` writes a file, and this server was started read-only; ask the user to restart it as `rain mcp --allow-writes`"
+    end
+    entries = a.entries
+    McpJson.sorted_keys(entries).each do |i|
+      k = entries[i][0]
+      if k != "kind" && !needs.includes?(k) && !takes.includes?(k)
+        all = [] of String
+        needs.each { |n| all << "`#{n}`" }
+        takes.each { |n| all << "`#{n}`" }
+        list = all.empty? ? "nothing else" : all.join(", ")
+        return "`#{k}` isn't an argument of query kind `#{kind}`, which takes #{list}"
+      end
+    end
+    needs.each do |n|
+      return "query kind `#{kind}` needs `#{n}`" if !a.has?(n)
+    end
+    argv = ["query", kind, "--format=json"]
+    pos = [] of String
+    if kind == "type"
+      f = Mcp.path_arg(server, a, "file")
+      return f.message.clone if f.is_a?(QueryError)
+      file = f.is_a?(String) ? f : ""
+      line = "1"
+      if l = Mcp.int_arg(a, "line")
+        line = l
+      end
+      col = "1"
+      if c = Mcp.int_arg(a, "col")
+        col = c
+      end
+      pos << "#{file}:#{line}:#{col}"
+    elsif kind == "refs" || kind == "expand" || kind == "dependents" || kind == "callers"
+      argv << "--all" if Mcp.flag(a, "all")
+      argv << "--from-index" if Mcp.flag(a, "from_index")
+      p = Mcp.path_arg(server, a, "path")
+      return p.message.clone if p.is_a?(QueryError)
+      argv << "--path=#{p}" if p.is_a?(String)
+      if n = Mcp.str_arg(a, "name")
+        pos << n
+      end
+    elsif kind == "changed"
+      p = Mcp.path_arg(server, a, "path")
+      return p.message.clone if p.is_a?(QueryError)
+      argv << "--path=#{p}" if p.is_a?(String)
+      o = Mcp.path_arg(server, a, "old")
+      return o.message.clone if o.is_a?(QueryError)
+      pos << o if o.is_a?(String)
+      nw = Mcp.path_arg(server, a, "new")
+      return nw.message.clone if nw.is_a?(QueryError)
+      pos << nw if nw.is_a?(String)
+    elsif kind == "snapshot"
+      p = Mcp.path_arg(server, a, "path")
+      return p.message.clone if p.is_a?(QueryError)
+      argv << "--path=#{p}" if p.is_a?(String)
+      f = Mcp.path_arg(server, a, "file")
+      return f.message.clone if f.is_a?(QueryError)
+      pos << f if f.is_a?(String)
+    else
+      argv << "--from-index" if Mcp.flag(a, "from_index")
+      p = Mcp.path_arg(server, a, "path")
+      return p.message.clone if p.is_a?(QueryError)
+      pos << p if p.is_a?(String)
+    end
+    McpInvocation.new(argv: Mcp.done(argv, pos))
+  end
+
+  # The path `given` names, relative to the drop's folder (`.` for the
+  # folder), or why it's refused: outside the folder, through `..` or a
+  # symlink.
+  def self.inside(server : McpServer, field : String, given : String) : String | QueryError
+    shown = Syntax::RustDebug.str(given)
+    if given.empty? || given.includes?("\u0000")
+      return QueryError.new("`#{field}`: #{shown} isn't a path; this server only reads and writes inside the drop it was started in")
+    end
+    at = given.starts_with?("/") ? "/" : server.root
+    parts = given.split("/")
+    k = 0
+    while k < parts.size
+      part = parts[k]
+      if part == ".."
+        if p = Paths.parent(at)
+          at = p.empty? ? "/" : p
+        end
+      elsif !part.empty? && part != "."
+        next_path = Paths.join(at, part)
+        if File.info(next_path, follow_symlinks: false).is_a?(File::Info)
+          if real = Paths.canonicalize(next_path)
+            at = real
+          else
+            return QueryError.new("`#{field}`: #{shown} is a symlink to nowhere; this server only reads and writes inside the drop it was started in")
+          end
+        else
+          at = next_path
+        end
+      end
+      k += 1
+    end
+    return "." if at == server.root
+    prefix = server.root.ends_with?("/") ? server.root : "#{server.root}/"
+    if !at.starts_with?(prefix)
+      return QueryError.new("`#{field}`: #{shown} is outside the drop's folder; this server only reads and writes inside the drop it was started in")
+    end
+    at.byte_slice(prefix.bytesize, at.bytesize - prefix.bytesize)
+  end
+
+  # Nanoseconds since `start`.
+  private def self.elapsed(start : Int64) : Int64 = Os.clock_mono - start
+
+  # Sends progress when it's due; the wait's end, if it ended: "cancelled"
+  # when the call was cancelled, else the timeout's message.
+  def self.tick(server : McpServer, key : String, mut w : McpWaiting, what : String) : String?
+    return "cancelled" if server.cancelled?(key)
+    if server.timeout > 0 && Mcp.elapsed(w.start) >= server.timeout * 1000000000
+      return "#{w.shown} ran longer than #{server.timeout} s and #{what}"
+    end
+    if token = w.progress
+      if Mcp.elapsed(w.start) >= w.next_progress
+        w.reported += 1
+        w.next_progress += Mcp::PROGRESS_EVERY
+        secs = Mcp.elapsed(w.start) // 1000000000
+        Mcp.send(McpJson::Obj([
+          {"jsonrpc", McpJson.s("2.0")},
+          {"method", McpJson.s("notifications/progress")},
+          {"params", McpJson::Obj([{"progressToken", token.clone}, {"progress", McpJson.int(w.reported)}, {"message", McpJson.s("#{w.shown}: running for #{secs} s")}])},
+        ]))
+      end
+    end
+    nil
+  end
+
+  # Reads what's in a non-blocking pipe into `buf`; false once it's at
+  # its end.
+  private def self.drain(fd : Int64, mut buf : Array(UInt8)) : Bool
+    while true
+      data = Os.pipe_read(fd, 65536)
+      e = Os.error
+      if data.empty?
+        return true if e == -2
+        return false
+      end
+      data.each { |b| buf << b }
+    end
+    false
+  end
+
+  # Stops a child that hasn't been waited for: its whole process group,
+  # then waits for it.
+  private def self.stop(pid : Int64) : Nil
+    Sys.kill_group(pid)
+    _ = Os.process_kill(pid, 9)
+    _ = Os.process_wait(pid, block: true)
+  end
+
+  # Runs `rain ARGV` in the drop's folder: its output as a tool result,
+  # or nil when the call was cancelled.
+  def self.run(server : McpServer, argv : Array(String), key : String, progress : McpJson?) : McpJson?
+    first = ""
+    if f = argv[0]?
+      first = f
+    end
+    shown = "rain #{first}"
+    env = {} of String => String
+    # Read-only means no network either.
+    env[LockFile::OFFLINE_VAR] = "1" if !server.allow_writes || ENV[LockFile::OFFLINE_VAR]? == "1"
+    started = Process.start(server.exe, argv, env: env, chdir: server.root, input: Process::Redirect::Close, output: Process::Redirect::Pipe, error: Process::Redirect::Pipe, detach: true)
+    if started.is_a?(IoError)
+      return Mcp.tool_error("couldn't start #{shown}: #{started.message}")
+    end
+    child = started
+    pid = child.pid
+    out = [] of UInt8
+    err = [] of UInt8
+    out_open = true
+    err_open = true
+    w = McpWaiting.new(shown: shown, progress: progress.clone, start: Os.clock_mono)
+    raw = -1_i64
+    while true
+      out_open = Mcp.drain(child.output.fd, mut out) if out_open
+      err_open = Mcp.drain(child.error.fd, mut err) if err_open
+      r = Os.process_wait(pid, block: false)
+      if r >= 0
+        raw = r
+        break
+      end
+      if stopped = Mcp.tick(server, key, mut w, "was stopped (rain mcp --timeout); a test may be stuck in a loop or waiting")
+        Mcp.stop(pid)
+        return nil if stopped == "cancelled"
+        return Mcp.tool_error(stopped)
+      end
+      _ = sleep(5.milliseconds)
+    end
+    # What's left in the pipes; a process the command left running could
+    # hold them open, so this waits a few seconds at most.
+    until_ns = Os.clock_mono + 5000000000_i64
+    while (out_open || err_open) && Os.clock_mono < until_ns
+      out_open = Mcp.drain(child.output.fd, mut out) if out_open
+      err_open = Mcp.drain(child.error.fd, mut err) if err_open
+      _ = sleep(1.milliseconds) if out_open || err_open
+    end
+    status = Process::Status.from_wait(raw)
+    failed = !status.success?
+    content = [] of McpJson
+    content << Mcp.text(String.from_bytes(out)) if !out.empty?
+    if failed && !err.empty?
+      content << Mcp.text("#{Mcp.stderr_label(first)}\n#{String.from_bytes(err)}")
+    end
+    if failed && content.empty?
+      if status.normal_exit?
+        content << Mcp.text("#{shown} exited with status #{status.exit_code} and printed nothing")
+      else
+        content << Mcp.text("#{shown} was stopped by a signal and printed nothing")
+      end
+    end
+    McpJson::Obj([{"content", McpJson::Arr(content)}, {"isError", McpJson::Boolean(failed)}])
+  end
+
+  # `ripple` with check: true: the list as usual, not an error, and a
+  # second block saying how many items are open.
+  def self.ripple_check(r : McpJson) : McpJson
+    content = McpJson::Null
+    if c = r.get("content")
+      content = c.clone
+    end
+    items = content.items
+    return r.clone if items.empty?
+    text = ""
+    if t = items[0].get("text")
+      if s = t.str
+        text = s
+      end
+    end
+    parsed = McpJsonParser.parse(text)
+    return r.clone if parsed.is_a?(McpJsonError)
+    list = parsed
+    is_ripple = false
+    if f = list.get("format")
+      is_ripple = f.str?("rain-ripple")
+    end
+    return r.clone if !is_ripple
+    open = 0_i64
+    if it = list.get("items")
+      open = it.items.size
+    end
+    note = "ripple --check: #{open} items are open (`items`); check them off with `ripple_done` once you've looked at them"
+    note = "ripple --check: nothing is open" if open == 0
+    note = "ripple --check: 1 item is open (`items`); check it off with `ripple_done` once you've looked at it" if open == 1
+    out = McpJson.with(r, "content", McpJson::Arr([items[0].clone, Mcp.text(note)]))
+    McpJson.with(out, "isError", McpJson::Boolean(false))
+  end
+
+  # A file's owner, not following a symlink, or -1.
+  def self.owner(path : String) : Int64
+    buf = [] of Int64
+    20.times { buf << 0_i64 }
+    r = 0_i32
+    unsafe do
+      r = LibCacheStat.lstat(path, buf.to_unsafe)
+    end
+    return -1_i64 if r != 0
+    triple = Llvm::Compiler.default_triple
+    # `st_uid`: offset 16 on macOS, 24 on Linux aarch64, 28 on x86_64.
+    return buf[2] & 0xFFFFFFFF_i64 if triple.includes?("apple")
+    return (buf[3] >> 32) & 0xFFFFFFFF_i64 if triple.starts_with?("x86_64")
+    buf[3] & 0xFFFFFFFF_i64
+  end
+
+  # The port and token of the `rain dev --api` running for the drop in
+  # `root`, from its `.rain/dev-api.json`, or why there's none.
+  def self.dev_api(root : String) : {Int64, String} | QueryError
+    start = "no `rain dev --api` is running for this drop"
+    how = "Start `rain dev --api` in the drop's folder (or ask the user to; for a drop, not one of its files in a subfolder), then call this again."
+    folder = Paths.join(root, ".rain")
+    file = Paths.join(folder, "dev-api.json")
+    me = Sys.current_uid
+    fi = File.info(folder, follow_symlinks: false)
+    return QueryError.new("#{start} (there's no .rain/dev-api.json). #{how}") if fi.is_a?(IoError)
+    if !fi.directory? || Mcp.owner(folder) != me || fi.permissions & 0o022 != 0
+      return QueryError.new("#{start}: .rain isn't a folder of yours that others can't write to, so .rain/dev-api.json isn't read. #{how}")
+    end
+    ff = File.info(file, follow_symlinks: false)
+    return QueryError.new("#{start} (there's no .rain/dev-api.json). #{how}") if ff.is_a?(IoError)
+    if !ff.file? || Mcp.owner(file) != me || ff.permissions & 0o077 != 0
+      return QueryError.new("#{start}: .rain/dev-api.json isn't a file only you can read, as rain dev writes it, so it isn't used. #{how}")
+    end
+    unreadable = QueryError.new("#{start}: .rain/dev-api.json can't be read. #{how}")
+    text = File.read(file)
+    return unreadable if text.is_a?(IoError)
+    parsed = McpJsonParser.parse(text)
+    return unreadable if parsed.is_a?(McpJsonError)
+    info = parsed
+    version = Mcp.small(info, "version", 18446744073709551615_u64)
+    port = Mcp.small(info, "port", 65535_u64)
+    pid = Mcp.small(info, "pid", 2147483647_u64)
+    token = ""
+    if t = info.get("token")
+      if s = t.str
+        token = s
+      end
+    end
+    token_ok = !token.empty?
+    token.each_byte { |b| token_ok = false if !((b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)) }
+    if version != 1 || port <= 0 || !token_ok || pid < 0
+      return QueryError.new("#{start}: .rain/dev-api.json isn't as rain dev writes it (one from an older rain dev, which didn't name its process: restart it). #{how}")
+    end
+    if !Sys.process_is_ours(pid)
+      return QueryError.new("#{start}: the rain dev that wrote .rain/dev-api.json (process #{pid}) has ended. #{how}")
+    end
+    {port, token}
+  end
+
+  # Member `k`, a whole number at most `max`, or -1.
+  private def self.small(v : McpJson, k : String, max : UInt64) : Int64
+    if x = v.get(k)
+      if t = x.u64_text
+        if n = t.to_u64
+          return n.to_i64 if n <= max && n <= 9223372036854775807_u64
+        end
+      end
+    end
+    -1_i64
+  end
+
+  # Sends one request to the `rain dev --api` running for this drop and
+  # returns its JSON body, byte for byte (`isError` unless the status is
+  # 200); nil when the call was cancelled.
+  def self.dev_request(server : McpServer, method : String, path : String, body : McpJson?, key : String, progress : McpJson?) : McpJson?
+    shown = "#{method} #{path}"
+    api = Mcp.dev_api(server.root)
+    return Mcp.tool_error(api.message) if api.is_a?(QueryError)
+    port = api[0]
+    token = api[1]
+    conn = TcpStream.connect("127.0.0.1", port)
+    if conn.is_a?(IoError)
+      return Mcp.not_running(Mcp.io_text(conn), port)
+    end
+    if conn.is_a?(Cancelled)
+      return nil
+    end
+    c = conn
+    text = ""
+    if b = body
+      text = b.to_s
+    end
+    head = "#{method} #{path} HTTP/1.1\r\nHost: 127.0.0.1:#{port}\r\nAuthorization: Bearer #{token}\r\nContent-Type: application/json\r\nContent-Length: #{text.bytesize}\r\nConnection: close\r\n\r\n"
+    sent = c.write(head + text)
+    if sent.is_a?(IoError)
+      return Mcp.not_running(Mcp.io_text(sent), port)
+    end
+    w = McpWaiting.new(shown: shown, progress: progress.clone, start: Os.clock_mono)
+    answer = [] of UInt8
+    while true
+      got = c.read_bytes(16384, Time.monotonic + 20.milliseconds)
+      if got.is_a?(Array(UInt8))
+        break if got.empty?
+        got.each { |x| answer << x }
+        if answer.size > Mcp::MAX_LINE
+          return Mcp.tool_error("rain dev's answer to #{shown} is longer than 16 MiB")
+        end
+      elsif got.is_a?(IoError)
+        if got.kind != IoError::Kind::TimedOut
+          return Mcp.tool_error("rain dev's answer to #{shown} was cut off: #{Mcp.io_text(got)}")
+        end
+      end
+      if stopped = Mcp.tick(server, key, mut w, "wasn't answered in time and is no longer waited for (rain mcp --timeout)")
+        return nil if stopped == "cancelled"
+        return Mcp.tool_error(stopped)
+      end
+    end
+    all = String.from_bytes(answer)
+    split = all.byte_index("\r\n\r\n")
+    if split.nil?
+      return Mcp.tool_error("rain dev's answer to #{shown} isn't HTTP")
+    end
+    at = split
+    head_text = all.byte_slice(0, at)
+    status = -1_i64
+    words = head_text.split(" ")
+    if words.size > 1
+      if n = words[1].to_i64
+        status = n if n >= 0 && n <= 65535
+      end
+    end
+    return Mcp.tool_error("rain dev's answer to #{shown} has no status") if status < 0
+    json = all.byte_slice(at + 4, all.bytesize - at - 4)
+    failed = status != 200
+    content = [Mcp.text(json)]
+    content << Mcp.text("rain dev answered #{shown} with HTTP #{status}") if failed
+    McpJson::Obj([{"content", McpJson::Arr(content)}, {"isError", McpJson::Boolean(failed)}])
+  end
+
+  private def self.not_running(e : String, port : Int64) : McpJson
+    Mcp.tool_error("no `rain dev --api` is answering for this drop (#{e}; .rain/dev-api.json names port #{port}, maybe from one that ended). Start `rain dev --api` in the drop's folder (or ask the user to), then call this again.")
+  end
+
+  # An `IoError` as Rust's `io::Error` names the common kinds.
+  def self.io_text(e : IoError) : String
+    if e.message.downcase.includes?("refused")
+      return "Connection refused (os error 61)" if Llvm::Compiler.default_triple.includes?("apple")
+      return "Connection refused (os error 111)"
+    end
+    e.message.clone
+  end
+end

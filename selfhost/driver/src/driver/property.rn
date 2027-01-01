@@ -1,0 +1,383 @@
+# crates/driver/src/property.rs: running `property` and `fuzz` blocks
+# (SPEC §13).
+#
+# A property's inputs are drawn in Rain (`TestGen`) from a list of
+# numbers this file supplies through `Os.test_choices`. Each property
+# runs 100 cases from a seed; a failing case is shrunk by making the list
+# shorter and its numbers smaller, then its inputs are printed by the
+# property's `describe` function. A fuzz block gets its bytes the same
+# way: it runs the empty input and each saved input in
+# `test/corpus/NAME/` on every `rain test`, and mutated inputs for a time
+# budget under `--fuzz`; an input that panics is saved there.
+#
+# How the port differs: Rust's `Runner` trait has one implementation,
+# main.rs's `NativeRunner`, which these functions take directly
+# (native_tests.rn); its methods take the source map, which Rust's runner
+# borrows. Rust's `shrink` takes a closure; the port's takes a block. The module is `PropertyRun` (the hir drop
+# has a `property.rn` too).
+require "diagnostics"
+require "mir"
+require "syntax"
+require "./paths"
+require "./main_build"
+require "./native_tests"
+
+# What one property or fuzz test did (Rust's `Outcome`): output to show,
+# the failing case's panic, and how many mutated inputs a fuzz test ran.
+struct PropOutcome
+  property output : String = ""
+  property panic : RawPanic? = nil
+  property fuzz_inputs : Int64? = nil
+end
+
+# SplitMix64: small, fast and the same on every platform (Rust's `Rng`).
+#
+# ```rain
+# r = PropRng.new(state: 0_u64)
+# r.next! == 16294208416658607535_u64 # => true
+# ```
+struct PropRng
+  property state : UInt64
+
+  # The next number.
+  def next! : UInt64
+    @state = @state &+ 0x9E3779B97F4A7C15_u64
+    z = @state
+    z = (z ^ (z >> 30_u64)) &* 0xBF58476D1CE4E5B9_u64
+    z = (z ^ (z >> 27_u64)) &* 0x94D049BB133111EB_u64
+    z ^ (z >> 31_u64)
+  end
+
+  # A number below `n` (0 when `n` is 0).
+  def below!(n : Int64) : Int64
+    return 0 if n == 0
+    (next! % n.to_u64).to_i64
+  end
+end
+
+# property.rs's functions.
+module PropertyRun
+  # Cases per property.
+  CASES = 100
+  # Choices offered to each case.
+  CHOICES = 256
+  # Runs allowed while shrinking one failing case.
+  SHRINK_RUNS = 2000
+  # Mutated fuzz inputs made and run at a time.
+  FUZZ_BATCH = 128
+
+  # A stable hash of a test's name (FNV-1a), so each test gets its own
+  # cases.
+  #
+  # ```rain
+  # PropertyRun.name_hash("") == 14695981039346656037_u64 # => true
+  # ```
+  def self.name_hash(name : String) : UInt64
+    h = 0xcbf29ce484222325_u64
+    name.bytes.each do |b|
+      h = h ^ b.to_u64
+      h = h &* 0x100000001b3_u64
+    end
+    h
+  end
+
+  # Counts a run; whether it's still allowed (Rust's `try_it`).
+  private def self.counted(mut runs : Int64) : Bool
+    runs += 1
+    runs <= PropertyRun::SHRINK_RUNS
+  end
+
+  # The smallest list found that still fails: shorter first, then with
+  # chunks deleted, then with each number made smaller.
+  #
+  # ```rain
+  # small = PropertyRun.shrink([50_i64, 70_i64, 90_i64, 3_i64]) { |c| c.size >= 3 && c[0] + c[1] + c[2] >= 10 }
+  # small[0] + small[1] + small[2] # => 10
+  # ```
+  def self.shrink(own c : Array(Int64), & : Array(Int64) -> Bool) : Array(Int64)
+    runs = 0_i64
+    improved = true
+    while improved && runs < PropertyRun::SHRINK_RUNS
+      improved = false
+      # Shorter: the choices after the end count as zeros.
+      len = 0_i64
+      while len < c.size
+        cand = c[0, len]
+        if PropertyRun.counted(mut runs) && yield(cand)
+          c = cand
+          improved = true
+          break
+        end
+        len = len == 0 ? 1_i64 : len * 2
+      end
+      # Without a chunk.
+      [8_i64, 4_i64, 2_i64, 1_i64].each do |size|
+        i = 0_i64
+        while i + size <= c.size && runs < PropertyRun::SHRINK_RUNS
+          cand = c[0, i] + c[i + size, c.size - i - size]
+          if PropertyRun.counted(mut runs) && yield(cand)
+            c = cand
+            improved = true
+          else
+            i += 1
+          end
+        end
+      end
+      # Smaller numbers: zero, half, half rounded to even, or a little
+      # less, while that fails.
+      i = 0_i64
+      while i < c.size
+        while c[i] > 0 && runs < PropertyRun::SHRINK_RUNS
+          v = c[i]
+          half = v // 2
+          all = [0_i64, half, half - (half & 1), v - 1, v - 2]
+          cands = [] of Int64
+          all.each do |x|
+            if x >= 0 && x < v
+              cands << x if cands.empty? || cands[cands.size - 1] != x
+            end
+          end
+          done = true
+          k = 0
+          while k < cands.size
+            cand = c.clone
+            cand[i] = cands[k]
+            if PropertyRun.counted(mut runs) && yield(cand)
+              c = cand
+              improved = true
+              done = false
+              break
+            end
+            k += 1
+          end
+          break if done
+        end
+        i += 1
+      end
+    end
+    c
+  end
+
+  # Shrinks a failing input with quick runs, then runs the smallest on
+  # its own for the report: the input, its output and its panic. If it
+  # doesn't fail on its own, shrinks again with each candidate run on its
+  # own.
+  def self.shrink_checked(mut r : NativeRunner, map : Diagnostics::SourceMap, func : Mir::FnId, choices : Array(Int64)) : {Array(Int64), String, RawPanic?}
+    small = PropertyRun.shrink(choices.clone) { |c| r.fails!(map, func, c) }
+    got = r.run!(map, func, small)
+    if !got[1].nil?
+      return PropertyRun.shrunk(small, got[0], got[1])
+    end
+    small2 = PropertyRun.shrink(choices.clone) { |c| !r.run!(map, func, c)[1].nil? }
+    got2 = r.run!(map, func, small2)
+    PropertyRun.shrunk(small2, got2[0], got2[1])
+  end
+
+  # A shrunk input, its output and its panic as one value.
+  private def self.shrunk(small : Array(Int64), output : String, panic : RawPanic?) : {Array(Int64), String, RawPanic?}
+    {small.clone, output.clone, panic.clone}
+  end
+
+  # Runs a property's cases; on failure, shrinks and describes the
+  # inputs.
+  def self.run_property(mut r : NativeRunner, map : Diagnostics::SourceMap, func : Mir::FnId, describe : Mir::FnId?, seed : UInt64, name : String) : PropOutcome
+    rng = PropRng.new(state: seed ^ PropertyRun.name_hash(name))
+    # Early cases draw from short lists, so simple inputs come first.
+    cases = [] of Array(Int64)
+    case_i = 0_i64
+    while case_i < PropertyRun::CASES
+      len = PropertyRun::CHOICES * (case_i + 1) // PropertyRun::CASES
+      len = 4_i64 if len < 4
+      list = [] of Int64
+      len.times { list << (rng.next! >> 2_u64).to_i64 }
+      cases << list
+      case_i += 1
+    end
+    start = 0_i64
+    while start < PropertyRun::CASES
+      rest = cases[start, cases.size - start]
+      i = r.run_batch!(map, func, rest)
+      break if i.nil?
+      at = start + i
+      start = at + 1
+      choices = cases[at]
+      # A batch may run in one process: the case must fail on its own.
+      next if r.run!(map, func, choices)[1].nil?
+      shrunk = PropertyRun.shrink_checked(mut r, map, func, choices)
+      small = shrunk[0]
+      inputs = ""
+      if d = describe
+        inputs = r.run!(map, d, small)[0]
+      end
+      text = "property failed on case #{at + 1} of #{PropertyRun::CASES} (seed #{seed}); smallest failing inputs:\n"
+      PropertyRun.lines(inputs).each do |line|
+        text << "  "
+        text << line
+        text << "\n"
+      end
+      text << shrunk[1]
+      return PropOutcome.new(output: text, panic: shrunk[2].clone)
+    end
+    PropOutcome.new
+  end
+
+  # Rust's `str::lines`: split at `\n`, a final `\r` dropped from each,
+  # no empty last line.
+  #
+  # ```rain
+  # PropertyRun.lines("a\r\nb\n") # => ["a", "b"]
+  # ```
+  def self.lines(text : String) : Array(String)
+    out = [] of String
+    TestServer.split_inclusive(text).each do |l|
+      x = l
+      x = x.byte_slice(0, x.bytesize - 1) if x.ends_with?("\n")
+      x = x.byte_slice(0, x.bytesize - 1) if x.ends_with?("\r")
+      out << x
+    end
+    out
+  end
+
+  # The directory of a fuzz test's saved inputs: `test/corpus/NAME/`
+  # under the drop (or next to a single file), with the name made safe
+  # for paths.
+  #
+  # ```rain
+  # PropertyRun.corpus_dir("x", "parser survives / anything") # => "x/test/corpus/parser_survives___anything"
+  # ```
+  def self.corpus_dir(root : String, name : String) : String
+    safe = ""
+    name.each_char do |c|
+      if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        safe << c.to_s
+      elsif c >= 'A' && c <= 'Z'
+        safe << c.downcase.to_s
+      else
+        safe << "_"
+      end
+    end
+    Paths.join(Paths.join(Paths.join(root, "test"), "corpus"), safe)
+  end
+
+  # Bytes as choices.
+  private def self.bytes_choices(b : Array(UInt8)) : Array(Int64) = b.map { |x| x.to_i64 }
+
+  # Runs a fuzz test on the empty input and its saved inputs, then, with
+  # a budget (seconds), on mutated inputs; a panicking input is shrunk
+  # and saved.
+  def self.run_fuzz(mut r : NativeRunner, map : Diagnostics::SourceMap, func : Mir::FnId, name : String, dir : String, budget : Int64?, seed : UInt64) : PropOutcome
+    labels = ["(empty input)"]
+    pool = [[] of UInt8]
+    entries = Dir.children(dir)
+    if entries.is_a?(Array(String))
+      files = entries.map { |e| Paths.join(dir, e) }
+      files.sort! { |a, b| Paths.compare(a, b) }
+      files.each do |f|
+        b = File.read_bytes(f)
+        if b.is_a?(Array(UInt8))
+          labels << f
+          pool << b
+        end
+      end
+    end
+    k = 0
+    while k < pool.size
+      got = r.run!(map, func, PropertyRun.bytes_choices(pool[k]))
+      if !got[1].nil?
+        return PropOutcome.new(output: "fuzz input #{labels[k]} (#{pool[k].size} bytes) panics\n#{got[0]}", panic: got[1].clone)
+      end
+      k += 1
+    end
+    return PropOutcome.new if budget.nil?
+    limit = budget * 1000000000
+    start = Os.clock_mono
+    rng = PropRng.new(state: seed ^ PropertyRun.name_hash(name))
+    runs = 0_i64
+    while Os.clock_mono - start < limit
+      # Inputs are made and run in batches.
+      batch = [] of Array(UInt8)
+      PropertyRun::FUZZ_BATCH.times do
+        base = pool[rng.below!(pool.size)].clone
+        other = pool[rng.below!(pool.size)]
+        batch << PropertyRun.mutate(base, other, mut rng)
+      end
+      choices = batch.map { |b| PropertyRun.bytes_choices(b) }
+      failed = r.run_batch!(map, func, choices)
+      passed = batch.size
+      if f = failed
+        passed = f
+      end
+      runs += passed
+      j = 0
+      while j < passed
+        # Keep some inputs to build on.
+        if pool.size < 64 && rng.below!(16) == 0
+          labels << "(mutated)"
+          pool << batch[j].clone
+        end
+        j += 1
+      end
+      next if failed.nil?
+      fi = passed
+      input = batch[fi]
+      runs += 1
+      # It failed only after the inputs before it in the batch: go on.
+      next if r.run!(map, func, choices[fi])[1].nil?
+      shrunk = PropertyRun.shrink_checked(mut r, map, func, PropertyRun.bytes_choices(input))
+      bytes = shrunk[0].map { |x| (x < 0 ? 0_i64 : (x > 255 ? 255_i64 : x)).to_u8 }
+      _ = Dir.mkdir_p(dir)
+      text = String.from_bytes(bytes)
+      file = Paths.join(dir, PropertyRun.name_hash(text).to_s(16, precision: 16))
+      saved = File.write_bytes(file, bytes).nil?
+      where = saved ? "saved to #{file}" : "couldn't save it to #{file}"
+      return PropOutcome.new(output: "fuzzing found a panicking input after #{runs} runs (#{bytes.size} bytes, #{where}): #{Syntax::RustDebug.str(text)}\n#{shrunk[1]}", panic: shrunk[2].clone, fuzz_inputs: runs)
+    end
+    PropOutcome.new(fuzz_inputs: runs)
+  end
+
+  # One to four random edits of `b`: flipped bits, new or interesting
+  # bytes, insertions, deletions, copies and splices with `other`.
+  def self.mutate(own b : Array(UInt8), other : Array(UInt8), mut rng : PropRng) : Array(UInt8)
+    interesting = [0_u8, 1_u8, 0x7f_u8, 0x80_u8, 0xff_u8, 34_u8, 92_u8, 123_u8, 91_u8, 10_u8]
+    edits = rng.below!(4) + 1
+    edits.times do
+      k = rng.below!(8)
+      if k == 0 && !b.empty?
+        i = rng.below!(b.size)
+        b[i] = b[i] ^ (1_u8 << rng.below!(8).to_u8)
+      elsif k == 1 && !b.empty?
+        i = rng.below!(b.size)
+        b[i] = (rng.next! & 255_u64).to_u8
+      elsif k == 2
+        i = rng.below!(b.size + 1)
+        b.insert!(i, interesting[rng.below!(interesting.size)])
+      elsif k == 3 && !b.empty?
+        i = rng.below!(b.size)
+        m = b.size - i
+        m = 8 if m > 8
+        n = 1 + rng.below!(m)
+        b = b[0, i] + b[i + n, b.size - i - n]
+      elsif k == 4 && !b.empty?
+        i = rng.below!(b.size)
+        m = b.size - i
+        m = 8 if m > 8
+        n = 1 + rng.below!(m)
+        chunk = b[i, n]
+        at = rng.below!(b.size + 1)
+        b = b[0, at] + chunk + b[at, b.size - at]
+      elsif k == 5 && !other.empty?
+        i = rng.below!(other.size)
+        m = other.size - i
+        m = 16 if m > 16
+        n = 1 + rng.below!(m)
+        at = rng.below!(b.size + 1)
+        b = b[0, at] + other[i, n] + b[at, b.size - at]
+      else
+        n = 1 + rng.below!(8)
+        n.times { b << (rng.next! & 255_u64).to_u8 }
+      end
+      b = b[0, 4096] if b.size > 4096
+    end
+    b
+  end
+end

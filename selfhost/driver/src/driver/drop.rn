@@ -1,0 +1,1237 @@
+# crates/driver/src/drop.rs: loading a drop: its manifest, entry file,
+# and every file reached through `require`, following SPEC §3 "Files and
+# requires".
+#
+# Checked here: required files exist and stay inside `src/`, required
+# drops are dependencies, the entry file exists, only the entry file has
+# statements, and every file under `src/` is reached.
+#
+# How the port differs:
+# - Rust's `Drop` is `LoadedDrop`, a plainer name next to Rain's `drop` (a drop's files are `DropFile`s, as in
+#   Rust); paths are `String`s with `Path`'s semantics (paths.rn).
+# - Rust's process-wide `MAIN_PANIC_ABORT` is `Project#main_panic_abort`
+#   (Rain has no mutable globals, PORTING.md gap 45), and its
+#   thread-local `UPDATE` is `load_updating`'s parameters, passed to the
+#   loader.
+# - Interface files come with stage 5b: every drop is read from source
+#   (`load_with_interfaces` is `load_from_source` for now). The seam is
+#   kept: `LoadedDrop#place`, `from_interface`, `iface_hash`,
+#   `decl_hash`, and the loader's `interfaces` flag. There's no
+#   `ParseCache` (`rain dev` keeps one; stage 6): each file is parsed
+#   once per load.
+# - Rust's `(Span, &str)` for the `require` that led to a drop is a
+#   nilable span and the name it asked for.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./paths"
+require "./manifest"
+require "./lock"
+require "./core"
+require "./embed"
+require "./iface"
+
+# A template a file reads: the path as written, the loaded file and where
+# it is (Rust's `(String, FileId, PathBuf)`).
+@[Derive(Clone)]
+struct TemplateUse
+  property lit : String
+  property file : Int64
+  property path : String
+end
+
+# A parsed source file in a drop.
+@[Derive(Clone)]
+struct DropFile
+  # Its id in the source map.
+  property id : Int64
+  # Its path as shown in messages (normalized).
+  property path : String
+  # The syntax tree.
+  property ast : Syntax::AstFile
+  # Files of the same drop it requires directly (normalized paths).
+  property requires : Array(String) = [] of String
+  # Drops it requires directly, by name.
+  property drop_requires : Array(String) = [] of String
+  # Templates it reads.
+  property templates : Array(TemplateUse) = [] of TemplateUse
+  # Its `embed` and `embed_text` calls, each pattern once.
+  property embeds : Array(EmbedCall) = [] of EmbedCall
+end
+
+# A loaded drop (Rust's `Drop`).
+@[Derive(Clone)]
+struct LoadedDrop
+  # Drop name.
+  property name : String
+  # Namespace: the name in CamelCase.
+  property namespace : String
+  # Files in the order they were reached, entry first.
+  property files : Array(DropFile) = [] of DropFile
+  # Its `rain.yml`, if it has one.
+  property manifest : Manifest? = nil
+  # A standard drop, embedded in the compiler.
+  property std : Bool = false
+  # Its folder (where its `rain.yml` is), for a drop with one.
+  property root : String? = nil
+  # Where it is, for its interface file's name: its folder's canonical
+  # path, or `std`.
+  property place : String? = nil
+  # Its `rain.yml` in the source map.
+  property manifest_file : Int64? = nil
+  # Its interface file, if one was found for it (docs/interfaces.md), up
+  # to date or not: its records serve the check cache either way.
+  property interface : IfaceLoaded? = nil
+  # Its files' trees came from `interface`, not from parsing.
+  property from_interface : Bool = false
+  # Its interface hash (`Iface.hashes`): what other drops see of it.
+  property iface_hash : String = ""
+  # The hash of all its declarations, private ones included: what its
+  # own records are keyed by.
+  property decl_hash : String = ""
+  # The `test/` folder's drop (`NAME_test`).
+  property tests : Bool = false
+end
+
+# Everything loaded for one check.
+struct Project
+  # All source files, including `rain.yml` files.
+  property map : Diagnostics::SourceMap = Diagnostics::SourceMap.new
+  # The checked drop first, then its dependencies.
+  property drops : Array(LoadedDrop) = [] of LoadedDrop
+  # Problems found, in a stable order.
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # The core library, when loaded with it; else the checker's caller
+  # loads it.
+  property core : LoadedDrop? = nil
+  # The main drop's `panic: abort` (Rust's `MAIN_PANIC_ABORT`).
+  property main_panic_abort : Bool = false
+end
+
+# What a `require` names (Rust's `RequireTarget`).
+@[Derive(Clone)]
+enum RequireTarget
+  # A file of the same drop (normalized path, as loaded).
+  FileTarget(path : String)
+  # A dependency, by name.
+  DropTarget(name : String)
+  # A standard drop, by name.
+  StdTarget(name : String)
+end
+
+# One `require` of the file `rain context` describes.
+@[Derive(Clone)]
+struct ContextRequire
+  # The path or name as written.
+  property text : String
+  # The string literal.
+  property span : Diagnostics::Span
+  # What it names, or nil when it can't be loaded.
+  property target : RequireTarget? = nil
+end
+
+# A drop with a `rain.yml`, by name: its folder as loaded.
+@[Derive(Clone)]
+struct DropRoot
+  property name : String
+  property root : String
+end
+
+# What `load_context` loaded.
+struct ContextLoad
+  property project : Project
+  property entry : Int64? = nil
+  property requires : Array(ContextRequire) = [] of ContextRequire
+  property roots : Array(DropRoot) = [] of DropRoot
+end
+
+# What a `require` resolved to (Rust's private `Target`).
+private enum Target
+  FileT(path : String)
+  DropT(dir : String)
+  StdT
+end
+
+# A dependency to load after a drop's files: its folder, the `require`'s
+# span, and the name it was required by.
+private struct DepToLoad
+  getter dir : String
+  getter span : Diagnostics::Span
+  getter want : String
+end
+
+# A standard drop to load after a drop's files.
+private struct StdToLoad
+  getter name : String
+  getter span : Diagnostics::Span
+end
+
+# drop.rs's free functions and the load entry points.
+#
+# ```rain
+# Drops.test_drop_name("app") # => "app_test"
+# Drops.io_reason_text(2) # => "no such file"
+# ```
+module Drops
+  # How a load treats interface files (Rust's `Mode`): 0 plain (the core
+  # library left to the checker's caller), 1 source (the core library
+  # loaded, every drop from source), 2 interfaces.
+  PLAIN = 0_i64
+  SOURCE = 1_i64
+  INTERFACES = 2_i64
+
+  # Loads the drop at `path`: a directory inside a drop, its `rain.yml`,
+  # or a single `.rn` file.
+  def self.load(path : String) : Project = Drops.load_full(path, tests: false, mode: Drops::PLAIN, update_all: false, update_names: nil)
+
+  # `load`, reading dependencies (and the core library and standard
+  # drops) from their interface files where those are up to date
+  # (docs/interfaces.md): for `rain check`, `build`, `run` and `test`.
+  def self.load_with_interfaces(path : String) : Project = Drops.load_full(path, tests: false, mode: Drops.checking, update_all: false, update_names: nil)
+
+  # `load_tests` with interface files.
+  def self.load_tests_with_interfaces(path : String) : Project = Drops.load_full(path, tests: true, mode: Drops.checking, update_all: false, update_names: nil)
+
+  # `INTERFACES`, unless `RAIN_INTERFACES=0` (Rust's `Mode::checking`).
+  def self.checking : Int64 = Iface.enabled ? Drops::INTERFACES : Drops::SOURCE
+
+  # Every drop from source, with the core library loaded.
+  def self.load_from_source(path : String, tests : Bool) : Project = Drops.load_full(path, tests: tests, mode: Drops::SOURCE, update_all: false, update_names: nil)
+
+  # `load` for `rain test`: also the drop's `test/` folder as a drop of
+  # its own named `NAME_test`.
+  def self.load_tests(path : String) : Project = Drops.load_full(path, tests: true, mode: Drops::PLAIN, update_all: false, update_names: nil)
+
+  # `load` for `rain update`: git dependencies resolved again (all, or
+  # those in `names`), the lockfile written; also the lockfile's entries
+  # before.
+  def self.load_updating(path : String, names : Array(String)?) : {Project, Hir::SortedMap(String, LockEntry)}
+    old = Hir::SortedMap(String, LockEntry).new
+    if m = Drops.find_manifest(path)
+      if root = Paths.parent(m)
+        r = LockFile.read(root)
+        if r.is_a?(LockFile)
+          old = r.entries.clone
+        end
+      end
+    end
+    p = Drops.load_full(path, tests: false, mode: Drops::PLAIN, update_all: names.nil?, update_names: names)
+    {p, old}
+  end
+
+  # The name of a drop's `test/` folder drop.
+  def self.test_drop_name(main : String) : String = "#{main}_test"
+
+  # Loads what `rain context FILE` needs: `file` as the entry of its
+  # drop, the files it reaches and the drops they require. Writes nothing
+  # (`rain.lock` is read, not updated).
+  def self.load_context(file : String) : ContextLoad
+    l = Loader.new(context_path: Paths.normalize(file))
+    root = Drops.project_root(file)
+    if root == file
+      l.load_files!("main", [file.clone], Paths.dir_of(file), nil, nil, check_unreached: false, manifest_file: nil)
+    else
+      _ = l.load_manifest_drop_from!(Paths.join(root, "rain.yml"), nil, "", file)
+    end
+    l.check_cycles!
+    entry : Int64? = nil
+    want = Paths.normalize(file)
+    if !l.drops.empty?
+      l.drops[0].files.each do |f|
+        if entry.nil? && f.path == want
+          entry = f.id
+        end
+      end
+    end
+    requires = Drops.sort_requires(l.context_list)
+    project = Project.new(map: l.take_map!, drops: l.drops.clone, diagnostics: l.diagnostics.clone, main_panic_abort: l.main_panic_abort)
+    ContextLoad.new(project: project, entry: entry, requires: requires, roots: l.roots.clone)
+  end
+
+  # Rust's stable `sort_by_key(|r| r.span.start)`.
+  private def self.sort_requires(list : Array(ContextRequire)) : Array(ContextRequire)
+    out = [] of ContextRequire
+    list.each do |r|
+      k = out.size
+      while k > 0 && out[k - 1].span.start > r.span.start
+        k -= 1
+      end
+      out.insert!(k, r.clone)
+    end
+    out
+  end
+
+  # Rust's `load_full`.
+  def self.load_full(path : String, tests : Bool, mode : Int64, update_all : Bool, update_names : Array(String)?) : Project
+    l = Loader.new(interfaces: mode == Drops::INTERFACES, update_all: update_all)
+    if names = update_names
+      l.update_names = names.clone
+    end
+    if Paths.has_extension?(path, "rn")
+      name = "main"
+      if s = Paths.file_stem(path)
+        name = s
+      end
+      # A file named like a standard drop (`log.rn`) mustn't hide it from
+      # its own `require "log"`.
+      name = "main" if CoreLib.is_std_drop(name)
+      l.load_files!(name, [path.clone], Paths.dir_of(path), nil, nil, check_unreached: false, manifest_file: nil)
+    else
+      _ = l.load_manifest_drop!(path, nil, "")
+    end
+    l.check_cycles!
+    l.load_test_folder! if tests
+    l.finish_lock!
+    project = Project.new(map: l.take_map!, drops: l.drops.clone, diagnostics: l.diagnostics.clone, main_panic_abort: l.main_panic_abort)
+    if mode != Drops::PLAIN
+      core = CoreLib.load_with(mut project.map, interfaces: mode == Drops::INTERFACES)
+      core[1].each { |d| project.diagnostics << d.clone }
+      project.core = core[0].clone
+      Iface.settle!(mut project)
+      Iface.report(project)
+    end
+    project
+  end
+
+  # `.rn` files under `dir`, sorted (Rust's private `rn_files`).
+  def self.rn_files(dir : String, mut out : Array(String)) : Nil
+    names = Paths.children(dir)
+    return if names.nil?
+    paths = [] of String
+    names.each { |x| paths << Paths.join(dir, x) }
+    paths.sort! { |a, b| Paths.compare(a, b) }
+    paths.each do |p|
+      if Paths.dir?(p)
+        Drops.rn_files(p, mut out)
+      elsif Paths.has_extension?(p, "rn")
+        out << p
+      end
+    end
+  end
+
+  # Finds `rain.yml` in `start` or its parents, as a path relative to
+  # `start` as given (`../rain.yml`). A file starts from its folder.
+  #
+  # ```rain
+  # Drops.find_manifest("/no/such/place/at/all").nil? # => true
+  # ```
+  def self.find_manifest(start : String) : String?
+    cwd = Dir.current
+    return nil if cwd.is_a?(IoError)
+    absolute = Paths.join(cwd, start)
+    shown = start.clone
+    if Paths.file?(absolute)
+      if p = Paths.parent(absolute)
+        absolute = p
+      end
+      shown = Paths.dir_of(start)
+    end
+    dir : String? = absolute
+    while d = dir
+      return Paths.join(shown, "rain.yml") if Paths.file?(Paths.join(d, "rain.yml"))
+      shown = Paths.join(shown, "..")
+      dir = Paths.parent(d)
+    end
+    nil
+  end
+
+  # The project a path belongs to: for a `.rn` file, the nearest folder
+  # above it with a `rain.yml` (else the file itself); for a folder, the
+  # folder.
+  def self.project_root(path : String) : String
+    return path.clone if !Paths.has_extension?(path, "rn")
+    dir = Paths.parent(path)
+    while d = dir
+      here = d.empty? ? "." : d
+      return here if Paths.file?(Paths.join(here, "rain.yml"))
+      break if d.empty?
+      dir = Paths.parent(d)
+    end
+    path.clone
+  end
+
+  # `io_reason` of an error number (paths.rn's `errno_reason`).
+  def self.io_reason_text(errno : Int64) : String = Paths.errno_reason(errno)
+
+  # Lines of `text` that are only `require "PATH"` (and perhaps a
+  # comment): each path and its string literal's span, quotes included.
+  #
+  # ```rain
+  # Drops.scan_requires(0, "x\n  require \"./a\" # c\n").size # => 1
+  # ```
+  def self.scan_requires(file : Int64, text : String) : Array({String, Diagnostics::Span})
+    out = [] of {String, Diagnostics::Span}
+    at = 0_i64
+    lines = Drops.split_inclusive(text)
+    lines.each do |line|
+      start = at
+      at += line.bytesize
+      trimmed = line.lstrip
+      next if !trimmed.starts_with?("require")
+      rest = trimmed.byte_slice(7, trimmed.bytesize - 7)
+      rest_trimmed = rest.lstrip
+      next if rest_trimmed.bytesize == rest.bytesize || !rest_trimmed.starts_with?("\"")
+      body = rest_trimmed.byte_slice(1, rest_trimmed.bytesize - 1)
+      close = body.byte_index("\"")
+      next if close.nil?
+      c = close
+      path = body.byte_slice(0, c)
+      after = rest_trimmed.byte_slice(c + 2, rest_trimmed.bytesize - c - 2).strip
+      next if path.empty? || path.includes?("\\") || !(after.empty? || after.starts_with?("#"))
+      lit = start + (line.bytesize - rest_trimmed.bytesize)
+      out << {path, Diagnostics::Span.new(file: file, start: lit, finish: lit + c + 2)}
+    end
+    out
+  end
+
+  # Rust's `split_inclusive('\n')`.
+  private def self.split_inclusive(text : String) : Array(String)
+    out = [] of String
+    start = 0_i64
+    while start < text.bytesize
+      if nl = text.byte_index("\n", start)
+        out << text.byte_slice(start, nl + 1 - start)
+        start = nl + 1
+      else
+        out << text.byte_slice(start, text.bytesize - start)
+        start = text.bytesize
+      end
+    end
+    out
+  end
+
+  # Why `template(lit)`, resolved to `path`, can't be read, or nil: it
+  # must be a relative path to a file inside the drop's folder `root`,
+  # also once symlinks are followed.
+  def self.template_inside(lit : String, path : String, root : String) : String?
+    shown = Paths.display(root)
+    if lit.starts_with?("/")
+      return "template `#{lit}` isn't a relative path: templates are relative to this file"
+    end
+    if !Paths.starts_with?(Paths.absolute(path), Paths.absolute(root))
+      return "template `#{lit}` is outside the drop's folder (`#{shown}`)"
+    end
+    if real = Paths.canonicalize(path)
+      real_root = Paths.absolute(root)
+      if r = Paths.canonicalize(root)
+        real_root = r
+      end
+      if !Paths.starts_with?(real, real_root)
+        return "template `#{lit}` is outside the drop's folder (`#{shown}`) once symlinks are followed"
+      end
+    end
+    nil
+  end
+
+  # The `embed("...")` and `embed_text("...")` calls under `e` with a
+  # plain string: the pattern, whether it's `embed_text`, and the
+  # string's span.
+  def self.embed_calls(e : Syntax::Expr, mut out : Array({String, Bool, Diagnostics::Span})) : Nil
+    case e.kind
+    in Call(recv, name, args, _, _, _)
+      if recv.nil? && (name.text == "embed" || name.text == "embed_text") && args.size == 1
+        Drops.embed_arg(args[0], name.text == "embed_text", mut out)
+      end
+    else
+      nil
+    end
+    e.each_child { |c| Drops.embed_calls(c, mut out) }
+  end
+
+  private def self.embed_arg(a : Syntax::Arg, text : Bool, mut out : Array({String, Bool, Diagnostics::Span})) : Nil
+    case a
+    in Pos(x)
+      case x.kind
+      in StrExpr(l)
+        if l.parts.empty?
+          out << {"", text, x.span}
+        elsif l.parts.size == 1
+          case l.parts[0]
+          in Text(t) then out << {t, text, x.span}
+          else
+            nil
+          end
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  # Every `template("...")` call with a plain string path under `e`: the
+  # path and its span.
+  def self.template_calls(e : Syntax::Expr, mut out : Array({String, Diagnostics::Span})) : Nil
+    case e.kind
+    in Call(recv, name, args, _, _, _)
+      if recv.nil? && name.text == "template" && args.size == 1
+        Drops.template_arg(args[0], mut out)
+      end
+    else
+      nil
+    end
+    e.each_child { |c| Drops.template_calls(c, mut out) }
+  end
+
+  private def self.template_arg(a : Syntax::Arg, mut out : Array({String, Diagnostics::Span})) : Nil
+    case a
+    in Pos(x)
+      case x.kind
+      in StrExpr(l)
+        if l.parts.size == 1
+          case l.parts[0]
+          in Text(t) then out << {t, x.span}
+          else
+            nil
+          end
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  # Rust's stable `sort_by_key(|d| d.span.map(|s| (s.start, s.end)))`
+  # (spans in one file): an insertion sort.
+  def self.sort_by_start(ds : Array(Diagnostics::Diagnostic)) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    ds.each do |d|
+      k = out.size
+      while k > 0 && Drops.start_after(out[k - 1], d)
+        k -= 1
+      end
+      out.insert!(k, d.clone)
+    end
+    out
+  end
+
+  # Whether `a`'s key is greater than `b`'s (nil first).
+  private def self.start_after(a : Diagnostics::Diagnostic, b : Diagnostics::Diagnostic) : Bool
+    if sa = a.span
+      if sb = b.span
+        return sa.start > sb.start if sa.start != sb.start
+        return sa.finish > sb.finish
+      end
+      return true
+    end
+    false
+  end
+end
+
+# The loader's state for one load (Rust's `Loader`).
+struct Loader
+  # Dependencies may come from their interface files (stage 5b).
+  property interfaces : Bool = false
+  # While the `test/` folder loads: not from interface files.
+  property no_interface : Bool = false
+  property map : Diagnostics::SourceMap = Diagnostics::SourceMap.new
+  property drops : Array(LoadedDrop) = [] of LoadedDrop
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  property loaded_roots : Array(String) = [] of String
+  # The main drop's folder.
+  property main_root : String? = nil
+  # The main drop's `rain.lock` (`has_lock`: Rust's `Some`).
+  property lock : LockFile = LockFile.empty("")
+  property has_lock : Bool = false
+  # Each drop with a `rain.yml`, by name: its folder as loaded.
+  property roots : Array(DropRoot) = [] of DropRoot
+  # For `load_context`: the file it describes, and its requires.
+  property context_path : String? = nil
+  property context_list : Array(ContextRequire) = [] of ContextRequire
+  # `rain update`: resolve every git dependency again, or these names.
+  property update_all : Bool = false
+  property update_names : Array(String) = [] of String
+  # The main drop's `panic: abort`.
+  property main_panic_abort : Bool = false
+
+  # Takes the source map out.
+  def take_map! : Diagnostics::SourceMap = replace(mut @map, Diagnostics::SourceMap.new)
+
+  # Writes the lockfile when it changed (E0807 when it can't).
+  def finish_lock! : Nil
+    return if !@has_lock
+    r = @lock.finish!
+    if r.is_a?(IoError)
+      @diagnostics << Diagnostics::Diagnostic.make(Diagnostics::Codes::E0807, "can't write `#{Paths.display(@lock.file)}`: #{Paths.io_reason(r)}")
+    end
+    nil
+  end
+
+  # Finds and validates `rain.yml`, then loads the drop's files.
+  # `req_span` is the `require` that led here and `want` the name it
+  # asked for; nil for the main drop.
+  def load_manifest_drop!(path : String, req_span : Diagnostics::Span?, want : String) : String? = load_manifest_drop_from!(path, req_span, want, nil)
+
+  # `load_manifest_drop!`, with `entry` instead of the drop's own entry
+  # file when given (`rain context`).
+  def load_manifest_drop_from!(path : String, req_span : Diagnostics::Span?, want : String, entry : String?) : String?
+    manifest_path = path.clone
+    if Paths.dir?(path)
+      if mp = Drops.find_manifest(path)
+        manifest_path = mp
+      else
+        shown = Paths.display(Paths.join(path, "rain.yml"))
+        d = Diagnostics::Diagnostic.make(Diagnostics::Codes::E0001, "can't read `#{shown}`: no such file")
+        d.help = "run inside a drop (a directory with rain.yml), or pass a path to one"
+        d.span = req_span
+        @diagnostics << d
+        return nil
+      end
+    end
+    read = Paths.read_text(manifest_path)
+    if read.is_a?(ReadFail)
+      d = Diagnostics::Diagnostic.make(Diagnostics::Codes::E0001, "can't read `#{Paths.display(manifest_path)}`: #{read.reason}")
+      d.span = req_span
+      @diagnostics << d
+      return nil
+    end
+    file = @map.add!(Paths.display(manifest_path), read)
+    parsed = Manifest.parse(@map, file)
+    if parsed.is_a?(Array(Diagnostics::Diagnostic))
+      parsed.each { |x| @diagnostics << x.clone }
+      return nil
+    end
+    m = parsed
+    @main_panic_abort = m.panic_abort if req_span.nil?
+    root = Paths.dir_of(manifest_path)
+    if !@has_lock && req_span.nil?
+      lr = LockFile.read(root)
+      if lr.is_a?(String)
+        d = Diagnostics::Diagnostic.make(Diagnostics::Codes::E0808, lr)
+        d.help = "delete rain.lock and it will be written again"
+        @diagnostics << d
+        @lock = LockFile.empty(Paths.join(root, "rain.lock"))
+      else
+        @lock = lr
+        @lock.update_all = @update_all
+        @lock.update_names = @update_names.clone
+      end
+      @has_lock = true
+    end
+    name = m.name.clone
+    if span = req_span
+      clash : String? = nil
+      if name != want
+        clash = "the dependency `#{want}` is a drop named `#{name}` (its rain.yml at `#{Paths.display(manifest_path)}`)"
+      elsif CoreLib.is_std_drop(name)
+        clash = "`#{name}` is a standard drop, so a dependency can't take its name (its rain.yml at `#{Paths.display(manifest_path)}`)"
+      elsif has_drop?(name)
+        clash = "another folder is already the drop `#{name}`; `#{Paths.display(manifest_path)}` can't be too"
+      end
+      if msg = clash
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0809, msg, span)
+        d.help = "list each dependency under the `name` in its own rain.yml, and give each drop its own name"
+        @diagnostics << d
+        return nil
+      end
+    end
+    @roots << DropRoot.new(name: name, root: root)
+    if req_span.nil?
+      canon = root
+      if c = Paths.canonicalize(root)
+        canon = c
+      end
+      @loaded_roots << canon
+    end
+    src = Paths.join(root, "src")
+    if e = entry
+      # Bounded by `src/` when it's there, else by its own folder.
+      bound = src
+      if !Paths.starts_with?(Paths.normalize(e), Paths.normalize(src))
+        bound = Paths.dir_of(e)
+      end
+      at = @drops.size
+      load_files!(name, [e.clone], bound, m, root, check_unreached: false, manifest_file: file)
+      @drops[at].manifest = m
+      @main_root = root
+      return name
+    end
+    if !Paths.dir?(src)
+      # A manifest without sources has nothing more to check.
+      @drops << LoadedDrop.new(name: name, namespace: Syntax::Naming.to_camel_case(name), manifest: m, root: root, manifest_file: file)
+      return name
+    end
+    main = Paths.join(src, "main.rn")
+    lib_path = Paths.join(src, "#{name}.rn")
+    is_main = Paths.file?(main)
+    is_lib = Paths.file?(lib_path)
+    if is_main && is_lib
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0214, "drop `#{name}` has both `#{Paths.display(main)}` and `#{Paths.display(lib_path)}`", Diagnostics::Span.at(file, 0))
+      d.help = "keep `src/main.rn` for a program or `src/<name>.rn` for a library, not both"
+      @diagnostics << d
+      return name
+    end
+    if !is_main && !is_lib
+      d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0214, "drop `#{name}` has no entry file", Diagnostics::Span.at(file, 0))
+      d.help = "add `#{Paths.display(main)}` for a program or `#{Paths.display(lib_path)}` for a library"
+      @diagnostics << d
+      return name
+    end
+    the_entry = is_main ? main : lib_path
+    at = @drops.size
+    load_files!(name, [the_entry], src, m, root, check_unreached: true, manifest_file: file)
+    @drops[at].manifest = m
+    # The drop the command started from: its dependencies load while its
+    # files do, so the first drop to finish isn't it.
+    if req_span.nil? && @main_root.nil?
+      @main_root = root
+    end
+    name
+  end
+
+  # Whether a drop named `name` is loaded.
+  private def has_drop?(name : String) : Bool
+    @drops.each { |d| return true if d.name == name }
+    false
+  end
+
+  # Loads the main drop's `test/` folder, if it has one, as a drop of its
+  # own.
+  def load_test_folder! : Nil
+    return if @drops.empty?
+    root = ""
+    if r = @main_root
+      root = r
+    else
+      return
+    end
+    main_name = @drops[0].name.clone
+    manifest = @drops[0].manifest.clone
+    dir = Paths.join(root, "test")
+    entries = [] of String
+    Drops.rn_files(dir, mut entries)
+    corpus = Paths.normalize(Paths.join(dir, "corpus"))
+    entries = entries.reject { |p| Paths.starts_with?(Paths.normalize(p), corpus) }
+    return if entries.empty?
+    at = @drops.size
+    @no_interface = true
+    load_files!(Drops.test_drop_name(main_name), entries, dir, manifest, root, check_unreached: false, manifest_file: nil)
+    @no_interface = false
+    k = 0
+    while k < @drops[at].files.size
+      if !@drops[at].files[k].drop_requires.includes?(main_name)
+        @drops[at].files[k].drop_requires << main_name
+      end
+      k += 1
+    end
+    nil
+  end
+
+  # Loads files from `entries` through relative requires. `src` bounds
+  # where they may live; `check_unreached` reports `.rn` files under
+  # `src` that nothing requires. Only the first entry may have
+  # statements, and only when there is one.
+  def load_files!(name : String, entries : Array(String), src : String, manifest : Manifest?, root : String?, check_unreached : Bool, manifest_file : Int64?) : Nil
+    files = [] of DropFile
+    place : String? = nil
+    if r = root
+      place = r.clone
+      if c = Paths.canonicalize(r)
+        place = c
+      end
+    end
+    # A dependency's interface file, if it has one: its trees stand for
+    # its files while each one's text is what it was written from.
+    candidate : IfaceLoaded? = nil
+    if @interfaces && !@no_interface && !@drops.empty?
+      if pl = place
+        candidate = Iface.read(name, pl)
+      end
+    end
+    manifest_hash : String? = nil
+    if mf = manifest_file
+      manifest_hash = Iface.hash_text(@map.file(mf).text)
+    end
+    usable = false
+    if cand = candidate
+      usable = cand.header.manifest_hash == manifest_hash
+    end
+    from_tree = [] of Int64
+    single = entries.size == 1
+    queue = [] of String
+    seen = Set(String).new
+    entries.each do |e|
+      n = Paths.normalize(e)
+      queue << n
+      seen << n
+    end
+    deps_to_load = [] of DepToLoad
+    std_to_load = [] of StdToLoad
+    src_norm = Paths.normalize(src)
+    bound = src.clone
+    if r = root
+      bound = r.clone
+    end
+    qi = 0
+    while qi < queue.size
+      path = queue[qi].clone
+      qi += 1
+      key = Paths.display(path)
+      read = Paths.read_text(path)
+      if read.is_a?(ReadFail)
+        @diagnostics << Diagnostics::Diagnostic.make(Diagnostics::Codes::E0001, "can't read `#{Paths.display(path)}`: #{read.reason}")
+        next
+      end
+      text = read
+      id = @map.add!(key, text)
+      saved_tree : Syntax::AstFile? = nil
+      if usable
+        if cand = candidate
+          k = files.size
+          if k < cand.header.files.size
+            if cand.header.files[k].path == Iface.rel_path(path, root) && cand.header.files[k].text_hash == Iface.hash_text(text)
+              saved_tree = cand.tree(k, id, text)
+            end
+          end
+        end
+      end
+      usable = false if saved_tree.nil?
+      had_syntax_errors = false
+      tree = Syntax::AstFile.new(items: [] of Syntax::Expr, comments: [] of Syntax::Comment)
+      if st = saved_tree
+        from_tree << files.size
+        tree = st.clone
+      else
+        parsed = Syntax::Parser.parse(id, text)
+        had_syntax_errors = !parsed.errors.empty?
+        fd = parsed.errors.clone
+        Syntax::Naming.check(parsed.file).each { |x| fd << x.clone }
+        Drops.sort_by_start(fd).each { |x| @diagnostics << x.clone }
+        tree = parsed.file.clone
+      end
+      is_entry = single && files.empty?
+      dir = "."
+      if p = Paths.parent(path)
+        dir = p
+      end
+      requires = [] of String
+      drop_requires = [] of String
+      context_entry = false
+      if cp = @context_path
+        context_entry = files.empty? && cp == path
+      end
+      # `rain context` on a file that doesn't parse: requires the parser
+      # missed, from lines that are only `require "..."`.
+      scanned = [] of {String, Diagnostics::Span}
+      if context_entry && had_syntax_errors
+        written = [] of String
+        tree.items.each do |it|
+          case it.kind
+          in Require(rp, _) then written << rp
+          else
+            nil
+          end
+        end
+        Drops.scan_requires(id, text).each do |s|
+          scanned << s.clone if !written.includes?(s[0])
+        end
+      end
+      # Requires (true) and statements outside the entry file (false), in
+      # order.
+      reqs = [] of {Bool, String, Diagnostics::Span}
+      tree.items.each do |it|
+        case it.kind
+        in Require(rp, rs) then reqs << {true, rp, rs}
+        else
+          if !is_entry && !had_syntax_errors && !it.declaration?
+            reqs << {false, "", it.span}
+          end
+        end
+      end
+      scanned.each { |s| reqs << {true, s[0], s[1]} }
+      reqs.each do |rq|
+        req = rq[1]
+        span = rq[2]
+        if !rq[0]
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0212, "only the entry file can contain statements", span)
+          d.label = "a statement in a required file"
+          d.help = "move it into the entry file, or into a method the entry file calls"
+          @diagnostics << d
+          next
+        end
+        target = resolve!(req, span, dir, src_norm, manifest, root)
+        if context_entry && !context_has?(req)
+          ct : RequireTarget? = nil
+          if t = target
+            case t
+            in FileT(tp) then ct = RequireTarget::FileTarget(tp)
+            in DropT(_) then ct = RequireTarget::DropTarget(req)
+            in StdT then ct = RequireTarget::StdTarget(req)
+            end
+          end
+          @context_list << ContextRequire.new(text: req, span: span, target: ct)
+        end
+        if t = target
+          case t
+          in FileT(tp)
+            requires << tp
+            if !seen.includes?(tp)
+              seen << tp
+              queue << tp
+            end
+          in DropT(dd)
+            drop_requires << req
+            deps_to_load << DepToLoad.new(dir: dd, span: span, want: req)
+          in StdT
+            drop_requires << req
+            std_to_load << StdToLoad.new(name: req, span: span)
+          end
+        end
+      end
+      calls = [] of {String, Diagnostics::Span}
+      tree.items.each { |it| Drops.template_calls(it, mut calls) }
+      templates = [] of TemplateUse
+      calls.each do |c|
+        lit = c[0]
+        cspan = c[1]
+        dup = false
+        templates.each { |t| dup = true if t.lit == lit }
+        next if dup
+        tpath = Paths.normalize(Paths.join(dir, lit))
+        if why = Drops.template_inside(lit, tpath, bound)
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0218, why, cspan)
+          d.label = "outside the drop"
+          d.help = "templates are read when the program is built, so they must be files inside the drop's folder"
+          @diagnostics << d
+          next
+        end
+        tr = Paths.read_text(tpath)
+        if tr.is_a?(ReadFail)
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0217, "can't read template `#{Paths.display(tpath)}`: #{tr.reason}", cspan)
+          d.label = "no such template"
+          d.help = "the path is relative to this file, like `require \"./x\"`"
+          @diagnostics << d
+        else
+          tid = @map.add!(Paths.display(tpath), tr)
+          templates << TemplateUse.new(lit: lit, file: tid, path: tpath)
+        end
+      end
+      ecalls = [] of {String, Bool, Diagnostics::Span}
+      tree.items.each { |it| Drops.embed_calls(it, mut ecalls) }
+      embeds = [] of EmbedCall
+      ecalls.each do |c|
+        lit = c[0]
+        etext = c[1]
+        espan = c[2]
+        dup = false
+        embeds.each { |x| dup = true if x.pattern == lit && x.text == etext }
+        next if dup
+        er = Embed.resolve(dir, lit, etext, name, bound)
+        if er.is_a?(EmbedError)
+          code = er.missing ? Diagnostics::Codes::E0219 : Diagnostics::Codes::E0220
+          d = Diagnostics::Diagnostic.at(code, er.message, espan)
+          d.label = er.missing ? "nothing to embed" : "can't embed this"
+          d.help = "patterns are relative to this file, use `Dir.glob`'s syntax and stay inside the drop's folder"
+          @diagnostics << d
+        else
+          embeds << er
+        end
+      end
+      files << DropFile.new(id: id, path: path, ast: tree, requires: requires, drop_requires: drop_requires, templates: templates, embeds: embeds)
+    end
+    if check_unreached
+      all = [] of String
+      Drops.rn_files(src, mut all)
+      all.each do |p|
+        n = Paths.normalize(p)
+        if !seen.includes?(n)
+          t = ""
+          tr = Paths.read_text(p)
+          t = tr if tr.is_a?(String)
+          uid = @map.add!(Paths.display(p), t)
+          d = Diagnostics::Diagnostic.at(Diagnostics::Codes::L0001, "`#{Paths.display(p)}` is never required", Diagnostics::Span.at(uid, 0))
+          d.help = "require it from the file that uses it, or delete it"
+          @diagnostics << d
+        end
+      end
+    end
+    # The interface file stands for the drop only if every file it lists
+    # was reached, and nothing else; files already given its trees are
+    # parsed after all if it doesn't.
+    if usable
+      if cand = candidate
+        usable = false if cand.header.files.size != files.size
+      end
+    end
+    if !usable
+      from_tree.each do |fi|
+        id = files[fi].id
+        parsed = Syntax::Parser.parse(id, @map.file(id).text)
+        parsed.errors.each { |x| @diagnostics << x.clone }
+        Syntax::Naming.check(parsed.file).each { |x| @diagnostics << x.clone }
+        files[fi].ast = parsed.file.clone
+      end
+    end
+    @drops << LoadedDrop.new(name: name.clone, namespace: Syntax::Naming.to_camel_case(name), files: files, root: root.clone, place: place, manifest_file: manifest_file, interface: candidate, from_interface: usable, tests: @no_interface)
+    std_to_load.each { |s| load_std!(s.name, s.name, s.span) }
+    deps_to_load.each do |dl|
+      key = dl.dir
+      if c = Paths.canonicalize(dl.dir)
+        key = c
+      end
+      next if @loaded_roots.includes?(key)
+      @loaded_roots << key
+      _ = load_manifest_drop!(dl.dir, dl.span, dl.want)
+    end
+    nil
+  end
+
+  # Whether `rain context`'s list has `req`.
+  private def context_has?(req : String) : Bool
+    @context_list.each { |r| return true if r.text == req }
+    false
+  end
+
+  # Drops that require each other in a cycle are E0810, at the
+  # dependency in `rain.yml` that closes it, naming the path from the
+  # main drop (`app -> b -> c -> b`). Each cycle is reported once.
+  def check_cycles! : Nil
+    # Rust's `BTreeMap<&str, BTreeSet<&str>>`: sorted names, each with
+    # its sorted targets.
+    names = [] of String
+    @drops.each do |d|
+      if !d.std && !d.tests && !d.manifest.nil? && !names.includes?(d.name)
+        names << d.name
+      end
+    end
+    names.sort!
+    targets = [] of Array(String)
+    names.each { |_| targets << ([] of String) }
+    @drops.each do |d|
+      if k = names.index(d.name)
+        to = [] of String
+        d.files.each do |f|
+          f.drop_requires.each do |r|
+            if r != d.name && names.includes?(r) && !to.includes?(r)
+              to << r
+            end
+          end
+        end
+        to.sort!
+        targets[k] = to
+      end
+    end
+    starts = [] of String
+    starts << @drops[0].name if !@drops.empty?
+    names.each { |n| starts << n }
+    done = [] of String
+    seen = Set(String).new
+    cycles = [] of Array(String)
+    starts.each do |s|
+      if names.includes?(s) && !done.includes?(s)
+        stack = [] of String
+        Loader.visit(s, names, targets, mut stack, mut done, mut seen, mut cycles)
+      end
+    end
+    cycles.each do |path|
+      from = path[path.size - 2]
+      to = path[path.size - 1]
+      at : Diagnostics::Span? = nil
+      found = false
+      @drops.each do |d|
+        if !found && d.name == from
+          found = true
+          if m = d.manifest
+            m.dependencies.each do |x|
+              at = x.name_span if at.nil? && x.name == to
+            end
+          end
+        end
+      end
+      d = Diagnostics::Diagnostic.make(Diagnostics::Codes::E0810, "drops require each other in a cycle: #{path.join(" -> ")}")
+      d.help = "a drop can't depend on a drop that depends on it: move what they share into a drop of its own that both require, or merge them into one drop, whose files may require each other"
+      d.span = at
+      @diagnostics << d
+    end
+    nil
+  end
+
+  # The depth-first walk of `check_cycles!`.
+  def self.visit(n : String, names : Array(String), targets : Array(Array(String)), mut stack : Array(String), mut done : Array(String), mut seen : Set(String), mut cycles : Array(Array(String))) : Nil
+    stack << n.clone
+    k = 0
+    if i = names.index(n)
+      k = i
+    end
+    targets[k].each do |m|
+      if at = stack.index(m)
+        members = [] of String
+        j = at
+        while j < stack.size
+          members << stack[j]
+          j += 1
+        end
+        members.sort!
+        uniq = [] of String
+        members.each { |x| uniq << x if uniq.empty? || uniq[uniq.size - 1] != x }
+        cycle_key = uniq.join("\0")
+        if !seen.includes?(cycle_key)
+          seen << cycle_key
+          path = stack.clone
+          path << m
+          cycles << path
+        end
+      elsif !done.includes?(m)
+        Loader.visit(m, names, targets, mut stack, mut done, mut seen, mut cycles)
+      end
+    end
+    stack.pop!
+    done << n.clone
+    nil
+  end
+
+  # Loads a standard drop (and the standard drops it requires), once.
+  # `wanted` is the standard drop a file required at `span`.
+  def load_std!(name : String, wanted : String, span : Diagnostics::Span) : Nil
+    k = 0
+    while k < @drops.size
+      if @drops[k].name == name
+        if !@drops[k].std
+          at = "another folder"
+          if r = @drops[k].root
+            at = "`#{Paths.display(r)}`"
+          end
+          msg = name == wanted ? "`#{name}` is a standard drop, but the drop at #{at} already took its name" : "the standard drop `#{wanted}` requires the standard drop `#{name}`, but the drop at #{at} already took its name"
+          dup = false
+          @diagnostics.each { |x| dup = true if x.code == "E0809" && x.message == msg }
+          if !dup
+            d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0809, msg, span)
+            d.label = "would get that drop's code"
+            d.help = "a drop can't stand in for a standard drop: give it a name of its own (the `name` in its rain.yml)"
+            @diagnostics << d
+          end
+        end
+        return
+      end
+      k += 1
+    end
+    loaded = CoreLib.load_std_drop_with(name, mut @map, interfaces: @interfaces)
+    return if loaded.nil?
+    loaded[1].each { |x| @diagnostics << x.clone }
+    more = [] of String
+    loaded[0].files.each { |f| f.drop_requires.each { |r| more << r } }
+    @drops << loaded[0].clone
+    more.each { |m| load_std!(m, wanted, span) }
+    nil
+  end
+
+  # Resolves one `require`. Reports and returns nil on errors.
+  private def resolve!(req : String, span : Diagnostics::Span, dir : String, src : String, manifest : Manifest?, root : String?) : Target?
+    if req.starts_with?("./") || req.starts_with?("../")
+      rel = req.clone
+      if req.ends_with?(".rn")
+        inner_end = span.finish - 1
+        ext = Diagnostics::Span.new(file: span.file, start: inner_end - 3, finish: inner_end)
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0210, "require paths leave out `.rn`", span)
+        d.fix!("remove `.rn`", ext, "", Diagnostics::Applicability::Auto)
+        @diagnostics << d
+        rel = req.byte_slice(0, req.bytesize - 3)
+      end
+      path = Paths.normalize(Paths.join(dir, "#{rel}.rn"))
+      if !Paths.starts_with?(path, src) && src != "."
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0210, "`#{req}` is outside the drop's `src/` directory", span)
+        d.help = "files of another drop are reached by requiring that drop by name"
+        @diagnostics << d
+        return nil
+      end
+      if !Paths.file?(path)
+        d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0210, "can't find `#{Paths.display(path)}`", span)
+        d.label = "no such file"
+        parent = "."
+        if p = Paths.parent(path)
+          parent = p
+        end
+        candidates = [] of String
+        if names = Paths.children(parent)
+          names.each do |n|
+            np = Paths.join(parent, n)
+            if Paths.has_extension?(np, "rn")
+              if st = Paths.file_stem(np)
+                candidates << st
+              end
+            end
+          end
+        end
+        candidates.sort!
+        stem = ""
+        if st = Paths.file_stem(path)
+          stem = st
+        end
+        if c = Diagnostics::Suggest.closest(stem, candidates)
+          cut = rel.bytesize - stem.bytesize
+          cut = 0 if cut < 0
+          fixed = "\"#{rel.byte_slice(0, cut)}#{c}\""
+          d.fix!("require `#{c}` instead", span, fixed, Diagnostics::Applicability::Suggestion)
+        end
+        @diagnostics << d
+        return nil
+      end
+      return Target::FileT(path)
+    end
+    # Another drop.
+    deps = [] of Dependency
+    if m = manifest
+      deps = m.dependencies.clone
+    end
+    listed = false
+    deps.each { |x| listed = true if x.name == req }
+    return Target::StdT if !listed && CoreLib.is_std_drop(req)
+    deps.each do |dep|
+      if dep.name == req
+        case dep.source
+        in PathDep(p)
+          base = "."
+          if r = root
+            base = r.clone
+          end
+          @lock.path_dep!(dep.name, p, base) if @has_lock
+          return Target::DropT(Paths.join(base, p))
+        in GitDep(url, pin)
+          if !@has_lock
+            @lock = LockFile.empty("")
+            @has_lock = true
+          end
+          got = @lock.git_dep!(dep.name, url, pin)
+          if got.is_a?(String)
+            return Target::DropT(got)
+          end
+          code = Diagnostics::Codes::E0807
+          help = "check the URL and pin in rain.yml, and that git can reach the repository"
+          case got.kind
+          in Mismatch
+            code = Diagnostics::Codes::E0808
+            help = "run `rain update` to lock what the repository has now"
+          in Offline
+            help = "run `rain update` once without RAIN_OFFLINE (or any command that loads the drop, such as `rain check`) to fetch it into the cache; `rain mcp` runs its commands offline unless it was started with --allow-writes"
+          in Failed
+            nil
+          end
+          d = Diagnostics::Diagnostic.at(code, "can't load `#{req}`: #{got.message}", span)
+          d.help = help
+          @diagnostics << d
+          return nil
+        end
+      end
+    end
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::E0211, "`#{req}` isn't a dependency of this drop", span)
+    d.label = "unknown drop"
+    names = [] of String
+    deps.each { |x| names << x.name }
+    if c = Diagnostics::Suggest.closest(req, names)
+      d.fix!("require `#{c}`", span, "\"#{c}\"", Diagnostics::Applicability::Suggestion)
+    elsif !manifest.nil?
+      d.help = "add it under `dependencies` in rain.yml, or write `require \"./#{req}\"` for a file in this drop"
+    else
+      d.help = "a single file can only require files (`require \"./#{req}\"`); put it in a drop with a rain.yml to use dependencies"
+    end
+    if req.includes?("/")
+      d.help = "require a drop by its name alone; its files come with it"
+    end
+    @diagnostics << d
+    nil
+  end
+end

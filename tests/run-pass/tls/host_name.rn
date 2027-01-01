@@ -1,0 +1,100 @@
+# timeout: 120
+# A client that checks certificates must say which site it's connecting
+# to: with no host name the
+# certificate could be for any site, so `Socket.client` refuses before
+# connecting, as Go's crypto/tls does. `VerifyMode::None` needs no name,
+# and `verify_name: false` checks only that the certificate is trusted
+# (MySQL's VERIFY_CA), still refusing an untrusted one.
+require "tls"
+
+FIXTURES = "fixtures/tls/"
+
+def outcome(r : Tls::Socket | Tls::TlsError | Cancelled) : String
+  case r
+  in Tls::Socket then "connected"
+  in Tls::TlsError
+    m = r.message.downcase
+    if m.includes?("unable to get local issuer certificate")
+      "refused: untrusted issuer"
+    elsif m.includes?("hostname mismatch")
+      "refused: wrong name"
+    elsif m.includes?("alert unknown ca") || m.includes?("alert bad certificate")
+      "refused by the client"
+    else
+      "refused: #{r.message}"
+    end
+  in Cancelled then "cancelled"
+  end
+end
+
+def text_of(r : String | Cancelled) : String
+  case r
+  in String then r.clone
+  in Cancelled then "cancelled"
+  end
+end
+
+# One connection: the server's side and the client's.
+def pair(server : Tls::Context, client : Tls::Context, name : String?, verify_name : Bool) : String | IoError | Cancelled | TimeoutError
+  listener = try TcpListener.bind("127.0.0.1", 0)
+  port = listener.port
+  scope(timeout: 120.seconds) do |s|
+    srv = s.spawn do
+      tcp = try listener.accept
+      r = Tls::Socket.server(tcp, server)
+      text = outcome(r)
+      if r.is_a?(Tls::Socket)
+        line = try r.read!(100)
+        text = "#{text}, got #{line.strip}"
+      end
+      text
+    end
+    cli = s.spawn(port) do |p|
+      tcp = try TcpStream.connect("127.0.0.1", p)
+      r = Tls::Socket.client(tcp, client, name, verify_name: verify_name)
+      text = outcome(r)
+      if r.is_a?(Tls::Socket)
+        try r.write!("hi\n")
+      end
+      text
+    end
+    c = cli.wait
+    v = srv.wait
+    "  server: #{text_of(v)}\n  client: #{text_of(c)}"
+  end
+end
+
+# A client with no name and checking on: refused before any TLS is sent.
+def no_name(client : Tls::Context) : String | IoError | Cancelled
+  listener = try TcpListener.bind("127.0.0.1", 0)
+  tcp = try TcpStream.connect("127.0.0.1", listener.port)
+  "  client: #{outcome(Tls::Socket.client(tcp, client, nil))}"
+end
+
+def run : Nil | Tls::TlsError | IoError | Cancelled | TimeoutError
+  trusting = try Tls::Context.client
+  try trusting.ca_certificates!(FIXTURES + "ca.pem")
+  localhost = try Tls::Context.server(FIXTURES + "localhost.pem", FIXTURES + "localhost.key")
+  untrusted = try Tls::Context.server(FIXTURES + "untrusted.pem", FIXTURES + "untrusted.key")
+  careless = try Tls::Context.client
+  careless.verify_mode = Tls::VerifyMode::None
+
+  puts "no name, checking certificates:"
+  puts try no_name(trusting)
+  puts "no name, checking nothing:"
+  puts try pair(localhost, careless, nil, verify_name: true)
+  puts "no name, verify_name: false, a trusted certificate:"
+  puts try pair(localhost, trusting, nil, verify_name: false)
+  puts "no name, verify_name: false, an untrusted certificate:"
+  puts try pair(untrusted, trusting, nil, verify_name: false)
+  puts "another name, verify_name: false (the name isn't checked):"
+  puts try pair(localhost, trusting, "other.test", verify_name: false)
+  puts "another name, checked:"
+  puts try pair(localhost, trusting, "other.test", verify_name: true)
+  puts "the right name, checked:"
+  puts try pair(localhost, trusting, "localhost", verify_name: true)
+  nil
+end
+
+r = run
+puts r.nil? ? "done" : "failed"

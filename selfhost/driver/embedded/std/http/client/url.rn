@@ -1,0 +1,195 @@
+require "../cookie/grammar"
+require "../http"
+require "./errors"
+require "./text"
+
+# Where a URL points: whom to connect to, and what to ask for.
+private struct Place
+  getter secure : Bool
+  getter host : String
+  getter port : Int64
+  getter target : String
+end
+
+# The parts of an `http` or `https` URL (RFC 3986 §3), read strictly:
+# where programs disagree about which host a URL names, one of them checks
+# a host and another connects to a different one, so what isn't plainly a
+# URL is an error. That's a backslash (some take it as a `/`), a control
+# character (some leave it out), and a host that isn't a name, an IPv4
+# address or an IPv6 address in brackets.
+private def read_url(url : String) : Place | ClientError
+  return ClientError.new("A URL can't hold control characters: #{quoted_url(url)}") if !without_controls?(url) || url.includes?("\t")
+  secure = url.bytes_at?(0, "https://", ignore_case: true)
+  return ClientError.new("Not an http or https URL: #{quoted_url(url)}") if !secure && !url.bytes_at?(0, "http://", ignore_case: true)
+  from = secure ? 8 : 7
+  stop = authority_end(url, from)
+  if slash = url.byte_index("\\")
+    where = slash < stop ? "A URL's host" : "A URL"
+    return ClientError.new("#{where} can't hold a backslash: #{quoted_url(url)}")
+  end
+  authority = url.byte_slice(from, stop - from)
+  # What's before the last `@` is a user's name and password, which aren't
+  # used: a server that asks for them gets an `authorization` header.
+  if at = authority.byte_rindex("@")
+    authority = authority.byte_slice(at + 1)
+  end
+  host_stop = 0
+  if authority.starts_with?("[")
+    bracket = authority.byte_index("]") || return ClientError.new("Not a URL: #{quoted_url(url)}")
+    host = authority.byte_slice(1, bracket - 1)
+    address = IpAddress.parse(host)
+    return ClientError.new("Not an IPv6 address: #{user_hidden?(url, stop) ? quoted_url(url) : quoted(host)}") if address.nil? || !address.ipv6?
+    host_stop = bracket + 1
+  else
+    host_stop = authority.byte_index(":") || authority.bytesize
+    host = authority.byte_slice(0, host_stop)
+    return ClientError.new("Not a URL: #{quoted_url(url)}") if host.empty?
+    return not_a_host(user_hidden?(url, stop) ? quoted_url(url) : quoted(host)) if !name?(host)
+  end
+  port = secure ? 443 : 80
+  if host_stop < authority.bytesize
+    return ClientError.new("Not a URL: #{quoted_url(url)}") if authority.byte_at(host_stop) != 58_u8
+    digits = authority.byte_slice(host_stop + 1)
+    # RFC 3986 §3.2.3 lets the number after the colon be left out.
+    if !digits.empty?
+      port = read_port(digits) || return ClientError.new("Not a port in #{quoted_url(url)}")
+    end
+  end
+  hash = url.byte_index("#") || url.bytesize
+  target = url.byte_slice(stop, hash - stop)
+  target = "/" + target if !target.starts_with?("/")
+  return not_visible(url) if !visible?(target)
+  return ClientError.new("A URL can't hold a space: #{quoted_url(url)}") if url.includes?(" ")
+  Place.new(secure, host, port, target)
+end
+
+# Where the user, host and port that start at `from` end: at the path, the
+# query, the fragment or the URL's end, whichever is first.
+private def authority_end(url : String, from : Int64) : Int64
+  i = from
+  while i < url.bytesize
+    b = url.byte_at(i)
+    # `/`, `?` and `#`.
+    return i if b == 47_u8 || b == 63_u8 || b == 35_u8
+    i += 1
+  end
+  i
+end
+
+# A port from 1 to 65535 in plain digits, or nil.
+private def read_port(digits : String) : Int64?
+  n = 0
+  plain = true
+  digits.each_byte do |b|
+    if digit?(b) && n <= 65_535
+      n = n * 10 + (b - 48_u8).to_i64
+    else
+      plain = false
+    end
+  end
+  plain && n >= 1 && n <= 65_535 ? n : nil
+end
+
+# Whether `name` looks like a host's. A name outside ASCII has a form in it
+# (`xn--...`), and turning one into the other isn't done here: what looks
+# alike would become the same host, or another.
+private def name?(name : String) : Bool
+  plain = !name.empty?
+  name.each_byte { |b| plain = false if !name_byte?(b) }
+  plain
+end
+
+private def not_a_host(shown : String) : ClientError
+  ClientError.new("Not a host name (ASCII letters, digits, `-`, `.` and `_`; write other names in their xn-- form): #{shown}")
+end
+
+private def name_byte?(b : UInt8) : Bool
+  digit?(b) || b >= 97_u8 && b <= 122_u8 || b >= 65_u8 && b <= 90_u8 || b == 45_u8 || b == 46_u8 || b == 95_u8
+end
+
+# Whether `host` can be connected to and named in a `host` header: a name
+# or an address. An IPv6 address may have a zone (`fe80::1%en0`), which says
+# which of this machine's networks it's on.
+private def host?(host : String) : Bool
+  address = without_zone(host)
+  if parsed = IpAddress.parse(address)
+    return true if address.bytesize == host.bytesize
+    return name?(host.byte_slice(address.bytesize + 1)) if parsed.ipv6?
+  end
+  name?(host)
+end
+
+private def without_zone(host : String) : String
+  zone = host.byte_index("%") || return host.clone
+  host.byte_slice(0, zone)
+end
+
+# Whether `target` can stand in a request's first line. A space would end
+# it, and a line break would start a header of the caller's making.
+private def visible?(target : String) : Bool
+  plain = true
+  target.each_byte { |b| plain = false if b <= 32_u8 || b >= 127_u8 }
+  plain
+end
+
+# The error for `given`, a target or a URL with one, that isn't `visible?`.
+private def not_visible(given : String) : ClientError
+  ClientError.new("A request target is visible ASCII with no spaces (percent-encode the rest): #{quoted_url(given)}")
+end
+
+# `url`, or something given for one or for a part of one, in quotes for a
+# message: without what may be secret, which is the user's name and password
+# and all from the first `?` or `#`. `...` stands for what's left out.
+private def quoted_url(url : String) : String
+  from = scheme_end(url)
+  stop = authority_end(url, from)
+  shown = url.byte_slice(0, from)
+  return quoted(shown + "...") if user_hidden?(url, stop)
+  if at = url.byte_rindex("@")
+    shown << "...@"
+    from = at + 1
+  elsif colon = secret_port(url, from, stop)
+    return quoted(url.byte_slice(0, colon + 1) + "...")
+  end
+  cut = stop
+  while cut < url.bytesize && url.byte_at(cut) != 63_u8 && url.byte_at(cut) != 35_u8
+    cut += 1
+  end
+  shown << url.byte_slice(from, cut - from)
+  if cut < url.bytesize
+    shown << url.byte_slice(cut, 1)
+    shown << "..."
+  end
+  quoted(shown)
+end
+
+# Whether there may be a user's name and password in `url` that don't end
+# where they should: an `@` after its authority, which ends at `stop`, may
+# belong to a password with a `/`, `?` or `#` in it, and a `%40` may be the
+# `@` of a URL that was encoded once too often.
+private def user_hidden?(url : String, stop : Int64) : Bool
+  at = url.byte_rindex("@") || -1
+  at >= stop || url.includes?("%40")
+end
+
+# Where the first colon of an authority without an `@` is, if what's after
+# it doesn't even look like a port: then it may be a password, of a URL
+# whose host was forgotten or cut off.
+private def secret_port(url : String, from : Int64, stop : Int64) : Int64?
+  authority = url.byte_slice(from, stop - from)
+  return nil if authority.starts_with?("[")
+  colon = authority.byte_index(":") || return nil
+  port = true
+  authority.byte_slice(colon + 1).each_byte { |b| port = false if !digit?(b) && b != 45_u8 && b != 43_u8 && b != 95_u8 }
+  port ? nil : from + colon
+end
+
+# Where what's after a URL's `scheme://` starts; 0 without one. (`#` and
+# more can't be in a scheme, so a `://` after a `?` or `#` isn't it.)
+private def scheme_end(url : String) : Int64
+  colon = url.byte_index("://") || return 0
+  plain = true
+  # A host's characters but for `_`, and `+`.
+  url.byte_slice(0, colon).each_byte { |b| plain = false if !name_byte?(b) && b != 43_u8 || b == 95_u8 }
+  plain ? colon + 3 : 0
+end

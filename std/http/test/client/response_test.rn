@@ -1,0 +1,219 @@
+# What the client makes of a server's bytes: the responses it takes, and
+# those it won't because two programs could read them differently
+# (response splitting and smuggling).
+require "http"
+require "./helper"
+
+OK = "HTTP/1.1 200 OK\r\n"
+CHUNKED = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+
+def refused(raw : String, why : String, method : String = "GET")
+  got = answer_to(raw, method)
+  panic("#{raw.inspect} gave #{got}, not an error with #{why.inspect}") if !got.starts_with?("error: ") || !got.includes?(why)
+end
+
+def taken(raw : String, want : String, method : String = "GET")
+  got = answer_to(raw, method)
+  panic("#{raw.inspect} gave #{got}, not #{want}") if got != want
+end
+
+test "bodies with a length, in chunks, and to the end" do
+  taken(OK + "content-length: 5\r\n\r\nhello", "200 \"hello\"")
+  taken(OK + "Content-Length:\t 5 \t\r\n\r\nhello", "200 \"hello\"")
+  taken(OK + "content-length: 0\r\n\r\n", "200 \"\"")
+  taken(CHUNKED + "5\r\nhello\r\n00A\r\n, chunks! \r\n0\r\n\r\n", "200 \"hello, chunks! \"")
+  taken(CHUNKED + "0\r\n\r\n", "200 \"\"")
+  taken(OK + "Transfer-Encoding: Chunked\r\n\r\na;x=\"y;z\"\r\n0123456789\r\n000;last\r\nx: 1\r\nY: 2\r\n\r\n", "200 \"0123456789\"")
+  taken(OK + "\r\nto the end", "200 \"to the end\"")
+  taken("HTTP/1.0 200 OK\r\n\r\nold", "200 \"old\"")
+end
+
+test "status lines" do
+  taken("HTTP/1.1 200\r\ncontent-length: 0\r\n\r\n", "200 \"\"")
+  taken("HTTP/1.1 200 \r\ncontent-length: 0\r\n\r\n", "200 \"\"")
+  taken("HTTP/1.1 418 I'm a teapot, 200 OK\r\ncontent-length: 0\r\n\r\n", "418 \"\"")
+  taken("HTTP/1.1 999 Odd\r\ncontent-length: 0\r\n\r\n", "999 \"\"")
+  ["HTTP/2 200", "HTTP/1.2 200 OK", "HTTP/1.1", "HTTP/1.10 200 OK", "HTTP/1.1\t200 OK", "http/1.1 200 OK", " HTTP/1.1 200 OK", "", "ICY 200 OK", "HTTP/01.1 200 OK", "HTTP/1x1 200 OK"].each do |line|
+    refused(line + "\r\ncontent-length: 0\r\n\r\n", "Not an HTTP response: ")
+  end
+  ["HTTP/1.1  200 OK", "HTTP/1.1 20 OK", "HTTP/1.1 2000 OK", "HTTP/1.1 099 No", "HTTP/1.1 -20 OK", "HTTP/1.1 2e2 OK", "HTTP/1.1 200\tOK", "HTTP/1.1 OK"].each do |line|
+    refused(line + "\r\ncontent-length: 0\r\n\r\n", "Not an HTTP status: ")
+  end
+end
+
+test "a server that speaks something else" do
+  refused("SSH-2.0-OpenSSH_9.9\n", "Not an HTTP response: \"SSH-2.0-OpenSSH_9.9\"")
+  refused("\u0015\u0003\u0001\u0000\u0002\u0002F", "Not an HTTP response: ")
+  refused("x", "Not an HTTP response: \"x\"")
+  refused("HTT", "ended before the response's head did")
+  refused("", "ended before the response's head did")
+  refused("HTTP/1.1 200 OK\r\ncontent-le", "ended before the response's head did")
+end
+
+test "header lines that could be read in two ways" do
+  ["content-length : 5", " content-length: 5", "\tx: folded", "content-length", ": 5", "content length: 5", "x\u00e9: 1", "x(y): 1", "\"x\": 1"].each do |line|
+    refused(OK + line + "\r\n\r\nhello", "Not a header line: ")
+    # The same after a line it could belong to.
+    refused(OK + "x-a: 1\r\n" + line + "\r\n\r\nhello", "Not a header line: ")
+    refused(CHUNKED + "0\r\n" + line + "\r\n\r\n", "Not a header line: ")
+  end
+  ["x: a\rcontent-length: 5", "x: a\ncontent-length: 5", "x: a\u0000b", "x: \e[2J", "x: a\u007f", "x\r: 1", "x: 1\r"].each do |line|
+    refused(OK + line + "\r\n\r\nhello", "control character")
+    refused(CHUNKED + "0\r\n" + line + "\r\n\r\n", "control character")
+  end
+  refused("HTTP/1.1 200 OK\ncontent-length: 0\n\n", "control character")
+  refused("HTTP/1.1 200 O\rK\r\ncontent-length: 0\r\n\r\n", "control character")
+  refused(OK + "content-length: 0\r\n\n", "control character")
+  # An empty line of its own ends the head, whatever is after it.
+  taken(OK + "content-length: 0\r\n\r\nx: 1\r\n\r\n", "200 \"\"")
+end
+
+test "lengths that aren't one plain number" do
+  ["", "+5", "-5", "5 5", "5,5", "0x5", "5.0", "5a", "\u{ff15}", "9223372036854775808", "99999999999999999999999999", "1000000000000000000000000000000000000000"].each do |length|
+    refused(OK + "content-length: #{length}\r\n\r\nhello", "content-length isn't a number")
+  end
+  refused(OK + "content-length: 5\r\ncontent-length: 6\r\n\r\nhello!", "content-length isn't a number: \"5, 6\"")
+  refused(OK + "content-length: 5\r\nContent-Length: 05\r\n\r\nhello!", "content-length isn't a number: \"5, 05\"")
+  # RFC 9110 lets a client take the same one twice.
+  taken(OK + "content-length: 5\r\nCONTENT-LENGTH: 5\r\n\r\nhello", "200 \"hello\"")
+end
+
+test "a length and a transfer-encoding, and other encodings" do
+  both = "content-length: 4\r\ntransfer-encoding: chunked\r\n\r\n4\r\nwiki\r\n0\r\n\r\n"
+  refused(OK + both, "both a content-length and a transfer-encoding")
+  refused(OK + both, "both a content-length and a transfer-encoding", "HEAD")
+  refused(OK + "transfer-encoding: chunked\r\ncontent-length: 4\r\n\r\n0\r\n\r\n", "both a content-length and a transfer-encoding")
+  ["gzip, chunked", "chunked, chunked", "chunked, gzip", "identity", "", "xchunked", "chunked;q=1", "\"chunked\"", "chunked,"].each do |coding|
+    refused(OK + "transfer-encoding: #{coding}\r\n\r\n0\r\n\r\n", "transfer-encoding isn't `chunked`")
+  end
+  refused(OK + "transfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n", "transfer-encoding isn't `chunked`")
+end
+
+test "chunks that aren't what they say" do
+  ["", "g", "0x5", "5 ", " 5", "5 ;x", "+5", "-5", "5_0", "7fffffffffffffff", "8000000000000000", "ffffffffffffffff", "10000000000000005", "\u{ff15}"].each do |size|
+    refused(CHUNKED + size + "\r\nhello\r\n0\r\n\r\n", "A chunk's size isn't a number: ")
+  end
+  # Too long by the size's own account, and too short.
+  refused(CHUNKED + "4\r\nhello\r\n0\r\n\r\n", "longer than its size says")
+  refused(CHUNKED + "6\r\nhello\r\n0\r\n\r\n", "longer than its size says")
+  refused(CHUNKED + "5\r\nhello0\r\n\r\n", "longer than its size says")
+  # Line breaks that aren't CR LF (CVE-2025-22871).
+  refused(CHUNKED + "5\nhello\r\n0\r\n\r\n", "control character")
+  refused(CHUNKED + "5;a\nb\r\nhello\r\n0\r\n\r\n", "control character")
+  refused(CHUNKED + "5;a\rb\r\nhello\r\n0\r\n\r\n", "control character")
+  refused(CHUNKED + "5\r\nhello\n\n0\r\n\r\n", "longer than its size says")
+  # The largest sizes that are numbers are still past `max_body`.
+  refused(CHUNKED + "fffffffffffffff\r\nhello", "longer than the client's max_body")
+end
+
+test "bodies that end too early" do
+  refused(OK + "content-length: 5\r\n\r\nhell", "ended before the response's body did: 4 of its 5 bytes came")
+  refused(OK + "content-length: 5\r\n\r\n", "ended before the response's body did: 0 of its 5 bytes came")
+  [CHUNKED, CHUNKED + "5", CHUNKED + "5\r\nhello\r\n", CHUNKED + "5\r\nhello\r\n0\r\n", CHUNKED + "0\r\nx: 1\r\n", CHUNKED + "5\r\nhel"].each do |raw|
+    refused(raw, "ended before the response's body did")
+  end
+  refused(CHUNKED + "5\r\nhello", "cut short")
+end
+
+test "answers without a body, whatever they say" do
+  taken(OK + "content-length: 5000000\r\n\r\n", "200 \"\"", "HEAD")
+  taken(OK + "transfer-encoding: chunked\r\n\r\n", "200 \"\"", "HEAD")
+  taken("HTTP/1.1 204 No Content\r\ncontent-length: 5\r\n\r\n", "204 \"\"")
+  taken("HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n", "304 \"\"")
+  taken("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\nx says hello", "101 \"\"")
+  taken("HTTP/1.1 200 Connected\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n", "200 \"\"", "CONNECT")
+  taken("HTTP/1.1 407 No\r\ncontent-length: 2\r\n\r\nno", "407 \"no\"", "CONNECT")
+end
+
+test "informational responses are passed over" do
+  taken("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n" + OK + "content-length: 2\r\n\r\nok", "200 \"ok\"")
+  taken("HTTP/1.1 100 Continue\r\n\r\n" * 32 + OK + "content-length: 2\r\n\r\nok", "200 \"ok\"")
+  refused("HTTP/1.1 100 Continue\r\n\r\n" * 33 + OK + "content-length: 2\r\n\r\nok", "more than 32 informational responses")
+  # One has no body, so its length can't hide a response.
+  refused("HTTP/1.1 103 Early Hints\r\ncontent-length: 5\r\n\r\nhello" + OK + "content-length: 0\r\n\r\n", "Not an HTTP response: \"helloHTTP/1.1 200 OK\"")
+end
+
+test "limits on heads, chunk lines and trailers" do
+  refused(OK + "x: " + "a" * 70_000 + "\r\n\r\n", "head is longer than 65536 bytes")
+  refused(OK + "x: a\r\n" * 20_000 + "\r\n", "head is longer than 65536 bytes")
+  refused("HTTP/1.1 200 " + "a" * 70_000, "head is longer than 65536 bytes")
+  refused("a" * 70_000, "Not an HTTP response: ")
+  # Exactly the limit, and a byte more.
+  head = OK + "content-length: 0\r\nx: "
+  taken(head + "a" * (65_536 - head.bytesize - 4) + "\r\n\r\n", "200 \"\"")
+  refused(head + "a" * (65_537 - head.bytesize - 4) + "\r\n\r\n", "head is longer than 65536 bytes")
+  refused(CHUNKED + "1;" + "x" * 5_000 + "\r\na\r\n0\r\n\r\n", "line before a chunk is longer than 4096 bytes")
+  refused(CHUNKED + ("1;" + "x" * 4_000 + "\r\na\r\n") * 20, "chunks are longer than its body")
+  # Zeros before a size are no better than an extension.
+  refused(CHUNKED + ("0" * 4_000 + "1\r\na\r\n") * 20, "chunks are longer than its body")
+  refused(CHUNKED + "0" * 5_000 + "1\r\na\r\n0\r\n\r\n", "line before a chunk is longer than 4096 bytes")
+  taken(CHUNKED + "0" * 4_000 + "1\r\na\r\n" + "0" * 4_000 + "\r\n\r\n", "200 \"a\"")
+  taken(CHUNKED + "0\r\n" + "x: 1\r\n" * 100 + "\r\n", "200 \"\"")
+  refused(CHUNKED + "0\r\n" + "x: 1\r\n" * 101 + "\r\n", "trailer fields are too long")
+  refused(CHUNKED + "0\r\nx: " + "a" * 70_000 + "\r\n\r\n", "trailer fields are too long")
+  refused(CHUNKED + "0\r\n" + ("x: " + "a" * 1_000 + "\r\n") * 90 + "\r\n", "trailer fields are too long")
+end
+
+test "headers, cookies and bytes" do
+  raw = OK + "X-A: 1\r\nx-b:\r\nSet-Cookie: a=1; Path=/\r\nx-a: 2,3\r\nset-cookie: b=2, 3\r\nset-cookie: c=\"4\"; Expires=Wed, 21 Oct 2065 07:28:00 GMT\r\nX-a:   4  \r\ncontent-length: 6\r\n\r\na"
+  with_server(
+    ->(conn : TcpStream, n : Int64) : Nil {
+      _ = take_request(conn)
+      _ = conn.write(raw)
+      _ = conn.write_bytes([0_u8, 255_u8, 0xc3_u8, 0xa9_u8, 128_u8])
+      nil
+    },
+    ->(port : Int64) : Nil {
+      r = Http::Client.get("http://127.0.0.1:#{port}/")
+      if r.is_a?(Http::Response)
+        assert_eq(r.headers["x-a"], "1, 2,3, 4")
+        assert_eq(r.headers["x-b"], "")
+        assert(!r.headers.has_key?("set-cookie"))
+        assert_eq(r.headers.size, 3)
+        assert_eq(r.cookies["a"].value, "1")
+        assert_eq(r.cookies["c"].to_set_cookie_header.includes?("21 Oct 2065"), true)
+        assert_eq(r.bytes, [97_u8, 0_u8, 255_u8, 0xc3_u8, 0xa9_u8, 128_u8])
+        assert_eq(r.body, "a\u0000\u{fffd}é\u{fffd}")
+      else
+        panic(show(r))
+      end
+      nil
+    },
+  )
+end
+
+test "what a server says is safe to print, and short" do
+  got = answer_to("\e]0;x\a\u{202e}\u{9b}2J" + "é" * 500 + "\r\n\r\n")
+  assert(got.starts_with?("error: Not an HTTP response: \"\\e]0;x\\a\\u{202e}\\u{9b}2J"))
+  assert(got.ends_with?("é\"..."))
+  assert(got.size <= "error: Not an HTTP response: ".size + 105)
+  got = answer_to("\u0001" * 500 + "\r\n\r\n")
+  assert(got.size <= "error: Not an HTTP response: ".size + 105)
+end
+
+test "a body over max_body is refused, one of exactly it isn't" do
+  assert_eq(answer_to(OK + "content-length: 3\r\n\r\nabc", max_body: 3), "200 \"abc\"")
+  assert_eq(answer_to(OK + "\r\nabc", max_body: 3), "200 \"abc\"")
+  assert_eq(answer_to(CHUNKED + "2\r\nab\r\n1\r\nc\r\n0\r\n\r\n", max_body: 3), "200 \"abc\"")
+  assert_eq(answer_to(OK + "content-length: 0\r\n\r\n", max_body: 0), "200 \"\"")
+  [OK + "content-length: 4\r\n\r\nabcd", OK + "\r\nabcd", CHUNKED + "2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n", CHUNKED + "4\r\nabcd\r\n0\r\n\r\n"].each do |raw|
+    assert_eq(answer_to(raw, max_body: 3), "error: The response's body is longer than the client's max_body (3 bytes)")
+  end
+  assert_eq(answer_to(OK + "content-length: 4\r\n\r\nabcd", max_body: nil), "200 \"abcd\"")
+  assert_eq(answer_to(OK + "content-length: 999999999999999999\r\n\r\nabcd", max_body: nil), "error: The connection ended before the response's body did: 4 of its 999999999999999999 bytes came")
+end
+
+test "words are the same in any case of ASCII letters only" do
+  # The Kelvin sign, a `k` to Unicode, and the long s.
+  refused(OK + "transfer-encoding: chun\u{212a}ed\r\n\r\n0\r\n\r\n", "transfer-encoding isn't `chunked`")
+  refused(OK + "transfer-encoding: \u{a0}chunked\r\n\r\n0\r\n\r\n", "transfer-encoding isn't `chunked`")
+  refused(OK + "tran\u{17f}fer-encoding: chunked\r\n\r\n0\r\n\r\n", "Not a header line: ")
+  taken(OK + "TRANSFER-ENCODING: CHUNKED\r\n\r\n0\r\n\r\n", "200 \"\"")
+end
+
+test "what a server says isn't shown when it may be secret" do
+  # A session's cookie, and the request itself from a server that echoes.
+  refused(OK + "set-cookie : s=hunter2\r\n\r\n", "Not a header line: \"set-cookie\"...")
+  refused(OK + "set-cookie: s=hunter2\u0001\r\n\r\n", "in CR LF: \"set-cookie\"...")
+  refused("GET /?token=hunter2 HTTP/1.1\r\n\r\n", "Not an HTTP response: \"GET /?...\"")
+end

@@ -1,0 +1,101 @@
+# Gzip's header (RFC 1952, 2.3).
+require "compress"
+require "./support"
+
+alias Header = Compress::Gzip::Header
+
+private def read_back(own bytes : Array(UInt8)) : Header | IoError
+  first = bytes[0]
+  Header.read(first, Io::Memory.from_bytes(bytes[1, bytes.size]))
+end
+
+private def problem(own bytes : Array(UInt8)) : String
+  header = read_back(bytes)
+  header.is_a?(IoError) ? header.message.clone : "fine"
+end
+
+test "all fields there and back" do
+  header = Header.new(modification_time: Time.utc(2020, 5, 6, 7, 8, 9), os: 3_u8, extra: [1_u8, 2_u8], name: "café.txt", comment: "from Rain")
+  bytes = header.to_bytes
+  # Extra, name and comment.
+  assert_eq(bytes[3], 0x1c_u8)
+  back = read_back(bytes)
+  assert(back.is_a?(Header) && back == header)
+end
+
+test "without fields: 1970 and an unknown system" do
+  bytes = Header.new.to_bytes
+  assert_eq(bytes, hex("1f8b 08 00 00000000 00 ff"))
+  back = read_back(bytes)
+  assert(back.is_a?(Header) && back.name.nil? && back.comment.nil? && back.extra.empty? && back.modification_time == Time.unix(0))
+end
+
+test "a NUL ends the name and comment" do
+  back = read_back(Header.new(name: "a\0b", comment: "\0").to_bytes)
+  assert(back.is_a?(Header) && back.name == "a" && back.comment == "")
+end
+
+test "a time that 32 bits don't hold is written as none" do
+  assert_eq(Header.new(modification_time: Time.utc(1969, 12, 31)).to_bytes[4, 4], hex("00000000"))
+  assert_eq(Header.new(modification_time: Time.unix(4294967295)).to_bytes[4, 4], hex("ffffffff"))
+  assert_eq(Header.new(modification_time: Time.unix(4294967296)).to_bytes[4, 4], hex("00000000"))
+end
+
+test "an extra field over 65,535 bytes: the writer's error" do
+  long = Header.new(extra: many(0_u8, 65_536))
+  out = Io::Memory.new
+  writer = Compress::Gzip::Writer.from(out.share, header: long.clone)
+  assert(shown(writer.write([1_u8])) != "nil")
+  assert(shown(writer.close) != "nil")
+  assert_eq(out.size, 0)
+  assert(panic_of(->{ _ = long.to_bytes }) != "")
+  back = read_back(Header.new(extra: many(0_u8, 65_535)).to_bytes)
+  assert(back.is_a?(Header) && back.extra.size == 65_535)
+end
+
+test "another magic, method or a reserved flag" do
+  assert_eq(problem(hex("1f8c 08 00 00000000 00 ff")), "Invalid gzip header")
+  assert_eq(problem(hex("1e8b 08 00 00000000 00 ff")), "Invalid gzip header")
+  assert_eq(problem(hex("1f8b 07 00 00000000 00 ff")), "Invalid gzip header")
+  assert_eq(problem(hex("1f8b 08 20 00000000 00 ff")), "Invalid gzip header")
+  assert_eq(problem(hex("1f8b 08 80 00000000 00 ff")), "Invalid gzip header")
+  assert_eq(problem(hex("1f8b 08 00 00000000 00")), "Unexpected end of compressed data")
+end
+
+test "the header's own CRC is checked" do
+  # Flag 2: the low half of the CRC-32 of what's before it.
+  head = hex("1f8b 08 02 00000000 00 ff")
+  crc = 0_u64
+  unsafe do
+    crc = Compress::LibZ.crc32(0_u64, head.to_unsafe, 10_u32)
+  end
+  right = head
+  right << (crc & 255_u64).to_u8
+  right << (crc >> 8 & 255_u64).to_u8
+  assert_eq(problem(right.clone), "fine")
+  right[10] = right[10] ^ 1_u8
+  assert(problem(right) != "fine")
+end
+
+test "a name that never ends stops at the limit" do
+  most = Compress::Gzip::MAX_HEADER_FIELD
+  back = read_back(Header.new(name: "n" * most).to_bytes)
+  assert(back.is_a?(Header))
+  assert(problem(Header.new(name: "n" * (most + 1)).to_bytes) != "fine")
+  assert(problem(Header.new(comment: "n" * (most + 1)).to_bytes) != "fine")
+end
+
+test "a reader has the first header at once, a member's when it's there" do
+  bytes = Compress::Gzip.compress("rain".bytes, header: Header.new(name: "one"))
+  bytes.concat!(Compress::Gzip.compress("snow".bytes, header: Header.new(name: "two")))
+  reader = Compress::Gzip::Reader.from(Io::Memory.from_bytes(bytes))
+  if reader.is_a?(Compress::Gzip::Reader)
+    header = reader.header
+    assert(!header.nil? && header.name == "one")
+    assert_eq(drained(reader, 100)[0], "rainsnow")
+    header = reader.header
+    assert(!header.nil? && header.name == "two")
+  else
+    assert(false)
+  end
+end

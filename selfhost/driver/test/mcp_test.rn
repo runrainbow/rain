@@ -1,0 +1,131 @@
+# The unit tests of crates/driver/src/mcp.rs: paths stay inside the drop,
+# the tools a read-only and a writing server offer, how `.rain/dev-api.json`
+# is trusted, and every tool's schema; and the JSON parser's serde_json
+# messages.
+
+private def mcp_test_server(root : String) : Driver::McpServer
+  real = root.clone
+  if r = Driver::Paths.canonicalize(root)
+    real = r
+  end
+  Driver::McpServer.new(root: real, exe: "", allow_writes: false, timeout: 0)
+end
+
+private def mcp_test_ok(s : Driver::McpServer, p : String) : String
+  r = Driver::Mcp.inside(s, "path", p)
+  return r if r.is_a?(String)
+  "refused: #{r.message}"
+end
+
+private def mcp_test_refused(s : Driver::McpServer, p : String) : String
+  r = Driver::Mcp.inside(s, "path", p)
+  return r.message.clone if r.is_a?(Driver::QueryError)
+  ""
+end
+
+private def mcp_test_names(s : Driver::McpServer) : Array(String)
+  out = [] of String
+  Driver::Mcp.list(s).each do |t|
+    if n = t.get("name")
+      if x = n.str
+        out << x
+      end
+    end
+  end
+  out
+end
+
+test "mcp: paths stay inside the drop" do
+  base = "/tmp/rain-port-mcp-paths-#{Process.pid}"
+  root = "#{base}/drop"
+  _ = Dir.mkdir_p("#{root}/src")
+  _ = Dir.mkdir_p("#{base}/outside")
+  _ = File.symlink("#{base}/outside", "#{root}/out")
+  _ = File.symlink("#{root}/src", "#{root}/also_src")
+  _ = File.symlink("#{base}/missing", "#{root}/dangling")
+  s = mcp_test_server(root)
+  assert_eq(mcp_test_ok(s, "."), ".")
+  assert_eq(mcp_test_ok(s, "./src/../src/main.rn"), "src/main.rn")
+  assert_eq(mcp_test_ok(s, "src/new/../x.rn"), "src/x.rn")
+  assert_eq(mcp_test_ok(s, "also_src/main.rn"), "src/main.rn")
+  assert_eq(mcp_test_ok(s, "before.db"), "before.db")
+  assert_eq(mcp_test_ok(s, "-flag"), "-flag")
+  assert_eq(mcp_test_ok(s, "#{s.root}/src"), "src")
+  ["..", "../drop2", "src/../../x", "/etc", "out", "out/x.rn", "dangling"].each do |p|
+    assert mcp_test_refused(s, p).includes?("drop")
+  end
+  assert mcp_test_refused(s, "").includes?("isn't a path")
+  _ = File.delete("#{root}/out")
+  _ = File.delete("#{root}/also_src")
+  _ = File.delete("#{root}/dangling")
+  _ = Dir.delete("#{root}/src")
+  _ = Dir.delete(root)
+  _ = Dir.delete("#{base}/outside")
+  _ = Dir.delete(base)
+end
+
+test "mcp: the dev tools that change the program need allow-writes" do
+  s = mcp_test_server("/tmp")
+  assert_eq(mcp_test_names(s), ["context", "check", "fix", "query", "ripple", "doc", "explain", "audit", "dev_inspect"])
+  assert Driver::McpTools.instructions(allow_writes: false).includes?("`dev_eval`, `dev_snapshot` and `dev_rollback` aren't available")
+  s.allow_writes = true
+  assert_eq(mcp_test_names(s), ["context", "check", "fix", "test", "query", "ripple", "ripple_done", "doc", "explain", "audit", "dev_inspect", "dev_eval", "dev_snapshot", "dev_rollback"])
+  Driver::Mcp.list(s).each do |t|
+    if props = t.get("inputSchema")
+      if p = props.get("properties")
+        p.entries.each { |e| assert !["host", "port", "url", "address"].includes?(e[0]) }
+      end
+    end
+  end
+end
+
+test "mcp: dev-api.json is read only as rain dev writes it" do
+  base = "/tmp/rain-port-mcp-devapi-#{Process.pid}"
+  _ = Dir.mkdir_p(base)
+  r0 = Driver::Mcp.dev_api(base)
+  assert r0.is_a?(Driver::QueryError) && r0.message.includes?("Start `rain dev --api`")
+  _ = Dir.mkdir("#{base}/.rain")
+  _ = File.chmod("#{base}/.rain", 0o700)
+  file = "#{base}/.rain/dev-api.json"
+  _ = File.write(file, "{\"version\": 1, \"port\": 4321, \"token\": \"ab12\", \"pid\": #{Process.pid}}")
+  _ = File.chmod(file, 0o600)
+  r1 = Driver::Mcp.dev_api(base)
+  if r1.is_a?(Driver::QueryError)
+    assert false
+  else
+    assert r1[0] == 4321 && r1[1] == "ab12"
+  end
+  _ = File.chmod(file, 0o644)
+  r2 = Driver::Mcp.dev_api(base)
+  assert r2.is_a?(Driver::QueryError) && r2.message.includes?("only you can read")
+  _ = File.chmod(file, 0o600)
+  ["{\"version\": 1, \"port\": 4321, \"token\": \"ab12\"}", "{\"version\": 2, \"port\": 4321, \"token\": \"ab12\", \"pid\": 1}", "{\"version\": 1, \"port\": 0, \"token\": \"ab12\", \"pid\": 1}", "{\"version\": 1, \"port\": 70000, \"token\": \"ab12\", \"pid\": 1}", "not json"].each do |bad|
+    _ = File.write(file, bad)
+    assert Driver::Mcp.dev_api(base).is_a?(Driver::QueryError)
+  end
+  _ = File.delete(file)
+  _ = Dir.delete("#{base}/.rain")
+  _ = Dir.delete(base)
+end
+
+test "mcp: every schema matches its props" do
+  Driver::McpTools.all.each do |t|
+    s = Driver::Mcp.schema(t)
+    if ty = s.get("type")
+      assert ty.str?("object")
+    end
+    if props = s.get("properties")
+      t.required.each { |r| assert props.has?(r) }
+    end
+    assert t.writes || t.why_writes.empty?
+    returns = t.name.starts_with?("dev_") ? "Returns rain dev's `" : "Returns `rain "
+    assert t.description.includes?(returns)
+  end
+end
+
+test "mcp: JSON errors are worded as serde_json words them" do
+  [{"not json", "expected ident at line 1 column 2"}, {"{\"a\":1,}", "trailing comma at line 1 column 8"}, {"[1", "EOF while parsing a list at line 1 column 2"}, {"{\"a\" 1}", "expected `:` at line 1 column 6"}, {"12 13", "trailing characters at line 1 column 4"}, {"{\"a\":01}", "invalid number at line 1 column 7"}].each do |c|
+    e = Driver::McpJsonParser.parse(c[0])
+    assert e.is_a?(Driver::McpJsonError) && e.message == c[1]
+  end
+end

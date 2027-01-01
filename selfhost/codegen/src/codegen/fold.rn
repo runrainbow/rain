@@ -1,0 +1,268 @@
+# crates/codegen_llvm/src/fold.rs: constants whose value is known when
+# compiling.
+#
+# A constant is initialized on first use (SPEC §1.9): reading one checks
+# its flag with an atomic load and may call its initializer under a lock.
+# In a loop that read is a barrier LLVM can't move or fold. A constant
+# whose initializer is straight-line arithmetic on literals and other
+# such constants (`N = 5`, `SOLAR_MASS = 4.0 * PI * PI`) can't fail or do
+# anything else observable, so its value is computed here and its readers
+# use it directly. Integers are checked (an initializer that would
+# overflow is left to panic at run time), floats are IEEE, in the
+# constant's own precision.
+#
+# Rust's `Folded` (a `BTreeMap`, only looked up) is a
+# `Hash(Int64, Mir::Const?)`; Rust's `i128` arithmetic is `Mir::Wide`'s,
+# which saturates where Rust's `checked_*` gives `None`: either way the
+# result is outside every integer type's range, so not folded.
+
+require "hir"
+require "mir"
+
+# fold.rs's functions.
+module Fold
+  # The value of constant `g`, if it's known when compiling.
+  def self.value(p : Mir::Program, g : Int64, mut done : Hash(Int64, Mir::Const?)) : Mir::Const?
+    if done.has_key?(g)
+      return done[g].clone
+    end
+    # A constant read while its own value is being worked out (a cycle,
+    # which reports R0105 or deadlocks at run time) isn't folded.
+    done[g] = nil
+    v = Fold.eval(p, g, mut done)
+    done[g] = v.clone
+    v
+  end
+
+  private def self.eval(p : Mir::Program, g : Int64, mut done : Hash(Int64, Mir::Const?)) : Mir::Const?
+    return nil if g < 0 || g >= p.globals.size
+    init = p.globals[g][1].index
+    return nil if init < 0 || init >= p.funcs.size
+    Fold.eval_fn(p, p.funcs[init], mut done)
+  end
+
+  private def self.eval_fn(p : Mir::Program, f : Mir::Function, mut done : Hash(Int64, Mir::Const?)) : Mir::Const?
+    return nil if f.skipped || f.check_only || f.params != 0 || f.blocks.empty?
+    locals = [] of Mir::Const?
+    f.locals.size.times { locals << nil }
+    block = 0_i64
+    # Straight-line code only: a few blocks joined by jumps.
+    16.times do
+      return nil if block >= f.blocks.size
+      f.blocks[block].stmts.each do |st|
+        v : Mir::Const? = nil
+        dest = -1_i64
+        case st.s
+        in Mir::Statement::Assign(place, rv)
+          return nil if !place.fields.empty?
+          dest = place.local.index
+          case rv
+          in Mir::Rvalue::Use(op)
+            v = Fold.operand(op, locals)
+          in Mir::Rvalue::Global(h)
+            v = Fold.value(p, h, mut done)
+          in Mir::Rvalue::Not(op)
+            if c = Fold.operand(op, locals)
+              case c
+              in Mir::Const::Bool(b) then v = Mir::Const::Bool(!b)
+              else
+              end
+            end
+          in Mir::Rvalue::Call(callee, args)
+            case callee
+            in Mir::Callee::Intrinsic(t, name)
+              vals = [] of Mir::Const
+              args.each do |a|
+                if c = Fold.operand(a, locals)
+                  vals << c
+                else
+                  return nil
+                end
+              end
+              v = Fold.intrinsic(t, name, vals)
+            else
+            end
+          else
+          end
+        else
+          return nil
+        end
+        return nil if v.nil? || dest >= locals.size
+        locals[dest] = v
+      end
+      case f.blocks[block].term
+      in Mir::Terminator::Goto(next_b)
+        block = next_b.index
+      in Mir::Terminator::Return(op)
+        return Fold.operand(op, locals)
+      else
+        return nil
+      end
+    end
+    nil
+  end
+
+  # A scalar operand's value; strings and nil aren't folded.
+  def self.operand(op : Mir::Operand, locals : Array(Mir::Const?)) : Mir::Const?
+    c : Mir::Const? = nil
+    case op
+    in Mir::Operand::Const(k)
+      c = k.clone
+    in Mir::Operand::Copy(pl)
+      return nil if !pl.fields.empty? || pl.local.index >= locals.size
+      c = locals[pl.local.index].clone
+    in Mir::Operand::Move(pl, _)
+      return nil if !pl.fields.empty? || pl.local.index >= locals.size
+      c = locals[pl.local.index].clone
+    else
+      return nil
+    end
+    return c if Fold.scalar(c)
+    nil
+  end
+
+  # Whether a constant is a number, `Bool` or `Char`. (A `case` on the
+  # `k` of `if k = c` whose arms return reports E0306 at its second arm:
+  # PORTING.md, compiler bug 2; `scalar_kind` takes it whole.)
+  private def self.scalar(c : Mir::Const?) : Bool
+    if k = c
+      return Fold.scalar_kind(k)
+    end
+    false
+  end
+
+  private def self.scalar_kind(k : Mir::Const) : Bool
+    case k
+    in Mir::Const::Int(_, _) then return true
+    in Mir::Const::Float(_, _) then return true
+    in Mir::Const::Bool(_) then return true
+    in Mir::Const::Char(_) then return true
+    else
+    end
+    false
+  end
+
+  # `t#name(args)` as the generated code computes it, where that can't
+  # fail; nil for anything else.
+  def self.intrinsic(t : Mir::Prim, name : String, args : Array(Mir::Const)) : Mir::Const?
+    is_float = t == Mir::Prim::Float64 || t == Mir::Prim::Float32
+    if is_float && args.size == 2
+      a = 0.0
+      b = 0.0
+      both = 0
+      case args[0]
+      in Mir::Const::Float(x, _)
+        a = x
+        both += 1
+      else
+      end
+      case args[1]
+      in Mir::Const::Float(x, _)
+        b = x
+        both += 1
+      else
+      end
+      if both == 2
+        r = 0.0
+        if t == Mir::Prim::Float32
+          a32 = a.to_f32
+          b32 = b.to_f32
+          if name == "+"
+            r = (a32 + b32).to_f64
+          elsif name == "-"
+            r = (a32 - b32).to_f64
+          elsif name == "*"
+            r = (a32 * b32).to_f64
+          elsif name == "/"
+            r = (a32 / b32).to_f64
+          else
+            return nil
+          end
+        else
+          if name == "+"
+            r = a + b
+          elsif name == "-"
+            r = a - b
+          elsif name == "*"
+            r = a * b
+          elsif name == "/"
+            r = a / b
+          else
+            return nil
+          end
+        end
+        return Mir::Const::Float(r, t)
+      end
+    end
+    if is_float && args.size == 1 && name == "-"
+      case args[0]
+      in Mir::Const::Float(x, _) then return Mir::Const::Float(-x, t)
+      else
+      end
+    end
+    if args.size == 2
+      ints = [] of Hir::I128
+      args.each do |c|
+        case c
+        in Mir::Const::Int(x, _) then ints << x
+        else
+        end
+      end
+      if ints.size == 2
+        if range = t.int_range
+          wa = Mir::Wide.from_i128(ints[0])
+          wb = Mir::Wide.from_i128(ints[1])
+          wr = Mir::Wide.from_i64(0)
+          if name == "+"
+            wr = wa.sat_add(wb)
+          elsif name == "-"
+            wr = wa.sat_sub(wb)
+          elsif name == "*"
+            wr = wa.sat_mul(wb)
+          else
+            return nil
+          end
+          return Fold.in_range(wr, range, t)
+        end
+        return nil
+      end
+    end
+    if args.size == 1
+      case args[0]
+      in Mir::Const::Int(x, _)
+        # A float from its bits (`Float64::NAN`), so a constant's NaN has
+        # the same sign and payload on every machine.
+        if t == Mir::Prim::Float64 && name == "from_bits"
+          return nil if x.negative
+          return Mir::Const::Float(Float64.from_bits(x.magnitude), Mir::Prim::Float64)
+        end
+        if t == Mir::Prim::Float32 && name == "from_bits"
+          return nil if x.negative || x.magnitude > 4294967295_u64
+          return Mir::Const::Float(Float32.from_bits(x.magnitude.to_u32).to_f64, Mir::Prim::Float32)
+        end
+        if range = t.int_range
+          if name == "-"
+            return Fold.in_range(Mir::Wide.from_i128(x).neg, range, t)
+          end
+          # Integers this wide convert exactly as `sitofp`/`uitofp` do: to
+          # the nearest double, ties to even.
+          if name == "to_f64"
+            m = x.magnitude.to_f64
+            return Mir::Const::Float(x.negative ? -m : m, Mir::Prim::Float64)
+          end
+        end
+        return nil
+      else
+      end
+    end
+    nil
+  end
+
+  # `Const::Int(r, t)` if `r` is in `range`, else nil.
+  private def self.in_range(r : Mir::Wide, range : {Hir::I128, Hir::I128}, t : Mir::Prim) : Mir::Const?
+    lo = Mir::Wide.from_i128(range[0])
+    hi = Mir::Wide.from_i128(range[1])
+    return nil if r < lo || r > hi
+    Mir::Const::Int(r.to_i128, t)
+  end
+end

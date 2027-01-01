@@ -1,0 +1,649 @@
+# crates/driver/src/lock.rs: `rain.lock` and git dependencies (SPEC §15,
+# decided for M11).
+#
+# A git dependency is fetched with the system `git` into the cache
+# directory (`$RAIN_CACHE_DIR/git/`): one clone per repository, and one
+# checkout per commit. `rain.lock`, next to the main drop's `rain.yml`,
+# records each dependency's source: for a git one, the URL, its pin, the
+# commit and a SHA-256 of its files, so a build uses exactly what was
+# locked; for a path one, the path. Loading a drop writes the lockfile
+# when it changes; `rain update` resolves git dependencies again.
+#
+# Offline (`RAIN_OFFLINE=1` or `--offline`, see `LockFile.offline`) only what
+# `rain.lock` and the cache already hold is used: git never reaches
+# another repository, and a dependency that isn't cached is an error.
+#
+#
+# How the port differs: Rust's `Entry` is `LockEntry`; its `GitError`
+# enum is a `GitError` struct (an `Error`, so `try` passes it on) with a
+# `GitErrorKind`; `Result<_, String>` from `git` and `resolve` is
+# `_ | GitError` of kind `Failed`. Rust's process-wide `--offline` flag
+# (`set_offline`) sets `RAIN_OFFLINE=1` in this process's environment,
+# since Rain has no mutable globals; the commands it runs see it too, as
+# Rust's callers pass it on. Rust's `update: Option<Option<BTreeSet>>` is
+# `update_all` (Some(None)) and `update_names` (the names of
+# Some(Some(..))). Where Rust prints an `io::Error` (git couldn't start,
+# a folder couldn't be made), the port prints Rain's `IoError` message.
+require "digest"
+require "hir"
+require "./yaml"
+require "./manifest"
+require "./cache"
+require "./paths"
+
+# One dependency in `rain.lock` (Rust's `Entry`).
+#
+# ```rain
+# e = LockEntry.new(path: "../json")
+# e.git.nil? # => true
+# ```
+@[Derive(Clone, Eq)]
+struct LockEntry
+  # A git dependency's repository.
+  property git : String? = nil
+  # Its pin as written in `rain.yml` (`tag v1.2.0`, `branch main`,
+  # `rev 3f2c9a1`), or none for the default branch.
+  property pin : String? = nil
+  # The commit it resolved to.
+  property commit : String? = nil
+  # SHA-256 of its files (see `LockFile.tree_hash`).
+  property sha256 : String? = nil
+  # A path dependency's directory, as written.
+  property path : String? = nil
+end
+
+# Why a git dependency couldn't be loaded (Rust's `GitError` variants).
+@[Derive(Clone, Eq)]
+enum GitErrorKind
+  # It needs the network, and offline is on.
+  Offline
+  # The checked-out files don't hash to what `rain.lock` says.
+  Mismatch
+  # Anything else (git failed, a bad URL or pin, no such tag).
+  Failed
+end
+
+# Why a git dependency couldn't be loaded.
+#
+# ```rain
+# GitError.failed("no").message # => "no"
+# ```
+@[Derive(Clone)]
+struct GitError
+  include Error
+
+  # Which kind.
+  getter kind : GitErrorKind
+  # The message.
+  getter text : String
+
+  # The message.
+  def message : String = @text.clone
+
+  # A `Failed` error (Rust's `From<String>`).
+  def self.failed(message : String) : GitError = GitError.new(kind: GitErrorKind::Failed, text: message.clone)
+end
+
+# The lockfile as loaded, what this load used of it, and whether it must
+# be written back.
+#
+# ```rain
+# l = LockFile.empty("rain.lock")
+# l.path_dep!("json", "../json", ".")
+# l.text.ends_with?("json:\n  path: ../json\n") # => true
+# ```
+struct LockFile
+  # Where `rain.lock` lives.
+  property file : String
+  # Entries by dependency name.
+  property entries : Hir::SortedMap(String, LockEntry) = Hir::SortedMap(String, LockEntry).new
+  # Names this load resolved.
+  property used : Hir::SortedSet(String) = Hir::SortedSet(String).new
+  # Something changed.
+  property dirty : Bool = false
+  # Resolve every git dependency again, ignoring locked commits (`rain
+  # update` with no names).
+  property update_all : Bool = false
+  # Resolve these git dependencies again (`rain update NAME...`).
+  property update_names : Array(String) = [] of String
+
+  # The environment variable that turns network access off.
+  OFFLINE_VAR = "RAIN_OFFLINE"
+
+  # An empty lock that would be written to `file`.
+  def self.empty(file : String) : LockFile = LockFile.new(file: file.clone)
+
+  # Turns network access off for this process (`--offline`): sets
+  # `RAIN_OFFLINE=1`, which the commands it runs see too.
+  def self.set_offline : Nil
+    ENV.set(LockFile::OFFLINE_VAR, "1")
+    nil
+  end
+
+  # Whether git dependencies may only come from `rain.lock` and the
+  # cache: `RAIN_OFFLINE` set to anything but empty or `0` (so a `true`
+  # or `yes` meant as on isn't read as off).
+  #
+  # ```rain
+  # LockFile.offline == LockFile.offline # => true
+  # ```
+  def self.offline : Bool
+    if v = ENV[LockFile::OFFLINE_VAR]?
+      return !v.empty? && v != "0"
+    end
+    false
+  end
+
+  # A pin as `rain.lock` writes it.
+  #
+  # ```rain
+  # LockFile.pin_text(GitPin::Tag("v1")) # => "tag v1"
+  # ```
+  def self.pin_text(pin : GitPin?) : String?
+    if p = pin
+      case p
+      in Rev(r) then return "rev #{r}"
+      in Tag(t) then return "tag #{t}"
+      in Branch(b) then return "branch #{b}"
+      end
+    end
+    nil
+  end
+
+  # Reads `rain.lock` in `root` (an absent file is an empty lock).
+  #
+  # ```rain
+  # LockFile.read("/no/such/folder").is_a?(LockFile) # => true
+  # ```
+  def self.read(root : String) : LockFile | String
+    file = Cache.join(root, "rain.lock")
+    lock = LockFile.empty(file)
+    text = File.read(file)
+    return lock if text.is_a?(IoError)
+    node = YamlParse.parse_doc(0, text)
+    if node.is_a?(YamlError)
+      return "`#{file}` isn't valid: #{node.diagnostic.message}"
+    end
+    deps = [] of YamlEntry
+    case node.value
+    in Map(d) then deps = d.clone
+    in Null then return lock
+    else
+      return "`#{file}` must be a mapping of dependencies"
+    end
+    deps.each do |d|
+      e = LockEntry.new
+      case d.value.value
+      in Map(fields)
+        fields.each do |f|
+          v : String? = nil
+          case f.value.value
+          in Scalar(s) then v = s
+          else
+            nil
+          end
+          k = f.key
+          if k == "git"
+            e.git = v
+          elsif k == "pin"
+            e.pin = v
+          elsif k == "commit"
+            e.commit = v
+          elsif k == "sha256"
+            e.sha256 = v
+          elsif k == "path"
+            e.path = v
+          end
+        end
+      else
+        nil
+      end
+      lock.entries[d.key] = e
+    end
+    lock
+  end
+
+  # The lockfile's text: dependencies by name.
+  def text : String
+    out = "# rain.lock: the exact sources of this drop's dependencies, written by\n# rain. Commit it; `rain update` resolves git dependencies again.\n"
+    @entries.each do |name, e|
+      out << "#{name}:\n"
+      LockFile.text_field(mut out, "path", e.path)
+      LockFile.text_field(mut out, "git", e.git)
+      LockFile.text_field(mut out, "pin", e.pin)
+      LockFile.text_field(mut out, "commit", e.commit)
+      LockFile.text_field(mut out, "sha256", e.sha256)
+    end
+    out
+  end
+
+  # One `  KEY: VALUE` line, when there's a value.
+  private def self.text_field(mut out : String, key : String, value : String?) : Nil
+    if v = value
+      out << "  #{key}: #{LockFile.quote(v)}\n"
+    end
+  end
+
+  # Drops entries this load didn't use, and writes the file if anything
+  # changed; whether it wrote.
+  def finish! : Bool | IoError
+    keep = Hir::SortedMap(String, LockEntry).new
+    @entries.each do |k, v|
+      keep[k] = v.clone if @used.includes?(k)
+    end
+    if keep.size != @entries.size
+      @dirty = true
+    end
+    @entries = keep
+    return false if !@dirty
+    try File.write(@file, text)
+    @dirty = false
+    true
+  end
+
+  # lock.rs's `path_dep`: records a path dependency that the drop in
+  # `from` names as `path` (relative to `from`, as that drop's `rain.yml`
+  # writes it), as the main drop's folder reaches it (`rebase`), so a
+  # dependency another dependency requires isn't written with that drop's
+  # relative path.
+  #
+  # A drop inside a git dependency's checkout gets no entry: that
+  # dependency's commit and hash cover its files, and the checkout is in
+  # this computer's cache, a path that's wrong on any other.
+  def path_dep!(name : String, path : String, from : String) : Nil
+    checkouts = Paths.normalize(Paths.absolute(Cache.join(LockFile.git_root, "checkouts")))
+    return nil if Paths.normalize(Paths.absolute(Paths.join(from, path))).starts_with?(checkouts + "/")
+    @used.add!(name.clone)
+    here = Paths.dir_of(@file)
+    e = LockEntry.new(path: LockFile.rebase(path, from, here))
+    if @entries[name]? != e
+      @entries[name.clone] = e
+      @dirty = true
+    end
+    nil
+  end
+
+  # lock.rs's `rebase`: `path`, written relative to the folder `from`, as
+  # the folder `here` reaches it. Kept as written when `from` is `here` or
+  # `path` is absolute; otherwise worked out lexically, without following
+  # symlinks. Uses `/` and never an absolute path.
+  #
+  # ```rain
+  # LockFile.rebase("../../contract-rain", "/p/shop-app/objects", "/p/shop") # => "../contract-rain"
+  # LockFile.rebase("../reflect", "/p/shop", "/p/shop") # => "../reflect"
+  # LockFile.rebase("../c", "/p/app/vendor/b", "/p/app") # => "vendor/c"
+  # LockFile.rebase("../app", "/p/b", "/p/app") # => "."
+  # LockFile.rebase("/opt/c", "/p/b", "/p/app") # => "/opt/c"
+  # ```
+  def self.rebase(path : String, from : String, here : String) : String
+    f = Paths.absolute(from.empty? ? "." : from.clone)
+    h = Paths.absolute(here.empty? ? "." : here.clone)
+    return path.clone if f == h || path.starts_with?("/")
+    t = Paths.normalize(Paths.join(f, path)).split_str("/").reject { |c| c.empty? }
+    hs = h.split_str("/").reject { |c| c.empty? }
+    common = 0
+    while common < t.size && common < hs.size && t[common] == hs[common]
+      common += 1
+    end
+    parts = [] of String
+    i = common
+    while i < hs.size
+      parts << ".."
+      i += 1
+    end
+    i = common
+    while i < t.size
+      parts << t[i]
+      i += 1
+    end
+    return "." if parts.empty?
+    parts.join("/")
+  end
+
+  # Whether `rain update` asked for `name` to be resolved again.
+  private def updating(name : String) : Bool = @update_all || @update_names.includes?(name)
+
+  # The checkout of a git dependency: the locked commit when the lock
+  # matches `url` and `pin` (and no update was asked for), else the
+  # commit the pin resolves to now, recorded in the lock.
+  def git_dep!(name : String, url : String, pin : GitPin?) : String | GitError
+    @used.add!(name.clone)
+    try LockFile.check_source(url, pin)
+    pin_s = LockFile.pin_text(pin)
+    updating = updating(name)
+    locked : LockEntry? = nil
+    if e = @entries[name]?
+      if !updating && e.git == url && e.pin == pin_s
+        locked = e
+      end
+    end
+    repo = LockFile.repo_dir(name, url)
+    if e = locked
+      if commit = e.commit
+        if sum = e.sha256
+          # It reaches git's command line and the cache's paths.
+          if !LockFile.is_commit_id(commit)
+            return GitError.failed("rain.lock's commit for `#{name}` isn't a commit id: `#{commit}`")
+          end
+          dir = try LockFile.checkout(repo, url, name, commit)
+          actual = LockFile.tree_hash(dir)
+          if actual != sum
+            # The cached files may have been changed: check out again.
+            _ = Os.remove_tree(dir)
+            dir = try LockFile.checkout(repo, url, name, commit)
+            actual = LockFile.tree_hash(dir)
+          end
+          if actual != sum
+            return GitError.new(kind: GitErrorKind::Mismatch, text: "`#{name}` at commit #{LockFile.short(commit)} doesn't match rain.lock: its files hash to #{actual}, not #{sum}")
+          end
+          return dir
+        end
+      end
+    end
+    if LockFile.offline
+      # Not even a cached clone is used to resolve the pin: what it has
+      # may be old, and rain.lock would record that.
+      why = updating ? " for this update" : " (or rain.yml's source for it changed since)"
+      return GitError.new(kind: GitErrorKind::Offline, text: "`#{name}` isn't locked in rain.lock#{why}, and #{LockFile::OFFLINE_VAR} is set, so rain won't fetch it from #{url}")
+    end
+    try LockFile.fetch(repo, url)
+    resolved = try LockFile.resolve(repo, pin)
+    if !LockFile.is_commit_id(resolved)
+      return GitError.failed("git resolved `#{name}` to `#{resolved}`, which isn't a commit id")
+    end
+    # Fresh files for what gets locked.
+    _ = Os.remove_tree(LockFile.checkout_dir(name, resolved))
+    fresh = try LockFile.checkout(repo, url, name, resolved)
+    entry = LockEntry.new(git: url.clone, pin: pin_s, commit: resolved, sha256: LockFile.tree_hash(fresh))
+    if @entries[name]? != entry
+      @entries[name.clone] = entry
+      @dirty = true
+    end
+    fresh
+  end
+
+  # A value as `rain.lock` writes it: bare when it's only letters, digits
+  # and `-_./:@+`, else double-quoted.
+  #
+  # ```rain
+  # LockFile.quote("../x") # => "../x"
+  # LockFile.quote("a b") # => "\"a b\""
+  # ```
+  def self.quote(v : String) : String
+    plain = !v.empty?
+    v.each_char do |c|
+      plain = false if !(c.ascii_alphanumeric? || "-_./:@+".includes_char?(c))
+    end
+    return v.clone if plain
+    "\"#{v.gsub_str("\\", "\\\\").gsub_str("\"", "\\\"")}\""
+  end
+
+  # A commit's first 12 characters.
+  #
+  # ```rain
+  # LockFile.short("0123456789abcdef") # => "0123456789ab"
+  # ```
+  def self.short(commit : String) : String = commit.bytesize <= 12 ? commit.clone : commit.byte_slice(0, 12)
+
+  # Where git dependencies are cached.
+  def self.git_root : String = Cache.join(Cache.dir, "git")
+
+  # The clone of a repository: named after the dependency and a hash of
+  # its URL.
+  def self.repo_dir(name : String, url : String) : String
+    tag = Digest::Sha256.hexdigest(url).byte_slice(0, 12)
+    Cache.join(Cache.join(LockFile.git_root, "repos"), "#{name}-#{tag}")
+  end
+
+  # A full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+  #
+  # ```rain
+  # LockFile.is_commit_id("a" * 40) # => true
+  # LockFile.is_commit_id("--help") # => false
+  # ```
+  def self.is_commit_id(s : String) : Bool
+    return false if s.bytesize != 40 && s.bytesize != 64
+    s.each_byte do |b|
+      return false if !((b >= 48_u8 && b <= 57_u8) || (b >= 97_u8 && b <= 102_u8))
+    end
+    true
+  end
+
+  # Whether `s` is empty, starts with `-` or has a control character.
+  private def self.bad(s : String) : Bool
+    return true if s.empty? || s.starts_with?("-")
+    s.each_char { |c| return true if c.ord < 32 || c.ord == 127 || (c.ord >= 128 && c.ord < 160) }
+    false
+  end
+
+  # A dependency's URL and pin come from a `rain.yml` that may not be the
+  # user's own (a dependency's dependencies), and reach git's command
+  # line: nothing that git would read as an option, and no transports
+  # that run commands (`ext::`, `fd::`). Security review 2026-10-30.
+  #
+  # ```rain
+  # LockFile.check_source("ext::sh", nil).is_a?(GitError) # => true
+  # LockFile.check_source("https://example.com/x.git", nil).nil? # => true
+  # ```
+  def self.check_source(url : String, pin : GitPin?) : Nil | GitError
+    if LockFile.bad(url)
+      return GitError.failed("`#{url}` isn't a repository URL")
+    end
+    # `<transport>::<address>` hands the URL to a remote helper.
+    if i = url.byte_index("::")
+      t = url.byte_slice(0, i)
+      helper = !t.empty?
+      t.each_char { |c| helper = false if !(c.ascii_alphanumeric? || "+.-".includes_char?(c)) }
+      if helper
+        return GitError.failed("`#{url}` uses a git transport that runs commands; use https, ssh, git or file URLs")
+      end
+    end
+    v = ""
+    if p = pin
+      case p
+      in Rev(r) then v = r.clone
+      in Tag(t) then v = t.clone
+      in Branch(b) then v = b.clone
+      end
+      ok = !LockFile.bad(v) && !v.includes_str?("..")
+      v.each_char { |c| ok = false if !(c.ascii_alphanumeric? || "-_./+@".includes_char?(c)) }
+      if !ok
+        return GitError.failed("`#{v}` isn't a git revision, tag or branch name")
+      end
+    end
+    nil
+  end
+
+  # Runs `git` with `args` (in `dir` unless it's ""); its stdout,
+  # trimmed, or an error with what it printed. Transports that run
+  # commands are off whatever git's own settings say.
+  def self.git(args : Array(String), dir : String) : String | GitError
+    all = ["-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never"]
+    if !dir.empty?
+      all << "-C"
+      all << dir.clone
+    end
+    args.each { |a| all << a }
+    env = {} of String => String
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # Offline, git only copies from the cache's own clones (a path, which
+    # is the file transport); nothing above lets it fetch, and this keeps
+    # it so if something ever did.
+    env["GIT_ALLOW_PROTOCOL"] = LockFile.offline ? "file" : "https:http:ssh:git:file"
+    # A dependency's `.gitattributes` can route files through git-lfs
+    # (when it's installed and set up globally), whose `.lfsconfig` in
+    # the same repository then picks the server it downloads from; Rain
+    # needs only the files as committed (memory-safety review,
+    #).
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    r = Process.run("git", all, env: env)
+    if r.is_a?(IoError)
+      return GitError.failed("can't run git (#{r.message}); install git to use git dependencies")
+    end
+    if !r.success?
+      return GitError.failed("git #{args.join(" ")} failed: #{r.error.strip}")
+    end
+    r.output.strip
+  end
+
+  # Clones the repository, or fetches what's new. The only place git
+  # reaches another repository; refused when offline.
+  def self.fetch(repo : String, url : String) : Nil | GitError
+    if LockFile.offline
+      return GitError.new(kind: GitErrorKind::Offline, text: "#{url} isn't in the cache, and #{LockFile::OFFLINE_VAR} is set, so rain won't fetch it")
+    end
+    if File.file?(Cache.join(repo, "HEAD")) || File.exists?(Cache.join(repo, ".git"))
+      try LockFile.git(["fetch", "--quiet", "--prune", "origin"], repo)
+      return nil
+    end
+    parent = Cache.parent(repo)
+    if !parent.empty?
+      made = Dir.mkdir_p(parent)
+      if made.is_a?(IoError)
+        return GitError.failed("can't create #{parent}: #{made.message}")
+      end
+    end
+    # A mirror keeps every branch and tag under its own name.
+    try LockFile.git(["clone", "--quiet", "--mirror", "--", url.clone, repo.clone], "")
+    nil
+  end
+
+  # The commit a pin names (the default branch when there's none).
+  def self.resolve(repo : String, pin : GitPin?) : String | GitError
+    spec = "HEAD^{commit}"
+    missing = "the repository has no default branch"
+    if p = pin
+      case p
+      in Rev(r)
+        spec = "#{r}^{commit}"
+        missing = "no commit `#{r}` in the repository"
+      in Tag(t)
+        spec = "refs/tags/#{t}^{commit}"
+        missing = "no tag `#{t}` in the repository"
+      in Branch(b)
+        spec = "refs/heads/#{b}^{commit}"
+        missing = "no branch `#{b}` in the repository"
+      end
+    end
+    r = LockFile.git(["rev-parse", "--verify", "--quiet", spec], repo)
+    return GitError.failed(missing) if r.is_a?(GitError)
+    r
+  end
+
+  # The files of `commit`, checked out once into the cache.
+  def self.checkout_dir(name : String, commit : String) : String = Cache.join(Cache.join(LockFile.git_root, "checkouts"), "#{name}-#{LockFile.short(commit)}")
+
+  # Uses only the clone in the cache when offline: a clone that's
+  # missing, or lacks the commit, is an `Offline` error.
+  def self.checkout(repo : String, url : String, name : String, commit : String) : String | GitError
+    dir = LockFile.checkout_dir(name, commit)
+    if File.file?(Cache.join(dir, "rain.yml"))
+      Cache.used(dir)
+      return dir
+    end
+    cached = File.exists?(repo) && !LockFile.git(["cat-file", "-e", "#{commit}^{commit}"], repo).is_a?(GitError)
+    if !cached
+      if LockFile.offline
+        return GitError.new(kind: GitErrorKind::Offline, text: "`#{name}` at commit #{LockFile.short(commit)} (locked in rain.lock) isn't in the cache, and #{LockFile::OFFLINE_VAR} is set, so rain won't fetch it from #{url}")
+      end
+      try LockFile.fetch(repo, url)
+    end
+    _ = Os.remove_tree(dir)
+    tmp = "#{dir}.tmp"
+    _ = Os.remove_tree(tmp)
+    try LockFile.git(["clone", "--quiet", "--no-checkout", "--", repo.clone, tmp], "")
+    try LockFile.git(["checkout", "--quiet", "--detach", commit.clone], tmp)
+    _ = Os.remove_tree(Cache.join(tmp, ".git"))
+    moved = File.rename(tmp, dir)
+    if moved.is_a?(IoError)
+      return GitError.failed("can't move the checkout into place: #{moved.message}")
+    end
+    if !File.file?(Cache.join(dir, "rain.yml"))
+      return GitError.failed("commit #{LockFile.short(commit)} of #{url} has no rain.yml at its root")
+    end
+    dir
+  end
+
+  # SHA-256 over every file under `dir` (sorted by path, `.git` left
+  # out): each path, its length and its bytes. A symlink is hashed as its
+  # target's text (marked as a link), never followed, so a folder outside
+  # the checkout can't stand in for one inside it; a file that can't be
+  # read makes the hash one no lock can hold (security review
+  # 2026-10-30).
+  def self.tree_hash(dir : String) : String
+    files = [] of String
+    LockFile.tree_walk(dir, "", mut files)
+    files.sort! { |a, b| LockFile.compare_paths(a, b) }
+    h = Digest::Sha256.new
+    files.each do |f|
+      path = Cache.join(dir, f)
+      bytes = [] of UInt8
+      info = File.info(path, follow_symlinks: false)
+      link = info.is_a?(File::Info) && info.symlink?
+      if link
+        target = File.readlink(path)
+        bytes = "symlink\u0000".bytes
+        if target.is_a?(String)
+          target.bytes.each { |b| bytes << b }
+        end
+      else
+        read = File.read_bytes(path)
+        return "unreadable" if read.is_a?(IoError)
+        bytes = read
+      end
+      h.update!(f)
+      h.update_bytes!([0_u8])
+      h.update_bytes!(LockFile.le_u64(bytes.size))
+      h.update_bytes!(bytes)
+    end
+    h.hexfinal
+  end
+
+  # The files under `base/rel`, as paths relative to `base`, `.git`
+  # left out; folders (not symlinks to them) are walked.
+  private def self.tree_walk(base : String, rel : String, mut out : Array(String)) : Nil
+    at = rel.empty? ? base.clone : Cache.join(base, rel)
+    names = Dir.children(at)
+    return if names.is_a?(IoError)
+    names.each do |n|
+      next if n == ".git"
+      r = rel.empty? ? n : "#{rel}/#{n}"
+      info = File.info(Cache.join(base, r), follow_symlinks: false)
+      if info.is_a?(File::Info) && info.directory?
+        LockFile.tree_walk(base, r, mut out)
+      else
+        out << r
+      end
+    end
+    nil
+  end
+
+  # Orders relative paths as Rust's `PathBuf` does: component by
+  # component.
+  #
+  # ```rain
+  # LockFile.compare_paths("a/b", "a-b") # => -1
+  # ```
+  def self.compare_paths(a : String, b : String) : Int32
+    x = a.split("/")
+    y = b.split("/")
+    i = 0
+    while i < x.size && i < y.size
+      c = x[i] <=> y[i]
+      return c if c != 0
+      i += 1
+    end
+    x.size <=> y.size
+  end
+
+  # `n` as 8 little-endian bytes (Rust's `u64::to_le_bytes`).
+  private def self.le_u64(n : Int64) : Array(UInt8)
+    out = [] of UInt8
+    v = n
+    8.times do
+      out << (v & 255).to_u8
+      v = v >> 8
+    end
+    out
+  end
+end

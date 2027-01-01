@@ -1,0 +1,154 @@
+# Deflate, zlib and gzip in one call: the RFCs' bytes, limits, and what
+# damaged data gives.
+require "compress"
+require "./support"
+
+HELLO = "hello hello hello hello"
+
+test "a stored block (RFC 1951, 3.2.4) reads as it is" do
+  # Last block, type 0, length 4 and its complement.
+  assert_eq(shown(Compress::Deflate.decompress(hex("01 0400 fbff 7261696e"))), "rain")
+  assert_eq(shown(Compress::Deflate.decompress(hex("01 0400 fbfe 7261696e"))), "deflate: invalid stored block lengths")
+end
+
+test "a block with the fixed codes (RFC 1951, 3.2.6)" do
+  # 1, 01, then `a` = 0x91 in 8 bits, then the end's seven zeros.
+  assert_eq(shown(Compress::Deflate.decompress(hex("4b 04 00"))), "a")
+end
+
+test "a block of the reserved type is an error" do
+  assert_eq(shown(Compress::Deflate.decompress([7_u8])), "deflate: invalid block type")
+end
+
+test "zlib's header and trailer (RFC 1950)" do
+  packed = Compress::Zlib.compress("rain".bytes)
+  assert_eq(packed[0], 0x78_u8)
+  assert_eq((packed[0].to_i64 * 256 + packed[1].to_i64) % 31, 0)
+  # The Adler-32 of "rain", the high byte first.
+  a = 1 + 0x72 + 0x61 + 0x69 + 0x6e
+  b = 4 + 4 * 0x72 + 3 * 0x61 + 2 * 0x69 + 0x6e
+  assert_eq(packed[packed.size - 4, 4], [(b >> 8).to_u8, (b & 255).to_u8, (a >> 8).to_u8, (a & 255).to_u8])
+  packed[packed.size - 1] = packed[packed.size - 1] ^ 1_u8
+  assert_eq(shown(Compress::Zlib.decompress(packed)), "deflate: incorrect data check")
+end
+
+test "a zlib stream that needs a dictionary" do
+  assert_eq(shown(Compress::Zlib.decompress(hex("78 bb 00000001 4b 04 00"))), "Compressed data needs a dictionary")
+end
+
+test "gzip's bytes (RFC 1952)" do
+  packed = Compress::Gzip.compress("rain".bytes)
+  # No flags, no time, an unknown system.
+  assert_eq(packed[0, 4], hex("1f8b0800"))
+  assert_eq(packed[4, 4], hex("00000000"))
+  assert_eq(packed[9], 255_u8)
+  assert_eq(packed[packed.size - 4, 4], hex("04000000"))
+  assert_eq(shown(Compress::Gzip.decompress(packed)), "rain")
+end
+
+test "every level gives the same back, and others panic" do
+  text = lines(500)
+  (-1..9).each do |level|
+    assert_eq(shown(Compress::Gzip.decompress_string(Compress::Gzip.compress_string(text, level.to_i32))), text)
+    assert_eq(shown(Compress::Zlib.decompress_string(Compress::Zlib.compress_string(text, level.to_i32))), text)
+    assert_eq(shown(Compress::Deflate.decompress_string(Compress::Deflate.compress_string(text, level.to_i32))), text)
+  end
+  assert(panic_of(->{ _ = Compress::Gzip.compress([1_u8], 10_i32) }).includes?("compression level 10"))
+  assert(panic_of(->{ _ = Compress::Zlib.compress([1_u8], -2_i32) }).includes?("compression level -2"))
+  assert(panic_of(->{ _ = Compress::Deflate.compress([1_u8], 100_i32) }).includes?("compression level 100"))
+end
+
+test "level 0 stores, and what doesn't compress comes back" do
+  data = noise(200_000)
+  stored = Compress::Deflate.compress(data, Compress::Deflate::NO_COMPRESSION)
+  assert(stored.size > data.size)
+  assert(Compress::Deflate.decompress(stored) == data)
+  assert(Compress::Gzip.decompress(Compress::Gzip.compress(data)) == data)
+end
+
+test "empty input" do
+  assert_eq(shown(Compress::Gzip.decompress(Compress::Gzip.compress([] of UInt8))), "")
+  assert_eq(shown(Compress::Zlib.decompress(Compress::Zlib.compress([] of UInt8))), "")
+  assert_eq(shown(Compress::Deflate.decompress(Compress::Deflate.compress([] of UInt8))), "")
+  assert_eq(shown(Compress::Gzip.decompress([] of UInt8)), "Unexpected end of compressed data")
+  assert_eq(shown(Compress::Zlib.decompress([] of UInt8)), "Unexpected end of compressed data")
+  assert_eq(shown(Compress::Deflate.decompress([] of UInt8)), "Unexpected end of compressed data")
+end
+
+test "a stream cut anywhere is an error" do
+  text = HELLO.bytes
+  gzip = Compress::Gzip.compress(text, header: Compress::Gzip::Header.new(name: "a", comment: "b", extra: [1_u8]))
+  zlib = Compress::Zlib.compress(text)
+  deflate = Compress::Deflate.compress(text)
+  gzip.size.times { |n| assert_eq(shown(Compress::Gzip.decompress(gzip[0, n])), "Unexpected end of compressed data") }
+  zlib.size.times { |n| assert_eq(shown(Compress::Zlib.decompress(zlib[0, n])), "Unexpected end of compressed data") }
+  deflate.size.times { |n| assert_eq(shown(Compress::Deflate.decompress(deflate[0, n])), "Unexpected end of compressed data") }
+end
+
+test "max_size is what's allowed, and a byte more isn't" do
+  data = many(7_u8, 100_000)
+  over = "Decompressed data is over max_size (99999 bytes)"
+  assert(Compress::Gzip.decompress(Compress::Gzip.compress(data), max_size: 100_000) == data)
+  assert_eq(shown(Compress::Gzip.decompress(Compress::Gzip.compress(data), max_size: 99_999)), over)
+  assert(Compress::Zlib.decompress(Compress::Zlib.compress(data), max_size: 100_000) == data)
+  assert_eq(shown(Compress::Zlib.decompress(Compress::Zlib.compress(data), max_size: 99_999)), over)
+  assert(Compress::Deflate.decompress(Compress::Deflate.compress(data), max_size: 100_000) == data)
+  assert_eq(shown(Compress::Deflate.decompress(Compress::Deflate.compress(data), max_size: 99_999)), over)
+  assert(Compress::Gzip.decompress(Compress::Gzip.compress(data), max_size: Int64::MAX) == data)
+end
+
+test "a negative max_size is 0, which nothing is within" do
+  empty = Compress::Gzip.compress([] of UInt8)
+  assert_eq(shown(Compress::Gzip.decompress(empty, max_size: 0)), "")
+  assert_eq(shown(Compress::Gzip.decompress(empty, max_size: Int64::MIN)), "")
+  one = Compress::Gzip.compress([65_u8])
+  assert_eq(shown(Compress::Gzip.decompress(one, max_size: -5)), "Decompressed data is over max_size (0 bytes)")
+end
+
+test "max_size counts all of a gzip file's members" do
+  both = Compress::Gzip.compress("rain".bytes)
+  both.concat!(Compress::Gzip.compress("snow".bytes))
+  assert_eq(shown(Compress::Gzip.decompress(both, max_size: 8)), "rainsnow")
+  assert_eq(shown(Compress::Gzip.decompress(both, max_size: 7)), "Decompressed data is over max_size (7 bytes)")
+end
+
+test "a bomb of 100 MB stops at max_size" do
+  bomb = Compress::Gzip.compress(many(0_u8, 100_000_000))
+  assert(bomb.size < 200_000)
+  assert_eq(shown(Compress::Gzip.decompress(bomb, max_size: 1_000_000)), "Decompressed data is over max_size (1000000 bytes)")
+end
+
+test "a wrong CRC or size in a gzip trailer" do
+  packed = Compress::Gzip.compress("rain".bytes)
+  crc = packed.clone
+  crc[packed.size - 8] = crc[packed.size - 8] ^ 1_u8
+  assert_eq(shown(Compress::Gzip.decompress(crc)), "CRC32 checksum mismatch")
+  size = packed.clone
+  size[packed.size - 4] = 5_u8
+  assert_eq(shown(Compress::Gzip.decompress(size)), "isize mismatch")
+  # A size of 4 GB in the trailer costs nothing.
+  size[packed.size - 1] = 255_u8
+  assert_eq(shown(Compress::Gzip.decompress(size)), "isize mismatch")
+end
+
+test "what follows: a gzip file's is a member, the others' isn't theirs" do
+  gzip = Compress::Gzip.compress("rain".bytes)
+  gzip.concat!([0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8])
+  assert_eq(shown(Compress::Gzip.decompress(gzip)), "Invalid gzip header")
+  zlib = Compress::Zlib.compress("rain".bytes)
+  zlib << 9_u8
+  assert_eq(shown(Compress::Zlib.decompress(zlib)), "rain")
+end
+
+test "100,000 empty members take no stack and no time to speak of" do
+  member = Compress::Gzip.compress([] of UInt8)
+  many = [] of UInt8
+  100_000.times { many.concat!(member.clone) }
+  many.concat!(Compress::Gzip.compress("end".bytes))
+  began = Time.monotonic
+  assert_eq(shown(Compress::Gzip.decompress(many)), "end")
+  io = Io::Memory.from_bytes(many)
+  reader = Compress::Gzip::Reader.from(io)
+  assert(reader.is_a?(Compress::Gzip::Reader) && drained(reader, 10)[0] == "end")
+  assert((Time.monotonic - began) < 5.seconds)
+end

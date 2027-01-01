@@ -1,0 +1,139 @@
+# crates/driver/src/doclint.rs: the doc-example lint (SPEC §16, decided
+# for M11): in a library drop and the standard library, every public
+# declaration's doc comment has a ` ```rain ` example (L0004). Programs
+# are exempt, and a drop whose `rain.yml` says `doc_examples: false`
+# turns it off.
+
+require "diagnostics"
+require "syntax"
+require "./drop"
+require "./paths"
+require "./doc_comments"
+
+# A public declaration: what it is, its name and where (Rust's tuple).
+private struct PublicDecl
+  getter what : String
+  getter name : String
+  getter span : Diagnostics::Span
+end
+
+# A type seen so far: whether one of its places has an example.
+private struct SeenType
+  getter name : String
+  property has : Bool
+  getter span : Diagnostics::Span
+  getter what : String
+end
+
+# The lint.
+module DocLint
+  # Whether a drop is a library: it has a `rain.yml` and its entry file
+  # is `src/NAME.rn`, or it's a standard drop.
+  #
+  # ```rain
+  # DocLint.is_library(LoadedDrop.new(name: "a", namespace: "A", std: true)) # => true
+  # ```
+  def self.is_library(d : LoadedDrop) : Bool
+    return true if d.std
+    return false if d.manifest.nil? || d.files.empty?
+    if n = Paths.file_name(d.files[0].path)
+      return n != "main.rn"
+    end
+    false
+  end
+
+  # Whether `rain check` reports L0004 for a drop: it's a library and its
+  # `rain.yml` doesn't say `doc_examples: false`.
+  #
+  # ```rain
+  # DocLint.wanted(LoadedDrop.new(name: "a", namespace: "A", std: true)) # => true
+  # ```
+  def self.wanted(d : LoadedDrop) : Bool
+    return false if !DocLint.is_library(d)
+    if m = d.manifest
+      return m.doc_examples
+    end
+    true
+  end
+
+  # L0004 for each public declaration in `files` whose doc comment has no
+  # ` ```rain ` example.
+  def self.missing_examples(map : Diagnostics::SourceMap, files : Array(DropFile)) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    # A type reopened in several places needs an example at one of them.
+    types = [] of SeenType
+    files.each do |f|
+      comments = DocComments.make(map.file(f.id).text, f.ast)
+      decls = [] of PublicDecl
+      f.ast.items.each { |item| DocLint.public_decls(item, mut decls) }
+      decls.each do |d|
+        has = comments.above(comments.line_of(d.span.start)).includes?("# ```rain")
+        if d.what != "method"
+          found = false
+          k = 0
+          while k < types.size
+            if types[k].name == d.name
+              types[k].has = true if has
+              found = true
+              break
+            end
+            k += 1
+          end
+          types << SeenType.new(name: d.name, has: has, span: d.span, what: d.what) if !found
+          next
+        end
+        out << DocLint.missing(d.what, d.name, d.span) if !has
+      end
+    end
+    types.each { |t| out << DocLint.missing(t.what, t.name, t.span) if !t.has }
+    DocLint.sort_by_place(out)
+  end
+
+  private def self.missing(what : String, name : String, span : Diagnostics::Span) : Diagnostics::Diagnostic
+    d = Diagnostics::Diagnostic.at(Diagnostics::Codes::L0004, "public #{what} `#{name}` has no doc example", span)
+    d.help = "add a ```rain example to its doc comment; `rain test` runs it"
+    d
+  end
+
+  # Rust's stable `sort_by_key(|d| d.span.map(|s| (s.file, s.start)))`
+  # (every L0004 has a span): an insertion sort, which keeps equal keys
+  # in order.
+  private def self.sort_by_place(own ds : Array(Diagnostics::Diagnostic)) : Array(Diagnostics::Diagnostic)
+    out = [] of Diagnostics::Diagnostic
+    ds.each do |d|
+      at = out.size
+      if s = d.span
+        while at > 0
+          if p = out[at - 1].span
+            break if p.file < s.file || (p.file == s.file && p.start <= s.start)
+          end
+          at -= 1
+        end
+      end
+      out.insert!(at, d.clone)
+    end
+    out
+  end
+
+  # Public declarations under `e`.
+  def self.public_decls(e : Syntax::Expr, mut out : Array(PublicDecl)) : Nil
+    case e.kind
+    in DefItem(d)
+      if !d.value.is_private && d.value.name.text != "finalize"
+        out << PublicDecl.new(what: "method", name: d.value.name.text, span: d.value.name.span)
+      end
+    in TypeItem(t)
+      if !t.value.is_private
+        out << PublicDecl.new(what: "type", name: t.value.name.text, span: t.value.name.span)
+        t.value.body.each { |x| DocLint.public_decls(x, mut out) }
+      end
+    in EnumItem(en)
+      if !en.value.is_private
+        out << PublicDecl.new(what: "enum", name: en.value.name.text, span: en.value.name.span)
+        en.value.body.each { |x| DocLint.public_decls(x, mut out) }
+      end
+    else
+      nil
+    end
+  end
+end

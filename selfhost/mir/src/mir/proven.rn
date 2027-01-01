@@ -1,0 +1,1750 @@
+# crates/mir/src/proven.rs: the checks the MIR proves can't fire, which
+# the backend leaves out.
+# Every `+`, `-` and `*` on integers is checked (SPEC §4), and so
+# is every index; where the facts show a check can't fail, its code is
+# left out. The facts are bounds of integer places, an order between two
+# places, and which place holds an array's size; the analysis runs
+# forward over the blocks, meeting facts where blocks join and widening
+# bounds once a loop has gone around a few times.
+#
+# Names and shapes that differ from the Rust ones:
+# - Rust's `i128` is `Wide`, a sign and a 128-bit magnitude (two
+#   `UInt64`s), with the saturating arithmetic the bounds use; `Hir::I128`
+#   has none. Rust's plain `h - k` and `l + k` saturate too, which gives
+#   the same values wherever Rust's don't overflow.
+# - Rust's `Val` (one side of a comparison) is `Side`: `Val` is
+#   lowering's. A fact is a struct (`Bound`, `Order`, `SizeFact`,
+#   `CmpFact`) where Rust has a tuple.
+# - Rust's `Analysis` borrows the program and the function; here it holds
+#   only `unstable`, and each method takes `p` and `f`.
+# - `derive` returns a closure in Rust, run after the statement's writes
+#   are forgotten; here it returns a `Derived` (what to add: bounds for
+#   the destination, orders, sizes, comparisons) that `step` applies.
+# - The flags are `UInt8`s, as Rust's.
+# - Blocks and locals waiting for a visit are flags by rank with a cursor
+#   (`RankQueue`) where Rust has a `BTreeSet`. `reads` returns the local
+#   written whole, or -1.
+
+require "diagnostics"
+require "hir"
+require "./lib"
+
+# Rust's `i128`: a sign and a magnitude below 2**128 (`hi`, `lo`). Zero
+# is never negative. Results are clamped to `i128`'s range by `Wide.clamp`.
+#
+# ```rain
+# Wide.from_i64(-3).sat_mul(Wide.from_i64(5)).to_s # => "-15"
+# Wide.max.sat_add(Wide.from_i64(1)) == Wide.max # => true
+# ```
+@[Derive(Clone)]
+struct Wide
+  include Comparable(Wide)
+
+  # Below zero.
+  getter negative : Bool
+  # The magnitude's high 64 bits.
+  getter hi : UInt64
+  # The magnitude's low 64 bits.
+  getter lo : UInt64
+
+  # The value of an `Int64`.
+  def self.from_i64(v : Int64) : Wide
+    return Wide.new(negative: false, hi: 0_u64, lo: v.to_u64) if v >= 0
+    Wide.new(negative: true, hi: 0_u64, lo: (-(v + 1)).to_u64 + 1_u64)
+  end
+
+  # The value of a `UInt64`.
+  def self.from_u64(v : UInt64) : Wide = Wide.new(negative: false, hi: 0_u64, lo: v)
+
+  # The value of a checked program's `Hir::I128`.
+  def self.from_i128(v : Hir::I128) : Wide = Wide.make(v.negative, 0_u64, v.magnitude)
+
+  # A value from a sign and a magnitude (zero is never negative).
+  def self.make(negative : Bool, hi : UInt64, lo : UInt64) : Wide = Wide.new(negative: negative && (hi != 0_u64 || lo != 0_u64), hi: hi, lo: lo)
+
+  # `i128::MAX`.
+  def self.max : Wide = Wide.new(negative: false, hi: 9223372036854775807_u64, lo: 18446744073709551615_u64)
+
+  # `i128::MIN`.
+  def self.min : Wide = Wide.new(negative: true, hi: 9223372036854775808_u64, lo: 0_u64)
+
+  # Rust's order.
+  def <=>(other : Wide) : Int32
+    if @negative != other.negative
+      return @negative ? -1 : 1
+    end
+    c = Wide.mag_cmp(@hi, @lo, other.hi, other.lo)
+    @negative ? -c : c
+  end
+
+  # As Rust prints an `i128`.
+  def to_s : String
+    return (@negative ? "-#{@lo}" : @lo.to_s) if @hi == 0_u64
+    # Divide the magnitude by 10 repeatedly, in 32-bit limbs.
+    limbs = [@hi >> 32_u64, @hi & 4294967295_u64, @lo >> 32_u64, @lo & 4294967295_u64]
+    digits = ""
+    while limbs.any? { |x| x != 0_u64 }
+      rem = 0_u64
+      i = 0
+      while i < 4
+        cur = (rem << 32_u64) | limbs[i]
+        limbs[i] = cur // 10_u64
+        rem = cur % 10_u64
+        i += 1
+      end
+      digits = "#{rem}#{digits}"
+    end
+    @negative ? "-#{digits}" : digits
+  end
+
+  # `-self` (saturating at the ends).
+  def neg : Wide = Wide.clamp(!@negative, @hi, @lo, overflow: false)
+
+  # Rust's `saturating_add`.
+  def sat_add(o : Wide) : Wide
+    if @negative == o.negative
+      s = Wide.mag_add(@hi, @lo, o.hi, o.lo)
+      return Wide.clamp(@negative, s[0], s[1], overflow: s[2])
+    end
+    if Wide.mag_cmp(@hi, @lo, o.hi, o.lo) >= 0
+      d = Wide.mag_sub(@hi, @lo, o.hi, o.lo)
+      return Wide.make(@negative, d[0], d[1])
+    end
+    d = Wide.mag_sub(o.hi, o.lo, @hi, @lo)
+    Wide.make(o.negative, d[0], d[1])
+  end
+
+  # Rust's `saturating_sub`.
+  def sat_sub(o : Wide) : Wide = sat_add(Wide.make(!o.negative, o.hi, o.lo))
+
+  # Rust's `saturating_mul`.
+  def sat_mul(o : Wide) : Wide
+    m = Wide.mag_mul(@hi, @lo, o.hi, o.lo)
+    Wide.clamp(@negative != o.negative, m[0], m[1], overflow: m[2])
+  end
+
+  # `self + k` for a small `k` (saturating).
+  def plus(k : Int64) : Wide = sat_add(Wide.from_i64(k))
+
+  # `self - k` for a small `k` (saturating).
+  def minus(k : Int64) : Wide = sat_sub(Wide.from_i64(k))
+
+  # The smaller of two.
+  def min_of(o : Wide) : Wide = self <= o ? clone : o
+
+  # The larger of two.
+  def max_of(o : Wide) : Wide = self >= o ? clone : o
+
+  # Whether it's 1 or -1 (Rust's `c.abs() == 1`).
+  def abs_one? : Bool = @hi == 0_u64 && @lo == 1_u64
+
+  # Rust's `div_euclid` by a positive divisor; both fit in 64 bits here
+  # (bounds are within their type's range).
+  def div_euclid(b : Wide) : Wide
+    panic("div_euclid outside 64 bits") if @hi != 0_u64 || b.hi != 0_u64 || b.negative || b.lo == 0_u64
+    q = @lo // b.lo
+    return Wide.from_u64(q) if !@negative
+    q += 1_u64 if @lo % b.lo != 0_u64
+    Wide.make(negative: true, hi: 0_u64, lo: q)
+  end
+
+  # The low 64 bits of the two's complement form.
+  def low64 : UInt64 = @negative ? (0_u64 &- @lo) : @lo
+
+  # A magnitude clamped to `i128`'s range (`overflow`: it didn't fit in
+  # 128 bits).
+  def self.clamp(negative : Bool, hi : UInt64, lo : UInt64, overflow : Bool) : Wide
+    if negative
+      return Wide.min if overflow || hi > 9223372036854775808_u64 || (hi == 9223372036854775808_u64 && lo != 0_u64)
+    else
+      return Wide.max if overflow || hi > 9223372036854775807_u64
+    end
+    Wide.make(negative, hi, lo)
+  end
+
+  # Compares two magnitudes.
+  def self.mag_cmp(ah : UInt64, al : UInt64, bh : UInt64, bl : UInt64) : Int32
+    return (ah <=> bh) if ah != bh
+    al <=> bl
+  end
+
+  # Adds two magnitudes; the flag says it carried out of 128 bits.
+  def self.mag_add(ah : UInt64, al : UInt64, bh : UInt64, bl : UInt64) : {UInt64, UInt64, Bool}
+    lo = al &+ bl
+    carry = lo < al ? 1_u64 : 0_u64
+    if h1 = ah.checked_add(bh)
+      if h2 = h1.checked_add(carry)
+        return {h2, lo, false}
+      end
+    end
+    {18446744073709551615_u64, 18446744073709551615_u64, true}
+  end
+
+  # `a - b` for magnitudes with `a >= b`.
+  def self.mag_sub(ah : UInt64, al : UInt64, bh : UInt64, bl : UInt64) : {UInt64, UInt64}
+    lo = al &- bl
+    borrow = al < bl ? 1_u64 : 0_u64
+    {ah &- bh &- borrow, lo}
+  end
+
+  # The 128-bit product of two `UInt64`s: `{hi, lo}`.
+  def self.mul64(a : UInt64, b : UInt64) : {UInt64, UInt64}
+    mask = 4294967295_u64
+    a0 = a & mask
+    a1 = a >> 32_u64
+    b0 = b & mask
+    b1 = b >> 32_u64
+    p0 = a0 &* b0
+    p1 = a0 &* b1
+    p2 = a1 &* b0
+    p3 = a1 &* b1
+    mid = (p0 >> 32_u64) &+ (p1 & mask) &+ (p2 & mask)
+    lo = (p0 & mask) | ((mid & mask) << 32_u64)
+    hi = p3 &+ (p1 >> 32_u64) &+ (p2 >> 32_u64) &+ (mid >> 32_u64)
+    {hi, lo}
+  end
+
+  # Multiplies two magnitudes; the flag says the product needs more than
+  # 128 bits.
+  def self.mag_mul(ah : UInt64, al : UInt64, bh : UInt64, bl : UInt64) : {UInt64, UInt64, Bool}
+    full = {18446744073709551615_u64, 18446744073709551615_u64, true}
+    return full if ah != 0_u64 && bh != 0_u64
+    low = Wide.mul64(al, bl)
+    # At most one of the cross products is there.
+    cross = ah != 0_u64 ? Wide.mul64(ah, bl) : Wide.mul64(al, bh)
+    return full if cross[0] != 0_u64
+    if hi = low[0].checked_add(cross[1])
+      return {hi, low[1], false}
+    end
+    full
+  end
+end
+
+# `x < y` or `x <= y`.
+@[Derive(Eq, Clone)]
+enum Rel
+  Lt
+  Le
+end
+
+# One side of a comparison (Rust's `Val`).
+@[Derive(Eq, Clone)]
+enum Side
+  P(place : Place)
+  C(value : Wide)
+end
+
+# The bounds of an integer place, within its type's range.
+@[Derive(Eq, Clone)]
+struct Bound
+  property place : Place
+  property lo : Wide
+  property hi : Wide
+end
+
+# `x < y` or `x <= y`.
+@[Derive(Eq, Clone)]
+struct Order
+  property x : Place
+  property y : Place
+  property rel : Rel
+end
+
+# `n` holds the size of array place `a`.
+@[Derive(Eq, Clone)]
+struct SizeFact
+  property n : Place
+  property a : Place
+end
+
+# `Bool` place `c` holds `x OP y`.
+@[Derive(Eq, Clone)]
+struct CmpFact
+  property c : Place
+  property x : Side
+  property op : String
+  property y : Side
+end
+
+# What's known at a point.
+@[Derive(Eq, Clone)]
+struct Facts
+  property bounds : Array(Bound) = [] of Bound
+  property order : Array(Order) = [] of Order
+  property sizes : Array(SizeFact) = [] of SizeFact
+  property cmps : Array(CmpFact) = [] of CmpFact
+
+  # How many facts there are.
+  def count : Int64 = @bounds.size + @order.size + @sizes.size + @cmps.size
+end
+
+# Ranks waiting to be visited, taken from the lowest up (`first!`) or from
+# the highest down (`last!`); one queue is only ever used one way.
+private struct RankQueue
+  @waiting : Array(Bool)
+  @at : Int64
+
+  private(drop) def self.of(n : Int64) : RankQueue
+    waiting = [] of Bool
+    n.times { waiting << false }
+    RankQueue.new(waiting: waiting, at: 0)
+  end
+
+  # Every rank waiting, for `last!`.
+  private(drop) def self.full(n : Int64) : RankQueue
+    waiting = [] of Bool
+    n.times { waiting << true }
+    RankQueue.new(waiting: waiting, at: n - 1)
+  end
+
+  # Adds a rank for `first!`.
+  private(drop) def add!(rank : Int64) : Nil
+    @waiting[rank] = true
+    @at = rank if rank < @at
+  end
+
+  # Adds a rank for `last!`.
+  private(drop) def add_last!(rank : Int64) : Nil
+    @waiting[rank] = true
+    @at = rank if rank > @at
+  end
+
+  private(drop) def first! : Int64?
+    while @at < @waiting.size
+      if @waiting[@at]
+        @waiting[@at] = false
+        return @at
+      end
+      @at += 1
+    end
+    nil
+  end
+
+  private(drop) def last! : Int64?
+    while @at >= 0
+      if @waiting[@at]
+        @waiting[@at] = false
+        return @at
+      end
+      @at -= 1
+    end
+    nil
+  end
+end
+
+# Locals joined into groups by the facts naming them together, for
+# `prune!` (union-find, by local; reused between blocks). Rust's `Groups`.
+private struct FactGroups
+  # Each local's parent, or -1 when no fact names it.
+  @parent : Array(Int64)
+  # Whether a group (by its root) holds a live local.
+  @live : Array(Bool)
+  # The locals given a parent, to clear.
+  @touched : Array(Int64) = [] of Int64
+
+  private(drop) def self.of(locals : Int64) : FactGroups
+    parent = [] of Int64
+    live = [] of Bool
+    locals.times do
+      parent << -1
+      live << false
+    end
+    FactGroups.new(parent: parent, live: live)
+  end
+
+  private def root!(from : Int64) : Int64
+    l = from
+    while @parent[l] != l
+      up = @parent[@parent[l]]
+      @parent[l] = up
+      l = up
+    end
+    l
+  end
+
+  # Puts `place`'s locals in the group whose root is `first` (-1 for none
+  # yet); gives the group's root.
+  private def join!(place : Place, first : Int64) : Int64
+    at = join_local!(place.local.index, first)
+    place.indices.each { |l| at = join_local!(l.index, at) }
+    at
+  end
+
+  private def join_local!(l : Int64, first : Int64) : Int64
+    if @parent[l] < 0
+      @parent[l] = l
+      @touched << l
+    end
+    r = root!(l)
+    return r if first < 0
+    @parent[r] = first if first != r
+    first
+  end
+
+  private def join_side!(s : Side, first : Int64) : Int64
+    case s
+    in Side::P(place) then join!(place, first)
+    in Side::C then first
+    end
+  end
+
+  private def kept!(place : Place) : Bool
+    r = root!(place.local.index)
+    @live[r]
+  end
+
+  # Leaves out the facts nothing can consult any more: a fact is looked at
+  # only from a place being read (a branch on `c` reads `c`'s comparison,
+  # then the bounds of its sides; `x`'s bounds read those of `y` where
+  # `x < y`; sizes join the places holding one array's size), so one that
+  # no chain of facts ties to a local in `live` is never looked at again:
+  # its locals are written whole, which forgets it, before they're read.
+  # Facts about the temporaries of a long loop body would otherwise pile
+  # up, and each block would take time in their number.
+  private(drop) def prune!(mut facts : Facts, live : Array(Int64)) : Nil
+    return if facts.count == 0
+    facts.bounds.each { |b| join!(b.place, -1) }
+    facts.order.each { |o| join!(o.y, join!(o.x, -1)) }
+    facts.sizes.each { |z| join!(z.a, join!(z.n, -1)) }
+    facts.cmps.each { |c| join_side!(c.y, join_side!(c.x, join!(c.c, -1))) }
+    live.each { |l| @live[root!(l)] = true if @parent[l] >= 0 }
+    facts.bounds = facts.bounds.select { |b| kept!(b.place) }
+    facts.order = facts.order.select { |o| kept!(o.x) }
+    facts.sizes = facts.sizes.select { |z| kept!(z.n) }
+    facts.cmps = facts.cmps.select { |c| kept!(c.c) }
+    @touched.each do |l|
+      @parent[l] = -1
+      @live[l] = false
+    end
+    @touched = [] of Int64
+  end
+end
+
+# What an assignment adds to the facts once its writes are forgotten
+# (Rust's `derive` closure): bounds of the destination, then orders,
+# sizes and comparisons, in that order.
+@[Derive(Clone)]
+struct Derived
+  property dest : Place
+  property bounds : {Wide, Wide}? = nil
+  property orders : Array(Order) = [] of Order
+  property sizes : Array(SizeFact) = [] of SizeFact
+  property cmps : Array(CmpFact) = [] of CmpFact
+end
+
+# Rust's `Analysis`, without its borrows of the program and function.
+struct Analysis
+  # Locals that may change where the MIR doesn't say.
+  getter unstable : Array(Bool)
+
+  # The integer type of a place, if it's one the facts can be about.
+  def int_place(p : Program, f : Function, pl : Place) : Prim?
+    return nil if !stable(p, f, pl)
+    case p.place_ty(f, pl)
+    in Ty::Prim(t)
+      return t if !t.int_bits.nil?
+      nil
+    else
+      nil
+    end
+  end
+
+  # A place the facts can be about: a local or fields of struct values in
+  # it.
+  def stable(p : Program, f : Function, pl : Place) : Bool
+    return false if @unstable[pl.local.index] || !pl.indices.empty?
+    ty = f.locals[pl.local.index].ty.clone
+    pl.fields.each do |i|
+      return false if i == INDEX || i == DEREF
+      case ty
+      in Ty::Struct(s)
+        return false if p.structs[s].heap
+      else
+        return false
+      end
+      ty = p.field_ty(ty, i)
+    end
+    true
+  end
+
+  def array_place(p : Program, f : Function, o : Operand) : Place?
+    case o
+    in Operand::Ref(x) then array_at(p, f, x)
+    in Operand::Copy(x) then array_at(p, f, x)
+    in Operand::RefMut(x) then array_at(p, f, x)
+    else
+      nil
+    end
+  end
+
+  # `array_place` of a place.
+  private def array_at(p : Program, f : Function, q : Place) : Place?
+    return nil if !stable(p, f, q)
+    case p.place_ty(f, q)
+    in Ty::Array then q.clone
+    else
+      nil
+    end
+  end
+
+  # The facts at each reachable block's start, or nil when working them out
+  # would take more than `Proven::STEP_LIMIT` steps.
+  #
+  # Blocks are visited in reverse postorder: of the blocks waiting, the
+  # first in that order goes next, so a block is looked at only once every
+  # block jumping to it from outside a loop has been. Taking the last one
+  # queued instead went around a loop of `k` branches about `k` times, each
+  # time over all of them.
+  def solve(p : Program, f : Function) : Array(Facts?)?
+    n = f.blocks.size
+    ordered = Proven.reverse_postorder(f)
+    order = ordered[0]
+    rank = ordered[1]
+    live = Proven.live_at_start(f, order, rank)
+    # Loop heads: blocks a jump goes back to, from one at or after them in
+    # reverse postorder. Every loop has one, so widening only there still
+    # ends every loop, and the blocks inside a loop keep bounds a branch
+    # gave them.
+    head = [] of Bool
+    entry = [] of Facts?
+    changes = [] of Int64
+    n.times do
+      head << false
+      entry << nil
+      changes << 0
+    end
+    order.each do |b|
+      Proven.successors(f.blocks[b].term).each { |t| head[t] = true if rank[t] <= rank[b] }
+    end
+    groups = FactGroups.of(f.locals.size)
+    entry[0] = Facts.new
+    work = RankQueue.of(order.size)
+    work.add!(0)
+    steps = 0
+    while rk = work.first!
+      b = order[rk]
+      facts = Facts.new
+      if e = entry[b]
+        facts = e.clone
+      end
+      steps += (1 + f.blocks[b].stmts.size) * (1 + facts.count)
+      return nil if steps > Proven::STEP_LIMIT
+      f.blocks[b].stmts.each { |st| step(p, f, mut facts, st.s) }
+      edges(p, f, b, facts).each do |edge|
+        t = edge[0]
+        nw = edge[1].clone
+        groups.prune!(mut nw, live[t])
+        same = false
+        if old = entry[t]
+          j = Proven.meet(old, nw)
+          widen(p, f, old, mut j) if head[t] && changes[t] >= Proven::WIDEN_AFTER
+          same = old == j
+          nw = j
+        end
+        if !same
+          changes[t] += 1
+          entry[t] = nw
+          work.add!(rank[t])
+        end
+      end
+    end
+    entry
+  end
+
+  # The facts on each edge out of block `b`, given those at its end.
+  def edges(p : Program, f : Function, b : Int64, own facts : Facts) : Array({Int64, Facts})
+    case f.blocks[b].term
+    in Terminator::Goto(t) then [{t.index, facts}]
+    in Terminator::If(c, yes, no)
+      y = facts.clone
+      n = facts
+      if pl = c.place
+        found : CmpFact? = nil
+        y.cmps.each { |k| found = k.clone if found.nil? && k.c == pl }
+        if k = found
+          assume(p, f, mut y, k.x, k.op, k.y)
+          assume(p, f, mut n, k.x, Proven.negate(k.op), k.y)
+        end
+      end
+      [{yes.index, y}, {no.index, n}]
+    in Terminator::Return, Terminator::Unreachable then [] of {Int64, Facts}
+    end
+  end
+
+  # ----- bounds -----
+
+  def type_range(p : Program, f : Function, pl : Place) : {Wide, Wide}?
+    case p.place_ty(f, pl)
+    in Ty::Prim(t)
+      if r = t.int_range
+        return {Wide.from_i128(r[0]), Wide.from_i128(r[1])}
+      end
+      nil
+    else
+      nil
+    end
+  end
+
+  # The bounds known for a place (its type's range if nothing more).
+  def place_bounds(p : Program, f : Function, facts : Facts, pl : Place) : {Wide, Wide}?
+    r = type_range(p, f, pl)
+    return nil if r.nil?
+    lo = r[0]
+    hi = r[1]
+    return {lo, hi} if int_place(p, f, pl).nil?
+    facts.bounds.each do |b|
+      if b.place == pl
+        lo = lo.max_of(b.lo)
+        hi = hi.min_of(b.hi)
+        break
+      end
+    end
+    # One step of order: `x < y` with `y <= H` gives `x <= H - 1`.
+    facts.order.each do |o|
+      k = o.rel == Rel::Lt ? 1_i64 : 0_i64
+      if o.x == pl
+        if h = direct(p, f, facts, o.y)
+          hi = hi.min_of(h[1].minus(k))
+        end
+      end
+      if o.y == pl
+        if l = direct(p, f, facts, o.x)
+          lo = lo.max_of(l[0].plus(k))
+        end
+      end
+    end
+    {lo, hi}
+  end
+
+  def direct(p : Program, f : Function, facts : Facts, pl : Place) : {Wide, Wide}?
+    r = type_range(p, f, pl)
+    return nil if r.nil?
+    lo = r[0]
+    hi = r[1]
+    facts.bounds.each do |b|
+      if b.place == pl
+        lo = lo.max_of(b.lo)
+        hi = hi.min_of(b.hi)
+        break
+      end
+    end
+    {lo, hi}
+  end
+
+  # The bounds of an integer operand.
+  def bounds(p : Program, f : Function, facts : Facts, o : Operand) : {Wide, Wide}?
+    case o
+    in Operand::Const(c)
+      case c
+      in Const::Int(v, t)
+        if x = Proven.normalize(Wide.from_i128(v), t)
+          return {x, x}
+        end
+        nil
+      else
+        nil
+      end
+    in Operand::Copy(pl) then place_bounds(p, f, facts, pl)
+    in Operand::Move(pl, _) then place_bounds(p, f, facts, pl)
+    in Operand::Ref(pl) then place_bounds(p, f, facts, pl)
+    in Operand::RefMut then nil
+    end
+  end
+
+  def val(p : Program, f : Function, o : Operand) : Side?
+    case o
+    in Operand::Const(c)
+      case c
+      in Const::Int(v, t)
+        if x = Proven.normalize(Wide.from_i128(v), t)
+          return Side::C(x)
+        end
+        nil
+      else
+        nil
+      end
+    in Operand::Copy(pl)
+      return Side::P(pl.clone) if !int_place(p, f, pl).nil?
+      nil
+    in Operand::Move(pl, _)
+      return Side::P(pl.clone) if !int_place(p, f, pl).nil?
+      nil
+    else
+      nil
+    end
+  end
+
+  def set_bounds(p : Program, f : Function, mut facts : Facts, pl : Place, lo : Wide, hi : Wide) : Nil
+    r = type_range(p, f, pl)
+    return if r.nil?
+    l = lo.max_of(r[0])
+    h = hi.min_of(r[1])
+    facts.bounds = facts.bounds.select { |b| b.place != pl }
+    if l != r[0] || h != r[1]
+      facts.bounds << Bound.new(place: pl.clone, lo: l, hi: h)
+    end
+  end
+
+  def add_order(mut facts : Facts, x : Place, y : Place, r : Rel) : Nil
+    return if x == y
+    i = 0
+    while i < facts.order.size
+      if facts.order[i].x == x && facts.order[i].y == y
+        facts.order[i].rel = Rel::Lt if r == Rel::Lt
+        return
+      end
+      i += 1
+    end
+    facts.order << Order.new(x: x.clone, y: y.clone, rel: r)
+  end
+
+  # The bounds of one side.
+  private def side_bounds(p : Program, f : Function, facts : Facts, v : Side) : {Wide, Wide}?
+    case v
+    in Side::C(c) then {c, c}
+    in Side::P(pl) then place_bounds(p, f, facts, pl)
+    end
+  end
+
+  # Whether `x OP y` is true, as far as the facts show.
+  private def holds(p : Program, f : Function, facts : Facts, x : Side, op : String, y : Side) : Bool
+    return below(p, f, facts, x, y, strict: true) if op == "<"
+    return below(p, f, facts, x, y, strict: false) if op == "<="
+    return below(p, f, facts, y, x, strict: true) if op == ">"
+    return below(p, f, facts, y, x, strict: false) if op == ">="
+    return below(p, f, facts, x, y, strict: false) && below(p, f, facts, y, x, strict: false) if op == "=="
+    return below(p, f, facts, x, y, strict: true) || below(p, f, facts, y, x, strict: true) if op == "!="
+    false
+  end
+
+  # Whether `x < y` (`x <= y` unless `strict`) is known.
+  private def below(p : Program, f : Function, facts : Facts, x : Side, y : Side, strict : Bool) : Bool
+    xb = side_bounds(p, f, facts, x)
+    yb = side_bounds(p, f, facts, y)
+    return false if xb.nil? || yb.nil?
+    order : Rel? = nil
+    case x
+    in Side::P(px)
+      case y
+      in Side::P(py) then order = order_of(facts, px, py)
+      in Side::C then nil
+      end
+    in Side::C then nil
+    end
+    return true if xb[1] < yb[0] || order == Rel::Lt
+    !strict && (xb[1] == yb[0] || !order.nil?)
+  end
+
+  # Adds what a branch learns: `x OP y` is true.
+  def assume(p : Program, f : Function, mut facts : Facts, x0 : Side, op0 : String, y0 : Side) : Nil
+    x = x0.clone
+    y = y0.clone
+    op = op0.clone
+    if op0 == ">"
+      x = y0.clone
+      op = "<"
+      y = x0.clone
+    elsif op0 == ">="
+      x = y0.clone
+      op = "<="
+      y = x0.clone
+    end
+    xb = side_bounds(p, f, facts, x)
+    yb = side_bounds(p, f, facts, y)
+    return if xb.nil? || yb.nil?
+    xl = xb[0]
+    xh = xb[1]
+    yl = yb[0]
+    yh = yb[1]
+    if op == "<" || op == "<="
+      k = op == "<" ? 1_i64 : 0_i64
+      case x
+      in Side::P(px) then set_bounds(p, f, mut facts, px, xl, xh.min_of(yh.minus(k)))
+      else
+      end
+      case y
+      in Side::P(py) then set_bounds(p, f, mut facts, py, yl.max_of(xl.plus(k)), yh)
+      else
+      end
+      case x
+      in Side::P(px)
+        case y
+        in Side::P(py) then add_order(mut facts, px, py, k == 1 ? Rel::Lt : Rel::Le)
+        else
+        end
+      else
+      end
+    elsif op == "=="
+      lo = xl.max_of(yl)
+      hi = xh.min_of(yh)
+      [x, y].each do |v|
+        case v
+        in Side::P(pl) then set_bounds(p, f, mut facts, pl, lo, hi)
+        else
+        end
+      end
+    elsif op == "!="
+      case x
+      in Side::P(px)
+        case y
+        in Side::P(py)
+          i = 0
+          while i < facts.order.size
+            if (facts.order[i].x == px && facts.order[i].y == py) || (facts.order[i].x == py && facts.order[i].y == px)
+              facts.order[i].rel = Rel::Lt
+            end
+            i += 1
+          end
+        else
+        end
+      else
+      end
+      pc : {Place, Wide}? = nil
+      case x
+      in Side::P(px)
+        case y
+        in Side::C(c) then pc = {px.clone, c}
+        else
+        end
+      in Side::C(c)
+        case y
+        in Side::P(py) then pc = {py.clone, c}
+        else
+        end
+      end
+      return if pc.nil?
+      pb = place_bounds(p, f, facts, pc[0])
+      return if pb.nil?
+      if pb[0] == pc[1]
+        set_bounds(p, f, mut facts, pc[0], pb[0].plus(1), pb[1])
+      elsif pb[1] == pc[1]
+        set_bounds(p, f, mut facts, pc[0], pb[0], pb[1].minus(1))
+      end
+    end
+  end
+
+  # Whether `x` and `y` hold one value: the same place, or both the size of
+  # one array.
+  private def same(facts : Facts, x : Place, y : Place) : Bool
+    return true if x == y
+    facts.sizes.any? { |s| s.n == x && facts.sizes.any? { |t| t.n == y && s.a == t.a } }
+  end
+
+  # The order known between `x` and `y`: `x < y`, `x <= y` or neither.
+  def order_of(facts : Facts, x : Place, y : Place) : Rel?
+    best : Rel? = nil
+    best = Rel::Le if same(facts, x, y)
+    facts.order.each do |o|
+      if same(facts, o.x, x) && same(facts, o.y, y)
+        return Rel::Lt if o.rel == Rel::Lt
+        best = Rel::Le
+      end
+    end
+    best
+  end
+
+  # The bounds of `a OP b` (`+`, `-`, `*`) before it's checked to fit: from
+  # those of `a` and `b`, and for `-` from their order.
+  def op_bounds(p : Program, f : Function, facts : Facts, op : String, a : Operand, b : Operand) : {Wide, Wide}?
+    xb = bounds(p, f, facts, a)
+    return nil if xb.nil?
+    yb = bounds(p, f, facts, b)
+    return nil if yb.nil?
+    r = Proven.arith(op, xb, yb)
+    return r if op != "-"
+    x = val(p, f, a)
+    y = val(p, f, b)
+    return r if x.nil? || y.nil?
+    case x
+    in Side::P(px)
+      case y
+      in Side::P(py)
+        if rel = order_of(facts, py, px)
+          least = Wide.from_i64(rel == Rel::Lt ? 1_i64 : 0_i64)
+          return {r[0].max_of(least), r[1]}
+        end
+      else
+      end
+    else
+    end
+    r
+  end
+
+  # ----- statements -----
+
+  # The checks of `s` that `facts` show can't fail.
+  def proven(p : Program, f : Function, facts : Facts, s : Statement) : UInt8
+    case s
+    in Statement::Contract(c, _)
+      case c
+      in Operand::Const(k) then return k == Const::Bool(true) ? Proven::HOLDS : 0_u8
+      else
+      end
+      if k = Proven.comparison(facts, c)
+        return Proven::HOLDS if holds(p, f, facts, k.x, k.op, k.y)
+      end
+      return 0_u8
+    in Statement::CheckIndex(a, i) then return in_bounds(p, f, facts, a, i)
+    in Statement::Assign(_, rv)
+      case rv
+      in Rvalue::Index(a, i, nilable, _)
+        return in_bounds(p, f, facts, a, i) if !nilable
+        return 0_u8
+      in Rvalue::Call(callee, args)
+        case callee
+        in Callee::Array(op)
+          return in_bounds(p, f, facts, args[0], args[1]) if op == "[]=" && args.size == 3
+          return 0_u8
+        in Callee::Fn(id)
+          return 0_u8 if args.size != 1
+          if sm = Proven.summary(p, id)
+            if sm[1] == "+" || sm[1] == "-"
+              tr = sm[0].int_range
+              return 0_u8 if tr.nil?
+              tlo = Wide.from_i128(tr[0])
+              thi = Wide.from_i128(tr[1])
+              if x = bounds(p, f, facts, args[0])
+                r = Proven.arith(sm[1], x, {sm[2], sm[2]})
+                return Proven::FITS if r[0] >= tlo && r[1] <= thi
+              end
+            end
+          end
+          return 0_u8
+        in Callee::Intrinsic(t, name)
+          return intrinsic_proven(p, f, facts, t, name, args)
+        else
+          return 0_u8
+        end
+      else
+        return 0_u8
+      end
+    else
+      return 0_u8
+    end
+  end
+
+  # `proven` for an intrinsic call.
+  private def intrinsic_proven(p : Program, f : Function, facts : Facts, t : Prim, name : String, args : Array(Operand)) : UInt8
+    tr = t.int_range
+    return 0_u8 if tr.nil?
+    tlo = Wide.from_i128(tr[0])
+    thi = Wide.from_i128(tr[1])
+    if (name == "+" || name == "-" || name == "*") && args.size == 2
+      r = op_bounds(p, f, facts, name, args[0], args[1])
+      return 0_u8 if r.nil?
+      return r[0] >= tlo && r[1] <= thi ? Proven::FITS : 0_u8
+    end
+    if name == "-" && args.size == 1
+      x = bounds(p, f, facts, args[0])
+      return 0_u8 if x.nil?
+      return x[1].neg >= tlo && x[0].neg <= thi ? Proven::FITS : 0_u8
+    end
+    if name.starts_with?("to_") && name != "to_s" && args.size == 1
+      target = Proven.conversion_target(name)
+      return 0_u8 if target.nil?
+      rr = target.int_range
+      return 0_u8 if rr.nil?
+      x = bounds(p, f, facts, args[0])
+      return 0_u8 if x.nil?
+      return x[0] >= Wide.from_i128(rr[0]) && x[1] <= Wide.from_i128(rr[1]) ? Proven::FITS : 0_u8
+    end
+    if (name == "//" || name == "%" || name == "/") && args.size == 2
+      b = bounds(p, f, facts, args[1])
+      return 0_u8 if b.nil?
+      zero = Wide.from_i64(0)
+      m1 = Wide.from_i64(-1)
+      out = 0_u8
+      out = out | Proven::NONZERO if b[0] > zero || b[1] < zero
+      signed = tlo < zero
+      min_ok = false
+      if a = bounds(p, f, facts, args[0])
+        min_ok = a[0] > tlo
+      end
+      out = out | Proven::NO_MIN_BY_NEG1 if !signed || b[0] > m1 || b[1] < m1 || min_ok
+      return out
+    end
+    0_u8
+  end
+
+  def in_bounds(p : Program, f : Function, facts : Facts, a : Operand, i : Operand) : UInt8
+    arr = array_place(p, f, a)
+    return 0_u8 if arr.nil?
+    b = bounds(p, f, facts, i)
+    return 0_u8 if b.nil?
+    return 0_u8 if b[0] < Wide.from_i64(0)
+    ip : Place? = nil
+    case i
+    in Operand::Copy(pl) then ip = pl.clone
+    in Operand::Move(pl, _) then ip = pl.clone
+    else
+    end
+    facts.sizes.each do |sz|
+      next if sz.a != arr
+      below = false
+      if q = ip
+        below = facts.order.any? { |o| o.x == q && o.y == sz.n && o.rel == Rel::Lt }
+      end
+      n_lo = Wide.from_i64(0)
+      if d = direct(p, f, facts, sz.n)
+        n_lo = d[0]
+      end
+      return Proven::IN_BOUNDS if below || b[1] < n_lo
+    end
+    0_u8
+  end
+
+  # What `s` does to the facts (when it doesn't panic).
+  def step(p : Program, f : Function, mut facts : Facts, s : Statement) : Nil
+    # What it reads, before it writes.
+    derived : Derived? = nil
+    elements_only = false
+    case s
+    in Statement::Assign(d, rv)
+      derived = derive(p, f, facts, d, rv) if stable(p, f, d)
+      case rv
+      in Rvalue::Call(c, _)
+        case c
+        in Callee::Array(op) then elements_only = op == "[]=" || op == "swap!"
+        else
+        end
+      else
+      end
+    else
+    end
+    # Places it may write.
+    writes = [] of {Place, Bool}
+    case s
+    in Statement::Assign(d, _) then writes << {d.clone, false}
+    in Statement::ScopeEnter(d, _, _) then writes << {d.clone, false}
+    in Statement::ScopeLeave(_, status, failed)
+      writes << {status.clone, false}
+      failed.each do |fp|
+        if x = fp
+          writes << {x.clone, false}
+        end
+      end
+    in Statement::Drop(d, _, _) then writes << {d.clone, false}
+    else
+    end
+    k = 0
+    s.operands.each do |o|
+      case o
+      in Operand::RefMut(pl) then writes << {pl.clone, elements_only && k == 0}
+      in Operand::Move(pl, _) then writes << {pl.clone, false}
+      else
+      end
+      k += 1
+    end
+    writes.each { |w| Proven.forget(mut facts, w[0], w[1]) }
+    if dv = derived
+      apply(p, f, mut facts, dv)
+    end
+    # Past a clause that was checked, its condition is true.
+    case s
+    in Statement::Contract(c, _)
+      if known = Proven.comparison(facts, c)
+        assume(p, f, mut facts, known.x, known.op, known.y)
+      end
+    else
+    end
+  end
+
+  # Runs what `derive` found (Rust's closure).
+  private def apply(p : Program, f : Function, mut facts : Facts, dv : Derived) : Nil
+    if b = dv.bounds
+      set_bounds(p, f, mut facts, dv.dest, b[0], b[1])
+    end
+    dv.orders.each { |o| add_order(mut facts, o.x, o.y, o.rel) }
+    dv.sizes.each { |sz| facts.sizes << sz.clone }
+    dv.cmps.each { |c| facts.cmps << c.clone }
+  end
+
+  # The facts an assignment to `d` adds, worked out before it writes.
+  def derive(p : Program, f : Function, facts : Facts, d : Place, rv : Rvalue) : Derived?
+    out = Derived.new(dest: d.clone)
+    case rv
+    in Rvalue::Use(o)
+      case o
+      in Operand::Const(c)
+        case c
+        in Const::Int(v, t)
+          x = Proven.normalize(Wide.from_i128(v), t)
+          return nil if x.nil?
+          out.bounds = {x, x}
+          return out
+        else
+          return nil
+        end
+      in Operand::Copy(src) then return derive_copy(p, f, facts, d, src)
+      in Operand::Move(src, _) then return derive_copy(p, f, facts, d, src)
+      else
+        return nil
+      end
+    in Rvalue::Not(o)
+      case o
+      in Operand::Copy(c)
+        facts.cmps.each do |k|
+          if k.c == c
+            out.cmps << CmpFact.new(c: d.clone, x: k.x.clone, op: Proven.negate(k.op), y: k.y.clone)
+            return out
+          end
+        end
+        return nil
+      else
+        return nil
+      end
+    in Rvalue::Call(callee, args)
+      case callee
+      in Callee::Fn(id)
+        return nil if args.size != 1
+        sm = Proven.summary(p, id)
+        return nil if sm.nil?
+        if sm[1] == "="
+          return derive(p, f, facts, d, Rvalue::Use(args[0].clone))
+        end
+        op = sm[1] == "+" ? "+" : "-"
+        return derive(p, f, facts, d, Rvalue::Call(Callee::Intrinsic(sm[0], op), [args[0].clone, Operand::Const(Const::Int(sm[2].to_i128, sm[0]))]))
+      in Callee::Array(op)
+        return nil if op != "size" || args.empty?
+        a = array_place(p, f, args[0])
+        return nil if a.nil?
+        out.bounds = {Wide.from_i64(0), Wide.from_i64(9223372036854775807)}
+        out.sizes << SizeFact.new(n: d.clone, a: a)
+        return out
+      in Callee::Intrinsic(t, name) then return derive_intrinsic(p, f, facts, d, t, name, args)
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+  end
+
+  # `derive` of `d = s`: everything known about `s` holds for `d` too.
+  private def derive_copy(p : Program, f : Function, facts : Facts, d : Place, s : Place) : Derived?
+    return nil if !stable(p, f, s)
+    out = Derived.new(dest: d.clone)
+    if !int_place(p, f, s).nil?
+      out.bounds = place_bounds(p, f, facts, s)
+    end
+    facts.order.each do |k|
+      if k.x == s || k.y == s
+        x = k.x == s ? d.clone : k.x.clone
+        y = k.y == s ? d.clone : k.y.clone
+        out.orders << Order.new(x: x, y: y, rel: k.rel)
+      end
+    end
+    facts.sizes.each { |k| out.sizes << SizeFact.new(n: d.clone, a: k.a.clone) if k.n == s }
+    facts.cmps.each { |k| out.cmps << CmpFact.new(c: d.clone, x: k.x.clone, op: k.op, y: k.y.clone) if k.c == s }
+    out
+  end
+
+  # `derive` of an intrinsic call.
+  private def derive_intrinsic(p : Program, f : Function, facts : Facts, d : Place, t : Prim, name : String, args : Array(Operand)) : Derived?
+    tr = t.int_range
+    return nil if tr.nil?
+    tlo = Wide.from_i128(tr[0])
+    thi = Wide.from_i128(tr[1])
+    out = Derived.new(dest: d.clone)
+    if ["<", "<=", ">", ">=", "==", "!="].includes?(name) && args.size == 2
+      x = val(p, f, args[0])
+      return nil if x.nil?
+      y = val(p, f, args[1])
+      return nil if y.nil?
+      out.cmps << CmpFact.new(c: d.clone, x: x, op: name.clone, y: y)
+      return out
+    end
+    if (name == "+" || name == "-" || name == "*") && args.size == 2
+      r = op_bounds(p, f, facts, name, args[0], args[1])
+      return nil if r.nil?
+      # Panics when it doesn't fit: past it, the result does.
+      out.bounds = {r[0].max_of(tlo), r[1].min_of(thi)}
+      # `x + c`, `x - c` (c > 0) is above or below `x`, and so on from
+      # what's known about `x`.
+      if va = val(p, f, args[0])
+        if vb = val(p, f, args[1])
+          derive_order(facts, d, name, va, vb, mut out)
+        end
+      end
+      return out
+    end
+    if name == "-" && args.size == 1
+      b = bounds(p, f, facts, args[0])
+      return nil if b.nil?
+      out.bounds = {b[1].neg, b[0].neg}
+      return out
+    end
+    if name == "&" && args.size == 2
+      a = bounds(p, f, facts, args[0])
+      return nil if a.nil?
+      b = bounds(p, f, facts, args[1])
+      return nil if b.nil?
+      zero = Wide.from_i64(0)
+      an = a[0] >= zero
+      bn = b[0] >= zero
+      hi = zero
+      if an && bn
+        hi = a[1].min_of(b[1])
+      elsif an
+        hi = a[1]
+      elsif bn
+        hi = b[1]
+      else
+        return nil
+      end
+      out.bounds = {zero, hi}
+      return out
+    end
+    if name == "%" && args.size == 2
+      b = bounds(p, f, facts, args[1])
+      return nil if b.nil?
+      zero = Wide.from_i64(0)
+      # Rounds down: the result has the divisor's sign.
+      if b[0] > zero
+        out.bounds = {zero, b[1].minus(1)}
+      elsif b[1] < zero
+        out.bounds = {b[0].plus(1), zero}
+      else
+        return nil
+      end
+      return out
+    end
+    if name == "//" && args.size == 2
+      a = bounds(p, f, facts, args[0])
+      return nil if a.nil?
+      b = bounds(p, f, facts, args[1])
+      return nil if b.nil?
+      return nil if b[0] <= Wide.from_i64(0) || b[0] != b[1]
+      out.bounds = {a[0].div_euclid(b[0]), a[1].div_euclid(b[0])}
+      return out
+    end
+    if name.starts_with?("to_") && args.size == 1
+      return nil if Proven.conversion_target(name).nil?
+      b = bounds(p, f, facts, args[0])
+      return nil if b.nil?
+      out.bounds = b
+      return out
+    end
+    nil
+  end
+
+  # `derive_intrinsic`'s orders for `d = x + c` and `d = x - c`.
+  private def derive_order(facts : Facts, d : Place, name : String, va : Side, vb : Side, mut out : Derived) : Nil
+    case va
+    in Side::P(x)
+      case vb
+      in Side::C(c)
+        zero = Wide.from_i64(0)
+        up = (name == "+" && c > zero) || (name == "-" && c < zero)
+        down = (name == "-" && c > zero) || (name == "+" && c < zero)
+        if up
+          # x < d
+          out.orders << Order.new(x: x.clone, y: d.clone, rel: Rel::Lt)
+          if c.abs_one?
+            facts.order.each do |k|
+              out.orders << Order.new(x: d.clone, y: k.y.clone, rel: Rel::Le) if k.x == x && k.rel == Rel::Lt
+            end
+          end
+        end
+        if down
+          # d < x
+          out.orders << Order.new(x: d.clone, y: x.clone, rel: Rel::Lt)
+          facts.order.each do |k|
+            out.orders << Order.new(x: d.clone, y: k.y.clone, rel: Rel::Lt) if k.x == x
+          end
+        end
+      in Side::P
+      end
+    in Side::C
+    end
+  end
+
+  # Moves each bound that changed since `old` to its type's end, so loops
+  # end: `i = 0` and `i += 1` give `i >= 0`, with no upper bound.
+  def widen(p : Program, f : Function, old : Facts, mut nw : Facts) : Nil
+    out = [] of Bound
+    nw.bounds.each do |b|
+      ob : Bound? = nil
+      old.bounds.each { |x| ob = x.clone if ob.nil? && x.place == b.place }
+      next if ob.nil?
+      tr = type_range(p, f, b.place)
+      next if tr.nil?
+      lo = b.lo < ob.lo ? tr[0] : b.lo
+      hi = b.hi > ob.hi ? tr[1] : b.hi
+      out << Bound.new(place: b.place.clone, lo: lo, hi: hi) if lo != tr[0] || hi != tr[1]
+    end
+    nw.bounds = out
+  end
+end
+
+struct Wide
+  # Back to a checked program's `Hir::I128` (for values in its range: what
+  # `summary` finds is a constant of an integer type).
+  def to_i128 : Hir::I128
+    return Hir::I128.from_u64(@lo) if !@negative
+    Hir::I128.new(negative: true, magnitude: @lo)
+  end
+end
+
+# proven.rs's constants and free functions.
+module Proven
+  # The result of `+`, `-`, `*`, unary `-` or a conversion fits its type.
+  FITS = 1_u8
+  # An index (of `CheckIndex`, `Index` or `[]=`) is in range.
+  IN_BOUNDS = 2_u8
+  # A divisor isn't 0.
+  NONZERO = 4_u8
+  # A signed `//` isn't the smallest value divided by -1.
+  NO_MIN_BY_NEG1 = 8_u8
+  # A contract clause's condition is true (`Statement::Contract`).
+  HOLDS = 16_u8
+  # How often a block's start may change before its bounds widen to the
+  # types' ranges.
+  WIDEN_AFTER = 3_i64
+  # The most work `Analysis#solve` may do in one function: each visit to a
+  # block counts its statements and its end, times the facts known at its
+  # start, plus one. Past it every check of the function stays, so no
+  # function can hold up a build. Counted in steps, not time, so whether a
+  # check stays never depends on the machine.
+  STEP_LIMIT = 10_000_000_i64
+
+  # The comparison a `Bool` operand holds, if the facts know it.
+  private(drop) def self.comparison(facts : Facts, o : Operand) : CmpFact?
+    if pl = o.place
+      facts.cmps.each { |k| return k.clone if k.c == pl }
+    end
+    nil
+  end
+
+  # The blocks `term` may jump to.
+  private(drop) def self.successors(term : Terminator) : Array(Int64)
+    case term
+    in Terminator::Goto(t) then [t.index]
+    in Terminator::If(_, yes, no) then [yes.index, no.index]
+    in Terminator::Return, Terminator::Unreachable then [] of Int64
+    end
+  end
+
+  # The blocks reachable from the first, in reverse postorder, and each
+  # block's place in that order (past every place for one never reached).
+  private(drop) def self.reverse_postorder(f : Function) : {Array(Int64), Array(Int64)}
+    n = f.blocks.size
+    post = [] of Int64
+    seen = [] of Bool
+    rank = [] of Int64
+    n.times do
+      seen << false
+      rank << 9223372036854775807_i64
+    end
+    seen[0] = true
+    # Each block on the path, with how many of its successors are done.
+    stack = [{0_i64, 0_i64}]
+    while top = stack.pop!
+      b = top[0]
+      next_ones = Proven.successors(f.blocks[b].term)
+      if top[1] < next_ones.size
+        t = next_ones[top[1]]
+        stack << {b, top[1] + 1}
+        if !seen[t]
+          seen[t] = true
+          stack << {t, 0_i64}
+        end
+      else
+        post << b
+      end
+    end
+    post.reverse!
+    post.each_with_index { |b, r| rank[b] = r }
+    {post, rank}
+  end
+
+  private def self.note_place(pl : Place, mut out : Array(Int64)) : Nil
+    out << pl.local.index
+    pl.indices.each { |l| out << l.index }
+  end
+
+  # The locals a statement reads, or writes only in part, into `out`; and
+  # the local it writes whole (-1 for none). Anything that names a local
+  # counts as reading it except a whole assignment, so a local is never
+  # taken for dead while something may still use it.
+  private def self.reads(s : Statement, mut out : Array(Int64)) : Int64
+    s.operands.each do |o|
+      if pl = o.place
+        Proven.note_place(pl, mut out)
+      end
+    end
+    case s
+    in Statement::Assign(d, _)
+      if d.fields.empty?
+        d.indices.each { |l| out << l.index }
+        return d.local.index
+      end
+      Proven.note_place(d, mut out)
+    in Statement::ScopeEnter(d, _, _) then Proven.note_place(d, mut out)
+    in Statement::Drop(d, _, _) then Proven.note_place(d, mut out)
+    in Statement::ScopeLeave(_, status, failed)
+      Proven.note_place(status, mut out)
+      failed.each do |x|
+        if pl = x
+          Proven.note_place(pl, mut out)
+        end
+      end
+    else
+    end
+    -1
+  end
+
+  # For each block, the locals that may be read from its start before
+  # they're written whole (backward liveness), sorted.
+  private(drop) def self.live_at_start(f : Function, order : Array(Int64), rank : Array(Int64)) : Array(Array(Int64))
+    preds = [] of Array(Int64)
+    live = [] of Array(Int64)
+    f.blocks.size.times do
+      preds << [] of Int64
+      live << [] of Int64
+    end
+    order.each { |b| Proven.successors(f.blocks[b].term).each { |t| preds[t] << b } }
+    in_set = [] of Bool
+    f.locals.size.times { in_set << false }
+    # The last in program order first.
+    work = RankQueue.full(order.size)
+    while r = work.last!
+      b = order[r]
+      # The locals live at the point reached, as a list (some may have left
+      # it since) and by local.
+      set = [] of Int64
+      buf = [] of Int64
+      Proven.successors(f.blocks[b].term).each { |t| live[t].each { |l| buf << l } }
+      case f.blocks[b].term
+      in Terminator::If(o, _, _)
+        if pl = o.place
+          Proven.note_place(pl, mut buf)
+        end
+      in Terminator::Return(o)
+        if pl = o.place
+          Proven.note_place(pl, mut buf)
+        end
+      else
+      end
+      Proven.enter_set(buf, mut set, mut in_set)
+      i = f.blocks[b].stmts.size - 1
+      while i >= 0
+        buf = [] of Int64
+        d = Proven.reads(f.blocks[b].stmts[i].s, mut buf)
+        in_set[d] = false if d >= 0
+        Proven.enter_set(buf, mut set, mut in_set)
+        i -= 1
+      end
+      now = [] of Int64
+      set.each do |l|
+        now << l if in_set[l]
+        in_set[l] = false
+      end
+      now.sort!
+      if now != live[b]
+        live[b] = now
+        preds[b].each { |q| work.add_last!(rank[q]) }
+      end
+    end
+    live
+  end
+
+  private def self.enter_set(ls : Array(Int64), mut set : Array(Int64), mut in_set : Array(Bool)) : Nil
+    ls.each do |l|
+      if !in_set[l]
+        in_set[l] = true
+        set << l
+      end
+    end
+  end
+
+  # What a standard-library function of one integer computes, when its
+  # body is just that: `self` (`clone`), or `self + c` / `self - c`
+  # (`succ`, `pred`), as `{type, "=" or "+" or "-", c}`.
+  def self.summary(p : Program, id : FnId) : {Prim, String, Wide}?
+    return nil if !p.funcs[id.index].symbol.starts_with?("rn.core.") || p.funcs[id.index].params != 1 || p.funcs[id.index].blocks.empty?
+    Proven.summary_of(p.funcs[id.index])
+  end
+
+  # `summary` of the function itself.
+  private def self.summary_of(f : Function) : {Prim, String, Wide}?
+    t = Prim::Nil
+    case f.locals[0].ty
+    in Ty::Prim(x) then t = x
+    else
+      return nil
+    end
+    return nil if t.int_bits.nil?
+    # Follow block 0: which local holds `self`, or `self OP c`.
+    val = [] of {String, Wide}?
+    f.locals.size.times { val << nil }
+    val[0] = {"=", Wide.from_i64(0)}
+    f.blocks[0].stmts.each do |st|
+      v : {String, Wide}? = nil
+      dl = -1_i64
+      case st.s
+      in Statement::Assign(d, rv)
+        return nil if !d.fields.empty?
+        dl = d.local.index
+        case rv
+        in Rvalue::Use(o)
+          case o
+          in Operand::Copy(x)
+            v = val[x.local.index].clone if x.fields.empty?
+          else
+          end
+        in Rvalue::Call(c, args)
+          case c
+          in Callee::Intrinsic(it, op)
+            if it == t && (op == "+" || op == "-") && args.size == 2
+              v = Proven.summary_step(val, t, op, args[0], args[1])
+            end
+          else
+          end
+        else
+        end
+      else
+        return nil
+      end
+      return nil if v.nil?
+      val[dl] = v
+    end
+    case f.blocks[0].term
+    in Terminator::Return(o)
+      case o
+      in Operand::Copy(x)
+        return nil if !x.fields.empty?
+        if r = val[x.local.index]
+          return {t, r[0], r[1]}
+        end
+        nil
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  # `summary` of `x OP c` where `x` holds `self`.
+  private def self.summary_step(val : Array({String, Wide}?), t : Prim, op : String, a : Operand, b : Operand) : {String, Wide}?
+    case a
+    in Operand::Copy(x)
+      return nil if !x.fields.empty?
+      self_held = false
+      if cur = val[x.local.index]
+        self_held = cur[0] == "=" && cur[1] == Wide.from_i64(0)
+      end
+      return nil if !self_held
+      case b
+      in Operand::Const(c)
+        case c
+        in Const::Int(v, ct)
+          return nil if ct != t
+          n = Proven.normalize(Wide.from_i128(v), t)
+          return nil if n.nil?
+          return {op == "+" ? "+" : "-", n}
+        else
+          nil
+        end
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  # For each block and statement, the checks left out (`FITS` and the
+  # others), or nil when every check stays.
+  def self.find(p : Program, f : Function) : Array(Array(UInt8))?
+    a = Analysis.new(unstable: Proven.unstable_locals(f))
+    solved = a.solve(p, f)
+    return nil if solved.nil?
+    entry = solved
+    out = [] of Array(UInt8)
+    any = false
+    b = 0
+    while b < f.blocks.size
+      flags = [] of UInt8
+      f.blocks[b].stmts.size.times { flags << 0_u8 }
+      if e = entry[b]
+        facts = e.clone
+        i = 0
+        f.blocks[b].stmts.each do |st|
+          flags[i] = a.proven(p, f, facts, st.s)
+          any = true if flags[i] != 0_u8
+          a.step(p, f, mut facts, st.s)
+          i += 1
+        end
+      end
+      out << flags
+      b += 1
+    end
+    return nil if !any
+    out
+  end
+
+  # Locals that may change where the MIR doesn't say: given with `mut` to
+  # a spawned fiber, lent to C, which may keep the pointer, or lent with
+  # `mut` as an interface value, which points at the local until a later
+  # statement's call changes it through there.
+  def self.unstable_locals(f : Function) : Array(Bool)
+    out = [] of Bool
+    f.locals.size.times { out << false }
+    f.blocks.each do |b|
+      b.stmts.each do |st|
+        case st.s
+        in Statement::Assign(_, rv)
+          case rv
+          in Rvalue::Spawn(_, _, ops, _) then Proven.mark(mut out, ops, reads: false)
+          in Rvalue::ParMap(_, ops, _) then Proven.mark(mut out, ops, reads: false)
+          in Rvalue::Dyn(_, o) then Proven.mark(mut out, [o.clone], reads: false)
+          in Rvalue::Call(c, ops)
+            case c
+            in Callee::Extern, Callee::Ptr then Proven.mark(mut out, ops, reads: true)
+            else
+            end
+          else
+          end
+        in Statement::Detach(_, ops) then Proven.mark(mut out, ops, reads: false)
+        else
+        end
+      end
+    end
+    out
+  end
+
+  # `unstable_locals`' `mark`.
+  private def self.mark(mut out : Array(Bool), ops : Array(Operand), reads : Bool) : Nil
+    ops.each do |o|
+      case o
+      in Operand::RefMut(pl) then out[pl.local.index] = true
+      in Operand::Ref(pl)
+        out[pl.local.index] = true if reads
+      else
+      end
+    end
+  end
+
+  # The bounds of `x OP y` from those of `x` and `y`. They saturate at
+  # `i128`'s ends, which only widens them.
+  #
+  # ```rain
+  # r = Proven.arith("*", {Wide.from_i64(-3), Wide.from_i64(2)}, {Wide.from_i64(4), Wide.from_i64(5)})
+  # r[0].to_s # => "-15"
+  # ```
+  def self.arith(op : String, a : {Wide, Wide}, b : {Wide, Wide}) : {Wide, Wide}
+    return {a[0].sat_add(b[0]), a[1].sat_add(b[1])} if op == "+"
+    return {a[0].sat_sub(b[1]), a[1].sat_sub(b[0])} if op == "-"
+    ps = [a[0].sat_mul(b[0]), a[0].sat_mul(b[1]), a[1].sat_mul(b[0]), a[1].sat_mul(b[1])]
+    lo = ps[0]
+    hi = ps[0]
+    ps.each do |x|
+      lo = x if x < lo
+      hi = x if x > hi
+    end
+    {lo, hi}
+  end
+
+  # The comparison that's true when `op`'s isn't.
+  def self.negate(op : String) : String
+    return ">=" if op == "<"
+    return ">" if op == "<="
+    return "<=" if op == ">"
+    return "<" if op == ">="
+    return "!=" if op == "=="
+    "=="
+  end
+
+  # The integer type a conversion (`to_i8` ...) makes.
+  def self.conversion_target(conv : String) : Prim?
+    return Prim::Int8 if conv == "to_i8"
+    return Prim::Int16 if conv == "to_i16"
+    return Prim::Int32 if conv == "to_i32"
+    return Prim::Int64 if conv == "to_i64"
+    return Prim::UInt8 if conv == "to_u8"
+    return Prim::UInt16 if conv == "to_u16"
+    return Prim::UInt32 if conv == "to_u32"
+    return Prim::UInt64 if conv == "to_u64"
+    nil
+  end
+
+  # A constant's value as a number of its type (the backend writes the
+  # same bits).
+  def self.normalize(v : Wide, t : Prim) : Wide?
+    ib = t.int_bits
+    return nil if ib.nil?
+    bits = ib[0]
+    signed = ib[1]
+    low = v.low64
+    m = low
+    m = low & ((1_u64 << bits.to_u64) - 1_u64) if bits < 64
+    if signed
+      half = 1_u64 << (bits - 1).to_u64
+      if m >= half
+        # m - 2**bits, a negative number of magnitude 2**bits - m.
+        mag = bits == 64 ? (0_u64 &- m) : (1_u64 << bits.to_u64) - m
+        return Wide.make(negative: true, hi: 0_u64, lo: mag)
+      end
+    end
+    Wide.from_u64(m)
+  end
+
+  # Whether `w` is inside an element of array place `a`.
+  def self.in_element(w : Place, a : Place) : Bool
+    n = a.fields.size
+    return false if w.local != a.local || w.fields.size <= n
+    i = 0
+    while i < n
+      return false if w.fields[i] != a.fields[i]
+      i += 1
+    end
+    w.fields[n] == INDEX
+  end
+
+  # Forgets what was known about `w` and the places in or around it. With
+  # `elements`, only `w`'s elements change (`[]=`, `swap!`): its size
+  # stays, as it does when `w` is in an element.
+  def self.forget(mut facts : Facts, w : Place, elements : Bool) : Nil
+    facts.bounds = facts.bounds.select { |b| !b.place.overlaps(w) }
+    facts.order = facts.order.select { |k| !k.x.overlaps(w) && !k.y.overlaps(w) }
+    facts.sizes = facts.sizes.select { |k| !k.n.overlaps(w) && ((elements && k.a == w) || Proven.in_element(w, k.a) || !k.a.overlaps(w)) }
+    facts.cmps = facts.cmps.select { |k| !k.c.overlaps(w) && !Proven.side_overlaps(k.x, w) && !Proven.side_overlaps(k.y, w) }
+  end
+
+  # Whether a side is a place overlapping `w`.
+  private def self.side_overlaps(v : Side, w : Place) : Bool
+    case v
+    in Side::P(pl) then pl.overlaps(w)
+    in Side::C then false
+    end
+  end
+
+  # What holds at the end of both of two blocks.
+  def self.meet(a : Facts, b : Facts) : Facts
+    out = Facts.new
+    a.bounds.each do |x|
+      found = false
+      b.bounds.each do |y|
+        if !found && y.place == x.place
+          found = true
+          out.bounds << Bound.new(place: x.place.clone, lo: x.lo.min_of(y.lo), hi: x.hi.max_of(y.hi))
+        end
+      end
+    end
+    a.order.each do |x|
+      found = false
+      b.order.each do |y|
+        if !found && y.x == x.x && y.y == x.y
+          found = true
+          r = x.rel == Rel::Lt && y.rel == Rel::Lt ? Rel::Lt : Rel::Le
+          out.order << Order.new(x: x.x.clone, y: x.y.clone, rel: r)
+        end
+      end
+    end
+    a.sizes.each { |k| out.sizes << k.clone if b.sizes.includes?(k) }
+    a.cmps.each { |k| out.cmps << k.clone if b.cmps.includes?(k) }
+    out
+  end
+end

@@ -1,0 +1,499 @@
+# crates/driver/src/doc.rs: `rain doc --brief`, every public signature of
+# a drop without bodies, as Rain source or JSON; `rain context`
+# (context.rn) prints with the same pieces.
+#
+# How the port differs: Rust's `Option<usize>` drop to name types from is
+# an `Int64?`; JSON is a `JsonValue` (iface.rn) printed with sorted keys.
+require "hir"
+require "syntax"
+require "./iface"
+
+# doc.rs's functions.
+module Doc
+  # A method or function as its declaration line, without the body.
+  def self.signature(p : Hir::Program, fid : Hir::FuncId, from : Int64?) : String = Doc.signature_of(p, p.funcs[fid.index], from)
+
+  # `signature` of function `f`.
+  def self.signature_of(p : Hir::Program, f : Hir::FuncDef, from : Int64?) : String
+    s = ""
+    s << "abstract " if Doc.abstract?(f.body)
+    s << "def "
+    case f.owner
+    in Hir::Owner::Class(_) then s << "self."
+    else
+    end
+    s << f.name
+    params = [] of String
+    f.params.each do |a|
+      mode = ""
+      case a.mode
+      in Syntax::Mode::Own then mode = "own "
+      in Syntax::Mode::Mut then mode = "mut "
+      in Syntax::Mode::Borrow then mode = ""
+      end
+      default = a.default.nil? ? "" : " = …"
+      params << "#{mode}#{a.name} : #{p.ty_name_from(a.ty, from)}#{default}"
+    end
+    if b = f.block
+      params << "& : #{p.proc_name(b.params, b.muts, b.ret, from)}"
+    end
+    s << "(#{params.join(", ")})" if !params.empty?
+    if f.ret != p.prim(Hir::Prim::Nil)
+      s << " : #{p.ty_name_from(f.ret, from)}"
+    end
+    if !f.type_params.empty?
+      s << " forall #{Doc.generic_params(p, f.type_params, from)}"
+    end
+    s
+  end
+
+  # Whether a body is `abstract`.
+  def self.abstract?(b : Hir::FuncBody) : Bool
+    case b
+    in Hir::FuncBody::Abstract then return true
+    else
+    end
+    false
+  end
+
+  # Whether a function's body is an accessor or the generated `new`.
+  def self.generated?(b : Hir::FuncBody) : Bool
+    case b
+    in Hir::FuncBody::Getter(_) then return true
+    in Hir::FuncBody::Setter(_) then return true
+    in Hir::FuncBody::Constructor(_) then return true
+    else
+    end
+    false
+  end
+
+  # Generic parameters as written: `K : Hashable, V`.
+  def self.generic_params(p : Hir::Program, params : Array(Hir::ParamId), from : Int64?) : String
+    ps = [] of String
+    params.each { |x| ps << Doc.generic_param(p, p.params[x.index], from) }
+    ps.join(", ")
+  end
+
+  private def self.generic_param(p : Hir::Program, gp : Hir::GenericParam, from : Int64?) : String
+    # An integer parameter (SPEC §5).
+    return "#{gp.name} : Int64" if gp.int
+    return gp.name.clone if gp.constraints.empty?
+    cs = [] of String
+    gp.constraints.each { |c| cs << p.ty_name_from(c, from) }
+    "#{gp.name} : #{cs.join(" & ")}"
+  end
+
+  # A contract clause as written (`dev expects x > 0, "why"`), or nil for
+  # any other expression.
+  private def self.clause_line(e : Syntax::Expr) : String?
+    case e.kind
+    in Syntax::ExprKind::Contract(boxed)
+      c = boxed.value.clone
+      s = "#{c.dev ? "dev " : ""}#{c.kind.text} #{Doc.one_line(c.text)}"
+      if m = c.message
+        s << ", #{Syntax::Print.expr(m)}"
+      end
+      return s
+    else
+    end
+    nil
+  end
+
+  # `s` with every run of white space as one space.
+  #
+  # ```rain
+  # Doc.one_line(" a &&\n  b") # => "a && b"
+  # ```
+  def self.one_line(s : String) : String = s.split.join(" ")
+
+  # Function `f`'s contract clauses (SPEC §3, "Contracts"): its own as
+  # written, then those it inherits from the methods it overrides or
+  # implements, each marked with where it's from. For a type's hidden
+  # invariant method, the type's `invariant`s.
+  def self.clauses(p : Hir::Program, f : Hir::FuncId) : Array(String)
+    out = [] of String
+    if own_ones = p.contracts[f]?
+      own_ones.each do |e|
+        if l = Doc.clause_line(e)
+          out << l
+        end
+      end
+    end
+    seen = [f.index]
+    todo = [] of Hir::FuncId
+    if ps = p.contract_parents[f]?
+      todo = ps
+    end
+    while g = todo.pop!
+      next if seen.includes?(g.index) || seen.size > 256
+      seen << g.index
+      owner = ""
+      case p.funcs[g.index].owner
+      in Hir::Owner::Instance(t) then owner = p.types[t.index].name
+      in Hir::Owner::Class(t) then owner = p.types[t.index].name
+      in Hir::Owner::Free
+      end
+      if es = p.contracts[g]?
+        note = Doc.inherited_note(p.funcs[g.index], p.funcs[f.index], owner)
+        es.each do |e|
+          if l = Doc.clause_line(e)
+            out << "#{l}  # from #{note}"
+          end
+        end
+      end
+      if ps = p.contract_parents[g]?
+        ps.each { |x| todo << x }
+      end
+    end
+    out
+  end
+
+  # Where an inherited clause is from: `Shape#scale`, and which of its
+  # parameters `f` names otherwise.
+  private def self.inherited_note(g : Hir::FuncDef, f : Hir::FuncDef, owner : String) : String
+    return owner.clone if g.name == "(invariant)"
+    renamed = [] of String
+    i = 0
+    while i < g.params.size && i < f.params.size
+      renamed << "#{g.params[i].name} is #{f.params[i].name}" if g.params[i].name != f.params[i].name
+      i += 1
+    end
+    names = renamed.empty? ? "" : " (#{renamed.join(", ")})"
+    "#{owner}##{g.name}#{names}"
+  end
+
+  # A type's invariants, its parent classes' included.
+  def self.invariants(p : Hir::Program, t : Hir::TypeId) : Array(String)
+    if f = p.invariants[t]?
+      return Doc.clauses(p, f)
+    end
+    [] of String
+  end
+
+  # A function's declaration with its clauses on the lines below, indented
+  # by `indent`.
+  private def self.declaration(p : Hir::Program, f : Hir::FuncId, indent : String) : String
+    s = Doc.noted(Doc.signature(p, f, nil), Doc.keeps_block(p, f))
+    Doc.clauses(p, f).each { |c| s << "\n#{indent}#{c}" }
+    s
+  end
+
+  # The methods a type declares, public and with bodies of their own (not
+  # accessors or the generated `new`), in declaration order.
+  def self.methods(p : Hir::Program, t : Hir::TypeId) : Array(String)
+    out = [] of String
+    Doc.method_ids(p, t).each { |f| out << Doc.declaration(p, f, "    ") }
+    out
+  end
+
+  # The parameter a block given to a call of `f` with no other arguments
+  # becomes the proc for, if there's one (SPEC §8).
+  def self.keeps_block(p : Hir::Program, f : Hir::FuncId) : String? = p.kept_block_param(f)
+
+  # A signature with the note that it keeps a block, as a comment.
+  #
+  # ```rain
+  # Doc.noted("def f", "handler") # => "def f  # keeps a block: handler"
+  # ```
+  def self.noted(signature : String, keeps : String?) : String
+    if param = keeps
+      return "#{signature}  # keeps a block: #{param}"
+    end
+    signature.clone
+  end
+
+  # A type's generated `new`.
+  def self.constructor_id(p : Hir::Program, t : Hir::TypeId) : Hir::FuncId?
+    if ids = p.types[t.index].class_methods["new"]?
+      ids.each do |f|
+        case p.funcs[f.index].body
+        in Hir::FuncBody::Constructor(_) then return f
+        else
+        end
+      end
+    end
+    nil
+  end
+
+  # `methods`, as function ids.
+  def self.method_ids(p : Hir::Program, t : Hir::TypeId) : Array(Hir::FuncId) = Doc.method_ids_in(p, t, drop_private: false)
+
+  # A type's methods as `method_ids` lists them, and with `drop_private`
+  # its `private(drop)` ones too.
+  def self.method_ids_in(p : Hir::Program, t : Hir::TypeId, drop_private : Bool) : Array(Hir::FuncId)
+    ids = [] of Hir::FuncId
+    p.types[t.index].class_methods.values.each { |l| l.each { |f| ids << f } }
+    p.types[t.index].methods.values.each { |l| l.each { |f| ids << f } }
+    ids.sort! { |a, b| a.index <=> b.index }
+    out = [] of Hir::FuncId
+    ids.each do |id|
+      out << id if Doc.method_listed?(p.funcs[id.index], drop_private)
+    end
+    out
+  end
+
+  private def self.method_listed?(f : Hir::FuncDef, drop_private : Bool) : Bool
+    (!f.is_private || (drop_private && f.private_drop)) && !Doc.generated?(f.body)
+  end
+
+  # A type's first line: `struct Box(T)`, `module Comparable(T)`, `enum
+  # Color` (classes print as `struct`).
+  def self.type_header(p : Hir::Program, t : Hir::TypeId, from : Int64?) : String
+    kw = Doc.keyword(p.types[t.index].kind)
+    name = Doc.type_name(p, t, from)
+    return "#{kw} #{name}" if p.types[t.index].params.empty?
+    "#{kw} #{name}(#{Doc.generic_params(p, p.types[t.index].params, from)})"
+  end
+
+  # The keyword a kind of type is declared with (classes print as
+  # `struct`).
+  def self.keyword(k : Hir::TypeKind) : String
+    case k
+    in Hir::TypeKind::Module then return "module"
+    in Hir::TypeKind::Enum then return "enum"
+    in Hir::TypeKind::Lib then return "lib"
+    else
+    end
+    "struct"
+  end
+
+  # Type `t`'s name: as declared, or as drop `from` writes it.
+  def self.type_name(p : Hir::Program, t : Hir::TypeId, from : Int64?) : String
+    if d = from
+      return p.qualified_name(t, d)
+    end
+    p.types[t.index].name.clone
+  end
+
+  # An accessor's keyword.
+  def self.accessor(a : Syntax::AccessorKind) : String
+    case a
+    in Syntax::AccessorKind::Getter then "getter"
+    in Syntax::AccessorKind::Setter then "setter"
+    in Syntax::AccessorKind::Property then "property"
+    end
+  end
+
+  # The types of drop `d` worth listing: not primitives, not enum variants.
+  def self.types(p : Hir::Program, d : Int64, file : Int64?) : Array(Hir::TypeId) = Doc.types_in(p, d, file, private_too: false)
+
+  # Drop `d`'s types as `types` lists them, and with `private` its
+  # drop-private ones too.
+  def self.types_in(p : Hir::Program, d : Int64, file : Int64?, private_too : Bool) : Array(Hir::TypeId)
+    out = [] of Hir::TypeId
+    i = 0
+    while i < p.types.size
+      if Doc.listed_type?(p.types[i], d, file, private_too)
+        out << Hir::TypeId.new(i)
+      end
+      i += 1
+    end
+    out
+  end
+
+  private def self.listed_type?(td : Hir::TypeDef, d : Int64, file : Int64?, private_too : Bool) : Bool
+    return false if td.drop != d || (!private_too && td.is_private) || !td.variant_of.nil?
+    if f = file
+      return false if td.span.file != f
+    end
+    case td.kind
+    in Hir::TypeKind::Struct then return true
+    in Hir::TypeKind::Module then return true
+    in Hir::TypeKind::Enum then return true
+    else
+    end
+    false
+  end
+
+  # An enum variant as written: `Circle(radius : Float64)`.
+  def self.variant(p : Hir::Program, v : Hir::TypeId, from : Int64?) : String = Doc.variant_of(p, p.types[v.index], from)
+
+  private def self.variant_of(p : Hir::Program, vd : Hir::TypeDef, from : Int64?) : String
+    short = Doc.last_segment(vd.name)
+    return short if vd.fields.empty?
+    fs = [] of String
+    vd.fields.each { |f| fs << "#{f.name} : #{p.ty_name_from(f.ty, from)}" }
+    "#{short}(#{fs.join(", ")})"
+  end
+
+  # What follows the last `::` of a name.
+  #
+  # ```rain
+  # Doc.last_segment("Shape::Circle") # => "Circle"
+  # ```
+  def self.last_segment(name : String) : String
+    parts = name.split("::")
+    parts[parts.size - 1].clone
+  end
+
+  private def self.free_functions(p : Hir::Program, d : Int64, file : Int64?) : Array(String)
+    out = [] of String
+    Doc.free_function_ids(p, d, file, private_too: false).each { |f| out << Doc.declaration(p, f, "  ") }
+    out
+  end
+
+  # Drop `d`'s top-level functions (in `file`, if given): the public ones,
+  # and with `private`, the drop-private ones too.
+  def self.free_function_ids(p : Hir::Program, d : Int64, file : Int64?, private_too : Bool) : Array(Hir::FuncId)
+    out = [] of Hir::FuncId
+    i = 0
+    while i < p.funcs.size
+      id = Hir::FuncId.new(i)
+      out << id if Doc.listed_function?(p, id, p.funcs[i], d, file, private_too)
+      i += 1
+    end
+    out
+  end
+
+  private def self.listed_function?(p : Hir::Program, id : Hir::FuncId, f : Hir::FuncDef, d : Int64, file : Int64?, private_too : Bool) : Bool
+    # `<constant A>` and the like: generated, and not nameable.
+    return false if f.drop != d || (!private_too && f.is_private) || f.name.starts_with?("<")
+    case f.owner
+    in Hir::Owner::Free
+    else
+      return false
+    end
+    if x = file
+      return false if f.file != x
+    end
+    case f.body
+    in Hir::FuncBody::Extern(_) then return false
+    in Hir::FuncBody::Missing then return p.skipped.includes?(id)
+    else
+    end
+    true
+  end
+
+  # Drop `d`'s constants (in `file`, if given), not the compiler's own:
+  # public ones, and with `private`, drop-private ones too.
+  def self.constant_ids(p : Hir::Program, d : Int64, file : Int64?, private_too : Bool) : Array(Hir::ConstId)
+    out = [] of Hir::ConstId
+    i = 0
+    while i < p.consts.size
+      out << Hir::ConstId.new(i) if Doc.listed_const?(p.consts[i], d, file, private_too)
+      i += 1
+    end
+    out
+  end
+
+  private def self.listed_const?(c : Hir::ConstDef, d : Int64, file : Int64?, private_too : Bool) : Bool
+    ok = !c.hidden && (private_too || !c.is_private) && c.drop == d
+    if f = file
+      ok = ok && c.span.file == f
+    end
+    ok
+  end
+
+  # The generated `new`, unless the type declares `private new`.
+  def self.constructor(p : Hir::Program, t : Hir::TypeId, from : Int64?) : String? = Doc.constructor_in(p, t, from, drop_private: false)
+
+  # `constructor`, with `drop_private` for code in the type's drop.
+  def self.constructor_in(p : Hir::Program, t : Hir::TypeId, from : Int64?, drop_private : Bool) : String? = Doc.constructor_of(p, t, p.types[t.index], from, drop_private)
+
+  private def self.constructor_of(p : Hir::Program, t : Hir::TypeId, td : Hir::TypeDef, from : Int64?, drop_private : Bool) : String?
+    is_struct = false
+    case td.kind
+    in Hir::TypeKind::Struct then is_struct = true
+    else
+    end
+    return nil if !is_struct || (td.private_new && !(drop_private && td.new_drop)) || td.fields.empty?
+    ps = [] of String
+    td.fields.each do |f|
+      default = f.default.nil? ? "" : " = …"
+      ps << "#{f.name} : #{p.ty_name_from(f.ty, from)}#{default}"
+    end
+    me = Doc.type_name(p, t, from)
+    if !td.params.empty?
+      names = [] of String
+      td.params.each { |x| names << p.params[x.index].name }
+      me = "#{me}(#{names.join(", ")})"
+    end
+    vis = td.new_drop ? "private(drop) " : ""
+    "#{vis}def self.new(#{ps.join(", ")}) : #{me}"
+  end
+
+  # `constructor`, with the note that it keeps a block if it does.
+  private def self.constructor_noted(p : Hir::Program, t : Hir::TypeId, from : Int64?) : String?
+    keeps : String? = nil
+    if f = Doc.constructor_id(p, t)
+      keeps = Doc.keeps_block(p, f)
+    end
+    if c = Doc.constructor(p, t, from)
+      return Doc.noted(c, keeps)
+    end
+    nil
+  end
+
+  # Drop `d`'s public API as Rain declarations without bodies; only
+  # what's declared in `file`, if given.
+  def self.text(p : Hir::Program, d : Int64, file : Int64?) : String
+    out = ""
+    Doc.constant_ids(p, d, file, private_too: false).each do |c|
+      out << "#{p.consts[c.index].name} : #{p.ty_name(p.consts[c.index].ty)}\n"
+    end
+    Doc.types(p, d, file).each { |t| Doc.type_text(p, t, p.types[t.index], mut out) }
+    Doc.free_functions(p, d, file).each do |f|
+      out << f
+      out << "\n"
+    end
+    out
+  end
+
+  private def self.type_text(p : Hir::Program, t : Hir::TypeId, td : Hir::TypeDef, mut out : String) : Nil
+    out << Doc.type_header(p, t, nil)
+    out << "\n"
+    td.includes.each { |i| out << "  include #{p.ty_name(i)}\n" }
+    td.variants.each { |v| out << "  #{Doc.variant(p, v, nil)}\n" }
+    Doc.invariants(p, t).each { |c| out << "  #{c}\n" }
+    td.fields.each do |f|
+      if a = f.accessor
+        out << "  #{Doc.accessor(a)} #{f.name} : #{p.ty_name(f.ty)}\n" if !f.accessor_drop
+      end
+    end
+    if c = Doc.constructor_noted(p, t, nil)
+      out << "  #{c}\n"
+    end
+    Doc.methods(p, t).each { |m| out << "  #{m}\n" }
+    out << "end\n"
+  end
+
+  # Drop `d`'s public API as JSON: the same declarations, as strings.
+  def self.json(p : Hir::Program, d : Int64, file : Int64?) : JsonValue
+    types = [] of JsonValue
+    Doc.types(p, d, file).each { |t| types << Doc.type_json(p, t, p.types[t.index]) }
+    constants = [] of JsonValue
+    Doc.constant_ids(p, d, file, private_too: false).each do |c|
+      constants << JsonValue::Obj([{"name", JsonValue::Str(p.consts[c.index].name)}, {"type", JsonValue::Str(p.ty_name(p.consts[c.index].ty))}])
+    end
+    JsonValue::Obj([
+      {"drop", JsonValue::Str(p.drops[d])},
+      {"constants", JsonValue::Arr(constants)},
+      {"types", JsonValue::Arr(types)},
+      {"functions", JsonValue.strs(Doc.free_functions(p, d, file))},
+    ])
+  end
+
+  private def self.type_json(p : Hir::Program, t : Hir::TypeId, td : Hir::TypeDef) : JsonValue
+    fields = [] of JsonValue
+    td.fields.each do |f|
+      if a = f.accessor
+        if !f.accessor_drop
+          fields << JsonValue::Obj([{"name", JsonValue::Str(f.name)}, {"type", JsonValue::Str(p.ty_name(f.ty))}, {"accessor", JsonValue::Str(Doc.accessor(a))}])
+        end
+      end
+    end
+    includes = [] of String
+    td.includes.each { |i| includes << p.ty_name(i) }
+    variants = [] of String
+    td.variants.each { |v| variants << Doc.variant(p, v, nil) }
+    JsonValue::Obj([
+      {"declaration", JsonValue::Str(Doc.type_header(p, t, nil))},
+      {"includes", JsonValue.strs(includes)},
+      {"variants", JsonValue.strs(variants)},
+      {"invariants", JsonValue.strs(Doc.invariants(p, t))},
+      {"fields", JsonValue::Arr(fields)},
+      {"constructor", JsonValue.opt(Doc.constructor_noted(p, t, nil))},
+      {"methods", JsonValue.strs(Doc.methods(p, t))},
+    ])
+  end
+end

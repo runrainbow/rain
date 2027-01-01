@@ -1,0 +1,180 @@
+require "./helpers"
+
+# Text a shell, `printf` or an option parser would act on.
+HOSTILE = ["$(touch /tmp/rain-owned)", "`id`", "; echo no", "a b", "", "*", "~", "$HOME", "'\"", "\n", "\\", "é😀", "a\u{1b}[31m", "%s%n"]
+
+test "arguments arrive as they are" do
+  r = ran(Process.run("sh", ["-c", "for a; do printf '%s\\0' \"$a\"; done", "sh"] + HOSTILE))
+  assert_eq(r.output, HOSTILE.join("\0") + "\0")
+end
+
+test "variables arrive as they are" do
+  HOSTILE.each do |value|
+    r = ran(Process.run("sh", ["-c", "printf %s \"$RAIN_X\""], env: {"RAIN_X" => value}))
+    assert_eq(r.output, value)
+  end
+end
+
+test "run gives status, output and error" do
+  r = ran(Process.run("sh", ["-c", "cat; echo err >&2; exit 5"], input: "in"))
+  assert_eq(r.status, 5)
+  assert_eq(r.output, "in")
+  assert_eq(r.error, "err\n")
+  assert(!r.success?)
+  quiet = ran(Process.run("true", capture: false))
+  assert_eq(quiet.status, 0)
+  assert(quiet.output.empty? && quiet.error.empty? && quiet.success?)
+end
+
+test "a signal's end is 128 and its number" do
+  assert_eq(ran(Process.run("sh", ["-c", "kill -KILL $$"])).status, 137)
+  s = ended(started("sh", ["-c", "kill -TERM $$"]))
+  assert_eq(s.exit_code, 143)
+  assert_eq(s.exit_signal, 15)
+  assert_eq(s.inspect, "Process::Status[signal 15]")
+  # 143 of its own isn't a signal.
+  s = ended(started("sh", ["-c", "exit 143"]))
+  assert(s.normal_exit? && s.exit_code == 143)
+end
+
+test "input a program doesn't read isn't an error" do
+  big = "x" * 1_000_000
+  assert_eq(ran(Process.run("true", input: big)).status, 0)
+  assert_eq(ran(Process.run("true", input: big, tee: true)).status, 0)
+end
+
+test "a megabyte goes in and out, and what isn't UTF-8 is marked" do
+  big = "0123456789abcde\n" * 65_536
+  assert(ran(Process.run("cat", input: big)).output == big)
+  assert_eq(ran(Process.run("printf", ["a\\377b"])).output, "a\u{fffd}b")
+end
+
+test "NUL is refused everywhere, before anything starts" do
+  bad = "a\0b"
+  refusal = "Error executing process: 'touch': invalid argument"
+  dir = scratch("nul")
+  file = dir + "/made"
+  none = {} of String => String
+  assert_eq(error_of(Process.start("touch", [file, bad])), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: {bad => "x"})), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: {"X" => bad})), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: {"" => "x"})), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: {"A=B" => "x"})), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: {"=" => ""}, clear_env: true)), refusal)
+  assert_eq(error_of(Process.start("touch", [file], env: none, chdir: "/\0")), refusal)
+  # The good ones after a bad one don't make up for it.
+  assert_eq(error_of(Process.start("touch", [bad, file], env: {"" => "x", "Y" => "y"})), refusal)
+  r = Process.run("touch", [file, bad])
+  assert(r.is_a?(IoError) && r.kind == IoError::Kind::InvalidInput && r.message == refusal)
+  r = Process.run("touch", [file, bad], tee: true)
+  assert(r.is_a?(IoError) && r.message == refusal)
+  assert_eq(Process.exec("touch", [file, bad]).message, refusal)
+  assert(!File.exists?(file))
+  _ = Dir.delete(dir)
+end
+
+test "a NUL in the command doesn't run what's before it" do
+  e = Process.run("true\0/x")
+  assert(e.is_a?(IoError) && e.kind == IoError::Kind::InvalidInput)
+  e = Process.exec("true\0")
+  assert(e.kind == IoError::Kind::InvalidInput)
+  # Shown, but harmless.
+  assert(!e.message.includes?("\0"))
+end
+
+test "an empty command is an error" do
+  assert(Process.start("").is_a?(IoError))
+  assert(Process.run("").is_a?(IoError))
+  assert(Process.run("", tee: true).is_a?(IoError))
+  assert(Process.exec("").not_found?)
+end
+
+test "messages show the command harmlessly and nothing secret" do
+  secret = "hunter2"
+  e = Process.run("no\u{1b}]0;x\u{7}\nsuch", [secret], env: {"PASSWORD" => secret}, input: secret)
+  if e.is_a?(IoError)
+    assert(!e.message.includes?("\u{1b}") && !e.message.includes?("\n") && !e.message.includes?("\u{7}"))
+    assert(!e.message.includes?(secret))
+    assert(e.not_found?)
+  end
+  e2 = Process.exec("no-such", [secret + "\0"], env: {"PASSWORD\0" => secret})
+  assert_eq(e2.message, "Error executing process: 'no-such': invalid argument")
+end
+
+test "a closed file is refused, naming the stream" do
+  dir = scratch("closed")
+  f = File.open(dir + "/f", "w")
+  if f.is_a?(File)
+    _ = f.close!
+    assert_eq(error_of(Process.start("true", input: f)), "Error executing process: 'true': the File given as input is closed")
+    assert_eq(error_of(Process.start("true", output: f)), "Error executing process: 'true': the File given as output is closed")
+    assert_eq(error_of(Process.start("true", error: f)), "Error executing process: 'true': the File given as error is closed")
+  end
+  _ = File.delete(dir + "/f")
+  _ = Dir.delete(dir)
+end
+
+test "more arguments than the system takes are an error" do
+  assert(Process.start("true", ["x" * 3_000_000]).is_a?(IoError))
+  assert(Process.run("true", ["x" * 3_000_000]).is_a?(IoError))
+  assert(Process.exec("true", ["x" * 3_000_000]).message.starts_with?("Error executing process: 'true'"))
+end
+
+test "a folder, a file that can't run and a missing chdir are errors" do
+  assert(Process.run("/").is_a?(IoError))
+  assert(Process.run("/etc/hosts").is_a?(IoError))
+  assert(Process.run("true", chdir: "/no/such/folder").is_a?(IoError))
+  assert(Process.start("true", chdir: "/etc/hosts").is_a?(IoError))
+end
+
+test "clear_env and chdir" do
+  p = Process.start("/bin/sh", ["-c", "pwd; echo \"[$HOME$X]\""], env: {"X" => "only"}, clear_env: true, chdir: "/", output: :pipe)
+  if p.is_a?(Process)
+    assert_eq(text(p.output.read), "/\n[only]\n")
+    _ = p.wait
+  end
+end
+
+test "a child has only its own three streams" do
+  # Other pipes and files are open here while it starts.
+  other = started("cat", [] of String, input: :pipe, output: :pipe)
+  f = File.open("/etc/hosts")
+  w = Signal.watch([Signal::USR1])
+  seen = ran(Process.run("sh", ["-c", "for i in 3 4 5 6 7 8 9; do [ -e /dev/fd/$i ] && echo $i; done; true"]))
+  # The shell's own listing may hold one while it looks.
+  assert_eq(seen.output, "")
+  # A second child doesn't keep the first one's pipe open.
+  holder = started("sleep", ["30"])
+  other.input.close
+  assert_eq(text(other.output.read), "")
+  _ = other.wait
+  stop(holder)
+  assert(f.is_a?(File) && w.is_a?(Signal::Watcher))
+end
+
+test "tee shows and keeps, whatever closes when" do
+  r = ran(Process.run("sh", ["-c", "printf 'caf\\303'; sleep 0.05; printf '\\251'; exec >&- 2>&-; cat > /dev/null; exit 4"], input: "x" * 300_000, tee: true))
+  assert_eq(r.output, "café")
+  assert_eq(r.status, 4)
+  # The last bytes are half a character.
+  assert_eq(ran(Process.run("printf", ["a\\303"], tee: true)).output, "a\u{fffd}")
+end
+
+test "tee ends though a program left behind holds the input" do
+  r = ran(Process.run("sh", ["-c", "exec 3<&0; sleep 5 <&3 >/dev/null 2>&1 & echo $!"], input: "x" * 300_000, tee: true))
+  left = r.output.strip.to_i64 || panic("no pid: #{r.output}")
+  assert(Process.exists?(left))
+  # This test's own `sleep`, a second ago at most.
+  assert_eq(said(Process.signal(Signal::TERM, left)), "ok")
+end
+
+test "constants and statuses" do
+  assert_eq(Process::Status.from_wait(0).inspect, "Process::Status[0]")
+  # Nothing the system gives, and no panic.
+  [Int64::MIN, -1, 256, Int64::MAX].each { |raw| assert(!Process::Status.from_wait(raw).inspect.empty?) }
+  assert_eq(Process.pid, Os.pid)
+  assert(Process.ppid > 0)
+  assert((Process.executable_path || "").starts_with?("/"))
+  assert(!System.hostname.empty?)
+  assert(System.cpu_count > 0)
+end

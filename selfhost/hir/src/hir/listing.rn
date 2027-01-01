@@ -1,0 +1,419 @@
+# No Rust file of crates/hir: the reader of `rain dump input`'s listing,
+# which crates/driver/src/dump.rs writes (`input`, `diag_text`, `lp`).
+# The listing is the checker's input as the Rust loader made it: every
+# source file with its text, whether checking runs, the drops and their
+# files' requires, templates and embeds, the embedded files and the
+# loading diagnostics. Reading it gives the port's checker the same input
+# before the port has a loader of its own.
+#
+# The format, a line each (fields separated by one space; `STR` is
+# `LEN:BYTES`, LEN in bytes, so it may hold spaces and newlines):
+#
+#     rain-input 1
+#     file ID NAME:STR TEXT:STR
+#     check 0|1
+#     drop NAME:STR NAMESPACE:STR core 0|1 files N
+#     dfile ID requires N I... drop_requires N I... templates N (STR ID)... embeds N (STR 0|1 M (STR STR)...)...
+#     main_drop N|-
+#     embedded ID:STR PATH:STR HEX:STR
+#     project NAME:STR std 0|1 manifest 0|1 [caps N CAP... deps N (NAME:STR FILE START END N CAP...)...]
+#     diag CODE:STR MESSAGE:STR span 0|1 FILE START END label 0|1 STR secondary N (FILE START END STR)... notes N STR... help 0|1 STR fix 0|1 MESSAGE:STR auto|suggestion N (FILE START END STR)... root 0|1
+#     end
+#
+# Each `dfile` follows its `drop`; `drop`, `dfile`, `main_drop`,
+# `project` and `embedded` lines appear only when checking runs. A
+# `project` line is what the capability check (crates/driver/src/caps.rs)
+# reads of each drop but the core library, in the drops' order: whether
+# it's a standard drop, and its `rain.yml`'s capabilities and
+# dependencies with the capabilities granted to each (`CAP` is a
+# capability's `rain.yml` name, `fs.read`). Files are parsed again
+# here (`Syntax::Parser.parse`), as the Rust loader parsed them.
+
+require "diagnostics"
+require "syntax"
+require "./input"
+
+# A listing that couldn't be read.
+#
+# ```rain
+# Listing.parse("nonsense\n").is_a?(ListingError) # => true
+# ```
+struct ListingError
+  include Error
+
+  # What was wrong, and on which line.
+  getter message : String
+end
+
+# A dependency in a drop's `rain.yml` (crates/driver/src/manifest.rs,
+# `Dependency`), as the capability check reads it.
+@[Derive(Clone)]
+struct ListingDep
+  # Its name.
+  property name : String
+  # Where the name is written in `rain.yml`.
+  property name_span : Diagnostics::Span
+  # The capabilities granted to it, by name.
+  property capabilities : Array(String) = [] of String
+end
+
+# A drop of the project (crates/driver/src/drop.rs, `Drop`), as the
+# capability check reads it: a `project` line.
+@[Derive(Clone)]
+struct ListingProject
+  # Its name.
+  property name : String
+  # A standard drop.
+  property std : Bool = false
+  # It has a `rain.yml`.
+  property manifest : Bool = false
+  # The capabilities its `rain.yml` lists, by name.
+  property capabilities : Array(String) = [] of String
+  # Its `rain.yml`'s dependencies.
+  property dependencies : Array(ListingDep) = [] of ListingDep
+end
+
+# What `rain dump input` printed, read back.
+#
+# ```rain
+# l = Listing.parse("rain-input 1\nfile 0 4:a.rn 6:x = 1\n\ncheck 0\nend\n")
+# l.is_a?(Listing) # => true
+# ```
+struct Listing
+  # The checker's input: the source map with every file, the drops (none
+  # when checking doesn't run), `main_drop` and the embedded files.
+  property input : Input
+  # The loading diagnostics (the core library's too), in the order the
+  # loader reported them.
+  property diagnostics : Array(Diagnostics::Diagnostic) = [] of Diagnostics::Diagnostic
+  # Whether checking runs: no loading error other than a missing
+  # require (E020x) and some file to check, as `rain dump hir` decides.
+  property check : Bool = false
+  # The project's drops (the core library's aside), for the capability
+  # check.
+  property projects : Array(ListingProject) = [] of ListingProject
+
+  # Reads a listing.
+  def self.parse(text : String) : Listing | ListingError
+    r = ListingReader.new(text: text.clone)
+    r.listing!
+  end
+end
+
+# The reader: a position in the listing's text.
+private struct ListingReader
+  @text : String
+  @pos : Int64 = 0
+  @line : Int64 = 1
+
+  # The whole listing.
+  def listing! : Listing | ListingError
+    head = try word!
+    version = try word!
+    return fail("expected `rain-input 1`") if head != "rain-input" || version != "1"
+    try eol!
+    map = Diagnostics::SourceMap.new
+    drops = [] of InputDrop
+    diags = [] of Diagnostics::Diagnostic
+    embeds = [] of Embedded
+    projects = [] of ListingProject
+    main_drop : Int64? = nil
+    check = false
+    while true
+      kind = try word!
+      if kind == "end"
+        try eol!
+        break
+      elsif kind == "file"
+        id = try int!
+        return fail("file #{id} out of order") if id != map.size
+        name = try str!
+        text = try str!
+        map.add!(name, text)
+      elsif kind == "check"
+        check = try flag!
+      elsif kind == "drop"
+        dr = try drop!
+        drops << dr
+      elsif kind == "dfile"
+        return fail("`dfile` before any `drop`") if drops.empty?
+        id = try int!
+        return fail("no file #{id}") if id < 0 || id >= map.size
+        f = try dfile!(id, map.file(id).text)
+        drops[drops.size - 1].files << f
+      elsif kind == "main_drop"
+        w = try word!
+        if w != "-"
+          n = w.to_i64
+          return fail("bad main_drop `#{w}`") if n.nil?
+          main_drop = n
+        end
+      elsif kind == "embedded"
+        e = try embedded!
+        embeds << e
+      elsif kind == "project"
+        pr = try project!
+        projects << pr
+      elsif kind == "diag"
+        diag = try diag!
+        diags << diag
+      else
+        return fail("unknown line `#{kind}`")
+      end
+      try eol!
+    end
+    input = Input.new(map: map, drops: drops, main_drop: main_drop, embeds: embeds)
+    Listing.new(input: input, diagnostics: diags, check: check, projects: projects)
+  end
+
+  # A `project` line after its keyword.
+  private def project! : ListingProject | ListingError
+    name = try str!
+    try keyword!("std")
+    std = try flag!
+    try keyword!("manifest")
+    has = try flag!
+    pr = ListingProject.new(name: name, std: std, manifest: has)
+    return pr if !has
+    try keyword!("caps")
+    caps = try words!
+    pr.capabilities = caps
+    try keyword!("deps")
+    n = try int!
+    n.times do
+      dname = try str!
+      s = try span!
+      dcaps = try words!
+      pr.dependencies << ListingDep.new(name: dname, name_span: s, capabilities: dcaps)
+    end
+    pr
+  end
+
+  # `N W...`: a count, then that many fields.
+  private def words! : Array(String) | ListingError
+    out = [] of String
+    n = try int!
+    n.times do
+      w = try word!
+      out << w
+    end
+    out
+  end
+
+  # A `drop` line after its keyword.
+  private def drop! : InputDrop | ListingError
+    name = try str!
+    ns = try str!
+    try keyword!("core")
+    core = try flag!
+    try keyword!("files")
+    try int!
+    InputDrop.new(name: name, namespace: ns, core: core)
+  end
+
+  # A `dfile` line after its id; `text` is the file's, parsed again.
+  private def dfile!(id : Int64, text : String) : InputFile | ListingError
+    try keyword!("requires")
+    requires = try ints!
+    try keyword!("drop_requires")
+    drop_requires = try ints!
+    try keyword!("templates")
+    templates = [] of TemplateRef
+    n = try int!
+    n.times do
+      path = try str!
+      file = try int!
+      templates << TemplateRef.new(path: path, file: file)
+    end
+    try keyword!("embeds")
+    embeds = [] of EmbedCall
+    n = try int!
+    n.times do
+      pattern = try str!
+      is_text = try flag!
+      matches = [] of EmbedMatch
+      m = try int!
+      m.times do
+        key = try str!
+        eid = try str!
+        matches << EmbedMatch.new(key: key, id: eid)
+      end
+      embeds << EmbedCall.new(pattern: pattern, text: is_text, files: matches)
+    end
+    ast = Syntax::Parser.parse(id, text).file.clone
+    InputFile.new(id: id, ast: ast, requires: requires, drop_requires: drop_requires, templates: templates, embeds: embeds)
+  end
+
+  # An `embedded` line after its keyword.
+  private def embedded! : Embedded | ListingError
+    id = try str!
+    path = try str!
+    hex = try str!
+    return fail("odd hex in embedded `#{id}`") if hex.bytesize % 2 != 0
+    bytes = [] of UInt8
+    i = 0
+    while i < hex.bytesize
+      hi = ListingReader.hex_digit(hex.byte_at(i))
+      lo = ListingReader.hex_digit(hex.byte_at(i + 1))
+      return fail("bad hex in embedded `#{id}`") if hi < 0 || lo < 0
+      bytes << (hi * 16 + lo).to_u8
+      i += 2
+    end
+    Embedded.new(id: id, path: path, bytes: bytes)
+  end
+
+  # A hex digit's value, or -1.
+  private def self.hex_digit(b : UInt8) : Int64
+    return (b - 48_u8).to_i64 if b >= 48_u8 && b <= 57_u8
+    return (b - 87_u8).to_i64 if b >= 97_u8 && b <= 102_u8
+    return (b - 55_u8).to_i64 if b >= 65_u8 && b <= 70_u8
+    -1
+  end
+
+  # A `diag` line after its keyword.
+  private def diag! : Diagnostics::Diagnostic | ListingError
+    code = try str!
+    message = try str!
+    d = Diagnostics::Diagnostic.make(code, message)
+    try keyword!("span")
+    if try flag!
+      s = try span!
+      d.span = s
+    end
+    try keyword!("label")
+    if try flag!
+      label = try str!
+      d.label = label
+    end
+    try keyword!("secondary")
+    n = try int!
+    n.times do
+      s = try span!
+      m = try str!
+      d.secondary!(s, m)
+    end
+    try keyword!("notes")
+    n = try int!
+    n.times do
+      note = try str!
+      d.note!(note)
+    end
+    try keyword!("help")
+    if try flag!
+      help = try str!
+      d.help = help
+    end
+    try keyword!("fix")
+    if try flag!
+      fix_message = try str!
+      app = try word!
+      applicability = Diagnostics::Applicability::Auto
+      if app == "suggestion"
+        applicability = Diagnostics::Applicability::Suggestion
+      elsif app != "auto"
+        return fail("unknown applicability `#{app}`")
+      end
+      edits = [] of Diagnostics::Edit
+      n = try int!
+      n.times do
+        s = try span!
+        replacement = try str!
+        edits << Diagnostics::Edit.new(span: s, replacement: replacement)
+      end
+      d.fix = Diagnostics::Fix.new(message: fix_message, edits: edits, applicability: applicability)
+    end
+    try keyword!("root")
+    root = try flag!
+    d.root_cause = root
+    d
+  end
+
+  # `FILE START END`.
+  private def span! : Diagnostics::Span | ListingError
+    file = try int!
+    start = try int!
+    finish = try int!
+    Diagnostics::Span.new(file: file, start: start, finish: finish)
+  end
+
+  # `N I...`: a count, then that many integers.
+  private def ints! : Array(Int64) | ListingError
+    out = [] of Int64
+    n = try int!
+    n.times do
+      x = try int!
+      out << x
+    end
+    out
+  end
+
+  # A field separator, if one is next.
+  private def space! : Nil
+    @pos += 1 if @pos < @text.bytesize && @text.byte_at(@pos) == 32_u8
+  end
+
+  # The end of a line.
+  private def eol! : Nil | ListingError
+    return fail("expected the end of the line") if @pos >= @text.bytesize || @text.byte_at(@pos) != 10_u8
+    @pos += 1
+    @line += 1
+    nil
+  end
+
+  # The next field: the bytes up to a space or the end of the line.
+  private def word! : String | ListingError
+    space!
+    start = @pos
+    while @pos < @text.bytesize && @text.byte_at(@pos) != 32_u8 && @text.byte_at(@pos) != 10_u8
+      @pos += 1
+    end
+    return fail("expected a field") if @pos == start
+    @text.byte_slice(start, @pos - start)
+  end
+
+  # The next field, which must be `k`.
+  private def keyword!(k : String) : Nil | ListingError
+    w = try word!
+    return fail("expected `#{k}`, found `#{w}`") if w != k
+    nil
+  end
+
+  # The next field as an integer.
+  private def int! : Int64 | ListingError
+    w = try word!
+    n = w.to_i64
+    return fail("expected a number, found `#{w}`") if n.nil?
+    n
+  end
+
+  # The next field as `0` or `1`.
+  private def flag! : Bool | ListingError
+    w = try word!
+    return true if w == "1"
+    return false if w == "0"
+    fail("expected 0 or 1, found `#{w}`")
+  end
+
+  # The next field as a string: `LEN:BYTES`.
+  private def str! : String | ListingError
+    space!
+    start = @pos
+    while @pos < @text.bytesize && @text.byte_at(@pos) != 58_u8
+      @pos += 1
+    end
+    n = @text.byte_slice(start, @pos - start).to_i64
+    return fail("expected `LEN:` before a string") if n.nil? || @pos >= @text.bytesize
+    @pos += 1
+    return fail("a string runs past the end") if @pos + n > @text.bytesize
+    s = @text.byte_slice(@pos, n)
+    i = 0
+    while i < n
+      @line += 1 if @text.byte_at(@pos + i) == 10_u8
+      i += 1
+    end
+    @pos += n
+    s
+  end
+
+  private def fail(message : String) : ListingError = ListingError.new(message: "line #{@line}: #{message}")
+end

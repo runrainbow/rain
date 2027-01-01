@@ -1,0 +1,258 @@
+require "../path/front"
+require "./braces"
+
+# Matching a pattern with braces, all it spells out to at once.
+#
+# Spelling it out first would take thousands of times as long for a pattern
+# of 60 bytes. Instead the path is read once, and each token of the pattern
+# has the set of ways to stand there with what's been read, as bits. For the
+# next character, one pass over the tokens moves them all on: at a `{` they
+# go to each alternative, and from the end of one to behind the group. Two
+# ways that come to the same place are one from there on.
+#
+# A set, or `**/`, may be spread over groups (`[{a,b}-z]`), so how far into
+# one a way has read is part of it. A `[` is taken both as the start of a set
+# and as a plain character; one of the two dies out when it turns out whether
+# there's a `]`.
+
+# Between two characters of the path. First the ways to stand outside of a
+# set.
+private SPOT = 1_u64
+# Where a part starts: also a `SPOT`, from which `**/` can start.
+private STARTING = 2_u64
+private NEW_PART = SPOT | STARTING
+# After one star and after two, from where a part starts.
+private ONE_STAR = 4_u64
+private TWO_STARS = 8_u64
+# At the separator of a `**/`, before a folder's name and in it.
+private FOLDERS = 16_u64
+private FOLDER_NAME = 32_u64
+# After a `[` taken as plain, so that no `]` may come in this part: anywhere,
+# right after the `[`, and right after its `!`. In the last two a `]` would
+# be in the set, so it proves nothing.
+private BARE = 64_u64
+private BARE_OPEN = 128_u64
+private BARE_NEGATED = 256_u64
+private ANY_BARE = BARE | BARE_OPEN | BARE_NEGATED
+private ANY_SPOT = SPOT | ANY_BARE
+
+# Then the ways to stand in a set that is being held against the next
+# character: after the `[`, and after its `!`.
+private IN_OPEN = 512_u64
+private IN_NEGATED = 1024_u64
+# The rest hold two answers, whether the set has a `!` (1) and whether one of
+# its characters fitted (2), as a number that the bit is shifted by. Between
+# two characters:
+private IN_SET = 11_u64
+# After one, and after one with a `-`, there is a third: whether that is less
+# than the path's (0), the same (4) or greater (8).
+private IN_LOW = 15_u64
+private IN_DASH = 27_u64
+private NEGATED = 1_u64
+private FITTED = 2_u64
+private EQUAL = 4_u64
+private GREATER = 8_u64
+
+private def places_fit?(braces : GlobBraces, path : String, windows : Bool) : Bool
+  places = GlobPlaces.of(braces.tokens.size)
+  path.each_char do |c|
+    if places.alive?
+      apart = c == '/' || (windows && c == '\\')
+      places.read!(braces, c, apart: apart)
+    end
+  end
+  places.alive? && places.at_end!(braces)
+end
+
+private struct GlobPlaces
+  # The ways to stand before each token, and behind the last: with what's been
+  # read, and with one character more.
+  @here : Array(UInt64)
+  @ahead : Array(UInt64)
+  # What came to a `{`, kept at each `,` for the alternative after it.
+  @kept : Array(UInt64)
+  # The first token that has a way before it, and the last, in `@here` and in
+  # `@ahead`. Most of a pattern has none at any time.
+  @first : Int64 = 0
+  @last : Int64 = 0
+  @ahead_first : Int64 = Int64::MAX
+  @ahead_last : Int64 = -1
+
+  def self.of(tokens : Int64) : GlobPlaces
+    here = [] of UInt64
+    here.resize!(tokens + 1, 0_u64)
+    ahead = here.clone
+    kept = here.clone
+    here[0] = NEW_PART
+    GlobPlaces.new(here: here, ahead: ahead, kept: kept)
+  end
+
+  # Whether there's any way left.
+  def alive? : Bool = @last >= 0
+
+  # Moves every way on by one character of the path. `apart` says whether
+  # that's a separator.
+  def read!(braces : GlobBraces, c : Char, apart : Bool)
+    pass!(braces, c, apart)
+    @here[@here.size - 1] = 0_u64
+    # The pass left nothing in `@here`.
+    empty = replace(mut @here, [] of UInt64)
+    @here = replace(mut @ahead, empty)
+    @first = @ahead_first
+    @last = @ahead_last
+    @ahead_first = Int64::MAX
+    @ahead_last = -1
+  end
+
+  # Whether a way stands behind the last token, or can without another
+  # character.
+  def at_end!(braces : GlobBraces) : Bool
+    pass!(braces, nil, apart: false)
+    @here[@here.size - 1] & ANY_SPOT != 0_u64
+  end
+
+  # Takes every way over the tokens that can be passed without a character,
+  # and with `c` into `@ahead`.
+  private def pass!(braces : GlobBraces, c : Char?, apart : Bool) : Nil
+    i = @first
+    count = braces.tokens.size
+    while i <= @last && i < count
+      ways = @here[i]
+      @here[i] = 0_u64
+      case braces.tokens[i].sign
+      when GlobSign::Or
+        # From the end of one alternative, and into the next.
+        reach!(braces.tokens[i].ending + 1, ways)
+        enter!(braces, i, replace(mut @kept[i], 0_u64))
+      when GlobSign::Group
+        enter!(braces, i, ways)
+      when GlobSign::GroupEnd
+        reach!(i + 1, ways)
+      when GlobSign::Separator
+        separator!(i, ways, reading: !c.nil?, apart: apart) if ways != 0_u64
+      else
+        if ways != 0_u64
+          star!(i, ways, reading: !c.nil? && !apart) if braces.tokens[i].sign == GlobSign::Star
+          character!(i, ways, braces.tokens[i].sign, braces.tokens[i].char, c) if c && !apart
+        end
+      end
+      i += 1
+    end
+  end
+
+  private def reach!(i : Int64, ways : UInt64) : Nil
+    return if ways == 0_u64
+    @here[i] = @here[i] | ways
+    @last = i if i > @last
+  end
+
+  private def go!(i : Int64, ways : UInt64) : Nil
+    return if ways == 0_u64
+    @ahead[i] = @ahead[i] | ways
+    @ahead_first = i if i < @ahead_first
+    @ahead_last = i if i > @ahead_last
+  end
+
+  # Into the alternative after the `{` or `,` at `i`, and on to the next.
+  private def enter!(braces : GlobBraces, i : Int64, ways : UInt64) : Nil
+    return if ways == 0_u64
+    reach!(i + 1, ways)
+    following = braces.tokens[i].following
+    return if braces.tokens[following].sign != GlobSign::Or
+    @kept[following] = @kept[following] | ways
+    @last = following if following > @last
+  end
+
+  private def separator!(i : Int64, ways : UInt64, reading : Bool, apart : Bool) : Nil
+    go!(i + 1, NEW_PART) if apart && ways & ANY_SPOT != 0_u64
+    between = ways & (TWO_STARS | FOLDERS) != 0_u64
+    reach!(i + 1, NEW_PART) if between
+    if reading && (between || ways & FOLDER_NAME != 0_u64)
+      go!(i, apart ? FOLDERS : FOLDER_NAME)
+    end
+  end
+
+  private def star!(i : Int64, ways : UInt64, reading : Bool) : Nil
+    stars = 0_u64
+    stars |= ONE_STAR if ways & STARTING != 0_u64
+    stars |= TWO_STARS if ways & ONE_STAR != 0_u64
+    reach!(i + 1, moved(ways) | stars)
+    go!(i, moved(ways)) if reading
+  end
+
+  # Holds one token that isn't a separator against a character that isn't one
+  # either.
+  private def character!(i : Int64, ways : UInt64, sign : GlobSign, own_char : Char, c : Char) : Nil
+    go!(i + 1, plain_ways(ways, sign)) if sign == GlobSign::Optional || (sign != GlobSign::Star && own_char == c)
+    reach!(i + 1, IN_OPEN) if sign == GlobSign::SetOpen && ways & SPOT != 0_u64
+    in_set!(i, ways, sign, own_char, c) if ways >= IN_OPEN
+  end
+
+  # The ways outside of a set, after a character that fitted.
+  private def plain_ways(ways : UInt64, sign : GlobSign) : UInt64
+    case sign
+    when GlobSign::SetOpen
+      (ways & SPOT != 0_u64 ? BARE_OPEN : 0_u64) | (ways & ANY_BARE != 0_u64 ? BARE : 0_u64)
+    when GlobSign::SetClose
+      moved(ways & (SPOT | BARE_OPEN | BARE_NEGATED))
+    when GlobSign::Negation
+      moved(ways & (SPOT | BARE | BARE_NEGATED)) | (ways & BARE_OPEN != 0_u64 ? BARE_NEGATED : 0_u64)
+    else
+      moved(ways)
+    end
+  end
+
+  # The ways outside of a set, past any character that is only itself.
+  private def moved(ways : UInt64) : UInt64
+    (ways & SPOT) | (ways & ANY_BARE != 0_u64 ? BARE : 0_u64)
+  end
+
+  private def in_set!(i : Int64, ways : UInt64, sign : GlobSign, own_char : Char, c : Char) : Nil
+    relation = own_char < c ? 0_u64 : own_char == c ? EQUAL : GREATER
+    onward = 0_u64
+    if ways & IN_OPEN != 0_u64
+      onward |= sign == GlobSign::Negation ? IN_NEGATED : 1_u64 << (IN_LOW + relation)
+    end
+    onward |= 1_u64 << (IN_LOW + relation + NEGATED) if ways & IN_NEGATED != 0_u64
+    closes = sign == GlobSign::SetClose
+    answers = 0_u64
+    while answers < EQUAL
+      if holds?(ways, IN_SET + answers)
+        closes ? close!(i, answers) : (onward |= 1_u64 << (IN_LOW + relation + answers))
+      end
+      # What the character before was.
+      before = 0_u64
+      while before <= GREATER
+        if holds?(ways, IN_LOW + before + answers)
+          after = before == EQUAL ? answers | FITTED : answers
+          if closes
+            close!(i, after)
+          elsif sign == GlobSign::Dash
+            onward |= 1_u64 << (IN_DASH + before + answers)
+          else
+            onward |= 1_u64 << (IN_LOW + relation + after)
+          end
+        end
+        if holds?(ways, IN_DASH + before + answers)
+          if closes
+            # The `-` is the last character of the set.
+            close!(i, before == EQUAL || c == '-' ? answers | FITTED : answers)
+          else
+            within = before != GREATER && relation != 0_u64
+            onward |= 1_u64 << (IN_SET + (within ? answers | FITTED : answers))
+          end
+        end
+        before += EQUAL
+      end
+      answers += 1_u64
+    end
+    reach!(i + 1, onward)
+  end
+
+  private def holds?(ways : UInt64, bit : UInt64) : Bool = (ways >> bit) & 1_u64 == 1_u64
+
+  # At a `]`: on behind it if the set takes the character.
+  private def close!(i : Int64, answers : UInt64) : Nil
+    go!(i + 1, SPOT) if (answers & FITTED != 0_u64) != (answers & NEGATED != 0_u64)
+  end
+end

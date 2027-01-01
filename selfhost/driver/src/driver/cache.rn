@@ -1,0 +1,474 @@
+# crates/driver/src/cache.rs, the cache's housekeeping (docs/cache.md):
+# last-used marks (`hit`, `used`), compiler identities (`compiler_id`,
+# `identity`, `beat`, `started`), `write_atomic`, the kinds of entries
+# (`kinds`, `matches`), `auto_trim` and `vanish`; with the cache folder
+# from native.rs: `cache_dir`, `cache_dir_named` and `private_dir`. The
+# trim itself (`scan`, `decide`, `tally`, `remove`, `record_trim`, the
+# trim lock) is cache_trim.rn, and `last_trim` cache_cmd.rn.
+#
+# How the port differs: Rain has no mutable globals (gap 45): Rust's
+# process-wide `READ_ONLY` flag is left out (`rain cache` never calls
+# `Cache.dir`, which is what marks and records), `started` runs on every
+# `Cache.dir` rather than once per process (its marker check keeps it to
+# one automatic trim), `beat` runs each time rather than at most hourly
+# per process, and `compiler_id` reads the binary's stamp each time it's
+# asked.
+#
+# **The port's compiler identity is its own**: `VERSION` is `0.1.33-port`
+# (Rust's is `0.1.33`), followed by its binary's size and modification
+# time, so no cache entry keyed by it (objects, the runtime, libraries,
+# links, build records, check records) is ever shared with the Rust
+# compiler: a port bug can't hide behind an object Rust made.
+#
+# `private_dir` can't check that the folder
+# belongs to this user, since a Rain program can't ask a file's owner or
+# its own user id (PORTING.md gap 44); without `HOME`, the fallback
+# folder's `rain-cache-UID` asks `id -u`. A mark sets the access time
+# too (`Os.set_mtime`), where Rust sets only the modification time; the
+# trim reads only the latter.
+
+require "digest"
+require "./help"
+
+# The cache folder and its last-used marks.
+#
+# ```rain
+# Cache.dir_named.empty? # => false
+# ```
+module Cache
+  # How long a mark lasts before a hit writes it again: an hour, in
+  # nanoseconds (Rust's `REFRESH`).
+  REFRESH_NS = 3600000000000_i64
+  # The environment variable that turns automatic trims off (`0`).
+  AUTO_VAR = "RAIN_CACHE_AUTO_TRIM"
+  # The port's version, in its compiler identity: never the Rust
+  # compiler's (`0.1.33`), so the two never share entries.
+  VERSION = "#{Help::NUMBER}-port"
+  # The file in the cache folder that records the last trim.
+  MARKER = "last-trim"
+
+  # The cache folder, made (0700) if it's missing; a folder that isn't
+  # private ends the program, as Rust's `cache_dir` does. Each call
+  # records the compiler build and starts an automatic trim if one is due
+  # (`started`; Rust does the latter once per process).
+  def self.dir : String
+    d = Cache.dir_named
+    r = Cache.private_dir(d)
+    if r.is_a?(String)
+      STDERR.puts("error: can't use the cache directory: #{r}")
+      Os.exit(1)
+    end
+    Cache.started(d)
+    d
+  end
+
+  # Where the cache folder is, without making or checking it (Rust's
+  # `cache_dir_named`): `RAIN_CACHE_DIR`, else `$XDG_CACHE_HOME/rain`,
+  # else `$HOME/.cache/rain`, else `rain-cache-UID` in the temporary
+  # folder.
+  def self.dir_named : String
+    if d = ENV["RAIN_CACHE_DIR"]?
+      return d
+    end
+    if d = ENV["XDG_CACHE_HOME"]?
+      return Cache.join(d, "rain")
+    end
+    if h = ENV["HOME"]?
+      return Cache.join(Cache.join(h, ".cache"), "rain")
+    end
+    Cache.join(Dir.tempdir, "rain-cache-#{Cache.current_uid}")
+  end
+
+  # This process's user id, from `id -u` (Rain has no `getuid`).
+  private def self.current_uid : String
+    r = Process.run("id", ["-u"])
+    if r.is_a?(ProcessResult)
+      return r.output.strip
+    end
+    "0"
+  end
+
+  # Makes `dir` (0700, with its parents as usual) if it's missing; else
+  # checks it's a folder that neither its group nor anyone else can write
+  # to. Nil, or why not.
+  def self.private_dir(dir : String) : String?
+    info = File.info(dir, follow_symlinks: false)
+    if info.is_a?(IoError)
+      parent = Cache.parent(dir)
+      if !parent.empty?
+        made = Dir.mkdir_p(parent)
+        if made.is_a?(IoError)
+          return "#{parent}: #{made.message}"
+        end
+      end
+      r = Os.mkdir(dir, 0o700)
+      return nil if r == 0
+      if !File.exists?(dir)
+        return "#{dir}: #{Os.error_message(-r)}"
+      end
+    end
+    m = File.info(dir)
+    if m.is_a?(IoError)
+      return "#{dir}: #{m.message}"
+    end
+    if !m.directory?
+      return "#{dir} isn't a folder"
+    end
+    bits = m.permissions & 0o022
+    return nil if bits == 0
+    return "its group can write to #{dir}; `chmod g-w #{dir}`" if bits == 0o020
+    return "anyone can write to #{dir}; `chmod o-w #{dir}`" if bits == 0o002
+    "its group and anyone can write to #{dir}; `chmod go-w #{dir}`"
+  end
+
+  # `base` joined with `name` as Rust's `Path::join` prints it (`name`
+  # alone when `base` is empty or `name` is absolute).
+  #
+  # ```rain
+  # Cache.join(".", "rain.lock") # => "./rain.lock"
+  # Cache.join("a/", "b") # => "a/b"
+  # ```
+  def self.join(base : String, name : String) : String
+    return name.clone if base.empty? || name.starts_with?("/")
+    return "#{base}#{name}" if base.ends_with?("/")
+    "#{base}/#{name}"
+  end
+
+  # The folder `path` is in, as Rust's `Path::parent` (trailing slashes
+  # ignored), or "" when it has none.
+  #
+  # ```rain
+  # Cache.parent("a/b/c") # => "a/b"
+  # Cache.parent("c") # => ""
+  # Cache.parent("/c") # => "/"
+  # ```
+  def self.parent(path : String) : String
+    p = path.clone
+    while p.bytesize > 1 && p.ends_with?("/")
+      p = p.byte_slice(0, p.bytesize - 1)
+    end
+    if k = p.byte_rindex("/")
+      return "/" if k == 0
+      q = p.byte_slice(0, k)
+      while q.bytesize > 1 && q.ends_with?("/")
+        q = q.byte_slice(0, q.bytesize - 1)
+      end
+      return q
+    end
+    ""
+  end
+
+  # Marks `path` (a file or a folder) used, if it's there: its
+  # modification time becomes now when it was last set longer ago than
+  # `REFRESH_NS`. Errors are ignored, since a missed mark only makes the
+  # entry look older.
+  def self.used(path : String) : Nil
+    info = File.info(path)
+    return if info.is_a?(IoError)
+    now = Os.clock_real
+    then_ns = info.modification_seconds * 1000000000 + info.modification_nanoseconds
+    age = now - then_ns
+    age = 0 if age < 0
+    return if age < Cache::REFRESH_NS
+    _ = Os.set_mtime(path, now)
+    nil
+  end
+
+  # Whether `path` is in the cache, marking it used if so: a lookup that
+  # finds an entry calls this instead of `File.exists?`.
+  #
+  # ```rain
+  # Cache.hit("/rain-no-such-cache-entry") # => false
+  # ```
+  def self.hit(path : String) : Bool
+    return false if File.info(path).is_a?(IoError)
+    Cache.used(path)
+    true
+  end
+
+  # Which compiler wrote a cache entry: its version, and its binary's size
+  # and modification time, so a rebuilt compiler never trusts an older
+  # one's records (`0.1.33-port SIZE-NANOSECONDS`).
+  #
+  # ```rain
+  # Cache.compiler_id.starts_with?("0.1.33-port ") # => true
+  # ```
+  def self.compiler_id : String
+    stamp = ""
+    info = File.info(Os.executable_path)
+    if info.is_a?(File::Info)
+      stamp = "#{info.size}-#{info.modification_seconds * 1000000000 + info.modification_nanoseconds}"
+    end
+    "#{Cache::VERSION} #{stamp}"
+  end
+
+  # This compiler build's identity: the first 16 hex digits of the
+  # SHA-256 of `compiler_id`, the folder its own entries go in (`libs/ID/`,
+  # `check/ID/`, `units/ID/`) and its record's name in `ids/`.
+  #
+  # ```rain
+  # Cache.identity.bytesize # => 16
+  # ```
+  def self.identity : String = Digest::Sha256.hexdigest(Cache.compiler_id).byte_slice(0, 16)
+
+  # Bytes as lowercase hex.
+  #
+  # ```rain
+  # Cache.hex([1_u8, 171_u8]) # => "01ab"
+  # ```
+  def self.hex(bytes : Array(UInt8)) : String
+    digits = "0123456789abcdef"
+    out = ""
+    bytes.each do |b|
+      out << digits.byte_slice((b >> 4_u8).to_i64, 1)
+      out << digits.byte_slice((b & 15_u8).to_i64, 1)
+    end
+    out
+  end
+
+  # Records that this compiler build ran: `ids/ID` holds its id and path,
+  # and its modification time is when it last ran.
+  def self.beat(cache : String) : Nil
+    file = Cache.join(Cache.join(cache, "ids"), Cache.identity)
+    if File.info(file).is_a?(IoError)
+      _ = Cache.write_atomic(file, "#{Cache.compiler_id}\n#{Os.executable_path}\n".bytes)
+    else
+      Cache.used(file)
+    end
+    nil
+  end
+
+  # Writes `path` atomically (a temporary file, then a rename), making its
+  # folder if needed, and once more if a trim removed the folder
+  # meanwhile. The temporary file's name is unique per process and per
+  # write (random digits stand for Rust's counter).
+  def self.write_atomic(path : String, bytes : Array(UInt8)) : Nil | IoError
+    dir = Cache.parent(path)
+    name = Cache.file_name(path)
+    tries = 0
+    while true
+      tmp = Cache.join(dir, ".#{name}.#{Process.pid}.#{Random.secure_hex(6)}.tmp")
+      r = Cache.write_tmp(dir, tmp, path, bytes)
+      if r.is_a?(IoError)
+        if r.kind == IoError::Kind::NotFound && tries < 2
+          tries += 1
+        else
+          _ = File.delete(tmp)
+          return r
+        end
+      else
+        return nil
+      end
+    end
+    nil
+  end
+
+  private def self.write_tmp(dir : String, tmp : String, path : String, bytes : Array(UInt8)) : Nil | IoError
+    try Dir.mkdir_p(dir) if !dir.empty?
+    try File.write_bytes(tmp, bytes)
+    File.rename(tmp, path)
+  end
+
+  # The last part of `path` (Rust's `file_name`), or `out` when it has
+  # none.
+  #
+  # ```rain
+  # Cache.file_name("a/b.o") # => "b.o"
+  # ```
+  def self.file_name(path : String) : String
+    p = path.clone
+    while p.bytesize > 1 && p.ends_with?("/")
+      p = p.byte_slice(0, p.bytesize - 1)
+    end
+    if k = p.byte_rindex("/")
+      p = p.byte_slice(k + 1, p.bytesize - k - 1)
+    end
+    return "out" if p.empty? || p == "/" || p == "." || p == ".."
+    p
+  end
+
+  # Called whenever a command uses the cache folder (`Cache.dir`): records
+  # the compiler build, and starts an automatic trim when one is due.
+  def self.started(cache : String) : Nil
+    Cache.beat(cache)
+    Cache.auto_trim(cache) if Cache.auto_enabled
+    nil
+  end
+
+  # Starts `rain cache trim --auto` in the background when the last trim
+  # was more than a day ago: one stat of the marker when it isn't due. A
+  # cache without a marker gets one, and its first automatic trim a day
+  # later. The marker is set to now before the trim starts, so commands
+  # running at the same time (and this one's later uses of the cache)
+  # don't start one too.
+  def self.auto_trim(cache : String) : Nil
+    marker = Cache.join(cache, Cache::MARKER)
+    info = File.info(marker)
+    if info.is_a?(IoError)
+      _ = Cache.write_atomic(marker, "{\"version\":1,\"trimmed\":false}\n".bytes)
+      return
+    end
+    now = Os.clock_real
+    age = now - (info.modification_seconds * 1000000000 + info.modification_nanoseconds)
+    return if age < 86400000000000_i64
+    return if Os.set_mtime(marker, now) != 0
+    # Through `sh … &`, so the trim isn't this process's child.
+    env = {} of String => String
+    env["RAIN_CACHE_DIR"] = cache.clone
+    _ = Process.run("/bin/sh", ["-c", "\"$0\" cache trim --auto </dev/null >/dev/null 2>&1 &", Os.executable_path], env: env)
+    nil
+  end
+
+  # Whether automatic trims are on (`RAIN_CACHE_AUTO_TRIM` isn't `0`,
+  # `off`, `false` or `no`).
+  #
+  # ```rain
+  # Cache.auto_enabled || !Cache.auto_enabled # => true
+  # ```
+  def self.auto_enabled : Bool
+    if v = ENV[Cache::AUTO_VAR]?
+      w = v.strip.downcase
+      return !(w == "0" || w == "off" || w == "false" || w == "no")
+    end
+    true
+  end
+
+  # Rust's test hook that removes what a build just looked up
+  # (`RAIN_TEST_CACHE_VANISH`); release builds ignore it, and so does the
+  # port.
+  #
+  # ```rain
+  # Cache.vanish("objects") # => false
+  # ```
+  def self.vanish(what : String) : Bool = false
+
+  # Whether `name` matches `pat` (Rust's `Kind::names`: `{hex}` stands for
+  # lowercase hex digits, `{n}` for decimal digits, `{name}` for a drop's
+  # name, `{any}` for anything without `/`).
+  #
+  # ```rain
+  # Cache.matches("{hex}.o", "00ab12.o") # => true
+  # Cache.matches("{hex}.o", "00AB12.o") # => false
+  # ```
+  def self.matches(pat : String, name : String) : Bool = Cache.match_at(pat, 0, name, 0)
+
+  private def self.match_at(p : String, pi : Int64, s : String, si : Int64) : Bool
+    return si == s.bytesize if pi >= p.bytesize
+    first = p.byte_at(pi)
+    if first != 123_u8
+      return si < s.bytesize && s.byte_at(si) == first && Cache.match_at(p, pi + 1, s, si + 1)
+    end
+    close = pi
+    while close < p.bytesize && p.byte_at(close) != 125_u8
+      close += 1
+    end
+    class_name = p.byte_slice(pi + 1, close - pi - 1)
+    rest = close + 1
+    i = si
+    while i < s.bytesize && Cache.class_ok(class_name, s.byte_at(i))
+      i += 1
+      return true if Cache.match_at(p, rest, s, i)
+    end
+    false
+  end
+
+  private def self.class_ok(class_name : String, c : UInt8) : Bool
+    digit = c >= 48_u8 && c <= 57_u8
+    return digit || (c >= 97_u8 && c <= 102_u8) if class_name == "hex"
+    return digit if class_name == "n"
+    if class_name == "name"
+      return digit || (c >= 97_u8 && c <= 122_u8) || (c >= 65_u8 && c <= 90_u8) || c == 95_u8
+    end
+    c != 47_u8
+  end
+
+  # Whether `name` (a folder when `dir`) matches one of `pats`.
+  #
+  # ```rain
+  # Cache.matches_any(["{hex}/"], "0a", dir: true) # => true
+  # ```
+  def self.matches_any(pats : Array(String), name : String, dir : Bool) : Bool
+    pats.each do |p|
+      if p.ends_with?("/")
+        return true if dir && Cache.matches(p.byte_slice(0, p.bytesize - 1), name)
+      else
+        return true if !dir && Cache.matches(p, name)
+      end
+    end
+    false
+  end
+
+  # Every kind of entry Rain writes in the cache (Rust's `KINDS`).
+  #
+  # ```rain
+  # Cache.kinds[0].folder # => "objects"
+  # ```
+  def self.kinds : Array(CacheKind)
+    [
+      CacheKind.new("objects", "compiled units and the runtime", ["{hex}.o", "rt-{hex}.o", "rt-{hex}/", "rt-{hex}.c", "exports-{hex}.txt"], CacheOwner::Shared, auto: true),
+      CacheKind.new("libs", "compiled drops' units and interfaces", ["{name}-{hex}.json"], CacheOwner::Compiler, auto: true),
+      CacheKind.new("check", "rain check's records and saved bodies", ["{hex}.json", "{hex}.bodies", "{hex}-test.json", "{hex}-test.bodies"], CacheOwner::Compiler, auto: true),
+      CacheKind.new("interfaces", "drops' interface files (declarations and checked bodies)", ["{name}-{hex}.json", "{name}-{hex}.bin"], CacheOwner::Compiler, auto: true),
+      CacheKind.new("units", "what each unit's pre-key compiled to (units known without IR)", ["{hex}.json"], CacheOwner::Compiler, auto: true),
+      CacheKind.new("run", "rain run's binaries", ["{hex}/"], CacheOwner::Shared, auto: true),
+      CacheKind.new("test", "rain test's binaries and results", ["{hex}/", "{hex}.json"], CacheOwner::Shared, auto: true),
+      CacheKind.new("index", "definition indexes and test results cached by hash (docs/index.md)", ["{hex}/"], CacheOwner::Shared, auto: true),
+      CacheKind.new("ripple", "rain ripple's lists: where each starts and its review marks (docs/ripple.md)", ["{hex}/"], CacheOwner::Shared, auto: false),
+      CacheKind.new("links", "the last link of each output", ["{hex}"], CacheOwner::Shared, auto: true),
+      CacheKind.new("builds", "the last build of each output", ["{hex}.json"], CacheOwner::Shared, auto: true),
+      CacheKind.new("triples", "C compilers' target triples", ["{hex}"], CacheOwner::Shared, auto: true),
+      CacheKind.new("ids", "compiler builds and when each last ran", ["{hex}"], CacheOwner::Shared, auto: true),
+      CacheKind.new("dev", "running rain dev sessions' builds", ["{n}/", "{hex}/"], CacheOwner::Process, auto: true),
+      CacheKind.new("", "running rain setup's programs", ["setup-{n}/"], CacheOwner::Process, auto: true),
+      CacheKind.new("git/repos", "git dependencies' clones", ["{any}/"], CacheOwner::Shared, auto: false),
+      CacheKind.new("git/checkouts", "git dependencies' files, per commit", ["{any}/"], CacheOwner::Shared, auto: false),
+      CacheKind.new("trash", "entries a trim is removing", ["{any}", "{any}/"], CacheOwner::Trash, auto: true),
+    ]
+  end
+
+  # Partial writes, in any of the kinds' folders (Rust's `PARTIAL`).
+  #
+  # ```rain
+  # Cache.partial.size # => 6
+  # ```
+  def self.partial : Array(String) = [".{any}.tmp", ".rt-{hex}.{n}.o", "{hex}.tmp{n}", "{any}.{n}.tmp", "{any}.tmp/", ".rain-link-{n}/"]
+end
+
+# Who a cache entry belongs to, which decides the rules that remove it
+# (Rust's `Owner`).
+#
+# ```rain
+# CacheOwner::Shared == CacheOwner::Shared # => true
+# ```
+@[Derive(Eq, Clone)]
+enum CacheOwner
+  # Any compiler build may use it.
+  Shared
+  # Only the compiler build that wrote it (kept under `FOLDER/ID/`).
+  Compiler
+  # A process's working folder, named by its process id.
+  Process
+  # What a trim moved aside.
+  Trash
+end
+
+# A folder of the cache and the entries Rain writes there (Rust's `Kind`).
+#
+# ```rain
+# k = CacheKind.new("objects", "compiled units", ["{hex}.o"], CacheOwner::Shared, auto: true)
+# k.auto # => true
+# ```
+@[Derive(Clone)]
+struct CacheKind
+  # The folder, relative to the cache folder ("" for the cache folder).
+  getter folder : String
+  # What its entries are, for `rain cache`.
+  getter about : String
+  # The names of its entries (see `Cache.matches`); a trailing `/` means
+  # a folder.
+  getter names : Array(String)
+  # Who owns them.
+  getter owner : CacheOwner
+  # Whether automatic trims remove them.
+  getter auto : Bool
+end

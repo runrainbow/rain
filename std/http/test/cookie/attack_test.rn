@@ -1,0 +1,102 @@
+# More attacks on cookies than the brief's tests have, each from a
+# published problem or a rule here that an attacker would look for a way
+# round.
+require "http"
+require "./helper"
+
+# PortSwigger's "Cookie Chaos" (2025): a browser takes `\u{2000}__Host-id`
+# for an ordinary name, and a server that strips Unicode's blanks reads
+# `__Host-id`. The same with NEL and the no-break space, and with controls.
+test "no blank but a space or a tab is taken off a name" do
+  ["\u{2000}", "\u{85}", "\u{a0}", "\u{3000}", "\u{feff}", "\u{b}", "\u{c}", "\r", "\n", "\0", "\u{1c}"].each do |blank|
+    assert_eq(pairs(blank + "__Host-id=evil; a=1"), ["a=1"])
+    assert_eq(pairs("__Host-id" + blank + "=evil"), [] of String)
+    assert_eq(reread(blank + "__Host-id=evil; Secure; Path=/"), "nil")
+    assert_eq(pairs("a=1" + blank), [] of String)
+  end
+end
+
+# The same article: a server that knows RFC 2109's `$Version` splits at
+# commas and reads quoted strings, so one cookie becomes several.
+test "old cookie syntax is not read" do
+  assert_eq(pairs("$Version=1,__Host-id=evil; $Path=/; $Domain=x"), ["$Path=/", "$Domain=x"])
+  # A "cookie sandwich": quotes don't hold a `;`, so cookies between two of
+  # an attacker's stay cookies, and don't end up in a value.
+  assert_eq(pairs("$Version=1; a=\"start; session=secret; b=end\""), ["$Version=1", "session=secret"])
+  # `\073` was `;` in a quoted string (Python's CVE-2024-7592 was in it).
+  assert_eq(pairs("a=\"x\\073 y\""), [] of String)
+end
+
+# Lowercasing by Unicode's rules makes `K` (U+212A) a `k`, and uppercasing
+# makes `ſ` (U+017F) an `S`.
+test "letters that only Unicode folds to ASCII" do
+  assert_eq(reread("a=1; Domain=ban\u{212A}.example"), "a=1")
+  assert_eq(reread("a=1; \u{17F}ecure; SameSite=\u{17F}trict"), "a=1")
+  assert_eq(reread("__\u{17F}ecure-a=1"), "nil")
+  assert(Http.parse_time("\u{17F}un, 06 Nov 1994 08:49:37 GMT").nil?)
+  assert(Http.parse_time("Sun, 06 Nov 1994 08:49:37 E\u{17F}T").nil?)
+end
+
+# An extension that spells an attribute would set it past the rules: a
+# domain on a `__Host-` cookie, or a second path.
+test "an extension can't be an attribute there's a field for" do
+  ["Domain=evil.example", "domain", "PATH=/evil", "Path =/evil", "Expires=x", "max-age=1", "Secure", "HttpOnly=0", "SameSite=None"].each do |x|
+    assert_eq({x, wrong(Cookie.create("__Host-id", "1", extension: x))}, {x, "Invalid cookie extension"})
+    c = good(Cookie.create("id", "1"))
+    assert_eq({x, wrong(c.extension!(x))}, {x, "Invalid cookie extension"})
+  end
+end
+
+# A repeated attribute could give each of two readers another one; a name
+# with a prefix holds to its rules whatever comes last.
+test "a prefix's rules are checked on what's kept" do
+  assert_eq(reread("__Host-a=1; Secure; Path=/; Path=/evil"), "nil")
+  assert_eq(reread("__Host-a=1; Secure; Path=/evil; Path=/"), "__Host-a=1; path=/; Secure")
+  assert_eq(reread("__Host-a=1; Secure; Path=/; DOMAIN=example.com"), "nil")
+  assert_eq(reread("__HOST-a=1; Secure"), "__HOST-a=1; path=/; Secure")
+  assert_eq(reread(" __host-a =1; Path=/"), "nil")
+  assert_eq(reread("\"__Host-a\"=1; Secure; Path=/"), "nil")
+end
+
+# CVE-2024-47764: a name, path or domain with a byte outside its set was
+# written into the header as it was.
+test "no byte of a line ends one attribute and starts another" do
+  code = 0
+  while code < 256
+    c = code.chr.to_s
+    unless code >= 32 && code < 127 && c != ";"
+      evil = "x" + c + "Domain=evil.example"
+      [Cookie.create(evil, "v"), Cookie.create("n", evil), Cookie.create("n", "v", path: evil), Cookie.create("n", "v", domain: evil), Cookie.create("n", "v", extension: evil)].each { |made| assert(!wrong(made).empty?) }
+    end
+    code += 1
+  end
+end
+
+# A time past what `Time` or four digits hold, made by a zone.
+test "dates at the ends of time" do
+  assert(Http.parse_time("Fri, 31 Dec 9999 23:59:59 -0001").nil?)
+  assert(Http.parse_time("Mon, 01 Jan 0001 00:00:00 +0001").nil?)
+  assert(Http.parse_time("Mon, 01 Jan 0000 00:00:00 GMT").nil?)
+  assert_eq(reread("a=1; Expires=Fri, 31 Dec 9999 23:59:59 -2359"), "a=1")
+  assert_eq(reread("a=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT"), "a=1; expires=Fri, 31 Dec 9999 23:59:59 GMT")
+end
+
+# Much of anything takes linear time (CVE-2025-58186, CVE-2024-7592): each
+# of these is a megabyte, and would take minutes or more if every part
+# looked at the rest of the header.
+test "a megabyte of the same" do
+  began = Time.monotonic
+  ["a;", ";", "=", "a=1;", "a=\"", " ", " ;", "\"", "a=1; ", "x=\t;", "é"].each do |piece|
+    header = piece * (1_000_000 // piece.bytesize)
+    assert(Cookie.parse_cookies(header).size <= 250_000)
+    assert(Cookies.from_client_headers({"cookie" => header}).size <= 1)
+    _ = Cookie.parse_set_cookie(header)
+    _ = Cookie.parse_set_cookie("a=1;" + header)
+    assert(Http.parse_time(header).nil?)
+  end
+  ["Domain=a.b;", "Domain=" + "a." * 200 + ";", "Path=/;", "Max-Age=" + "9" * 50 + ";", "Expires=Sun, 06 Nov 1994 08:49:37 GMT;", "x=y;"].each do |piece|
+    assert(!Cookie.parse_set_cookie("a=1;" + piece * (1_000_000 // piece.bytesize)).nil?)
+  end
+  assert(!Cookie.parse_set_cookie("a=1; Max-Age=" + "9" * 1_000_000).nil?)
+  assert(Time.monotonic - began < 20.seconds)
+end

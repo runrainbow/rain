@@ -1,0 +1,282 @@
+require "./bytes"
+
+# What a call that can fail returns when it does. `kind` says which part
+# failed. When the server sent an error of its own (`server?`), `sql_state`
+# is its code and `severity`, `detail`, `hint`, `table`, `column` and
+# `constraint` are what it said besides, "" for what it didn't. The
+# connection still works after a `Server`, `Usage` or `Value` error, and
+# after a `TooLarge` for what wasn't sent or didn't fit `query_all!`; after
+# the others it doesn't (`Connection#usable?`).
+#
+# No message holds a password, and text that came from the server has its
+# control characters replaced and its length limited. `detail` can hold
+# values from the database, so `to_s` leaves it out.
+#
+# ```rain
+# require "postgres"
+#
+# e = Postgres::Options.parse("http://localhost")
+# if e.is_a?(Postgres::PostgresError)
+#   e.kind == Postgres::PostgresError::Kind::Usage # => true
+#   e.server? # => false
+# end
+# ```
+struct PostgresError
+  include Error
+
+  private(drop) new
+
+  # What went wrong: the server refused (`Server`), it couldn't be reached
+  # (`Connect`), the connection broke (`Io`) or took too long (`Timeout`),
+  # TLS failed (`Tls`), logging in isn't possible or safe (`Auth`), the
+  # server's bytes make no sense (`Protocol`), a limit was passed
+  # (`TooLarge`), the call was wrong (`Usage`), or a value isn't what was
+  # asked for (`Value`).
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # Postgres::PostgresError::Kind::Timeout.to_s # => "Timeout"
+  # ```
+  enum Kind
+    Server
+    Connect
+    Io
+    Timeout
+    Tls
+    Auth
+    Protocol
+    TooLarge
+    Usage
+    Value
+  end
+
+  # Which part failed.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("postgres://localhost?port=1")
+  # e.is_a?(Postgres::PostgresError) && e.kind == Postgres::PostgresError::Kind::Usage # => true
+  # ```
+  getter kind : Kind
+  # The five characters of the server's SQLSTATE, such as "23505" for a
+  # duplicate key; "" for errors that aren't the server's.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.sql_state.empty? # => true
+  # ```
+  getter sql_state : String = ""
+  # How bad the server calls it: "ERROR", or "FATAL" or "PANIC" when it
+  # ended the connection.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.severity.empty? # => true
+  # ```
+  getter severity : String = ""
+  # What happened, in words.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && !e.message.empty? # => true
+  # ```
+  getter message : String
+  # More about it from the server, which can quote values:
+  # "Key (email)=(ada@example.com) already exists."
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.detail.empty? # => true
+  # ```
+  getter detail : String = ""
+  # What the server suggests doing about it.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.hint.empty? # => true
+  # ```
+  getter hint : String = ""
+  # The table it's about, if the server names one.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.table.empty? # => true
+  # ```
+  getter table : String = ""
+  # The column it's about, if the server names one.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.column.empty? # => true
+  # ```
+  getter column : String = ""
+  # The constraint or unique index it's about, such as "people_email_key".
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.constraint.empty? # => true
+  # ```
+  getter constraint : String = ""
+
+  private(drop) def self.of(kind : Kind, own message : String) : PostgresError = PostgresError.new(kind: kind, message: message)
+
+  private(drop) def self.protocol(own message : String) : PostgresError = PostgresError.of(Kind::Protocol, message)
+
+  private(drop) def self.usage(own message : String) : PostgresError = PostgresError.of(Kind::Usage, message)
+
+  # An error a socket or file call gave, `what` naming the step.
+  private(drop) def self.from_io(kind : Kind, what : String, e : IoError) : PostgresError
+    return PostgresError.of(Kind::Timeout, "#{what}: timed out") if e.kind == IoError::Kind::TimedOut
+    PostgresError.of(kind, "#{what}: #{printable(e.message, 300)}")
+  end
+
+  # The same error, for a connection that ended with it.
+  private(drop) def parting : PostgresError
+    PostgresError.new(kind: Kind::Io, sql_state: @sql_state, severity: @severity, message: "the server ended the connection: #{@message}", detail: @detail, hint: @hint)
+  end
+
+  # Whether the server says the connection is over.
+  private(drop) def fatal? : Bool = @severity == "FATAL" || @severity == "PANIC"
+
+  # Whether the server sent this error, so `sql_state` is set.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.server? # => false
+  # ```
+  def server? : Bool = @kind == Kind::Server
+
+  # The message with what kind of error it is, for a log line.
+  #
+  # ```rain
+  # require "postgres"
+  #
+  # e = Postgres::Options.parse("nonsense")
+  # e.is_a?(Postgres::PostgresError) && e.to_s.starts_with?("Postgres usage error: ") # => true
+  # ```
+  def to_s : String
+    label = case @kind
+            in Kind::Server then "server error"
+            in Kind::Connect then "connect error"
+            in Kind::Io then "connection error"
+            in Kind::Timeout then "timeout"
+            in Kind::Tls then "TLS error"
+            in Kind::Auth then "login error"
+            in Kind::Protocol then "protocol error"
+            in Kind::TooLarge then "size limit"
+            in Kind::Usage then "usage error"
+            in Kind::Value then "value error"
+            end
+    label << " #{@sql_state}" if !@sql_state.empty?
+    "Postgres #{label}: #{@message}"
+  end
+end
+
+# `text` fit for a terminal or a log line: at most `limit` characters, with
+# control characters, line breaks and the invisible characters that reorder
+# or hide text replaced.
+private def printable(text : String, limit : Int64) : String
+  out = ""
+  kept = 0
+  text.each_char do |c|
+    return out + "..." if kept == limit
+    n = c.ord
+    if n == 9 || n == 10 || n == 13
+      out << " "
+    elsif n < 32 || (n >= 127 && n < 160) || (n >= 0x200B && n <= 0x200F) || (n >= 0x2028 && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF
+      out << "?"
+    else
+      out << c.to_s
+    end
+    kept += 1
+  end
+  out
+end
+
+# The error an ErrorResponse holds, `scan` being at its first field: each is
+# a letter, text and a zero byte, and one more zero byte ends them. Without
+# `secret`, in case the server repeats it; that's only looked for in a
+# login's messages, which are small, and in the whole of a text, since half
+# a secret at a cut wouldn't be found.
+private def server_error(data : Array(UInt8), own scan : Scan, secret : String = "") : PostgresError
+  walk = scan
+  severity = ""
+  state = ""
+  message = ""
+  detail = ""
+  hint = ""
+  table = ""
+  column = ""
+  constraint = ""
+  while true
+    field = walk.int!(data, 1)
+    break if walk.failed || field == 0
+    size = walk.text_size!(data)
+    break if walk.failed
+    from = walk.at - size - 1
+    case field
+    when 86 # V, which is never translated
+      severity = shown(data, from, size, 20, secret)
+    when 83 # S, its translation, for servers before 9.6
+      severity = shown(data, from, size, 20, secret) if severity.empty?
+    when 67 # C
+      state = String.from_bytes(data, from, size) if state_code?(data, from, size)
+    when 77 # M
+      message = shown(data, from, size, 512, secret)
+    when 68 # D
+      detail = shown(data, from, size, 512, secret)
+    when 72 # H
+      hint = shown(data, from, size, 512, secret)
+    when 116 # t
+      table = shown(data, from, size, 256, secret)
+    when 99 # c
+      column = shown(data, from, size, 256, secret)
+    when 110 # n
+      constraint = shown(data, from, size, 256, secret)
+    else
+      nil
+    end
+  end
+  return PostgresError.protocol("the server sent an error that can't be read") if walk.failed || walk.rest > 0 || severity.empty?
+  PostgresError.new(kind: PostgresError::Kind::Server, sql_state: state, severity: severity, message: message, detail: detail, hint: hint, table: table, column: column, constraint: constraint)
+end
+
+# Up to `limit` characters of the `size` bytes of `data` from `from`, fit
+# to be printed, without `secret`. When there's none to look for, only that
+# much is made into text: a character has at most 4 bytes, and one more
+# than `limit` shows that there's more.
+private def shown(data : Array(UInt8), from : Int64, size : Int64, limit : Int64, secret : String = "") : String
+  return printable(String.from_bytes(data, from, size).gsub(secret, "***"), limit) if !secret.empty?
+  room = (limit + 1) * 4
+  printable(String.from_bytes(data, from, size < room ? size : room), limit)
+end
+
+# Whether these bytes are a SQLSTATE: five digits or capital letters.
+private def state_code?(data : Array(UInt8), from : Int64, size : Int64) : Bool
+  return false if size != 5
+  5.times do |i|
+    b = data[from + i]
+    return false if !((b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8))
+  end
+  true
+end

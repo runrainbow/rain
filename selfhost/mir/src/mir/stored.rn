@@ -1,0 +1,303 @@
+# crates/mir/src/stored.rs: a `String` its variable owns is copied where
+# it's stored if the variable is used again, and moved otherwise (SPEC
+# §1): `deps[name] = x` leaves `name` usable.
+#
+# Lowering moves every such value and notes where (`Stored`). Once a
+# function is lowered, `Stored.copies!` finds which of those moves another
+# use follows on some path, by backward liveness. Only code that would be
+# E0301 has one, so what compiled before compiles to the same MIR.
+
+require "diagnostics"
+require "hir"
+require "./lib"
+
+# A `String` variable's value about to be moved to a new owner.
+@[Derive(Clone)]
+struct Stored
+  # Where lowering was: the move is in the first statement at or after
+  # this one that has it.
+  property block : Int64
+  property stmt : Int64
+  # What's moved: a local, or a narrowed union's member in one.
+  property place : Place
+  property span : Diagnostics::Span
+  # The arena depth values were allocated at there.
+  property window : Int64
+
+  # The blocks that may run after one ending in `t`.
+  def self.succs(t : Terminator) : Array(Int64)
+    case t
+    in Terminator::Goto(b) then [b.index]
+    in Terminator::If(_, a, b) then [a.index, b.index]
+    in Terminator::Return, Terminator::Unreachable then [] of Int64
+    end
+  end
+
+  # The statement (block, index, operand) that moves `s`'s value: the
+  # first one lowered after it was read, on some path. Nil if none does
+  # (the code between leaves).
+  private def self.moved_at(blocks : Array(Block), s : Stored) : {Int64, Int64, Int64}?
+    seen = [] of Bool
+    blocks.size.times { seen << false }
+    work = [{s.block, s.stmt}]
+    while !work.empty?
+      w = work[work.size - 1]
+      work.pop!
+      b = w[0]
+      i = w[1]
+      while i < blocks[b].stmts.size
+        k = 0
+        at = -1_i64
+        blocks[b].stmts[i].s.operands.each do |o|
+          case o
+          in Operand::Move(p, sp)
+            at = k if at < 0 && sp == s.span && p == s.place
+          else
+          end
+          k += 1
+        end
+        return {b, i, at} if at >= 0
+        i += 1
+      end
+      Stored.succs(blocks[b].term).each do |n|
+        if !seen[n]
+          seen[n] = true
+          work << {n, 0_i64}
+        end
+      end
+    end
+    nil
+  end
+
+  # Copies each stored value that's used again, where it's stored; gives
+  # where each one is.
+  def self.copies!(mut locals : Array(LocalDecl), mut blocks : Array(Block), stored : Array(Stored)) : Array(Diagnostics::Span)
+    spans = [] of Diagnostics::Span
+    return spans if stored.empty?
+    t = Tracked.of(locals, blocks, stored)
+    # Each move to make a copy, and which of `stored` it is.
+    keys = [] of {Int64, Int64, Int64}
+    which = [] of Int64
+    stored.each_with_index do |s, si|
+      if m = Stored.moved_at(blocks, s)
+        if t.again(blocks, m, s.place.local.index)
+          if at = keys.index { |x| x == m }
+            which[at] = si
+          else
+            keys << m
+            which << si
+          end
+        end
+      end
+    end
+    order = [] of Int64
+    keys.size.times { |i| order << i }
+    order.sort! { |a, b| Stored.before(keys[a], keys[b]) }
+    # The operands first, in order, then the clones each needs, from the
+    # last, so that earlier statements stay where they are.
+    copies = [] of Local
+    order.each do |o|
+      copy = Local.new(locals.size)
+      locals << LocalDecl.new(ty: Ty::Prim(Prim::String), kind: LocalKind::Temp)
+      copies << copy
+      k = keys[o]
+      ops = blocks[k[0]].stmts[k[1]].s.operands
+      ops[k[2]] = Operand::Move(Place.local(copy), stored[which[o]].span)
+      blocks[k[0]].stmts[k[1]].s = blocks[k[0]].stmts[k[1]].s.with_operands(ops)
+    end
+    n = order.size - 1
+    while n >= 0
+      k = keys[order[n]]
+      s = stored[which[order[n]]]
+      spans << s.span
+      clone = Stmt.new(s: Statement::Assign(Place.local(copies[n]), Rvalue::Call(Callee::Intrinsic(Prim::String, "clone"), [Operand::Ref(s.place.clone)])), span: s.span)
+      # Allocated where the value was read, which for one kept outside an
+      # arena block isn't where the statement that keeps it allocates.
+      now = Stored.window_at(blocks[k[0]].stmts, k[1], s.window)
+      if now == s.window
+        blocks[k[0]].stmts.insert!(k[1], clone)
+      else
+        blocks[k[0]].stmts.insert!(k[1], Stmt.new(s: Statement::AllocAt(now), span: s.span))
+        blocks[k[0]].stmts.insert!(k[1], clone)
+        blocks[k[0]].stmts.insert!(k[1], Stmt.new(s: Statement::AllocAt(s.window), span: s.span))
+      end
+      n -= 1
+    end
+    spans
+  end
+
+  # The order of two moves: by block, statement and operand.
+  private def self.before(a : {Int64, Int64, Int64}, b : {Int64, Int64, Int64}) : Int32
+    return a[0] <=> b[0] if a[0] != b[0]
+    return a[1] <=> b[1] if a[1] != b[1]
+    a[2] <=> b[2]
+  end
+
+  # The arena depth statement `i` allocates at, in a block of code
+  # lowered at depth `window`.
+  private def self.window_at(stmts : Array(Stmt), i : Int64, window : Int64) : Int64
+    j = i - 1
+    while j >= 0
+      case stmts[j].s
+      in Statement::AllocAt(w) then return w
+      in Statement::ArenaEnter(_), Statement::ArenaLeave then return window
+      else
+      end
+      j -= 1
+    end
+    window
+  end
+end
+
+# The locals liveness follows: the variables stored, and names lent from
+# them, whose uses are uses of the variable.
+private struct Tracked
+  # By local: its place in `root`, or -1.
+  getter ids : Array(Int64)
+  # For each, the variable it's lent from, or itself.
+  getter root : Array(Int64)
+  # Per block and statement: what it assigns whole (or -1), and what its
+  # operands read, by operand (-1 for others).
+  getter kills : Array(Array(Int64))
+  getter reads : Array(Array(Array(Int64)))
+  # Per block: what its end reads (or -1).
+  getter ends : Array(Int64)
+  # Per block: what's live entering it.
+  property ins : Array(Array(Bool)) = [] of Array(Bool)
+
+  # Liveness of the variables of `stored`.
+  def self.of(locals : Array(LocalDecl), blocks : Array(Block), stored : Array(Stored)) : Tracked
+    vars = [] of Int64
+    stored.each { |s| vars << s.place.local.index if !vars.includes?(s.place.local.index) }
+    ids = [] of Int64
+    root = [] of Int64
+    i = 0
+    while i < locals.size
+      r = i
+      go = true
+      while go && !vars.includes?(r)
+        go = false
+        if from = locals[r].source
+          go = from.local.index != r
+          r = from.local.index
+        end
+      end
+      if vars.includes?(r)
+        ids << root.size
+        root << r
+      else
+        ids << -1_i64
+      end
+      i += 1
+    end
+    kills = [] of Array(Int64)
+    reads = [] of Array(Array(Int64))
+    ends = [] of Int64
+    blocks.each do |b|
+      ks = [] of Int64
+      rs = [] of Array(Int64)
+      b.stmts.each do |st|
+        kill = -1_i64
+        case st.s
+        in Statement::Assign(d, _)
+          kill = ids[d.local.index] if d.fields.empty?
+        else
+        end
+        ks << kill
+        used = [] of Int64
+        st.s.operands.each { |o| used << Tracked.used(ids, o) }
+        rs << used
+      end
+      kills << ks
+      reads << rs
+      e = -1_i64
+      case b.term
+      in Terminator::If(c, _, _) then e = Tracked.used(ids, c)
+      in Terminator::Return(c) then e = Tracked.used(ids, c)
+      else
+      end
+      ends << e
+    end
+    n = root.size
+    t = Tracked.new(ids: ids, root: root, kills: kills, reads: reads, ends: ends)
+    blocks.size.times { t.ins << Tracked.none(n) }
+    again = true
+    while again
+      again = false
+      b = blocks.size - 1
+      while b >= 0
+        live = t.at(blocks, b, 0)
+        if live != t.ins[b]
+          t.ins[b] = live
+          again = true
+        end
+        b -= 1
+      end
+    end
+    t
+  end
+
+  private def self.none(n : Int64) : Array(Bool)
+    out = [] of Bool
+    n.times { out << false }
+    out
+  end
+
+  # Which tracked local `op` reads, or -1.
+  private def self.used(ids : Array(Int64), op : Operand) : Int64
+    if p = op.place
+      return ids[p.local.index]
+    end
+    -1_i64
+  end
+
+  # What's live before statement `from` of block `b` (its end's values,
+  # for one past the last).
+  def at(blocks : Array(Block), b : Int64, from : Int64) : Array(Bool)
+    live = Tracked.none(@root.size)
+    Stored.succs(blocks[b].term).each do |s|
+      i = 0
+      while i < live.size
+        live[i] = true if @ins[s][i]
+        i += 1
+      end
+    end
+    live[@ends[b]] = true if @ends[b] >= 0
+    i = @kills[b].size - 1
+    while i >= from
+      live[@kills[b][i]] = false if @kills[b][i] >= 0
+      @reads[b][i].each { |r| live[r] = true if r >= 0 }
+      i -= 1
+    end
+    live
+  end
+
+  # Whether variable `x`, moved by operand `m[2]` of statement `m[1]` of
+  # block `m[0]`, or a name lent from it, is used again.
+  def again(blocks : Array(Block), m : {Int64, Int64, Int64}, x : Int64) : Bool
+    live = at(blocks, m[0], m[1] + 1)
+    live[@kills[m[0]][m[1]]] = false if @kills[m[0]][m[1]] >= 0
+    i = 0
+    while i < live.size
+      return true if live[i] && @root[i] == x
+      i += 1
+    end
+    # Read by the same statement too: of several moves, the last one takes
+    # the value.
+    beside = false
+    j = 0
+    blocks[m[0]].stmts[m[1]].s.operands.each do |o|
+      r = @reads[m[0]][m[1]][j]
+      if j != m[2] && r >= 0 && @root[r] == x
+        moves = false
+        case o
+        in Operand::Move then moves = true
+        else
+        end
+        beside = true if j > m[2] || !moves
+      end
+      j += 1
+    end
+    beside
+  end
+end

@@ -1,0 +1,644 @@
+# crates/mir/src/lower.rs, part 7 of 10: built-in containers (Rust lines
+# 3579-4167: `array_op` through `place_ty_of_operand`): `Array`,
+# `StaticArray`, `Shared`/`Weak`, `Hash#[]` and `Deque` operations. Rust's
+# `f: &hir::FuncDef` parameters are the function's `Hir::FuncId` (`fid`).
+# `deque_element`'s closure `check` is `lo_check_slot!`. See lower.rn for
+# how the port is shaped.
+
+require "diagnostics"
+require "syntax"
+require "hir"
+require "./lib"
+require "./lower"
+require "./lower_builder"
+
+struct Lowerer
+  # An `Array` intrinsic: `each` without a block, `[]`, `[]?`, and the
+  # backend's operations (`Callee::Array`).
+  def array_op!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    name = @hir.funcs[fid.index].name.clone
+    if name == "each" && args.empty?
+      # `xs.each`: an `ArrayIterator` holding a lent copy of the array,
+      # which can't change until the chain is used up.
+      base = place_or_temp!(recv)
+      chain_lend!(base, span)
+      sid = -1_i64
+      case bty!(ty)
+      in Ty::Struct(s) then sid = s
+      else
+        panic("ArrayIterator is a struct")
+      end
+      ops = [Operand::Ref(base), Operand::Const(Const::Int(Hir::I128.from_i64(0), Prim::Int64))]
+      return temp_of!(Rvalue::Struct(sid, ops), ty, span)
+    end
+    if name == "plain_elements?"
+      # Known here: `if` on it lowers the taken branch alone.
+      return Val::Const(Const::Bool(plain_elements!(recv)))
+    end
+    if name == "element_copy"
+      # An element's bytes as a value of its own: only where
+      # `plain_elements?` holds, which a check-only copy can't tell.
+      panic("`element_copy` of elements that move") if !@b.check && !plain_elements!(recv)
+      base = place_or_temp!(recv)
+      idx = lo_arg!(args, 0, Use::Borrow, "index")
+      return temp_of!(Rvalue::Index(Operand::Ref(base), idx, nilable: false, field: nil), ty, span)
+    end
+    if name == "[]" || name == "[]?"
+      base = place_or_temp!(recv)
+      idx = lo_arg!(args, 0, Use::Borrow, "index")
+      rty = bty!(ty)
+      rv = Rvalue::Index(Operand::Ref(base.clone), idx, name == "[]?", nil)
+      if is_copy(rty)
+        t = temp!(rty)
+        push!(Statement::Assign(Place.local(t), rv), span)
+        return Val::Place(Place.local(t))
+      end
+      t = add_local!(LocalDecl.new(source: base, ty: rty, kind: LocalKind::Lent))
+      push!(Statement::Assign(Place.local(t), rv), span)
+      p = Place.local(t)
+      p.lent = true
+      return Val::Place(p)
+    end
+    ops_names = ["size", "[]=", "push!", "pop!", "insert!", "delete_at!", "swap!", "clear!", "resize!", "wipe!", "concat!", "append_copies!"]
+    panic("unknown Array intrinsic #{name}") if !ops_names.includes?(name)
+    op = name
+    if op == "wipe!" && !@b.check
+      # Zero bytes are a value only for these, and they own nothing.
+      case bty!(recv.ty)
+      in Ty::Array(elem)
+        if !lo_plain_prim(elem.value)
+          ename = @out.ty_name(elem.value)
+          @found += 1
+          d = Diagnostics::Diagnostic.at("E0315", "`wipe!` sets every byte to zero, and #{ename} isn't a number, `Bool` or `Char`", span)
+          d.help = "keep the secret as bytes (`Array(UInt8)`) and wipe those"
+          @out.diags << d
+        end
+      else
+      end
+    end
+    if op == "resize!" && !@b.check
+      # New slots are copies of the value: only for copy types.
+      case bty!(recv.ty)
+      in Ty::Array(elem)
+        if !is_copy(elem.value)
+          ename = @out.ty_name(elem.value)
+          @found += 1
+          d = Diagnostics::Diagnostic.at("E0314", "`resize!` copies its value, and #{ename} isn't a copy type", span)
+          d.help = "push the new elements one by one instead (SPEC §12)"
+          @out.diags << d
+        end
+      else
+      end
+    end
+    ops = [] of Operand
+    u = Lower.self_kind(name) == ParamKind::Mut ? Use::Mutate : Use::Borrow
+    r = operand!(recv, u)
+    # Values stored into an array live where it does.
+    region = @b.window
+    if rp = r.place
+      region = region_of(rp)
+    end
+    ops << r
+    # The array grows where it lives too: the call runs in the window.
+    saved = region_enter!(region, span)
+    i = 0
+    while i < args.size
+      au = Use::Borrow
+      au = Use::Consume if Lower.param_kind(@hir.funcs[fid.index].params[i].mode) == ParamKind::Own
+      ops << lo_arg!(args, i, au, "array arguments")
+      i += 1
+    end
+    v = temp_of!(Rvalue::Call(Callee::Array(op), ops), ty, span)
+    region_leave!(saved, span)
+    v
+  end
+
+  # Whether an array's elements are copy types (SPEC §1.2).
+  def plain_elements!(array : Hir::Expr) : Bool
+    case bty!(array.ty)
+    in Ty::Array(elem) then is_copy(elem.value)
+    else
+      false
+    end
+  end
+
+  # The branch of an `if` on `plain_elements?`, which is known for an
+  # instance's elements: the other one, which may not even be right for them,
+  # isn't lowered. Nil for any other condition, and in a check-only copy,
+  # where both are checked.
+  def known_condition!(cond : Hir::Expr) : Bool?
+    return nil if @b.check
+    case cond.kind
+    in Hir::ExprKind::Call(func, recv, _, _, _)
+      return nil unless core_intrinsic(func, "Array", "plain_elements?")
+      r = recv
+      return nil if r.nil?
+      plain_elements!(r.value)
+    else
+      nil
+    end
+  end
+
+  # Whether a type is a primitive other than `Nil` and `String` (what
+  # `wipe!` may zero).
+  private def lo_plain_prim(t : Ty) : Bool
+    case t
+    in Ty::Prim(p) then p != Prim::Nil && p != Prim::String
+    else
+      false
+    end
+  end
+
+  # Argument `i` of a built-in's call (Rust's `args[i].as_ref().expect`),
+  # lowered as `u`.
+  private def lo_arg!(args : Array(Hir::Expr?), i : Int64, u : Use, what : String) : Operand
+    if a = args[i]
+      return operand!(a, u)
+    end
+    panic(what)
+  end
+
+  # A `StaticArray` intrinsic (SPEC §4). Indexing reads as `Array`'s
+  # does; `[]=` checks the index, then drops the old element and moves
+  # the value into its place; `swap!` and `zeroed` are the backend's.
+  def static_array_op!(fid : Hir::FuncId, recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    name = @hir.funcs[fid.index].name
+    if name == "[]" || name == "[]?"
+      if r = recv
+        return array_op!(fid, r.value, args, ty, span)
+      end
+      panic("a receiver")
+    elsif name == "[]="
+      value = lo_arg!(args, 1, Use::Consume, "a value")
+      if r = recv
+        if ix = args[0]
+          place = index_place!(r.value, ix, span)
+          # Written through `[]=`, so not a lent read.
+          place.lent = false
+          assign!(place, Rvalue::Use(value), span)
+          return Val::Const(Const::Nil)
+        end
+        panic("an index")
+      end
+      panic("a receiver")
+    elsif name == "zeroed"
+      return temp_of!(Rvalue::Call(Callee::StaticArray("zeroed"), [] of Operand), ty, span)
+    elsif name == "swap!"
+      if r = recv
+        first = operand!(r.value, Use::Mutate)
+        ops = [first]
+        args.each do |a|
+          if x = a
+            ops << operand!(x, Use::Borrow)
+          end
+        end
+        return temp_of!(Rvalue::Call(Callee::StaticArray("swap!"), ops), ty, span)
+      end
+      panic("a receiver")
+    end
+    panic("unknown StaticArray intrinsic #{name}")
+  end
+
+  # `Shared` and `Weak` methods: the value inside lent through a guard for
+  # `borrow`/`borrow_mut`, the rest calls on the control block.
+  def shared_op!(fid : Hir::FuncId, recv : Box(Hir::Expr)?, args : Array(Hir::Expr?), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    name = @hir.funcs[fid.index].name.clone
+    if name == "borrow" || name == "borrow_mut"
+      if r = recv
+        return Val::Place(shared_borrow!(r.value, writable: name == "borrow_mut", span: span))
+      end
+      panic("a handle")
+    elsif name == "new"
+      op = lo_arg!(args, 0, Use::Consume, "a value")
+      return temp_of!(Rvalue::Call(Callee::Shared("new"), [op]), ty, span)
+    elsif name == "same?"
+      if r = recv
+        a = operand!(r.value, Use::Borrow)
+        b = lo_arg!(args, 0, Use::Borrow, "a handle")
+        return temp_of!(Rvalue::Call(Callee::Shared("same?"), [a, b]), ty, span)
+      end
+      panic("a handle")
+    end
+    if r = recv
+      op = operand!(r.value, Use::Borrow)
+      source = @b.window
+      if sp = op.place
+        source = region_of(sp)
+      end
+      known = ["share", "weak", "upgrade", "poisoned?", "clear_poison"]
+      panic("unknown Shared method #{name}") if !known.includes?(name)
+      # Another handle to the same block lives where it does.
+      v = temp_of!(Rvalue::Call(Callee::Shared(name), [op]), ty, span)
+      case v
+      in Val::Place(p)
+        rr = region_of(p)
+        rr = source if source > rr
+        @b.regions[p.local.index] = rr
+      else
+      end
+      return v
+    end
+    panic("a handle")
+  end
+
+  # The value a `Shared` handle points at, lent for the rest of the
+  # statement: a guard records the borrow (checked at run time, R0109)
+  # and releases it when the statement's temporaries are dropped.
+  def shared_borrow!(recv : Hir::Expr, writable : Bool, span : Diagnostics::Span) : Place
+    base = place_or_temp!(recv)
+    # One guard per handle per statement: a second borrow of the same
+    # place (`s.borrow_mut.n += 1` reads it again) reuses it, since the
+    # static checker already keeps uses of one place apart.
+    again = false
+    if !@b.frames.empty?
+      @b.frames[@b.frames.size - 1].each do |g|
+        if gp = @b.guards[g.index]?
+          again = true if gp == base
+        end
+      end
+    end
+    if !@b.check && !again
+      g = temp!(Ty::Guard)
+      @b.guards[g.index] = base.clone
+      push!(Statement::Assign(Place.local(g), Rvalue::Guard(Operand::Ref(base.clone), writable)), span)
+    end
+    p = base.field(DEREF)
+    p.lent = true
+    p.writable = writable
+    p
+  end
+
+  # `Hash#[]` and `Hash#[]?`: the slot from the hash's own `index` method,
+  # then the value in that element of its `@entries`, lent like
+  # `Array#[]`'s (R0108 if `[]` finds no key; nil for `[]?`).
+  def hash_index!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), own ltargs : Array(Lty), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    nilable = @hir.funcs[fid.index].name == "[]?"
+    look = hash_lookup!(fid, recv, args, ltargs, nilable, span)
+    base = look[0]
+    idx = look[1]
+    ei = look[2]
+    vi = look[3]
+    values = base.field(ei)
+    rty = bty!(ty)
+    rv = Rvalue::Index(Operand::Ref(values.clone), Operand::Copy(Place.local(idx)), nilable, vi)
+    # Lent for reading whatever its type: a copy-type value too, so
+    # `h[k].x = 5` is E0307 rather than a change to a copy the hash never
+    # sees.
+    r = add_local!(LocalDecl.new(source: values, ty: rty, kind: LocalKind::Lent))
+    push!(Statement::Assign(Place.local(r), rv), span)
+    p = Place.local(r)
+    p.lent = true
+    p.writable = false
+    Val::Place(p)
+  end
+
+  # The slot of `h[k]`'s key, from the hash's own `index` method (checked
+  # unless `nilable`): the hash's place, the slot's local, and the indices
+  # of the hash's `@entries` and of an entry's `@value`.
+  def hash_lookup!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), own ltargs : Array(Lty), nilable : Bool, span : Diagnostics::Span) : {Place, Local, Int64, Int64}
+    t = lo_instance_owner(fid, "Hash#[] is an instance method")
+    base = place_or_temp!(recv)
+    key = lo_arg!(args, 0, Use::Borrow, "a key")
+    callee = Callee::Check
+    if !@b.check
+      find = lo_method(t, "index")
+      callee = Callee::Fn(instance!(find, ltargs))
+    end
+    i64_ty = Ty::Prim(Prim::Int64)
+    idx = temp!(i64_ty)
+    push!(Statement::Assign(Place.local(idx), Rvalue::Call(callee, [Operand::Ref(base.clone), key])), span)
+    if !nilable
+      push!(Statement::CheckKey(Operand::Copy(Place.local(idx))), span)
+    end
+    ei = lo_field_index(t, "entries", "Hash has @entries")
+    entry = -1_i64
+    j = 0
+    while j < @hir.types.size
+      if @hir.types[j].name == "HashEntry" && @hir.types[j].drop == @hir.types[t.index].drop
+        entry = j
+        break
+      end
+      j += 1
+    end
+    panic("core has HashEntry") if entry < 0
+    vi = lo_field_index(Hir::TypeId.new(entry), "value", "HashEntry has @value")
+    {base, idx, ei, vi}
+  end
+
+  # `h[k]` used in place within a statement (`h[k] << x`, `h[k].x = 5`):
+  # the value in the hash itself, lent for reading and, if the hash may
+  # change, for writing, as `Array#[]` lends an element (SPEC §4, Q16). A
+  # missing key panics (R0108).
+  def hash_place!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), own ltargs : Array(Lty), span : Diagnostics::Span) : Place
+    look = hash_lookup!(fid, recv, args, ltargs, nilable: false, span: span)
+    base = look[0]
+    p = base.field(look[2]).index(look[1]).field(look[3])
+    p.writable = !base.lent || base.writable
+    p.lent = true
+    p
+  end
+
+  # `d[i]` used in place within a statement: the element in the deque's
+  # slot itself, lent for writing as `hash_place!` lends a value. Nil when
+  # `T` is a union other than the slot's (`Int64 | String`), which is read
+  # as a copy: changes through it stay E0307.
+  def deque_place!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), own ltargs : Array(Lty), ty : Hir::Ty, span : Diagnostics::Span) : Place?
+    t = lo_instance_owner(fid, "Deque's intrinsics are instance methods")
+    bi = lo_field_index(t, "buf", "Deque has @buf")
+    rty = bty!(ty)
+    # A union `T` without nil isn't one member of the slot's union.
+    nil_t = Ty::Prim(Prim::Nil)
+    case rty
+    in Ty::Union(ms)
+      return nil if !ms.includes?(nil_t)
+    else
+      nil
+    end
+    base = place_or_temp!(recv)
+    buf = base.field(bi)
+    elem = Ty::Prim(Prim::Nil)
+    case place_ty(buf)
+    in Ty::Array(e) then elem = e.value.clone
+    else
+      panic("Deque's @buf is an array")
+    end
+    members = [] of Ty
+    case elem
+    in Ty::Union(ms2) then members = ms2.clone
+    else
+      panic("a slot is a union with nil")
+    end
+    member = members.index(rty)
+    arg = lo_arg!(args, 0, Use::Borrow, "an index")
+    i64_ty = Ty::Prim(Prim::Int64)
+    slot = temp!(i64_ty)
+    callee = Callee::Check
+    if !@b.check
+      find = lo_method(t, "slot_at")
+      callee = Callee::Fn(instance!(find, ltargs))
+    end
+    push!(Statement::Assign(Place.local(slot), Rvalue::Call(callee, [Operand::Ref(base.clone), arg])), span)
+    p = buf.index(slot)
+    if rty != elem
+      if k = member
+        # The slot must hold an element (a bug in std/alloc/deque.rn
+        # otherwise), as `deque_element!` checks.
+        bool_ty = Ty::Prim(Prim::Bool)
+        is = temp!(bool_ty)
+        push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(p.clone), [k])), span)
+        yes = new_block!(span)
+        no = new_block!(span)
+        set_term!(Terminator::If(Operand::Copy(Place.local(is)), yes, no), span)
+        switch_to!(no)
+        push!(Statement::Panic(Operand::Const(Const::Str("a Deque's slot for an element is empty (a bug in std/alloc/deque.rn)"))), span)
+        set_term!(Terminator::Unreachable, span)
+        switch_to!(yes)
+        p = p.field(k)
+      end
+    end
+    p.writable = !base.lent || base.writable
+    p.lent = true
+    p
+  end
+
+  # The type an instance method belongs to (Rust's `let Owner::Instance(t)
+  # = f.owner else { unreachable!(...) }`).
+  private def lo_instance_owner(fid : Hir::FuncId, what : String) : Hir::TypeId
+    case @hir.funcs[fid.index].owner
+    in Hir::Owner::Instance(t) then return Hir::TypeId.new(t.index)
+    else
+    end
+    panic(what)
+  end
+
+  # The first method named `name` of type `t` (Rust's
+  # `hir.ty(t).methods[name][0]`).
+  private def lo_method(t : Hir::TypeId, name : String) : Hir::FuncId
+    if fs = @hir.types[t.index].methods[name]?
+      return fs[0]
+    end
+    panic("no method #{name}")
+  end
+
+  # The index of type `t`'s field named `name`.
+  private def lo_field_index(t : Hir::TypeId, name : String, what : String) : Int64
+    i = 0
+    while i < @hir.types[t.index].fields.size
+      return i if @hir.types[t.index].fields[i].name == name
+      i += 1
+    end
+    panic(what)
+  end
+
+  # `Deque`'s intrinsics (std/alloc/deque.rn). The deque is a ring of `T?`
+  # slots, nil when free. `d[i]` and `d[i]?` find element `i`'s slot with
+  # the deque's own `slot_at` and `find_slot` methods, then lend the
+  # element there as `Array#[]` lends one: remembering the deque (E0313)
+  # and refusing changes through it (E0307). `[]` reads the `T` inside the
+  # slot. `take_slot!(slot)` moves the `T` out of a slot, leaving nil.
+  # `d.each` without a block is a `DequeIterator` holding a lent copy of
+  # the deque, as `Array#each` makes an `ArrayIterator`.
+  def deque_op!(fid : Hir::FuncId, recv : Hir::Expr, args : Array(Hir::Expr?), own ltargs : Array(Lty), ty : Hir::Ty, span : Diagnostics::Span) : Val
+    t = lo_instance_owner(fid, "Deque's intrinsics are instance methods")
+    fname = @hir.funcs[fid.index].name.clone
+    base = place_or_temp!(recv)
+    if fname == "each"
+      chain_lend!(base, span)
+      sid = -1_i64
+      case bty!(ty)
+      in Ty::Struct(s) then sid = s
+      else
+        panic("DequeIterator is a struct")
+      end
+      ops = [Operand::Ref(base), Operand::Const(Const::Int(Hir::I128.from_i64(0), Prim::Int64))]
+      return temp_of!(Rvalue::Struct(sid, ops), ty, span)
+    end
+    bi = lo_field_index(t, "buf", "Deque has @buf")
+    buf = base.field(bi)
+    elem = Ty::Prim(Prim::Nil)
+    case place_ty(buf)
+    in Ty::Array(e) then elem = e.value.clone
+    else
+      panic("Deque's @buf is an array")
+    end
+    members = [] of Ty
+    case elem
+    in Ty::Union(ms) then members = ms.clone
+    else
+      panic("a slot is a union with nil")
+    end
+    rty = bty!(ty)
+    arg = lo_arg!(args, 0, Use::Borrow, "an index")
+    i64_ty = Ty::Prim(Prim::Int64)
+    slot = temp!(i64_ty)
+    if fname == "take_slot!"
+      push!(Statement::Assign(Place.local(slot), Rvalue::Use(arg)), span)
+      push!(Statement::CheckIndex(Operand::Ref(buf.clone), Operand::Copy(Place.local(slot))), span)
+      nil_ty = Ty::Prim(Prim::Nil)
+      nil_at = members.index(nil_ty)
+      nil_member = 0_i64
+      if n = nil_at
+        nil_member = n
+      else
+        panic("a slot can be nil")
+      end
+      nil_op = Operand::Const(Const::Nil)
+      empty = temp!(Program.same(elem))
+      push!(Statement::Assign(Place.local(empty), Rvalue::Variant(Program.same(elem), nil_member, nil_op)), span)
+      s = temp!(Program.same(elem))
+      push!(Statement::Assign(Place.local(s), Rvalue::Call(Callee::Replace, [Operand::RefMut(buf.index(slot)), Operand::Move(Place.local(empty), span)])), span)
+      if rty == elem
+        return Val::Place(Place.local(s))
+      end
+      return deque_element!(s, members, rty, nil, span)
+    end
+    nilable = false
+    if fname == "[]"
+      nilable = false
+    elsif fname == "[]?"
+      nilable = true
+    else
+      panic("unknown Deque intrinsic #{fname}")
+    end
+    callee = Callee::Check
+    if !@b.check
+      find = lo_method(t, nilable ? "find_slot" : "slot_at")
+      callee = Callee::Fn(instance!(find, ltargs))
+    end
+    push!(Statement::Assign(Place.local(slot), Rvalue::Call(callee, [Operand::Ref(base.clone), arg])), span)
+    rv = Rvalue::Index(Operand::Ref(buf), Operand::Copy(Place.local(slot)), nilable, nil)
+    # `[]?`'s `T?` is the slot's type; so is `[]`'s `T` when it includes
+    # nil (an `Int64?`).
+    whole = nilable || rty == elem
+    # The slot, lent (a shallow copy that's never dropped), from the deque
+    # as a whole: it can't change while the element is used.
+    sty = whole ? rty.clone : Program.same(elem)
+    s = add_local!(LocalDecl.new(source: base.clone, ty: sty, kind: LocalKind::Lent))
+    push!(Statement::Assign(Place.local(s), rv), span)
+    p = Place.local(s)
+    if !whole
+      case deque_element!(s, members, rty, base, span)
+      in Val::Place(x) then p = x.clone
+      in Val::Const then panic("an element is a place")
+      end
+    end
+    p.lent = true
+    p.writable = false
+    Val::Place(p)
+  end
+
+  # The `T` in deque slot `s` (a `T?` whose members are `members`), for
+  # `Deque#[]` (lent from `lent_from`) or `take_slot!` (nil: moved out of
+  # `s`, which the caller owns). The slot must hold an element: a nil one
+  # would be a bug in std/alloc/deque.rn, and reading it as a `T` unsafe,
+  # so it panics.
+  def deque_element!(s : Local, members : Array(Ty), own rty : Ty, lent_from : Place?, span : Diagnostics::Span) : Val
+    if k = members.index(rty)
+      # `T` is one member of the slot's union: it's read in place.
+      lo_check_slot!(s, [k], span)
+      return Val::Place(Place.local(s).field(k))
+    end
+    targets = [] of Ty
+    case rty
+    in Ty::Union(ms) then targets = ms.clone
+    else
+      panic("a deque's element type is a member of its slot's")
+    end
+    # `T` is a union itself (`Int64 | String`): the member the slot holds,
+    # as a `T`.
+    pairs = [] of {Int64, Int64}
+    j = 0
+    while j < targets.size
+      if i = members.index(targets[j])
+        pairs << {i, j.to_i64}
+      else
+        panic("each of T's members is one of T?'s")
+      end
+      j += 1
+    end
+    lo_check_slot!(s, pairs.map { |pr| pr[0] }, span)
+    # A copy-type `T` (`Int64 | Float64`) is built from copies of the
+    # slot's bytes, independent of the deque, so it isn't lent: the deque
+    # may change while it's used, as an `Array`'s copy-type element
+    # (`d.push!(d[0])`).
+    from : Place? = nil
+    if lf = lent_from
+      from = lf.clone if !is_copy(rty)
+    end
+    lent = !from.nil?
+    r = Local.new(0)
+    if f = from
+      r = add_local!(LocalDecl.new(source: f.clone, ty: Program.same(rty), kind: LocalKind::Lent))
+    else
+      r = temp!(Program.same(rty))
+    end
+    join = new_block!(span)
+    n = 0
+    while n < pairs.size
+      i = pairs[n][0]
+      jj = pairs[n][1]
+      has_next = n + 1 < pairs.size
+      nxt = BlockId.new(0)
+      if has_next
+        nxt = new_block!(span)
+        bool_ty = Ty::Prim(Prim::Bool)
+        is = temp!(bool_ty)
+        push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(Place.local(s)), [i])), span)
+        here = new_block!(span)
+        set_term!(Terminator::If(Operand::Copy(Place.local(is)), here, nxt), span)
+        switch_to!(here)
+      end
+      part = Place.local(s).field(i)
+      op = Operand::Copy(part.clone)
+      if is_copy(targets[jj])
+        op = Operand::Copy(part)
+      elsif lent
+        op = Operand::Ref(part)
+      else
+        op = Operand::Move(part, span)
+      end
+      push!(Statement::Assign(Place.local(r), Rvalue::Variant(Program.same(rty), jj, op)), span)
+      set_term!(Terminator::Goto(join), span)
+      switch_to!(nxt) if has_next
+      n += 1
+    end
+    switch_to!(join)
+    Val::Place(Place.local(r))
+  end
+
+  # `deque_element`'s `check`: panics unless slot `s` holds one of the
+  # members `k`, and goes on where it does.
+  private def lo_check_slot!(s : Local, own k : Array(Int64), span : Diagnostics::Span) : Nil
+    bool_ty = Ty::Prim(Prim::Bool)
+    is = temp!(bool_ty)
+    push!(Statement::Assign(Place.local(is), Rvalue::IsMember(Operand::Ref(Place.local(s)), k)), span)
+    yes = new_block!(span)
+    no = new_block!(span)
+    set_term!(Terminator::If(Operand::Copy(Place.local(is)), yes, no), span)
+    switch_to!(no)
+    push!(Statement::Panic(Operand::Const(Const::Str("a Deque's slot for an element is empty (a bug in std/alloc/deque.rn)"))), span)
+    set_term!(Terminator::Unreachable, span)
+    switch_to!(yes)
+  end
+
+  # The type of an operand: a constant's, or its place's.
+  def place_ty_of_operand(op : Operand) : Ty
+    case op
+    in Operand::Const(c)
+      case c
+      in Const::Int(_, p) then return Ty::Prim(p)
+      in Const::Float(_, p) then return Ty::Prim(p)
+      in Const::Bool then return Ty::Prim(Prim::Bool)
+      in Const::Char then return Ty::Prim(Prim::Char)
+      in Const::Nil then return Ty::Prim(Prim::Nil)
+      in Const::Str then return Ty::Prim(Prim::String)
+      in Const::DevBuild then return Ty::Prim(Prim::Bool)
+      end
+    else
+    end
+    if p = op.place
+      return place_ty(p)
+    end
+    panic("place")
+  end
+end

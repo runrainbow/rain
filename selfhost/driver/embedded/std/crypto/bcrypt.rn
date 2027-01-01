@@ -1,0 +1,268 @@
+require "./error"
+require "./eksblowfish"
+require "./secret"
+
+# Passwords hashed with bcrypt (Provos and Mazières, "A Future-Adaptable
+# Password Scheme", 1999), to store instead of the password itself.
+# `Bcrypt::Password` is what most programs want: it makes a hash and checks
+# a password against one. This type is the computation under it.
+#
+# The cost says how much work a hash is: 2^cost rounds, so one more doubles
+# the time for you and for whoever steals the hashes. 10 is the least OWASP
+# advises; take as much as a login may take (11, the default, is about 80
+# ms on a 2026 laptop, and 31 is a day). It keeps its thread busy all that
+# time, so limit how many logins run at once.
+#
+# bcrypt reads 72 bytes and no more. A longer password is refused, since cut
+# to 72 it would match every other that starts the same; don't hash a name
+# or an id together with a password for the same reason. A password's bytes
+# are followed by a zero byte and repeated to fill the 72, so of passwords
+# that hold zero bytes themselves some are the same to bcrypt: "a\0a" and
+# "a". Text people type holds none; for bytes, hash their hex.
+#
+# OWASP puts Argon2id and scrypt, which Rain doesn't have yet, before
+# bcrypt, and PBKDF2 (`Pkcs5`) where FIPS 140 is asked for.
+#
+# ```rain
+# require "crypto"
+#
+# hash = Crypto::Bcrypt.hash_secret("correct horse", cost: 4)
+# hash.is_a?(String) && hash.starts_with?("$2a$04$") # => true
+# ```
+struct Bcrypt
+  # The cost when none is given.
+  DEFAULT_COST = 11_i64
+  # The costs bcrypt has.
+  COST_RANGE = 4_i64..31_i64
+  # How many bytes a key may have (`from_bytes`). A password may also be
+  # empty: its zero byte makes a key of one.
+  PASSWORD_RANGE = 1_i64..72_i64
+  # A salt's size in bytes.
+  SALT_SIZE = 16_i64
+
+  # A hash's text shows the salt in 22 characters, and in 31 the digest's
+  # first 23 bytes of 24.
+  private SALT_TEXT_SIZE = 22
+  private DIGEST_TEXT_SIZE = 31
+  private STORED_DIGEST_SIZE = 23
+
+  # What bcrypt encrypts, 64 times over: "OrpheanBeholderScryDoubt", as six
+  # numbers.
+  private MESSAGE = [0x4f727068_u32, 0x65616e42_u32, 0x65686f6c_u32, 0x64657253_u32, 0x63727944_u32, 0x6f756274_u32]
+
+  # The 64 characters of bcrypt's base64, which isn't the usual one.
+  private ALPHABET = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+  # The 16 bytes of salt.
+  getter salt : Array(UInt8)
+  # The cost.
+  getter cost : Int64
+  # The 24 bytes bcrypt computes; `to_s` shows 23.
+  getter digest : Array(UInt8)
+
+  # Made by the `from_` methods, which check what they're given.
+  private new
+
+  # The hash of a password with a new random salt, as the 60 characters to
+  # store. A `CryptoError` for a cost outside 4 to 31 or a password over 72
+  # bytes.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # a = Crypto::Bcrypt.hash_secret("correct horse", cost: 4)
+  # b = Crypto::Bcrypt.hash_secret("correct horse", cost: 4)
+  # a.is_a?(String) && a.size == 60 # => true
+  # a.is_a?(String) && b.is_a?(String) && a != b # => true
+  # Crypto::Bcrypt.hash_secret("x" * 73, cost: 4).is_a?(Crypto::CryptoError) # => true
+  # ```
+  def self.hash_secret(password : String, cost : Int64 = DEFAULT_COST) : String | CryptoError
+    hash = try Bcrypt.from_password(password, Random.secure_bytes(SALT_SIZE), cost)
+    hash.to_s
+  end
+
+  # The hash of a password with a salt given as text: the 22 characters a
+  # hash shows after its cost. For checking a hash, `Password` does this; a
+  # new one needs a new salt (`hash_secret`).
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # hash = Crypto::Bcrypt.from_salt("U*U", "CCCCCCCCCCCCCCCCCCCCC.", cost: 5)
+  # hash.is_a?(Crypto::Bcrypt) && hash.to_s == "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW" # => true
+  # ```
+  def self.from_salt(password : String, salt : String, cost : Int64 = DEFAULT_COST) : Bcrypt | CryptoError
+    # Text of any other size becomes no salt at all, which `from_password`
+    # refuses once it has looked at the cost.
+    bytes = salt.bytesize == SALT_TEXT_SIZE ? Bcrypt.decode(salt, SALT_SIZE) : nil
+    Bcrypt.from_password(password, bytes || [] of UInt8, cost)
+  end
+
+  # The hash of a password with a salt of 16 bytes.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # salt = Random.secure_bytes(Crypto::Bcrypt::SALT_SIZE)
+  # a = Crypto::Bcrypt.from_password("correct horse", salt, cost: 4)
+  # b = Crypto::Bcrypt.from_password("correct horse", salt, cost: 4)
+  # a.is_a?(Crypto::Bcrypt) && b.is_a?(Crypto::Bcrypt) && a.digest == b.digest # => true
+  # ```
+  def self.from_password(password : String, salt : Array(UInt8), cost : Int64 = DEFAULT_COST) : Bcrypt | CryptoError
+    # The zero byte after the password counts too, but for one of 72
+    # bytes, which has no room for it.
+    size = password.bytesize
+    size += 1 if size != PASSWORD_RANGE.end
+    refused = Bcrypt.refusal(cost, salt.size, size)
+    return refused if refused.is_a?(CryptoError)
+    key = [] of UInt8
+    key.resize!(size, 0_u8)
+    held = Secret.new(key)
+    at = 0
+    password.each_byte do |byte|
+      held.bytes[at] = byte
+      at += 1
+    end
+    Bcrypt.compute(held.bytes, salt, cost)
+  end
+
+  # The hash of a key as it is, 1 to 72 bytes: no zero byte is added, so
+  # it's another hash than `from_password`'s. For formats that say so, and
+  # test vectors. The key is the caller's to wipe.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # salt = Random.secure_bytes(Crypto::Bcrypt::SALT_SIZE)
+  # a = Crypto::Bcrypt.from_password("hi", salt, cost: 4)
+  # b = Crypto::Bcrypt.from_bytes([104_u8, 105_u8, 0_u8], salt, cost: 4)
+  # a.is_a?(Crypto::Bcrypt) && b.is_a?(Crypto::Bcrypt) && a.digest == b.digest # => true
+  # Crypto::Bcrypt.from_bytes([] of UInt8, salt, cost: 4).is_a?(Crypto::CryptoError) # => true
+  # ```
+  def self.from_bytes(key : Array(UInt8), salt : Array(UInt8), cost : Int64 = DEFAULT_COST) : Bcrypt | CryptoError
+    refused = Bcrypt.refusal(cost, salt.size, key.size)
+    return refused if refused.is_a?(CryptoError)
+    Bcrypt.compute(key, salt, cost)
+  end
+
+  # The hash as the 60 characters to store: `$2a$`, the cost, the salt and
+  # 23 bytes of the digest.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # hash = Crypto::Bcrypt.from_salt("", "CCCCCCCCCCCCCCCCCCCCC.", cost: 5)
+  # hash.is_a?(Crypto::Bcrypt) && hash.to_s == "$2a$05$CCCCCCCCCCCCCCCCCCCCC.7uG0VCzI2bS7j6ymqJi9CdcdxiRTWNy" # => true
+  # ```
+  def to_s : String
+    "$2a$#{Bcrypt.two_digits(@cost)}$#{Bcrypt.encode(@salt)}#{Bcrypt.encode(@digest[0, STORED_DIGEST_SIZE])}"
+  end
+
+  # The same as `to_s`.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # hash = Crypto::Bcrypt.from_salt("", "CCCCCCCCCCCCCCCCCCCCC.", cost: 5)
+  # hash.is_a?(Crypto::Bcrypt) && hash.inspect == hash.to_s # => true
+  # ```
+  def inspect : String = to_s
+
+  # Bytes in bcrypt's base64: the alphabet `./A-Za-z0-9` and no padding.
+  # `Base64` can't read it.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # Crypto::Bcrypt.encode([0_u8, 16_u8, 131_u8]) # => "./AB"
+  # Crypto::Bcrypt.encode([255_u8]) # => "9u"
+  # ```
+  def self.encode(data : Array(UInt8)) : String
+    text = [] of UInt8
+    # The bits read that no character has shown yet: fewer than 6 of them
+    # after each byte.
+    bits = 0
+    held = 0
+    data.each do |byte|
+      bits = ((bits << 8) | byte.to_i64) & 0xFFFF
+      held += 8
+      while held >= 6
+        held -= 6
+        text << ALPHABET.byte_at((bits >> held) & 63)
+      end
+    end
+    text << ALPHABET.byte_at((bits << (6 - held)) & 63) if held > 0
+    String.from_bytes(text)
+  end
+
+  # The first `count` bytes that text in bcrypt's base64 holds. Nil if it's
+  # too short for them, if `count` is negative, or if any of its characters
+  # isn't of the alphabet. Bits left over in the last character needed are
+  # ignored, as elsewhere: some old hashes have them.
+  #
+  # ```rain
+  # require "crypto"
+  #
+  # Crypto::Bcrypt.decode("./AB", 3) == [0_u8, 16_u8, 131_u8] # => true
+  # Crypto::Bcrypt.decode("./AB", 4).nil? # => true
+  # Crypto::Bcrypt.decode("./A=", 2).nil? # => true
+  # ```
+  def self.decode(text : String, count : Int64) : Array(UInt8)?
+    # Text holds fewer bytes than it has characters, so past this no `count`
+    # is too big to reckon with.
+    return nil if count < 0 || count > text.bytesize
+    data = [] of UInt8
+    bits = 0
+    held = 0
+    good = true
+    text.each_byte do |character|
+      value = Bcrypt.value_of(character)
+      good = false if value < 0
+      bits = ((bits << 6) | value) & 0xFFFF
+      held += 6
+      if held >= 8
+        held -= 8
+        data << ((bits >> held) & 255).to_u8 if data.size < count
+      end
+    end
+    good && data.size == count ? data : nil
+  end
+
+  # A cost as a hash shows it: `05`.
+  private(drop) def self.two_digits(cost : Int64) : String = cost.to_s.rjust(2, '0')
+
+  # What a character of the alphabet stands for, or -1.
+  private def self.value_of(character : UInt8) : Int64
+    case character
+    when 46_u8..47_u8 then character.to_i64 - 46
+    when 65_u8..90_u8 then character.to_i64 - 65 + 2
+    when 97_u8..122_u8 then character.to_i64 - 97 + 28
+    when 48_u8..57_u8 then character.to_i64 - 48 + 54
+    else
+      -1
+    end
+  end
+
+  # Why bcrypt can't be computed with these, or nil if it can.
+  private def self.refusal(cost : Int64, salt_size : Int64, key_size : Int64) : CryptoError?
+    return CryptoError.new("Invalid cost") unless COST_RANGE.includes?(cost)
+    return CryptoError.new("Invalid salt size") if salt_size != SALT_SIZE
+    return CryptoError.new("Invalid password size") unless PASSWORD_RANGE.includes?(key_size)
+    nil
+  end
+
+  # bcrypt itself, for arguments `refusal` has passed.
+  private def self.compute(key : Array(UInt8), salt : Array(UInt8), cost : Int64) : Bcrypt
+    cipher = Eksblowfish.set_up(key, salt, cost)
+    digest = [] of UInt8
+    (MESSAGE.size // 2).times do |i|
+      left = MESSAGE[2 * i]
+      right = MESSAGE[2 * i + 1]
+      64.times { left, right = cipher.encrypt(left, right) }
+      [left, right].each do |word|
+        [24_u32, 16_u32, 8_u32, 0_u32].each { |shift| digest << ((word >> shift) & 255_u32).to_u8 }
+      end
+    end
+    Bcrypt.new(salt.clone, cost, digest)
+  end
+end

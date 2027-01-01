@@ -1,0 +1,1843 @@
+# Saving and loading checked bodies (crates/hir/src/codec.rs), so a build
+# can load a clean function's body from `rain check`'s cache instead of
+# checking it again,
+# and a program can load a dependency's bodies from
+# its interface file (docs/interfaces.md).
+#
+# A body is saved with its spans relative to its definition
+# (diagnostics' `SpanCodec`), a table of the names of the types,
+# functions, constants and generic parameters it refers to, and a table
+# of the interned types it uses (unions, generic instances and proc
+# types), whose ids depend on the order types were met in. So a body
+# saved by one program loads into another that numbers things
+# differently: another project requiring the same drop, with its drops
+# in another order. Loading looks each name up in today's program and
+# interns the table's types, in dependency order; the body is read with
+# each saved id replaced by today's. A union whose members come out in
+# another order has the positions the body names its members by (`case
+# ... in`, a scope's failing members) renumbered.
+#
+# Loading treats the bytes as untrusted: anything that doesn't fit
+# today's program (a name it lacks, a union that isn't one, a span
+# outside the definition, a tree nested too deeply) fails the load, and
+# the caller checks the function from source instead.
+#
+# How the port differs from the Rust file:
+# - Rust keeps the ids met while saving (`Saving`) and today's ids while
+#   loading (`Loading`) in thread-locals that the `Serialize` and
+#   `Deserialize` impls of `TypeId`, `FuncId`, `ConstId`, `ParamId` and
+#   `Ty` read. Here a `BodyWriter` carries its `Saving` and a
+#   `BodyReader` its `Loading`, and they write and read a body field by
+#   field in the order serde's derives do (`Body`, `LocalDef`, `Expr`,
+#   `ExprKind`, `BlockArg`, `KeptBy`, `CopyFix` in program.rs). An
+#   inactive `Saving` (Rust's `None`) writes ids as they are.
+# - `NameIndex`'s maps from a name to an id hold -1 where Rust holds
+#   `None` (a name two things share); `refresh`, `encode` and `decode`
+#   change the index, so they're `refresh!`, `encode!` and `decode!`.
+# - Rust's `refs_of` is generic over what it writes; here it's
+#   `Refs.of_body` and `Refs.of_expr`.
+# - `renumber_members` rebuilds the expressions it renumbers
+#   (`Expr#map_children!`), since a part a pattern binds can't be changed
+#   in place.
+
+require "diagnostics"
+require "./program"
+require "./sorted_map"
+require "./postcard"
+require "syntax"
+
+# How a generic parameter is named in a saved body: by what declares it.
+#
+# ```rain
+# ParamName::Func("app|f/1", 0) < ParamName::Requires("app|f/1", 0) # => true
+# ```
+@[Derive(Eq, Hash, Compare, Clone)]
+enum ParamName
+  include Comparable(ParamName)
+
+  # A type's parameter (`4294967295`, Rust's `u32::MAX`: an interface's
+  # `Self`).
+  Type(owner : String, index : Int64)
+  # A function's own `forall` parameter.
+  Func(owner : String, index : Int64)
+  # The parameter holding what a method requires of its owner's `i`th
+  # requirement (`Program#requires`).
+  Requires(owner : String, index : Int64)
+end
+
+# The interned types a saved body uses, each defined by the types it's
+# made of (which come earlier in the table, or aren't interned).
+@[Derive(Clone)]
+private enum TableEntry
+  Union(id : Int64, members : Array(Ty))
+  App(id : Int64, head : TypeId, args : Array(Ty))
+  Proc(id : Int64, type : ProcTy)
+end
+
+# The names a saved body refers to, by kind: what the indices it saved
+# in place of ids stand for.
+@[Derive(Clone)]
+private struct Names
+  property types : Array(String) = [] of String
+  property funcs : Array(String) = [] of String
+  property consts : Array(String) = [] of String
+  property params : Array(ParamName) = [] of ParamName
+end
+
+# Ids met while saving, each given the next index of its kind. Inactive,
+# ids are written as they are (Rust's `SAVING` holding `None`).
+#
+# ```rain
+# s = Saving.new(active: true)
+# s.type_index!(7) # => 0
+# s.type_index!(3) # => 1
+# s.type_index!(7) # => 0
+# ```
+@[Derive(Clone)]
+struct Saving
+  # Whether a body is being saved.
+  property active : Bool = false
+  # Type ids met, to their index.
+  property types : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Function ids met, to their index.
+  property funcs : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Constant ids met, to their index.
+  property consts : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Parameter ids met, to their index.
+  property params : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Unions met.
+  property unions : SortedSet(Int64) = SortedSet(Int64).new
+  # Generic instances met.
+  property apps : SortedSet(Int64) = SortedSet(Int64).new
+  # Proc types met.
+  property procs : SortedSet(Int64) = SortedSet(Int64).new
+
+  # The index of type `id`, given the next one if it's new.
+  def type_index!(id : Int64) : Int64 = Saving.index_in(mut @types, id)
+
+  # The index of function `id`.
+  def func_index!(id : Int64) : Int64 = Saving.index_in(mut @funcs, id)
+
+  # The index of constant `id`.
+  def const_index!(id : Int64) : Int64 = Saving.index_in(mut @consts, id)
+
+  # The index of parameter `id`.
+  def param_index!(id : Int64) : Int64 = Saving.index_in(mut @params, id)
+
+  private def self.index_in(mut m : SortedMap(Int64, Int64), id : Int64) : Int64
+    if v = m[id]?
+      return v
+    end
+    n = m.size
+    m[id] = n
+    n
+  end
+end
+
+# Saved indices and ids to today's, while loading a body. Inactive, ids
+# are read as they are (Rust's `LOADING` holding `None`).
+@[Derive(Clone)]
+struct Loading
+  # Whether a body is being loaded.
+  property active : Bool = false
+  # Today's type for each saved index.
+  property types : Array(TypeId) = [] of TypeId
+  # Today's function for each saved index.
+  property funcs : Array(FuncId) = [] of FuncId
+  # Today's constant for each saved index.
+  property consts : Array(ConstId) = [] of ConstId
+  # Today's parameter for each saved index.
+  property params : Array(ParamId) = [] of ParamId
+  # Saved union ids to today's.
+  property unions : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Saved generic instance ids to today's.
+  property apps : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Saved proc type ids to today's.
+  property procs : SortedMap(Int64, Int64) = SortedMap(Int64, Int64).new
+  # Whether the table is being read: interned ids stay as saved.
+  property table : Bool = false
+end
+
+# Writes a checked body as serde's derives and codec.rs's `Serialize`
+# impls do, noting ids in its `Saving`.
+struct BodyWriter
+  # Where the bytes go.
+  property w : PostcardWriter
+  # The ids met.
+  property sv : Saving
+
+  # The bytes written so far, and a fresh writer (no span mode) for what
+  # comes next.
+  def restart! : Array(UInt8)
+    old = @w.bytes.clone
+    @w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    old
+  end
+
+  # A `TypeId`: its index in the name table while saving.
+  def type_id!(t : TypeId) : Nil
+    @w.u32!(@sv.active ? @sv.type_index!(t.index) : t.index)
+  end
+
+  private def func_id!(f : FuncId) : Nil
+    @w.u32!(@sv.active ? @sv.func_index!(f.index) : f.index)
+  end
+
+  private def const_id!(c : ConstId) : Nil
+    @w.u32!(@sv.active ? @sv.const_index!(c.index) : c.index)
+  end
+
+  private def param_id!(p : ParamId) : Nil
+    @w.u32!(@sv.active ? @sv.param_index!(p.index) : p.index)
+  end
+
+  # A `Ty`, as Rust's `RawTy`: interned ids as they are, named ones
+  # through the name table.
+  def ty!(t : Ty) : Nil
+    if @sv.active
+      case t
+      in Union(u) then @sv.unions.add!(u.index)
+      in App(a) then @sv.apps.add!(a.index)
+      in Proc(p) then @sv.procs.add!(p.index)
+      else
+        nil
+      end
+    end
+    case t
+    in Named(id)
+      @w.variant!(0)
+      type_id!(id)
+    in Union(u)
+      @w.variant!(1)
+      @w.u32!(u.index)
+    in Param(p)
+      @w.variant!(2)
+      param_id!(p)
+    in App(a)
+      @w.variant!(3)
+      @w.u32!(a.index)
+    in Proc(p)
+      @w.variant!(4)
+      @w.u32!(p.index)
+    in Error then @w.variant!(5)
+    in Never then @w.variant!(6)
+    in Int(v)
+      @w.variant!(7)
+      @w.i64!(v)
+    end
+  end
+
+  # Types, as a sequence.
+  def tys!(ts : Array(Ty)) : Nil
+    @w.len!(ts.size)
+    ts.each { |t| ty!(t) }
+  end
+
+  # A checked body: its locals, its code, where it exits.
+  def body!(b : Body) : Nil
+    @w.len!(b.locals.size)
+    b.locals.each do |l|
+      @w.str!(l.name)
+      ty!(l.ty)
+      @w.span!(l.span)
+      @w.bool!(l.binding)
+      @w.bool!(l.pattern)
+    end
+    expr!(b.expr)
+    @w.span!(b.exit)
+    if c = b.contracts
+      @w.some!
+      contracts!(c)
+    else
+      @w.none!
+    end
+  end
+
+  # A checked contract.
+  private def contracts!(c : Contracts) : Nil
+    @w.len!(c.expects.size)
+    c.expects.each { |g| clauses!(g) }
+    @w.len!(c.olds.size)
+    c.olds.each do |o|
+      @w.u32!(o[0].index)
+      expr!(o[1])
+    end
+    if r = c.result
+      @w.some!
+      @w.u32!(r.index)
+    else
+      @w.none!
+    end
+    clauses!(c.ensures)
+    if i = c.invariant
+      @w.some!
+      func_id!(i)
+    else
+      @w.none!
+    end
+  end
+
+  private def clauses!(cs : Array(Clause)) : Nil
+    @w.len!(cs.size)
+    cs.each do |c|
+      case c.kind
+      in Expects then @w.variant!(0)
+      in Ensures then @w.variant!(1)
+      in Invariant then @w.variant!(2)
+      end
+      @w.bool!(c.dev)
+      expr!(c.cond)
+      @w.str!(c.report)
+      @w.span!(c.span)
+    end
+  end
+
+  # An expression: its kind, its type, its span.
+  def expr!(e : Expr) : Nil
+    kind!(e.kind)
+    ty!(e.ty)
+    @w.span!(e.span)
+  end
+
+  private def exprs!(es : Array(Expr)) : Nil
+    @w.len!(es.size)
+    es.each { |e| expr!(e) }
+  end
+
+  private def opt_box!(e : Box(Expr)?) : Nil
+    if x = e
+      @w.some!
+      expr!(x.value)
+    else
+      @w.none!
+    end
+  end
+
+  private def locals!(ls : Array(LocalId)) : Nil
+    @w.len!(ls.size)
+    ls.each { |l| @w.u32!(l.index) }
+  end
+
+  private def uses!(us : Array(BlockUse)) : Nil
+    @w.len!(us.size)
+    us.each do |u|
+      case u
+      in Read then @w.variant!(0)
+      in Offered then @w.variant!(1)
+      in Mut then @w.variant!(2)
+      end
+    end
+  end
+
+  private def range!(r : {Int64, Int64}) : Nil
+    @w.u32!(r[0])
+    @w.u32!(r[1])
+  end
+
+  private def usizes!(ns : Array(Int64)) : Nil
+    @w.len!(ns.size)
+    ns.each { |n| @w.usize!(n) }
+  end
+
+  private def kind!(k : ExprKind) : Nil
+    case k
+    in Int(v)
+      @w.variant!(0)
+      @w.i128!(v)
+    in Float(v)
+      @w.variant!(1)
+      @w.f64!(v)
+    in Bool(v)
+      @w.variant!(2)
+      @w.bool!(v)
+    in Char(c)
+      @w.variant!(3)
+      @w.char!(c)
+    in Nil then @w.variant!(4)
+    in Str(s)
+      @w.variant!(5)
+      @w.str!(s)
+    in Interp(parts)
+      @w.variant!(6)
+      exprs!(parts)
+    in Local(l)
+      @w.variant!(7)
+      @w.u32!(l.index)
+    in Assign(l, value)
+      @w.variant!(8)
+      @w.u32!(l.index)
+      expr!(value.value)
+    in SelfRef then @w.variant!(9)
+    in Field(recv, index)
+      @w.variant!(10)
+      expr!(recv.value)
+      @w.usize!(index)
+    in SetField(recv, index, value)
+      @w.variant!(11)
+      expr!(recv.value)
+      @w.usize!(index)
+      expr!(value.value)
+    in Call(func, recv, args, targs, block)
+      @w.variant!(12)
+      func_id!(func)
+      opt_box!(recv)
+      @w.len!(args.size)
+      args.each do |a|
+        if x = a
+          @w.some!
+          expr!(x)
+        else
+          @w.none!
+        end
+      end
+      tys!(targs)
+      if b = block
+        @w.some!
+        locals!(b.value.params)
+        uses!(b.value.uses)
+        expr!(b.value.body)
+        @w.span!(b.value.span)
+      else
+        @w.none!
+      end
+    in Yield(args, muts)
+      @w.variant!(13)
+      exprs!(args)
+      @w.bools!(muts)
+    in Puts(value)
+      @w.variant!(14)
+      opt_box!(value)
+    in Assert(cond)
+      @w.variant!(15)
+      expr!(cond.value)
+    in Panic(message)
+      @w.variant!(16)
+      expr!(message.value)
+    in AssertEq(cond, actual, expected, quote)
+      @w.variant!(17)
+      expr!(cond.value)
+      expr!(actual.value)
+      expr!(expected.value)
+      @w.bool!(quote)
+    in Const(c)
+      @w.variant!(18)
+      const_id!(c)
+    in IntParam(p)
+      @w.variant!(19)
+      param_id!(p)
+    in ArrayLit(elems)
+      @w.variant!(20)
+      exprs!(elems)
+    in Convert(value)
+      @w.variant!(21)
+      expr!(value.value)
+    in Dyn(value)
+      @w.variant!(22)
+      expr!(value.value)
+    in Proc(params, uses, captures, locals, body, kept_by, copy_fix)
+      @w.variant!(23)
+      locals!(params)
+      uses!(uses)
+      locals!(captures)
+      range!(locals)
+      expr!(body.value)
+      if kb = kept_by
+        @w.some!
+        kept_by!(kb)
+      else
+        @w.none!
+      end
+      if cf = copy_fix
+        @w.some!
+        copy_fix!(cf)
+      else
+        @w.none!
+      end
+    in Super(call)
+      @w.variant!(24)
+      expr!(call.value)
+    in Arena(arena, body)
+      @w.variant!(25)
+      opt_box!(arena)
+      expr!(body.value)
+    in Scope(timeout, parallel, scope, body, status, failed, errs)
+      @w.variant!(26)
+      opt_box!(timeout)
+      @w.bool!(parallel)
+      @w.u32!(scope.index)
+      expr!(body.value)
+      @w.u32!(status.index)
+      @w.len!(failed.size)
+      failed.each do |f|
+        if l = f
+          @w.some!
+          @w.u32!(l.index)
+        else
+          @w.none!
+        end
+      end
+      usizes!(errs)
+    in Spawn(scope, parallel, site, args, params, captures, locals, body, errs)
+      @w.variant!(27)
+      @w.u32!(scope.index)
+      @w.bool!(parallel)
+      @w.usize!(site)
+      exprs!(args)
+      locals!(params)
+      locals!(captures)
+      range!(locals)
+      expr!(body.value)
+      usizes!(errs)
+    in ParMap(array, param, captures, locals, body)
+      @w.variant!(28)
+      expr!(array.value)
+      @w.u32!(param.index)
+      locals!(captures)
+      range!(locals)
+      expr!(body.value)
+    in Detach(captures, locals, body)
+      @w.variant!(29)
+      locals!(captures)
+      range!(locals)
+      expr!(body.value)
+    in PointerOf(l)
+      @w.variant!(30)
+      @w.u32!(l.index)
+    in ArrayPointer(array)
+      @w.variant!(31)
+      expr!(array.value)
+    in SizeOf(t)
+      @w.variant!(32)
+      ty!(t)
+    in Wait(fiber)
+      @w.variant!(33)
+      expr!(fiber.value)
+    in Join(fiber)
+      @w.variant!(34)
+      expr!(fiber.value)
+    in ProcCall(recv, args, catching)
+      @w.variant!(35)
+      expr!(recv.value)
+      exprs!(args)
+      @w.bool!(catching)
+    in IsMember(value, members)
+      @w.variant!(36)
+      expr!(value.value)
+      usizes!(members)
+    in If(cond, then_expr, els)
+      @w.variant!(37)
+      expr!(cond.value)
+      expr!(then_expr.value)
+      opt_box!(els)
+    in While(cond, body)
+      @w.variant!(38)
+      expr!(cond.value)
+      expr!(body.value)
+    in Block(stmts)
+      @w.variant!(39)
+      exprs!(stmts)
+    in And(lhs, rhs)
+      @w.variant!(40)
+      expr!(lhs.value)
+      expr!(rhs.value)
+    in Or(lhs, rhs)
+      @w.variant!(41)
+      expr!(lhs.value)
+      expr!(rhs.value)
+    in Not(value)
+      @w.variant!(42)
+      expr!(value.value)
+    in Return(value)
+      @w.variant!(43)
+      opt_box!(value)
+    in Break(value, block)
+      @w.variant!(44)
+      opt_box!(value)
+      @w.bool!(block)
+    in Next(value, block)
+      @w.variant!(45)
+      opt_box!(value)
+      @w.bool!(block)
+    in Error then @w.variant!(46)
+    end
+  end
+
+  private def kept_by!(k : KeptBy) : Nil
+    if c = k.call
+      @w.some!
+      @w.str!(c[0])
+      @w.str!(c[1])
+    else
+      @w.none!
+    end
+    if v = k.var
+      @w.some!
+      @w.str!(v)
+    else
+      @w.none!
+    end
+    @w.bool!(k.block)
+  end
+
+  private def copy_fix!(c : CopyFix) : Nil
+    @w.span!(c.at)
+    @w.str!(c.indent)
+    @w.len!(c.mentions.size)
+    c.mentions.each do |m|
+      @w.str!(m[0])
+      @w.len!(m[1].size)
+      m[1].each { |s| @w.span!(s) }
+    end
+  end
+
+  # The table's entries (Rust's `TableEntry`'s derived `Serialize`).
+  def entries!(es : Array(TableEntry)) : Nil
+    @w.len!(es.size)
+    es.each do |e|
+      case e
+      in Union(id, members)
+        @w.variant!(0)
+        @w.u32!(id)
+        tys!(members)
+      in App(id, head, args)
+        @w.variant!(1)
+        @w.u32!(id)
+        type_id!(head)
+        tys!(args)
+      in Proc(id, t)
+        @w.variant!(2)
+        @w.u32!(id)
+        tys!(t.params)
+        @w.bools!(t.muts)
+        ty!(t.ret)
+      end
+    end
+  end
+end
+
+# Reads a checked body as `BodyWriter` writes it, mapping saved ids to
+# today's through its `Loading`.
+struct BodyReader
+  # The input.
+  property r : PostcardReader
+  # Today's ids.
+  property l : Loading
+
+  private def missing : PostcardError = PostcardReader.error("a name missing from today's program")
+
+  # A `TypeId`, mapped to today's while loading.
+  def type_id! : TypeId | PostcardError
+    raw = try @r.u32!
+    return TypeId.new(raw) if !@l.active
+    return missing if raw >= @l.types.size
+    @l.types[raw]
+  end
+
+  private def func_id! : FuncId | PostcardError
+    raw = try @r.u32!
+    return FuncId.new(raw) if !@l.active
+    return missing if raw >= @l.funcs.size
+    @l.funcs[raw]
+  end
+
+  private def const_id! : ConstId | PostcardError
+    raw = try @r.u32!
+    return ConstId.new(raw) if !@l.active
+    return missing if raw >= @l.consts.size
+    @l.consts[raw]
+  end
+
+  private def param_id! : ParamId | PostcardError
+    raw = try @r.u32!
+    return ParamId.new(raw) if !@l.active
+    return missing if raw >= @l.params.size
+    @l.params[raw]
+  end
+
+  # An interned id: today's while a body (not the table) is loaded.
+  private def interned(m : SortedMap(Int64, Int64), id : Int64) : Int64 | PostcardError
+    return id if !@l.active || @l.table
+    if v = m[id]?
+      return v
+    end
+    PostcardReader.error("an interned type missing from the table")
+  end
+
+  # A `Ty` (Rust's `RawTy`, then today's ids).
+  def ty! : Ty | PostcardError
+    v = try @r.variant!
+    case v
+    when 0 then Ty::Named(try type_id!)
+    when 1
+      u = try @r.u32!
+      Ty::Union(UnionId.new(try interned(@l.unions, u)))
+    when 2 then Ty::Param(try param_id!)
+    when 3
+      a = try @r.u32!
+      Ty::App(AppId.new(try interned(@l.apps, a)))
+    when 4
+      p = try @r.u32!
+      Ty::Proc(ProcId.new(try interned(@l.procs, p)))
+    when 5 then Ty::Error
+    when 6 then Ty::Never
+    when 7 then Ty::Int(try @r.i64!)
+    else
+      PostcardReader.error("an enum variant past the last")
+    end
+  end
+
+  # Types, as a sequence.
+  def tys! : Array(Ty) | PostcardError
+    n = try @r.len!
+    out = [] of Ty
+    i = 0
+    while i < n
+      out << (try ty!)
+      i += 1
+    end
+    out
+  end
+
+  # A checked body.
+  def body! : Body | PostcardError
+    n = try @r.len!
+    locals = [] of LocalDef
+    i = 0
+    while i < n
+      name = try @r.str!
+      ty = try ty!
+      span = try @r.span!
+      binding = try @r.bool!
+      pattern = try @r.bool!
+      locals << LocalDef.new(name: name, ty: ty, span: span, binding: binding, pattern: pattern)
+      i += 1
+    end
+    expr = try expr!
+    exit = try @r.span!
+    contracts : Contracts? = nil
+    contracts = try contracts! if try @r.option!
+    Body.new(locals: locals, expr: expr, exit: exit, contracts: contracts)
+  end
+
+  # A checked contract.
+  private def contracts! : Contracts | PostcardError
+    out = Contracts.new
+    n = try @r.len!
+    i = 0
+    while i < n
+      out.expects << try clauses!
+      i += 1
+    end
+    n = try @r.len!
+    i = 0
+    while i < n
+      l = try local!
+      e = try expr!
+      out.olds << {l, e}
+      i += 1
+    end
+    out.result = try local! if try @r.option!
+    out.ensures = try clauses!
+    out.invariant = try func_id! if try @r.option!
+    out
+  end
+
+  private def clauses! : Array(Clause) | PostcardError
+    n = try @r.len!
+    out = [] of Clause
+    i = 0
+    while i < n
+      v = try @r.variant!
+      kind = Syntax::ClauseKind::Expects
+      if v == 1
+        kind = Syntax::ClauseKind::Ensures
+      elsif v == 2
+        kind = Syntax::ClauseKind::Invariant
+      elsif v != 0
+        return PostcardReader.error("no such clause")
+      end
+      dev = try @r.bool!
+      cond = try expr!
+      report = try @r.str!
+      span = try @r.span!
+      out << Clause.new(kind: kind, dev: dev, cond: cond, report: report, span: span)
+      i += 1
+    end
+    out
+  end
+
+  # An expression, one level deeper (codec.rs's `ExprDe`).
+  def expr! : Expr | PostcardError
+    try @r.nest!
+    kind = try kind!
+    ty = try ty!
+    span = try @r.span!
+    @r.unnest!
+    Expr.new(kind: kind, ty: ty, span: span)
+  end
+
+  private def box! : Box(Expr) | PostcardError
+    e = try expr!
+    Box.new(e)
+  end
+
+  private def opt_box! : Box(Expr)? | PostcardError
+    return nil if !(try @r.option!)
+    try box!
+  end
+
+  private def exprs! : Array(Expr) | PostcardError
+    n = try @r.len!
+    out = [] of Expr
+    i = 0
+    while i < n
+      out << (try expr!)
+      i += 1
+    end
+    out
+  end
+
+  private def local! : LocalId | PostcardError
+    i = try @r.u32!
+    LocalId.new(i)
+  end
+
+  private def locals! : Array(LocalId) | PostcardError
+    n = try @r.len!
+    out = [] of LocalId
+    i = 0
+    while i < n
+      out << (try local!)
+      i += 1
+    end
+    out
+  end
+
+  private def range! : {Int64, Int64} | PostcardError
+    a = try @r.u32!
+    b = try @r.u32!
+    {a, b}
+  end
+
+  private def usizes! : Array(Int64) | PostcardError
+    n = try @r.len!
+    out = [] of Int64
+    i = 0
+    while i < n
+      out << (try @r.usize!)
+      i += 1
+    end
+    out
+  end
+
+  private def kind! : ExprKind | PostcardError
+    v = try @r.variant!
+    case v
+    when 0 then ExprKind::Int(try @r.i128!)
+    when 1 then ExprKind::Float(try @r.f64!)
+    when 2 then ExprKind::Bool(try @r.bool!)
+    when 3 then ExprKind::Char(try @r.char!)
+    when 4 then ExprKind::Nil
+    when 5 then ExprKind::Str(try @r.str!)
+    when 6 then ExprKind::Interp(try exprs!)
+    when 7 then ExprKind::Local(try local!)
+    when 8
+      l = try local!
+      ExprKind::Assign(l, try box!)
+    when 9 then ExprKind::SelfRef
+    when 10
+      recv = try box!
+      ExprKind::Field(recv, try @r.usize!)
+    when 11
+      recv = try box!
+      index = try @r.usize!
+      ExprKind::SetField(recv, index, try box!)
+    when 12 then call!
+    when 13
+      ys = try exprs!
+      ymuts = try @r.bools!
+      return PostcardReader.error("a `yield` with too few `mut` marks") if ymuts.size != ys.size
+      ExprKind::Yield(ys, ymuts)
+    when 14 then ExprKind::Puts(try opt_box!)
+    when 15 then ExprKind::Assert(try box!)
+    when 16 then ExprKind::Panic(try box!)
+    when 17
+      cond = try box!
+      actual = try box!
+      expected = try box!
+      ExprKind::AssertEq(cond, actual, expected, try @r.bool!)
+    when 18 then ExprKind::Const(try const_id!)
+    when 19 then ExprKind::IntParam(try param_id!)
+    when 20 then ExprKind::ArrayLit(try exprs!)
+    when 21 then ExprKind::Convert(try box!)
+    when 22 then ExprKind::Dyn(try box!)
+    when 23 then proc!
+    when 24 then ExprKind::Super(try box!)
+    when 25
+      arena = try opt_box!
+      ExprKind::Arena(arena, try box!)
+    when 26 then scope!
+    when 27 then spawn!
+    when 28
+      array = try box!
+      param = try local!
+      captures = try locals!
+      locals = try range!
+      ExprKind::ParMap(array, param, captures, locals, try box!)
+    when 29
+      captures = try locals!
+      locals = try range!
+      ExprKind::Detach(captures, locals, try box!)
+    when 30 then ExprKind::PointerOf(try local!)
+    when 31 then ExprKind::ArrayPointer(try box!)
+    when 32 then ExprKind::SizeOf(try ty!)
+    when 33 then ExprKind::Wait(try box!)
+    when 34 then ExprKind::Join(try box!)
+    when 35
+      recv = try box!
+      args = try exprs!
+      ExprKind::ProcCall(recv, args, try @r.bool!)
+    when 36
+      value = try box!
+      ExprKind::IsMember(value, try usizes!)
+    when 37
+      cond = try box!
+      then_expr = try box!
+      ExprKind::If(cond, then_expr, try opt_box!)
+    when 38
+      cond = try box!
+      ExprKind::While(cond, try box!)
+    when 39 then ExprKind::Block(try exprs!)
+    when 40
+      lhs = try box!
+      ExprKind::And(lhs, try box!)
+    when 41
+      lhs = try box!
+      ExprKind::Or(lhs, try box!)
+    when 42 then ExprKind::Not(try box!)
+    when 43 then ExprKind::Return(try opt_box!)
+    when 44
+      bvalue = try opt_box!
+      ExprKind::Break(bvalue, try @r.bool!)
+    when 45
+      nvalue = try opt_box!
+      ExprKind::Next(nvalue, try @r.bool!)
+    when 46 then ExprKind::Error
+    else
+      PostcardReader.error("an enum variant past the last")
+    end
+  end
+
+  private def call! : ExprKind | PostcardError
+    func = try func_id!
+    recv = try opt_box!
+    n = try @r.len!
+    args = [] of Expr?
+    i = 0
+    while i < n
+      if try @r.option!
+        args << (try expr!)
+      else
+        args << nil
+      end
+      i += 1
+    end
+    targs = try tys!
+    block : Box(BlockArg)? = nil
+    if try @r.option!
+      params = try locals!
+      uses = try uses!(params.size)
+      body = try expr!
+      span = try @r.span!
+      block = Box.new(BlockArg.new(params: params, uses: uses, body: body, span: span))
+    end
+    ExprKind::Call(func, recv, args, targs, block)
+  end
+
+  # How `n` parameters may use what they're lent.
+  private def uses!(n : Int64) : Array(BlockUse) | PostcardError
+    out = [] of BlockUse
+    return PostcardReader.error("a use for each parameter") if (try @r.len!) != n
+    while out.size < n
+      case try @r.variant!
+      when 0 then out << BlockUse::Read
+      when 1 then out << BlockUse::Offered
+      when 2 then out << BlockUse::Mut
+      else
+        return PostcardReader.error("an enum variant past the last")
+      end
+    end
+    out
+  end
+
+  private def proc! : ExprKind | PostcardError
+    params = try locals!
+    uses = try uses!(params.size)
+    captures = try locals!
+    locals = try range!
+    body = try box!
+    kept_by : KeptBy? = nil
+    if try @r.option!
+      call : {String, String}? = nil
+      if try @r.option!
+        a = try @r.str!
+        call = {a, try @r.str!}
+      end
+      var : String? = nil
+      var = try @r.str! if try @r.option!
+      kept_by = KeptBy.new(call: call, var: var, block: try @r.bool!)
+    end
+    copy_fix : CopyFix? = nil
+    if try @r.option!
+      at = try @r.span!
+      indent = try @r.str!
+      n = try @r.len!
+      mentions = [] of {String, Array(Diagnostics::Span)}
+      i = 0
+      while i < n
+        name = try @r.str!
+        k = try @r.len!
+        spans = [] of Diagnostics::Span
+        j = 0
+        while j < k
+          spans << (try @r.span!)
+          j += 1
+        end
+        mentions << {name, spans}
+        i += 1
+      end
+      copy_fix = CopyFix.new(at: at, indent: indent, mentions: mentions)
+    end
+    ExprKind::Proc(params, uses, captures, locals, body, kept_by, copy_fix)
+  end
+
+  private def scope! : ExprKind | PostcardError
+    timeout = try opt_box!
+    parallel = try @r.bool!
+    scope = try local!
+    body = try box!
+    status = try local!
+    n = try @r.len!
+    failed = [] of LocalId?
+    i = 0
+    while i < n
+      if try @r.option!
+        failed << (try local!)
+      else
+        failed << nil
+      end
+      i += 1
+    end
+    ExprKind::Scope(timeout, parallel, scope, body, status, failed, try usizes!)
+  end
+
+  private def spawn! : ExprKind | PostcardError
+    scope = try local!
+    parallel = try @r.bool!
+    site = try @r.usize!
+    args = try exprs!
+    params = try locals!
+    captures = try locals!
+    locals = try range!
+    body = try box!
+    ExprKind::Spawn(scope, parallel, site, args, params, captures, locals, body, try usizes!)
+  end
+
+  # The table's entries.
+  def entries! : Array(TableEntry) | PostcardError
+    n = try @r.len!
+    out = [] of TableEntry
+    i = 0
+    while i < n
+      v = try @r.variant!
+      id = try @r.u32!
+      if v == 0
+        out << TableEntry::Union(id, try tys!)
+      elsif v == 1
+        head = try type_id!
+        out << TableEntry::App(id, head, try tys!)
+      elsif v == 2
+        params = try tys!
+        muts = try @r.bools!
+        return PostcardReader.error("a `mut` mark for each parameter") if muts.size != params.size
+        out << TableEntry::Proc(id, ProcTy.new(params: params, muts: muts, ret: try ty!))
+      else
+        return PostcardReader.error("an enum variant past the last")
+      end
+      i += 1
+    end
+    out
+  end
+end
+
+# The table of interned types a body uses, built with the types they're
+# made of first (Rust's `visit` in `NameIndex::encode`).
+private struct TableBuilder
+  property unions : SortedSet(Int64) = SortedSet(Int64).new
+  property apps : SortedSet(Int64) = SortedSet(Int64).new
+  property procs : SortedSet(Int64) = SortedSet(Int64).new
+  property out : Array(TableEntry) = [] of TableEntry
+
+  def visit!(prog : Program, t : Ty) : Nil
+    case t
+    in Union(u)
+      if @unions.add!(u.index)
+        ms = prog.unions[u.index].clone
+        ms.each { |m| visit!(prog, m) }
+        @out << TableEntry::Union(u.index, ms)
+      end
+    in App(a)
+      if @apps.add!(a.index)
+        head = prog.apps[a.index][0]
+        args = prog.apps[a.index][1].clone
+        args.each { |x| visit!(prog, x) }
+        @out << TableEntry::App(a.index, head, args)
+      end
+    in Proc(p)
+      if @procs.add!(p.index)
+        pt = prog.procs[p.index].clone
+        pt.params.each { |x| visit!(prog, x) }
+        visit!(prog, pt.ret)
+        @out << TableEntry::Proc(p.index, pt)
+      end
+    else
+      nil
+    end
+  end
+end
+
+# Names for the types, functions, constants and generic parameters of a
+# program, both ways, made once and kept while the program only grows
+# (`refresh!`). Names that two things share name neither.
+#
+# ```rain
+# idx = NameIndex.new
+# idx.encode!(Program.new, FuncId.new(0), Diagnostics::Span.at(0, 0)).nil? # => true
+# ```
+struct NameIndex
+  # How many types, functions, constants and parameters it has named.
+  getter lens : Array(Int64) = [0_i64, 0_i64, 0_i64, 0_i64]
+  getter type_names : Array(String?) = [] of String?
+  getter func_names : Array(String?) = [] of String?
+  getter const_names : Array(String?) = [] of String?
+  getter param_names : Array(ParamName?) = [] of ParamName?
+  # Each name's type, function, constant or parameter: the index, or -1
+  # when two share the name (Rust's `None`).
+  getter types : SortedMap(String, Int64) = SortedMap(String, Int64).new
+  getter funcs : SortedMap(String, Int64) = SortedMap(String, Int64).new
+  getter consts : SortedMap(String, Int64) = SortedMap(String, Int64).new
+  getter params : SortedMap(ParamName, Int64) = SortedMap(ParamName, Int64).new
+
+  # Rust's `unique`: `v` under `k`, or -1 once two differ.
+  private def self.unique(mut m : SortedMap(String, Int64), own k : String, v : Int64) : Nil
+    if old = m[k]?
+      m[k] = -1 if old != v
+    else
+      m[k] = v
+    end
+  end
+
+  private def self.unique_param(mut m : SortedMap(ParamName, Int64), own k : ParamName, v : Int64) : Nil
+    if old = m[k]?
+      m[k] = -1 if old != v
+    else
+      m[k] = v
+    end
+  end
+
+  # Makes the index again if `prog` gained types, functions, constants
+  # or parameters since it was made.
+  def refresh!(prog : Program) : Nil
+    lens = [prog.types.size, prog.funcs.size, prog.consts.size, prog.params.size]
+    return if lens == @lens
+    # Only what was added since: existing types, functions, constants
+    # and parameters keep their names (checking bodies only adds
+    # functions, default thunks, and interned types).
+    if lens[0] < @lens[0] || lens[1] < @lens[1] || lens[2] < @lens[2] || lens[3] < @param_names.size
+      @lens = [0_i64, 0_i64, 0_i64, 0_i64]
+      @type_names = [] of String?
+      @func_names = [] of String?
+      @const_names = [] of String?
+      @param_names = [] of ParamName?
+      @types = SortedMap(String, Int64).new
+      @funcs = SortedMap(String, Int64).new
+      @consts = SortedMap(String, Int64).new
+      @params = SortedMap(ParamName, Int64).new
+    end
+    t0 = @lens[0]
+    f0 = @lens[1]
+    c0 = @lens[2]
+    @lens = lens
+    i = t0
+    while i < prog.types.size
+      d = prog.types[i].drop
+      if d >= 0 && d < prog.drops.size
+        n = "#{prog.drops[d]}|#{prog.types[i].name}"
+        NameIndex.unique(mut @types, n, i)
+        @type_names << n
+      else
+        @type_names << nil
+      end
+      i += 1
+    end
+    i = f0
+    while i < prog.funcs.size
+      d = prog.funcs[i].drop
+      if d >= 0 && d < prog.drops.size
+        n = prog.func_key(FuncId.new(i))
+        NameIndex.unique(mut @funcs, n, i)
+        @func_names << n
+      else
+        @func_names << nil
+      end
+      i += 1
+    end
+    i = c0
+    while i < prog.consts.size
+      d = prog.consts[i].drop
+      if d >= 0 && d < prog.drops.size
+        n = "#{prog.drops[d]}|#{prog.consts[i].name}"
+        NameIndex.unique(mut @consts, n, i)
+        @const_names << n
+      else
+        @const_names << nil
+      end
+      i += 1
+    end
+    # A parameter is named by what declares it first: its type, else the
+    # first function listing it (a default's thunk in a generic type
+    # lists the type's parameters again, and keeps their names).
+    # Parameters are all made while declarations are collected, so only
+    # what was added since needs looking at.
+    while @param_names.size < prog.params.size
+      @param_names << nil
+    end
+    named = [] of {Int64, ParamName}
+    i = t0
+    while i < prog.types.size
+      tn_opt = @type_names[i].clone
+      if tn = tn_opt
+        if s = prog.types[i].self_param
+          name_param!(s.index, ParamName::Type(tn, 4294967295_i64), mut named)
+        end
+        k = 0
+        while k < prog.types[i].params.size
+          name_param!(prog.types[i].params[k].index, ParamName::Type(tn, k), mut named)
+          k += 1
+        end
+      end
+      i += 1
+    end
+    i = f0
+    while i < prog.funcs.size
+      req = prog.requires[FuncId.new(i)]?
+      if !prog.funcs[i].type_params.empty? || !req.nil?
+        fname_opt = @func_names[i].clone
+        if fname = fname_opt
+          k = 0
+          while k < prog.funcs[i].type_params.size
+            name_param!(prog.funcs[i].type_params[k].index, ParamName::Func(fname, k), mut named)
+            k += 1
+          end
+          if rs = req
+            k = 0
+            while k < rs.size
+              name_param!(rs[k][1].index, ParamName::Requires(fname, k), mut named)
+              k += 1
+            end
+          end
+        end
+      end
+      i += 1
+    end
+    named.each { |pn| NameIndex.unique_param(mut @params, pn[1].clone, pn[0]) }
+  end
+
+  # Rust's `name_param` closure: names parameter `p` `n` if it has no
+  # name yet.
+  private def name_param!(p : Int64, own n : ParamName, mut named : Array({Int64, ParamName})) : Nil
+    if p >= 0 && p < @param_names.size && @param_names[p].nil?
+      @param_names[p] = n.clone
+      named << {p, n}
+    end
+  end
+
+  # Function `f`'s checked body, saved: nil if it has none, a span in it
+  # lies outside its definition `def_span`, or it refers to something
+  # without a name of its own.
+  def encode!(prog : Program, f : FuncId, def_span : Diagnostics::Span) : Array(UInt8)?
+    return nil if f.index < 0 || f.index >= prog.funcs.size
+    case prog.funcs[f.index].body
+    in Code(body)
+      refresh!(prog)
+      return encode_code(prog, body, def_span)
+    else
+      return nil
+    end
+  end
+
+  private def encode_code(prog : Program, body : Body, def_span : Diagnostics::Span) : Array(UInt8)?
+    bw = BodyWriter.new(w: PostcardWriter.new(spans: Diagnostics::SpanCodec.saving(def_span)), sv: Saving.new(active: true))
+    bw.body!(body)
+    return nil if bw.w.spans.outside
+    body_bytes = bw.restart!
+    # The table: every interned type the body uses, with the types
+    # they're made of first.
+    tb = TableBuilder.new
+    bw.sv.unions.items.each { |u| tb.visit!(prog, Ty::Union(UnionId.new(u))) }
+    bw.sv.apps.items.each { |a| tb.visit!(prog, Ty::App(AppId.new(a))) }
+    bw.sv.procs.items.each { |p| tb.visit!(prog, Ty::Proc(ProcId.new(p))) }
+    bw.entries!(tb.out)
+    table = bw.restart!
+    # The names, by the index each id was given.
+    types = NameIndex.names_of(bw.sv.types, @type_names)
+    funcs = NameIndex.names_of(bw.sv.funcs, @func_names)
+    consts = NameIndex.names_of(bw.sv.consts, @const_names)
+    params = NameIndex.param_names_of(bw.sv.params, @param_names)
+    return nil if types.nil? || funcs.nil? || consts.nil? || params.nil?
+    w = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    ts = types
+    return nil if ts.any? { |n| @types[n]? == -1 }
+    w.len!(ts.size)
+    ts.each { |n| w.str!(n) }
+    fs = funcs
+    return nil if fs.any? { |n| @funcs[n]? == -1 }
+    w.len!(fs.size)
+    fs.each { |n| w.str!(n) }
+    cs = consts
+    return nil if cs.any? { |n| @consts[n]? == -1 }
+    w.len!(cs.size)
+    cs.each { |n| w.str!(n) }
+    ps = params
+    # A name two things share can't be loaded back as either.
+    return nil if ps.any? { |n| @params[n]? == -1 }
+    w.len!(ps.size)
+    ps.each { |n| NameIndex.write_param_name(mut w, n) }
+    out = PostcardWriter.new(spans: Diagnostics::SpanCodec.unset)
+    out.byte_array!(w.bytes)
+    out.byte_array!(table)
+    out.byte_array!(body_bytes)
+    out.bytes.clone
+  end
+
+  private def self.write_param_name(mut w : PostcardWriter, n : ParamName) : Nil
+    case n
+    in Type(owner, index)
+      w.variant!(0)
+      w.str!(owner)
+      w.u32!(index)
+    in Func(owner, index)
+      w.variant!(1)
+      w.str!(owner)
+      w.u32!(index)
+    in Requires(owner, index)
+      w.variant!(2)
+      w.str!(owner)
+      w.u32!(index)
+    end
+  end
+
+  private def self.read_param_name(mut r : PostcardReader) : ParamName | PostcardError
+    v = try r.variant!
+    owner = try r.str!
+    index = try r.u32!
+    return ParamName::Type(owner, index) if v == 0
+    return ParamName::Func(owner, index) if v == 1
+    return ParamName::Requires(owner, index) if v == 2
+    PostcardReader.error("an enum variant past the last")
+  end
+
+  # Rust's `names_of`: the name of each id met, by its index; nil if one
+  # has none.
+  private def self.names_of(m : SortedMap(Int64, Int64), known : Array(String?)) : Array(String)?
+    out = [] of String
+    m.size.times { out << "" }
+    k = 0
+    while k < m.size
+      id = m.keys[k]
+      return nil if id >= known.size
+      if n = known[id]
+        out[m.values[k]] = n
+      else
+        return nil
+      end
+      k += 1
+    end
+    out
+  end
+
+  private def self.param_names_of(m : SortedMap(Int64, Int64), known : Array(ParamName?)) : Array(ParamName)?
+    out = [] of ParamName
+    m.size.times { out << ParamName::Type("", 0) }
+    k = 0
+    while k < m.size
+      id = m.keys[k]
+      return nil if id >= known.size
+      if n = known[id]
+        out[m.values[k]] = n.clone
+      else
+        return nil
+      end
+      k += 1
+    end
+    out
+  end
+
+  private def self.read_names(bytes : Array(UInt8)) : Names | PostcardError
+    r = PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.unset)
+    types = try NameIndex.read_strs(mut r)
+    funcs = try NameIndex.read_strs(mut r)
+    consts = try NameIndex.read_strs(mut r)
+    n = try r.len!
+    params = [] of ParamName
+    i = 0
+    while i < n
+      params << (try NameIndex.read_param_name(mut r))
+      i += 1
+    end
+    Names.new(types: types, funcs: funcs, consts: consts, params: params)
+  end
+
+  private def self.read_strs(mut r : PostcardReader) : Array(String) | PostcardError
+    n = try r.len!
+    out = [] of String
+    i = 0
+    while i < n
+      out << (try r.str!)
+      i += 1
+    end
+    out
+  end
+
+  # The three parts of a saved body: names, table, body.
+  private def self.read_parts(bytes : Array(UInt8)) : {Array(UInt8), Array(UInt8), Array(UInt8)} | PostcardError
+    r = PostcardReader.new(bytes: bytes.clone, spans: Diagnostics::SpanCodec.unset)
+    a = try r.byte_array!
+    b = try r.byte_array!
+    c = try r.byte_array!
+    {a, b, c}
+  end
+
+  # A body saved by `encode!`, for the function whose definition is at
+  # `def_span` today. Interns the types it uses into `prog`. Nil if it
+  # can't be loaded into `prog`; the function is then checked.
+  def decode!(mut prog : Program, bytes : Array(UInt8), def_span : Diagnostics::Span) : Body?
+    parts = NameIndex.read_parts(bytes)
+    return nil if parts.is_a?(PostcardError)
+    names = NameIndex.read_names(parts[0])
+    return nil if names.is_a?(PostcardError)
+    refresh!(prog)
+    l = Loading.new(active: true, table: true)
+    names.types.each do |n|
+      v = @types[n]?
+      return nil if v.nil? || v == -1
+      x = v
+      l.types << TypeId.new(x)
+    end
+    names.funcs.each do |n|
+      v = @funcs[n]?
+      return nil if v.nil? || v == -1
+      x = v
+      l.funcs << FuncId.new(x)
+    end
+    names.consts.each do |n|
+      v = @consts[n]?
+      return nil if v.nil? || v == -1
+      x = v
+      l.consts << ConstId.new(x)
+    end
+    names.params.each do |n|
+      v = @params[n]?
+      return nil if v.nil? || v == -1
+      x = v
+      l.params << ParamId.new(x)
+    end
+    # The table: named types through the names, interned ids as saved.
+    tr = BodyReader.new(r: PostcardReader.new(bytes: parts[1].clone, spans: Diagnostics::SpanCodec.unset), l: l)
+    entries = tr.entries!
+    return nil if entries.is_a?(PostcardError)
+    l = tr.l.clone
+    # How each union's members were numbered when saved, where today's
+    # order differs: saved position to today's.
+    renumber = SortedMap(Int64, Array(Int64)).new
+    n_types = prog.types.size
+    n_params = prog.params.size
+    entries.each do |e|
+      case e
+      in Union(old, ms)
+        today = NameIndex.today_all(ms, l, n_types, n_params)
+        return nil if today.nil?
+        tms = today
+        u = prog.union_of!(tms)
+        uid = -1
+        case u
+        in Union(x) then uid = x.index
+        else
+          nil
+        end
+        return nil if uid < 0
+        perm = NameIndex.permutation(prog.unions[uid], tms)
+        return nil if perm.is_a?(PostcardError)
+        if pp = perm
+          renumber[uid] = pp
+        end
+        l.unions[old] = uid
+      in App(old, head, args)
+        return nil if head.index >= prog.types.size
+        today = NameIndex.today_all(args, l, n_types, n_params)
+        return nil if today.nil?
+        targs = today
+        a = prog.app!(head, targs)
+        aid = -1
+        case a
+        in App(x) then aid = x.index
+        else
+          nil
+        end
+        return nil if aid < 0
+        l.apps[old] = aid
+      in Proc(old, t)
+        today = NameIndex.today_all(t.params, l, n_types, n_params)
+        return nil if today.nil?
+        rt = NameIndex.today(t.ret, l, n_types, n_params)
+        return nil if rt.nil?
+        tps = today
+        rr = rt
+        p = prog.proc_of!(tps, rr, t.muts.clone)
+        pid = -1
+        case p
+        in Proc(x) then pid = x.index
+        else
+          nil
+        end
+        return nil if pid < 0
+        l.procs[old] = pid
+      end
+    end
+    l.table = false
+    br = BodyReader.new(r: PostcardReader.new(bytes: parts[2].clone, spans: Diagnostics::SpanCodec.loading(def_span)), l: l)
+    loaded = br.body!
+    return nil if loaded.is_a?(PostcardError)
+    return nil if !NameIndex.valid(prog, loaded)
+    return loaded if renumber.empty?
+    contracts : Contracts? = nil
+    if c = loaded.contracts
+      k = c.clone
+      k.expects = k.expects.map { |g| NameIndex.renumbered_clauses(g, renumber) }
+      k.olds = k.olds.map { |o| {o[0], NameIndex.renumbered(o[1], renumber)} }
+      k.ensures = NameIndex.renumbered_clauses(k.ensures, renumber)
+      contracts = k
+    end
+    Body.new(locals: loaded.locals.clone, expr: NameIndex.renumbered(loaded.expr, renumber), exit: loaded.exit, contracts: contracts)
+  end
+
+  # Where today's union `now` has each of the saved members `saved`: nil
+  # when the order is the same, an error when they aren't the same
+  # members.
+  private def self.permutation(now : Array(Ty), saved : Array(Ty)) : Array(Int64)? | PostcardError
+    return nil if now == saved
+    # The same members in another order (another program numbers types
+    # differently): renumber.
+    return PostcardReader.error("another union") if now.size != saved.size
+    perm = [] of Int64
+    saved.each do |m|
+      at = now.index(m)
+      return PostcardReader.error("another union") if at.nil?
+      x = at
+      perm << x
+    end
+    perm
+  end
+
+  # A type of the table as today's program numbers it (Rust's `today`).
+  private def self.today(t : Ty, l : Loading, n_types : Int64, n_params : Int64) : Ty?
+    case t
+    in Union(u)
+      if v = l.unions[u.index]?
+        return Ty::Union(UnionId.new(v))
+      end
+      return nil
+    in App(a)
+      if v = l.apps[a.index]?
+        return Ty::App(AppId.new(v))
+      end
+      return nil
+    in Proc(p)
+      if v = l.procs[p.index]?
+        return Ty::Proc(ProcId.new(v))
+      end
+      return nil
+    in Named(id)
+      return nil if id.index >= n_types
+      return t
+    in Param(p)
+      return nil if p.index >= n_params
+      return t
+    else
+      return t
+    end
+  end
+
+  private def self.today_all(ts : Array(Ty), l : Loading, n_types : Int64, n_params : Int64) : Array(Ty)?
+    out = [] of Ty
+    ts.each do |t|
+      x = NameIndex.today(t, l, n_types, n_params)
+      return nil if x.nil?
+      y = x
+      out << y
+    end
+    out
+  end
+
+  # Whether every id a loaded body uses is one of today's program's: a
+  # crafted file mustn't make the checker index past its tables.
+  #
+  # ```rain
+  # p = Program.new
+  # e = Expr.new(kind: ExprKind::Local(LocalId.new(0)), ty: Ty::Never, span: Diagnostics::Span.at(0, 0))
+  # NameIndex.valid(p, Body.new(expr: e, exit: Diagnostics::Span.at(0, 0))) # => false
+  # ```
+  def self.valid(prog : Program, body : Body) : Bool
+    n = body.locals.size
+    if c = body.contracts
+      return false if !c.exprs.all? { |e| NameIndex.expr_ok(prog, e, n) }
+      return false if !c.olds.all? { |o| o[0].index < n }
+      if r = c.result
+        return false if r.index >= n
+      end
+      if i = c.invariant
+        return false if i.index >= prog.funcs.size
+      end
+    end
+    body.locals.all? { |l| NameIndex.ty_ok(prog, l.ty) } && NameIndex.expr_ok(prog, body.expr, n)
+  end
+
+  private def self.ty_ok(prog : Program, t : Ty) : Bool
+    case t
+    in Named(id) then id.index < prog.types.size
+    in Union(u) then u.index < prog.unions.size
+    in Param(p) then p.index < prog.params.size
+    in App(a) then a.index < prog.apps.size
+    in Proc(p) then p.index < prog.procs.size
+    in Error then true
+    in Never then true
+    in Int then true
+    end
+  end
+
+  private def self.locals_ok(ls : Array(LocalId), n : Int64) : Bool = ls.all? { |l| l.index < n }
+
+  private def self.range_ok(r : {Int64, Int64}, n : Int64) : Bool = r[0] <= r[1] && r[1] <= n
+
+  # A union's (or enum's) member `i` is reached as its field `i`.
+  private def self.field_ok(prog : Program, recv : Expr, index : Int64) : Bool
+    return false if !NameIndex.ty_ok(prog, recv.ty)
+    return index < prog.union_members(recv.ty).size if prog.is_union(recv.ty)
+    if h = prog.head(recv.ty)
+      return index < prog.types[h[0].index].fields.size
+    end
+    true
+  end
+
+  private def self.own_ok(prog : Program, e : Expr, n : Int64) : Bool
+    case e.kind
+    in Local(l) then l.index < n
+    in Assign(l, _) then l.index < n
+    in PointerOf(l) then l.index < n
+    in Const(c) then c.index < prog.consts.size
+    in Call(func, _, _, targs, block)
+      return false if func.index >= prog.funcs.size
+      return false if !targs.all? { |t| NameIndex.ty_ok(prog, t) }
+      if b = block
+        return NameIndex.locals_ok(b.value.params, n)
+      end
+      true
+    in SizeOf(t) then NameIndex.ty_ok(prog, t)
+    in Field(recv, index) then NameIndex.field_ok(prog, recv.value, index)
+    in SetField(recv, index, _) then NameIndex.field_ok(prog, recv.value, index)
+    in IsMember(value, members)
+      return false if !NameIndex.ty_ok(prog, value.value.ty)
+      count = prog.union_members(value.value.ty).size
+      members.all? { |m| m < count }
+    in Proc(params, _, captures, locals, _, _, _)
+      NameIndex.locals_ok(params, n) && NameIndex.locals_ok(captures, n) && NameIndex.range_ok(locals, n)
+    in Scope(_, _, scope, _, status, failed, _)
+      return false if scope.index >= n || status.index >= n
+      failed.all? do |f|
+        ok = true
+        if l = f
+          ok = l.index < n
+        end
+        ok
+      end
+    in Spawn(scope, _, _, _, params, captures, locals, _, _)
+      scope.index < n && NameIndex.locals_ok(params, n) && NameIndex.locals_ok(captures, n) && NameIndex.range_ok(locals, n)
+    in ParMap(_, param, captures, locals, _)
+      param.index < n && NameIndex.locals_ok(captures, n) && NameIndex.range_ok(locals, n)
+    in Detach(captures, locals, _)
+      NameIndex.locals_ok(captures, n) && NameIndex.range_ok(locals, n)
+    else
+      true
+    end
+  end
+
+  private def self.expr_ok(prog : Program, e : Expr, n : Int64) : Bool
+    return false if !NameIndex.own_ok(prog, e, n) || !NameIndex.ty_ok(prog, e.ty)
+    ok = true
+    e.each_child do |c|
+      ok = false if ok && !NameIndex.expr_ok(prog, c, n)
+    end
+    ok
+  end
+
+  # The positions in `ms` renumbered when `ty` is a union whose members
+  # come out in another order today (Rust's `fix`).
+  private def self.fix(ty : Ty, ms : Array(Int64), renumber : SortedMap(Int64, Array(Int64))) : Array(Int64)
+    case ty
+    in Union(u)
+      if perm = renumber[u.index]?
+        return ms.map { |m| m >= 0 && m < perm.size ? perm[m] : m }
+      end
+    else
+      nil
+    end
+    ms.clone
+  end
+
+  # `e` with the union member positions in it renumbered (`case ... in`
+  # tests, a member read as a field, a scope's or fiber's failing
+  # members) whose union's members come out in another order today:
+  # `renumber` maps each such union to today's position of each saved
+  # position (Rust's `renumber_members`).
+  private def self.renumbered_clauses(cs : Array(Clause), renumber : SortedMap(Int64, Array(Int64))) : Array(Clause)
+    cs.map do |c|
+      n = c.clone
+      n.cond = NameIndex.renumbered(c.cond, renumber)
+      n
+    end
+  end
+
+  private def self.renumbered(e : Expr, renumber : SortedMap(Int64, Array(Int64))) : Expr
+    kind = case e.kind
+           in IsMember(value, members) then ExprKind::IsMember(value.clone, NameIndex.fix(value.value.ty, members, renumber))
+           in Field(recv, index) then ExprKind::Field(recv.clone, NameIndex.fix(recv.value.ty, [index], renumber)[0])
+           in SetField(recv, index, value) then ExprKind::SetField(recv.clone, NameIndex.fix(recv.value.ty, [index], renumber)[0], value.clone)
+           in Scope(timeout, parallel, scope, body, status, failed, errs)
+             ExprKind::Scope(timeout.clone, parallel, scope, body.clone, status, failed.clone, NameIndex.fix(body.value.ty, errs, renumber))
+           in Spawn(scope, parallel, site, args, params, captures, locals, body, errs)
+             ExprKind::Spawn(scope, parallel, site, args.clone, params.clone, captures.clone, locals, body.clone, NameIndex.fix(body.value.ty, errs, renumber))
+           else
+             e.kind.clone
+           end
+    out = Expr.new(kind: kind, ty: e.ty, span: e.span)
+    out.map_children! { |c| NameIndex.renumbered(c, renumber) }
+    out
+  end
+end
+
+# Function `f`'s checked body, saved (`NameIndex#encode!`, with an index
+# of its own).
+#
+# ```rain
+# Codec.encode_body(Program.new, FuncId.new(0), Diagnostics::Span.at(0, 0)).nil? # => true
+# ```
+module Codec
+  # Rust's `encode_body`.
+  def self.encode_body(prog : Program, f : FuncId, def_span : Diagnostics::Span) : Array(UInt8)?
+    idx = NameIndex.new
+    idx.encode!(prog, f, def_span)
+  end
+
+  # A body saved by `encode_body` (`NameIndex#decode!`), Rust's
+  # `decode_body`.
+  #
+  # ```rain
+  # p = Program.new
+  # Codec.decode_body(mut p, [0_u8], Diagnostics::Span.at(0, 0)).nil? # => true
+  # ```
+  def self.decode_body(mut prog : Program, bytes : Array(UInt8), def_span : Diagnostics::Span) : Body?
+    idx = NameIndex.new
+    idx.decode!(mut prog, bytes, def_span)
+  end
+end
+
+# What a checked body or expression names, after name resolution: the
+# functions it calls, the types it uses (also inside unions, generic
+# instances and proc types) and the constants it reads, each once, in
+# id order. The definition index's dependencies (docs/index.md).
+#
+# ```rain
+# e = Expr.new(kind: ExprKind::Nil, ty: Ty::Named(TypeId.new(4)), span: Diagnostics::Span.at(0, 0))
+# p = Program.new
+# Refs.of_expr(p, e).types.size # => 0
+# ```
+@[Derive(Clone, Eq)]
+struct Refs
+  # Functions called.
+  property funcs : Array(FuncId) = [] of FuncId
+  # Named types used.
+  property types : Array(TypeId) = [] of TypeId
+  # Constants read.
+  property consts : Array(ConstId) = [] of ConstId
+
+  # `Refs` of a body, found by writing it as a body is saved and keeping
+  # the ids met (Rust's `refs_of` on a `Body`).
+  def self.of_body(prog : Program, body : Body) : Refs
+    bw = BodyWriter.new(w: PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing), sv: Saving.new(active: true))
+    bw.body!(body)
+    Refs.from_saving(prog, bw.sv)
+  end
+
+  # `Refs` of an expression (Rust's `refs_of` on an `Expr`).
+  def self.of_expr(prog : Program, e : Expr) : Refs
+    bw = BodyWriter.new(w: PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing), sv: Saving.new(active: true))
+    bw.expr!(e)
+    Refs.from_saving(prog, bw.sv)
+  end
+
+  # `Refs` of a list of types (Rust's `refs_of` on a `Vec<Ty>`: a
+  # signature's parameter, return and block types).
+  def self.of_tys(prog : Program, tys : Array(Ty)) : Refs
+    bw = BodyWriter.new(w: PostcardWriter.new(spans: Diagnostics::SpanCodec.hashing), sv: Saving.new(active: true))
+    bw.w.len!(tys.size)
+    tys.each { |t| bw.ty!(t) }
+    Refs.from_saving(prog, bw.sv)
+  end
+
+  private def self.from_saving(prog : Program, sv : Saving) : Refs
+    types = SortedSet(Int64).new
+    sv.types.keys.each { |t| types.add!(t) }
+    # The named types inside interned ones.
+    seen = TableBuilder.new
+    sv.unions.items.each { |u| Refs.visit(prog, Ty::Union(UnionId.new(u)), mut types, mut seen) }
+    sv.apps.items.each { |a| Refs.visit(prog, Ty::App(AppId.new(a)), mut types, mut seen) }
+    sv.procs.items.each { |p| Refs.visit(prog, Ty::Proc(ProcId.new(p)), mut types, mut seen) }
+    out = Refs.new
+    sv.funcs.keys.each { |f| out.funcs << FuncId.new(f) }
+    types.items.each { |t| out.types << TypeId.new(t) if t < prog.types.size }
+    sv.consts.keys.each { |c| out.consts << ConstId.new(c) }
+    out
+  end
+
+  private def self.visit(prog : Program, t : Ty, mut types : SortedSet(Int64), mut seen : TableBuilder) : Nil
+    case t
+    in Named(id) then types.add!(id.index)
+    in Union(u)
+      if seen.unions.add!(u.index) && u.index < prog.unions.size
+        prog.unions[u.index].each { |m| Refs.visit(prog, m, mut types, mut seen) }
+      end
+    in App(a)
+      if seen.apps.add!(a.index) && a.index < prog.apps.size
+        types.add!(prog.apps[a.index][0].index)
+        prog.apps[a.index][1].each { |x| Refs.visit(prog, x, mut types, mut seen) }
+      end
+    in Proc(p)
+      if seen.procs.add!(p.index) && p.index < prog.procs.size
+        prog.procs[p.index].params.each { |x| Refs.visit(prog, x, mut types, mut seen) }
+        Refs.visit(prog, prog.procs[p.index].ret, mut types, mut seen)
+      end
+    else
+      nil
+    end
+  end
+end

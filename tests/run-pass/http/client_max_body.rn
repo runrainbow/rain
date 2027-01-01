@@ -1,0 +1,88 @@
+# `Http::Client`'s `max_body`: a response body longer than it is a
+# `ClientError`, whether its content-length says so (refused before the
+# body is read), it comes in chunks, or it runs until the connection
+# closes; a body of exactly the limit is fine, and without a limit any
+# length is read.
+# timeout: 120
+require "http"
+require "tls"
+
+struct Stop
+  include Error
+
+  def message : String = "stop"
+end
+
+def show(r : Http::Response | Http::ClientError | Tls::TlsError | IoError | Cancelled | TimeoutError) : String
+  case r
+  in Http::Response then "#{r.status}, #{r.bytes.size} bytes"
+  in Http::ClientError then "client error: #{r.message}"
+  in Tls::TlsError then "TLS: #{r.message}"
+  in IoError then "IO: #{r.message}"
+  in Cancelled then "cancelled"
+  in TimeoutError then "timed out"
+  end
+end
+
+# Answers one request per connection with the next answer, then closes.
+def serve(listener : TcpListener, answers : Array(String)) : Nil | IoError | Cancelled
+  answers.each { |a| try serve_one(listener, a) }
+  nil
+end
+
+# One connection, closed when this returns (its stream drops).
+def serve_one(listener : TcpListener, answer : String) : Nil | IoError | Cancelled
+  conn = try listener.accept
+  text = ""
+  while !text.includes?("\r\n\r\n")
+    chunk = try conn.read(1)
+    break if chunk.empty?
+    text << chunk
+  end
+  # A client that stops reading at its limit may reset the connection.
+  _ = conn.write(answer)
+  nil
+end
+
+def chunked(sizes : Array(Int64)) : String
+  out = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+  sizes.each { |n| out << n.to_s(16) + "\r\n" + "c" * n + "\r\n" }
+  out + "0\r\n\r\n"
+end
+
+def run(port : Int64) : Stop
+  limited = Http::Client.new("127.0.0.1", port, max_body: 1000_i64)
+  puts "a content-length over the limit: #{show(limited.get!("/"))}"
+  puts "chunks over the limit: #{show(limited.get!("/"))}"
+  puts "until the end, over the limit: #{show(limited.get!("/"))}"
+  puts "exactly the limit, with a length: #{show(limited.get!("/"))}"
+  puts "exactly the limit, in chunks: #{show(limited.get!("/"))}"
+  open = Http::Client.new("127.0.0.1", port)
+  puts "no limit: #{show(open.get!("/"))}"
+  Stop.new
+end
+
+answers = [
+  "HTTP/1.1 200 OK\r\ncontent-length: 1000000000\r\n\r\nnot all of it",
+  chunked([600_i64, 600_i64]),
+  "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + "u" * 5000,
+  "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n" + "l" * 1000,
+  chunked([500_i64, 500_i64]),
+  "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + "n" * 50000,
+]
+listener = TcpListener.bind("127.0.0.1", 0)
+if listener.is_a?(TcpListener)
+  port = listener.port
+  r = scope(timeout: 120.seconds) do |s|
+    s.spawn { serve(listener, answers) }
+    s.spawn(port) { |p| run(p) }
+    nil
+  end
+  case r
+  in Stop then puts "stopped"
+  in Nil then puts "ended?"
+  in IoError then puts r.message
+  in TimeoutError then puts "timed out"
+  in Cancelled then puts "cancelled"
+  end
+end

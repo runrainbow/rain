@@ -1,0 +1,562 @@
+# Logging in, against a fake server: what's sent, and what isn't.
+require "tls"
+require "./helper"
+require "./fake"
+require "mysql"
+
+# Connects as "ada" with the password "secret".
+def ada(o : Options, mode : SslMode, ask_key : Bool = false, key_file : String? = nil) : String
+  options = o.clone
+  options.user = "ada"
+  options.password = "secret"
+  options.ssl_mode = mode
+  options.ssl_ca = FIXTURES + "ca.pem"
+  options.get_server_public_key = ask_key
+  options.server_public_key = key_file.clone
+  outcome(options)
+end
+
+def hex(bytes : Array(UInt8)) : String = bytes.map { |b| (b < 16 ? "0" : "") + b.to_s(16) }.join("")
+
+# Whether the password went over the line as it is.
+def told?(t : Talk) : Bool = t.messages.any? { |m| holds?(m.payload, "secret".bytes) }
+
+# What the client says about logging in: what comes before the user name,
+# and after it.
+struct Hello
+  getter capabilities : UInt64
+  getter user : String
+  getter proof : Array(UInt8)
+  getter rest : Array(String)
+
+  def self.read(p : Array(UInt8)) : Hello
+    caps = 0_u64
+    4.times { |i| caps = caps | (p[i].to_u64 << (8 * i).to_u64) }
+    at = 32
+    user = ""
+    while p[at] != 0
+      user << String.from_bytes([p[at]])
+      at += 1
+    end
+    size = p[at + 1].to_i64
+    proof = p[at + 2, size]
+    tail = p[at + 2 + size, p.size - at - 2 - size]
+    Hello.new(caps, user, proof, String.from_bytes(tail).split("\0"))
+  end
+end
+
+NATIVE_PROOF = "8817c50fa779daef010ee7577825b0847df9842e"
+SHA2_PROOF = "c76e2898612a4cf042c77fa8c4702c4c64c0c2c557c53c4d75595aaa6abae809"
+
+# ----- the ways of logging in -----
+
+test "caching_sha2_password sends a proof the server can check" do
+  t = talk(welcome, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  hello = Hello.read(t.payload(0))
+  assert_eq(hello.user, "ada")
+  assert_eq(hex(hello.proof), SHA2_PROOF)
+  assert_eq(hello.rest, ["caching_sha2_password", ""])
+  assert_eq(t.messages[0].numbers, [1])
+end
+
+test "mysql_native_password sends a proof the server can check" do
+  steps = [Step::Send(frame(0, greeting("mysql_native_password", NO_TLS))), Step::Read, Step::Send(frame(2, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "in with mysql_native_password")
+  assert_eq(hex(Hello.read(t.payload(0)).proof), NATIVE_PROOF)
+end
+
+test "a switch to mysql_native_password uses the nonce that comes with it" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, switch("mysql_native_password"))), Step::Read, Step::Send(frame(4, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "in with mysql_native_password")
+  assert_eq(hex(t.payload(1)), NATIVE_PROOF)
+  assert_eq(t.messages[1].numbers, [3])
+end
+
+test "no password sends no proof" do
+  ["caching_sha2_password", "mysql_native_password"].each do |plugin|
+    steps = [Step::Send(frame(0, greeting(plugin, NO_TLS))), Step::Read, Step::Send(frame(2, ok))]
+    t = talk(steps) do |o|
+      options = o.clone
+      options.ssl_mode = SslMode::Disabled
+      outcome(options)
+    end
+    assert_eq(t.said, "in with #{plugin}")
+    assert(Hello.read(t.payload(0)).proof.empty?)
+  end
+end
+
+test "the database goes with the login" do
+  t = talk(welcome) do |o|
+    options = o.clone
+    options.ssl_mode = SslMode::Disabled
+    options.database = "shop"
+    outcome(options)
+  end
+  hello = Hello.read(t.payload(0))
+  assert_eq(hello.rest, ["shop", "caching_sha2_password", ""])
+  assert(hello.capabilities & IN_DATABASE != 0)
+end
+
+# ----- 1: TLS or nothing -----
+
+test "a server without TLS gets nothing at all when TLS is asked for" do
+  [SslMode::Required, SslMode::VerifyCa, SslMode::VerifyIdentity].each do |mode|
+    steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Wait]
+    t = talk(steps, ->(o : Options) { ada(o, mode) })
+    assert_eq(t.said, "MySQL TLS error: the server doesn't offer TLS, which ssl_mode requires")
+    assert(t.messages.empty?)
+  end
+end
+
+test "over TCP that's so when nothing is said about TLS too" do
+  t = talk([Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Wait], ->(o : Options) { outcome(o) })
+  assert(t.said.starts_with?("MySQL TLS error: "))
+  assert(t.messages.empty?)
+end
+
+test "before TLS only the request for it is sent" do
+  steps = [Step::Send(frame(0, greeting)), Step::Read, Step::Secure("server"), Step::Read, Step::Send(frames(3, [[1_u8, 3_u8], ok]))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::VerifyIdentity) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  assert_eq(t.payload(0).size, 32)
+  assert(t.payload(0)[1] & 8_u8 != 0)
+  assert_eq(t.messages[0].numbers, [1])
+  # The same 32 bytes begin the login, now where nobody can read it.
+  assert_eq(t.payload(1)[0, 32], t.payload(0))
+  assert_eq(Hello.read(t.payload(1)).user, "ada")
+  assert_eq(t.messages[1].numbers, [2])
+end
+
+test "bytes sent along with the greeting end the connection" do
+  [SslMode::Disabled, SslMode::Preferred, SslMode::Required].each do |mode|
+    early = frame(0, greeting) + frame(2, ok)
+    t = talk([Step::Send(early), Step::Wait], ->(o : Options) { ada(o, mode) })
+    assert_eq(t.said, "MySQL protocol error: the server sent more than its greeting before an answer")
+    assert(t.messages.empty?)
+  end
+end
+
+test "an answer in the clear after TLS was agreed on is an error" do
+  steps = [Step::Send(frame(0, greeting)), Step::Read, Step::Send(frame(2, ok)), Step::Wait]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Required) })
+  assert(t.said.starts_with?("MySQL TLS error: "))
+  assert(!told?(t))
+  # What the client says to refuse isn't a MySQL message; the user name
+  # isn't in it either.
+  assert(!t.messages.any? { |m| holds?(m.payload, "ada".bytes) })
+end
+
+# ----- 2: whose certificate it is -----
+
+def with_certificate(name : String, own client : Options -> String) : String
+  steps = [Step::Send(frame(0, greeting)), Step::Read, Step::Secure(name.clone), Step::Read, Step::Send(frames(3, [[1_u8, 3_u8], ok]))]
+  talk(steps, client).said.clone
+end
+
+test "VerifyIdentity takes a certificate that names the host" do
+  assert_eq(with_certificate("server", ->(o : Options) { ada(o, SslMode::VerifyIdentity) }), "in with caching_sha2_password")
+  by_address = with_certificate("server") do |o|
+    options = o.clone
+    options.host = "127.0.0.1"
+    ada(options, SslMode::VerifyIdentity)
+  end
+  assert_eq(by_address, "in with caching_sha2_password")
+end
+
+test "VerifyIdentity refuses a certificate for another name" do
+  said = with_certificate("elsewhere", ->(o : Options) { ada(o, SslMode::VerifyIdentity) })
+  assert(said.starts_with?("MySQL TLS error: "))
+  assert(said.includes?("mismatch"))
+end
+
+test "VerifyIdentity doesn't take the certificate's common name" do
+  said = with_certificate("no_names", ->(o : Options) { ada(o, SslMode::VerifyIdentity) })
+  assert(said.starts_with?("MySQL TLS error: "))
+end
+
+test "VerifyCa takes any name the authority signed" do
+  ["server", "elsewhere", "no_names"].each do |name|
+    assert_eq(with_certificate(name, ->(o : Options) { ada(o, SslMode::VerifyCa) }), "in with caching_sha2_password")
+  end
+end
+
+test "both refuse another authority's certificate" do
+  [SslMode::VerifyCa, SslMode::VerifyIdentity].each do |mode|
+    said = with_certificate("server") do |o|
+      options = o.clone
+      options.ssl_mode = mode
+      options.ssl_ca = FIXTURES + "other.pem"
+      outcome(options)
+    end
+    assert(said.starts_with?("MySQL TLS error: "))
+  end
+end
+
+test "ssl_ca is trusted alone, without the system's authorities" do
+  # OpenSSL reads the system's from the file this names, so it has to be
+  # set before the test starts; test/live.py does.
+  ENV.use_real
+  if !(ENV["SSL_CERT_FILE"]? || "").ends_with?("fixtures/mysql/ca.pem")
+    puts "skipped: SSL_CERT_FILE isn't ../tests/fixtures/mysql/ca.pem"
+    return
+  end
+  trusted = with_certificate("server") do |o|
+    options = o.clone
+    options.ssl_mode = SslMode::VerifyCa
+    outcome(options)
+  end
+  assert_eq(trusted, "in with caching_sha2_password")
+  refused = with_certificate("server") do |o|
+    options = o.clone
+    options.ssl_mode = SslMode::VerifyCa
+    options.ssl_ca = FIXTURES + "other.pem"
+    outcome(options)
+  end
+  assert(refused.starts_with?("MySQL TLS error: "))
+end
+
+test "a certificate file that isn't there is an error before the login" do
+  t = talk([Step::Send(frame(0, greeting)), Step::Wait]) do |o|
+    options = o.clone
+    options.ssl_ca = "/nonexistent/ca.pem"
+    outcome(options)
+  end
+  assert(t.said.starts_with?("MySQL TLS error: reading ssl_ca"))
+  assert(t.messages.empty?)
+end
+
+# ----- 4: no password in the clear -----
+
+test "a login method that wants the password as it is gets no answer" do
+  ["mysql_clear_password", "dialog", "authentication_ldap_sasl_client", ""].each do |plugin|
+    wanted = "MySQL login error: the server asks for a login method this driver doesn't have: #{plugin.inspect}"
+    first = [Step::Send(frame(0, greeting(plugin, NO_TLS))), Step::Wait]
+    t = talk(first, ->(o : Options) { ada(o, SslMode::Disabled) })
+    assert_eq(t.said, wanted)
+    assert(t.messages.empty?)
+    # On a Unix socket and over TLS it's no different.
+    t = talk_unix(first, ->(o : Options) { ada(o, SslMode::Disabled) })
+    assert_eq(t.said, wanted)
+    assert(t.messages.empty?)
+
+    later = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, switch(plugin))), Step::Wait]
+    t = talk(later, ->(o : Options) { ada(o, SslMode::Disabled) })
+    assert_eq(t.said, wanted)
+    assert_eq(t.messages.size, 1)
+    assert(!told?(t))
+
+    secure = [Step::Send(frame(0, greeting)), Step::Read, Step::Secure("server"), Step::Read, Step::Send(frame(3, switch(plugin))), Step::Wait]
+    t = talk(secure, ->(o : Options) { ada(o, SslMode::Required) })
+    assert_eq(t.said, wanted)
+    assert(!told?(t))
+  end
+end
+
+test "an unknown login method's name is made safe to print" do
+  name = "bad\e[31m\n\u{202E}" + "x" * 200
+  t = talk([Step::Send(frame(0, greeting(name, NO_TLS))), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert(t.said.starts_with?("MySQL login error: "))
+  assert(!t.said.includes?("\e"))
+  assert(!t.said.includes?("\n"))
+  assert(!t.said.includes?("\u{202E}"))
+  assert(t.said.size < 200)
+end
+
+test "asked for the whole password on a line others can read, it's not sent" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Wait]
+  [SslMode::Disabled, SslMode::Preferred].each do |mode|
+    t = talk(steps, ->(o : Options) { ada(o, mode) })
+    assert(t.said.starts_with?("MySQL login error: caching_sha2_password can't send the password"))
+    assert_eq(t.messages.size, 1)
+    assert(!told?(t))
+  end
+end
+
+test "over TLS and on a Unix socket it is" do
+  steps = [Step::Send(frame(0, greeting)), Step::Read, Step::Secure("server"), Step::Read, Step::Send(frame(3, [1_u8, 4_u8])), Step::Read, Step::Send(frame(5, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::VerifyIdentity) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  assert_eq(t.payload(2), "secret\0".bytes)
+  steps = [Step::Send(frame(0, greeting)), Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Read, Step::Send(frame(4, ok))]
+  t = talk_unix(steps, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  assert_eq(t.payload(1), "secret\0".bytes)
+end
+
+test "sha256_password sends nothing on a line others can read either" do
+  t = talk([Step::Send(frame(0, greeting("sha256_password", NO_TLS))), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert(t.said.starts_with?("MySQL login error: sha256_password can't send the password"))
+  assert(t.messages.empty?)
+  later = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, switch("sha256_password"))), Step::Wait]
+  t = talk(later, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert(t.said.starts_with?("MySQL login error: sha256_password can't send the password"))
+  assert_eq(t.messages.size, 1)
+end
+
+test "nor on a Unix socket, which its server takes for such a line" do
+  t = talk_unix([Step::Send(frame(0, greeting("sha256_password"))), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert(t.said.starts_with?("MySQL login error: sha256_password can't send the password"))
+  assert(t.messages.empty?)
+end
+
+# ----- 5: the password by RSA -----
+
+# What the client sealed, opened with the server's key and unmixed.
+def opened(sealed : Array(UInt8)) : String
+  key = Tls::PrivateKey.from_file(FIXTURES + "server.key")
+  return "no key" if !key.is_a?(Tls::PrivateKey)
+  mixed = key.decrypt_oaep(sealed)
+  return "not sealed for this key" if !mixed.is_a?(Array(UInt8))
+  plain = [] of UInt8
+  nonce = NONCE.bytes
+  mixed.each_with_index { |b, i| plain << (b ^ nonce[i % 20]) }
+  String.from_bytes(plain)
+end
+
+def server_key : Array(UInt8)
+  pem = File.read(FIXTURES + "server.pub")
+  pem.is_a?(String) ? pem.bytes : [] of UInt8
+end
+
+test "caching_sha2_password asks for the key only when it may" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Read, Step::Send(frame(4, [1_u8] + server_key)), Step::Read, Step::Send(frame(6, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask_key: true) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  assert_eq(t.payload(1), [2_u8])
+  assert_eq(t.payload(2).size, 256)
+  assert_eq(opened(t.payload(2)), "secret\0")
+end
+
+test "with the key in a file it isn't asked for" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Read, Step::Send(frame(4, ok))]
+  [false, true].each do |ask|
+    t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask, FIXTURES + "server.pub") })
+    assert_eq(t.said, "in with caching_sha2_password")
+    assert_eq(opened(t.payload(1)), "secret\0")
+  end
+end
+
+test "sha256_password by RSA, both ways" do
+  steps = [Step::Send(frame(0, greeting("sha256_password", NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8] + server_key)), Step::Read, Step::Send(frame(4, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask_key: true) })
+  assert_eq(t.said, "in with sha256_password")
+  assert_eq(Hello.read(t.payload(0)).proof, [1_u8])
+  assert_eq(opened(t.payload(1)), "secret\0")
+  # A sealed password is longer than 250 bytes, so its length takes three.
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, switch("sha256_password"))), Step::Read, Step::Send(frame(4, ok))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, key_file: FIXTURES + "server.pub") })
+  assert_eq(t.said, "in with sha256_password")
+  assert_eq(opened(t.payload(1)), "secret\0")
+end
+
+test "a key the server sends without being asked isn't used" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8] + server_key)), Step::Wait]
+  [false, true].each do |ask|
+    t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask) })
+    assert_eq(t.said, "MySQL protocol error: the server sent login data that can't be read")
+    assert_eq(t.messages.size, 1)
+  end
+  # sha256_password, with the key in a file: nothing was asked.
+  steps = [Step::Send(frame(0, greeting("sha256_password", NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8] + server_key)), Step::Wait]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask_key: true, key_file: FIXTURES + "server.pub") })
+  assert_eq(t.said, "MySQL protocol error: the server sent login data that wasn't asked for")
+  assert_eq(t.messages.size, 1)
+end
+
+test "a key that isn't one is an error" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Read, Step::Send(frame(4, [1_u8, 9_u8, 9_u8])), Step::Wait]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask_key: true) })
+  assert_eq(t.said, "MySQL login error: the server's public key can't be read")
+  assert(!told?(t))
+end
+
+# ----- answers to the login that aren't right -----
+
+def after_login(answer : Array(UInt8)) : Talk
+  talk([Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, answer)), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+end
+
+test "an account that needs a second login method" do
+  t = after_login([2_u8] + ended("authentication_webauthn_client") + NONCE.bytes)
+  assert_eq(t.said, "MySQL login error: the account needs a second login method after the password, which this driver doesn't have: \"authentication_webauthn_client\"")
+  # Nothing was sent after the proof of the first password.
+  assert_eq(t.messages.size, 1)
+  t = after_login([2_u8] + ended("mysql_clear_password"))
+  assert(t.said.ends_with?("doesn't have: \"mysql_clear_password\""))
+  assert_eq(t.messages.size, 1)
+end
+
+test "a switch to the method before MySQL 4.1" do
+  t = after_login([254_u8])
+  assert_eq(t.said, "MySQL login error: the server asks for a login method from before MySQL 4.1")
+  assert_eq(t.messages.size, 1)
+end
+
+test "a second switch, a nonce of the wrong size, and nonsense" do
+  steps = [Step::Send(frame(0, greeting(offers: NO_TLS))), Step::Read, Step::Send(frame(2, switch("mysql_native_password"))), Step::Read, Step::Send(frame(4, switch("mysql_native_password", "tsrqponmlkjihgfedcba"))), Step::Wait]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "MySQL protocol error: the server changed the login method twice")
+  assert_eq(t.messages.size, 2)
+  assert_eq(after_login(switch("mysql_native_password", "short")).said, "MySQL protocol error: the server's login challenge has the wrong size")
+  assert_eq(after_login([] of UInt8).said, "MySQL protocol error: the server's answer to the login can't be read")
+  assert_eq(after_login([77_u8]).said, "MySQL protocol error: the server's answer to the login can't be read")
+  assert_eq(after_login([0_u8, 254_u8]).said, "MySQL protocol error: the server's OK can't be read")
+end
+
+test "greetings that aren't right" do
+  greets = [
+    [] of UInt8,
+    [9_u8] + ended("5.0"),
+    [10_u8],
+    [10_u8] + ended("8.4.0"),
+    greeting(offers: NO_TLS)[0, 40],
+    greeting(offers: 0x0008_0000),
+  ]
+  greets.each do |g|
+    t = talk([Step::Send(frame(0, g)), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+    assert(t.said.starts_with?("MySQL protocol error: "))
+    assert(t.messages.empty?)
+  end
+end
+
+test "a server that's too busy says so in its greeting" do
+  busy = [255_u8] + number(1040, 2) + "Too many connections".bytes
+  t = talk([Step::Send(frame(0, busy)), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, "MySQL server error 1040: Too many connections")
+end
+
+# ----- 3: what's never offered -----
+
+test "sending files and several statements at once are never offered" do
+  [ALL, NO_TLS].each do |offers|
+    t = talk([Step::Send(frame(0, greeting(offers: offers))), Step::Read, Step::Send(frame(2, ok)), Step::Wait], ->(o : Options) { ada(o, SslMode::Disabled) })
+    capabilities = Hello.read(t.payload(0)).capabilities
+    assert(capabilities & LOCAL_FILES == 0)
+    assert(capabilities & MANY_STATEMENTS == 0)
+  end
+end
+
+# ----- 8: names with a zero byte -----
+
+test "a zero byte in a name or password is refused before connecting" do
+  base = Options.new(host: "192.0.2.1", connect_timeout: 1.second)
+  user = base.clone
+  user.user = "ada\0root"
+  password = base.clone
+  password.password = "sec\0ret"
+  database = base
+  database.database = "shop\0"
+  [user, password, database].each do |o|
+    assert_eq(outcome(o), "MySQL usage error: a user name, password or database can't have a zero byte in it")
+  end
+end
+
+# ----- 10: what's shown -----
+
+test "the password isn't in the server's error" do
+  t = after_login(failure(1045, "28000", "Access denied for ada using secret"))
+  assert_eq(t.said, "MySQL server error 1045 (28000): Access denied for ada using ***")
+  t = after_login(switch("x-secret-x"))
+  assert_eq(t.said, "MySQL login error: the server asks for a login method this driver doesn't have: \"x-***-x\"")
+end
+
+test "the server's text is made safe to print" do
+  t = after_login(failure(1045, "28000", "no\e[2J\r\nway\u{0}" + "y" * 5000))
+  assert(t.said.starts_with?("MySQL server error 1045 (28000): no?[2J  way?y"))
+  assert(t.said.size < 600)
+  t = talk([Step::Send(frame(0, greeting(offers: NO_TLS, version: "8\e[31m.4"))), Step::Read, Step::Send(frame(2, ok))]) do |o|
+    options = o.clone
+    options.ssl_mode = SslMode::Disabled
+    c = Mysql.connect(options)
+    c.is_a?(Connection) ? c.server_version.clone : "no"
+  end
+  assert_eq(t.said, "8?[31m.4")
+end
+
+test "a server that never answers is a timeout" do
+  t = talk([Step::Wait]) do |o|
+    options = o.clone
+    options.connect_timeout = 200.milliseconds
+    outcome(options)
+  end
+  assert_eq(t.said, "MySQL timeout: connecting took longer than connect_timeout")
+  t = talk([Step::Wait]) do |o|
+    options = o.clone
+    options.io_timeout = 200.milliseconds
+    outcome(options)
+  end
+  assert_eq(t.said, "MySQL timeout: waiting for the server: timed out")
+end
+
+# ----- how large a login's messages may be -----
+
+# A frame's start: that `size` bytes follow, the first of them `start`.
+def opening(n : Int64, size : Int64, start : Array(UInt8)) : Array(UInt8) = number(size.to_u64, 3) + [n.to_u8] + start
+
+test "a login's messages are small, and a larger one costs no memory" do
+  too_large = "MySQL size limit: the server sent a message larger than a login has (16384 bytes)"
+  hello = Step::Send(frame(0, greeting(offers: NO_TLS)))
+  size = 10_000_000
+  before = peak_memory
+  # A greeting whose version doesn't end.
+  t = talk([Step::Send(opening(0, size, [10_u8])), Step::Flood(size - 1)], ->(o : Options) { ada(o, SslMode::Disabled) })
+  assert_eq(t.said, too_large)
+  assert(t.messages.empty?)
+  # Whatever comes later: an OK, login data, a second factor, a switch, an
+  # error.
+  [0_u8, 1_u8, 2_u8, 254_u8, 255_u8].each do |kind|
+    t = talk([hello.clone, Step::Read, Step::Send(opening(2, size, [kind])), Step::Flood(size - 1)], ->(o : Options) { ada(o, SslMode::Disabled) })
+    assert_eq(t.said, too_large)
+    assert_eq(t.messages.size, 1)
+  end
+  # The key that was asked for, and the OK after everything else.
+  steps = [hello.clone, Step::Read, Step::Send(frame(2, [1_u8, 4_u8])), Step::Read, Step::Send(opening(4, size, [1_u8])), Step::Flood(size - 1)]
+  assert_eq(talk(steps, ->(o : Options) { ada(o, SslMode::Disabled, ask_key: true) }).said, too_large)
+  steps = [hello, Step::Read, Step::Send(frame(2, [1_u8, 3_u8]) + opening(3, size, [0_u8])), Step::Flood(size - 1)]
+  assert_eq(talk(steps, ->(o : Options) { ada(o, SslMode::Disabled) }).said, too_large)
+  added = peak_memory - before
+  STDERR.puts("messages of 10 MB in a login: #{added // 1024} KiB more memory")
+  assert(added < 4_000_000)
+end
+
+test "the largest message a login may have" do
+  # An error's text comes after 9 bytes.
+  t = after_login(failure(1045, "28000", "x" * (16_384 - 9)))
+  assert_eq(t.said, "MySQL server error 1045 (28000): #{"x" * 512}...")
+  t = after_login(failure(1045, "28000", "x" * (16_385 - 9)))
+  assert_eq(t.said, "MySQL size limit: the server sent a message larger than a login has (16384 bytes)")
+end
+
+test "the password isn't shown where the server's text is cut either" do
+  # Taking the password out makes the text shorter, so what was past the
+  # cut before is shown after it.
+  t = after_login(failure(1045, "28000", "secret" * 342 + "y" * 600))
+  assert(!t.said.includes?("sec"))
+  assert(t.said.starts_with?("MySQL server error 1045 (28000): ******"))
+end
+
+# ----- the collation -----
+
+# The number of the collation the client asks for, before TLS and after.
+def collation_for(version : String) : Array(Int64)
+  steps = [Step::Send(frame(0, greeting(version: version))), Step::Read, Step::Secure("server"), Step::Read, Step::Send(frames(3, [[1_u8, 3_u8], ok]))]
+  t = talk(steps, ->(o : Options) { ada(o, SslMode::VerifyIdentity) })
+  assert_eq(t.said, "in with caching_sha2_password")
+  # It's one byte, and the 23 after it aren't used.
+  t.messages.each { |m| assert(m.payload[9, 23].all? { |b| b == 0_u8 }) }
+  t.messages.map { |m| m.payload[8].to_i64 }
+end
+
+test "the collation is the one the server has for utf8mb4 by default" do
+  # utf8mb4_0900_ai_ci since MySQL 8.0.
+  ["8.0.11", "8.0.40-0ubuntu0.24.04.1", "8.4.0", "9.1.0-commercial", "10.0.1", "26.10.0"].each do |version|
+    assert_eq(collation_for(version), [255, 255])
+  end
+  # utf8mb4_general_ci before that, in MariaDB, and when it can't be told.
+  ["5.7.44", "5.7.44-log", "5.6.51", "5.5.5-10.6.18-MariaDB-log", "10.11.6-MariaDB-1:10.11.6+maria~ubu2204", "11.4.2-mariadb", "", "new"].each do |version|
+    assert_eq(collation_for(version), [45, 45])
+  end
+end
