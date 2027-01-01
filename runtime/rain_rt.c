@@ -18301,6 +18301,12 @@ void rain_dev_seen(const void *value) {
   buf_free(&line);
 }
 
+// glibc 2.35 (Ubuntu 22.04) declares it only under `_GNU_SOURCE`; its
+// value there, in later versions and in musl.
+#if defined(__linux__) && !defined(RTLD_DEFAULT)
+#define RTLD_DEFAULT ((void *)0)
+#endif
+
 static int dev_inspect(int fd, const char *cmd) {
   if (strcmp(cmd, "sym") == 0) {
     char t[48];

@@ -5042,3 +5042,30 @@ fn abandoned_lookups_are_freed() {
 fn rain_bin() -> String {
     std::env::var("RAIN_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_rain").to_string())
 }
+
+/// Older glibc (Ubuntu 22.04 has 2.35) declares `RTLD_DEFAULT` only under
+/// `_GNU_SOURCE`, which the runtime doesn't define: no program could be
+/// built there. Its header is imitated in front of the system's.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_runtime_compiles_with_an_older_glibc() {
+    let dir = scratch(
+        "older_glibc",
+        &[
+            (
+                "include/dlfcn.h",
+                "#include_next <dlfcn.h>\n#undef RTLD_DEFAULT\n",
+            ),
+            ("app.rn", "puts \"built\"\n"),
+        ],
+    );
+    let out = Command::new(rain_bin())
+        .args(["run", "app.rn"])
+        .current_dir(&dir)
+        .env("RAIN_CACHE_DIR", dir.join("cache"))
+        .env("C_INCLUDE_PATH", dir.join("include"))
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"built\n");
+}
