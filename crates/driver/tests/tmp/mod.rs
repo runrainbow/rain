@@ -72,3 +72,21 @@ pub fn shared(name: impl AsRef<Path>) -> PathBuf {
     let _ = std::fs::remove_dir_all(&folder);
     folder
 }
+
+/// A port on 127.0.0.1 for a program a test starts. It's below the range
+/// systems hand out by themselves (from 32768 on Linux, 49152 on macOS),
+/// so no other connection takes it before the program listens, as happened
+/// with one asked of the system and let go; tests count up from a place
+/// of their process's own.
+pub fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let start = std::process::id().wrapping_mul(97);
+    for _ in 0..1000 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (start.wrapping_add(n) % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port from 20000 to 32000");
+}

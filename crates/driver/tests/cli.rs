@@ -1912,11 +1912,7 @@ fn http_get(port: u16) -> String {
 /// `Os.dev_swaps` counts the swaps and starts at 0 after a restart.
 #[test]
 fn dev_swaps_handler_bodies() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "require \"http\"\n\nhits = Shared.new(Atomic(Int64).new(0))\ncounter = hits.share\nserver = Http::Server.new(->(req : Http::Request) {{\n  n = counter.borrow.add(1) + 1\n  bad = Os.dev_diagnostics.includes?(\"E0\")\n  Http::Response.text(\"Hits: #{{n}} swaps #{{Os.dev_swaps}} errors #{{bad}}\")\n}})\n_ = server.listen({port})\n"
     );
@@ -1974,11 +1970,7 @@ fn dev_swaps_handler_bodies() {
 /// earlier patch), and a panic after the swaps points at the edited line.
 #[test]
 fn dev_native_patches() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "require \"http\"
 
@@ -2088,11 +2080,7 @@ _ = server.listen({port})
 /// from the source as it is.
 #[test]
 fn dev_native_moved_functions() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "require \"http\"
 
@@ -3068,11 +3056,7 @@ puts done
 #[test]
 fn dev_native_snapshots_an_http_server() {
     use std::io::{Read, Write};
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "require \"http\"
 
@@ -3152,11 +3136,7 @@ _ = server.listen(\"127.0.0.1\", {port})
 #[test]
 fn dev_native_snapshot_while_a_lookup_waits() {
     use std::io::{Read, Write};
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "# Each connection names a host to look up and gets its addresses; \
 `last` gets the last lookup's, and `env` sets a variable.
@@ -3215,10 +3195,29 @@ end
         "{}",
         String::from_utf8_lossy(&cc.stderr)
     );
+    // The linker mustn't load the shim: where macOS lets system programs
+    // see the variable (GitHub's machines), they refuse a library that
+    // isn't arm64e. So `CC` is a program that takes it out first.
+    let linker = dir.join("cc");
+    std::fs::write(
+        dir.join("cc.c"),
+        format!(
+            "#include <stdlib.h>\n#include <unistd.h>\nint main(int n, char **args) {{ (void)n; unsetenv(\"{var}\"); args[0] = \"cc\"; execvp(\"cc\", args); return 127; }}\n"
+        ),
+    )
+    .unwrap();
+    let made = Command::new("cc")
+        .arg("-o")
+        .arg(&linker)
+        .arg(dir.join("cc.c"))
+        .status()
+        .unwrap();
+    assert!(made.success());
     let mut child = Command::new(rain_bin())
         .args(["dev", "--api", "app.rn"])
         .current_dir(&dir)
         .env("RAIN_CACHE_DIR", dir.join(".cache"))
+        .env("CC", &linker)
         .env(var, &shim)
         .env("SLOW_MS", "2000")
         .stdout(std::process::Stdio::null())
@@ -3299,11 +3298,7 @@ end
 #[test]
 fn dev_native_snapshots() {
     use std::io::{Read, Write};
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "def talk(server : TcpListener) : String | IoError | Cancelled
   a = try server.accept
@@ -4441,11 +4436,7 @@ end
 /// interpreter ran it in `rain run`'s own process.
 #[test]
 fn killing_rain_run_stops_the_program() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = tmp::free_port();
     let src = format!(
         "require \"http\"\n\nserver = Http::Server.new(->(req : Http::Request) {{ Http::Response.text(\"up\") }})\n_ = server.listen({port})\n"
     );
