@@ -1432,14 +1432,16 @@ fn a_call_past_the_timeout_is_stopped_with_progress_on_the_way() {
         ],
     );
     let cache = dir.join(".cache");
-    // Build the test binary first, so the timeout is spent running.
+    // Build the test binary first, so the timeout is spent running. It's
+    // well over the nap: on GitHub's Linux machines, 5 s wasn't enough for
+    // a nap of 3 and a debug build of Rain around it.
     let out = rain(&["test", "--filter", "naps"], &dir);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut mcp = Mcp::start(&dir, &["--allow-writes", "--timeout", "5"]);
+    let mut mcp = Mcp::start(&dir, &["--allow-writes", "--timeout", "12"]);
     initialize(&mut mcp, "2025-11-25");
     // A test that sleeps 3 s finishes, and says it's running on the way.
     mcp.send(&json!({
@@ -1460,12 +1462,12 @@ fn a_call_past_the_timeout_is_stopped_with_progress_on_the_way() {
         assert_eq!(p["params"]["progress"], json!(i + 1));
     }
     mcp.seen.clear();
-    // One that never ends is stopped at 5 s.
+    // One that never ends is stopped at 12 s.
     let start = Instant::now();
     let r = mcp.call("test", json!({"filter": "spins"}));
     let (text, is_error) = result_text(&r);
-    assert!(is_error && text.contains("longer than 5 s"), "{text}");
-    assert!(start.elapsed() < Duration::from_secs(30));
+    assert!(is_error && text.contains("longer than 12 s"), "{text}");
+    assert!(start.elapsed() < Duration::from_secs(40));
     wait_until("the test binary to be stopped", 20, || {
         processes_in(&cache).is_empty()
     });
