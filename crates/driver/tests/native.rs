@@ -5012,7 +5012,9 @@ fn abandoned_lookups_are_freed() {
     let (dir, shim, var) = slow_resolver_app("abandoned_lookups", true);
     let leaks = [
         ("RAIN_CHECK_LEAKS", "1"),
-        ("ASAN_OPTIONS", "detect_leaks=1"),
+        // gcc links AddressSanitizer as a shared library, which stops when
+        // another (the shim) was loaded before it.
+        ("ASAN_OPTIONS", "detect_leaks=1:verify_asan_link_order=0"),
     ];
     for bin in ["app", "app-asan"] {
         let (stdout, stderr, _) = run_slow(&dir, bin, &shim, var, &["abandon"], 600, &leaks);
@@ -5068,4 +5070,42 @@ fn the_runtime_compiles_with_an_older_glibc() {
         .unwrap();
     ok(&out);
     assert_eq!(out.stdout, b"built\n");
+}
+
+/// gcc put the value of the runtime's stand-in for the table of embedded
+/// files in place of the real one, so a program it built had none.
+#[cfg(target_os = "linux")]
+#[test]
+fn gcc_built_programs_read_embedded_files() {
+    if Command::new("gcc").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch(
+        "gcc_embed",
+        &[
+            ("rain.yml", MANIFEST),
+            ("src/hello.txt", "built in\n"),
+            (
+                "src/main.rn",
+                "TEXT = embed_text(\"hello.txt\")\nFILES = embed(\"*.txt\")\nprint TEXT\nprint FILES.text(\"hello.txt\")\n",
+            ),
+        ],
+    );
+    let with_gcc = |args: &[&str]| {
+        Command::new(rain_bin())
+            .args(args)
+            .current_dir(&dir)
+            .env("RAIN_CACHE_DIR", dir.join("cache"))
+            .env("CC", "gcc")
+            .output()
+            .unwrap()
+    };
+    let out = with_gcc(&["run"]);
+    ok(&out);
+    assert_eq!(out.stdout, b"built in\nbuilt in\n");
+    ok(&with_gcc(&["build", "-o", "app"]));
+    std::fs::remove_file(dir.join("src/hello.txt")).unwrap();
+    let out = Command::new(dir.join("app")).output().unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"built in\nbuilt in\n");
 }

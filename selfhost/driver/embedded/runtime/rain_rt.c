@@ -14483,7 +14483,8 @@ void rain_os_read_bytes(RainArray *out, const RainStr *path) {
 // Files `embed` put into the program (SPEC §11), sorted by id. Codegen
 // defines the real table in programs that embed files; these weak ones
 // stand in otherwise. Release builds point `data` at the contents; dev
-// builds set `disk` instead, and the file is read as it is now.
+// builds set `disk` instead, and the file is read as it is now. They aren't
+// `const`: gcc would use the stand-ins' values here, whatever is linked.
 typedef struct RainEmbed {
   const char *id;
   int64_t id_len;
@@ -14491,8 +14492,8 @@ typedef struct RainEmbed {
   int64_t len;
   const char *disk;
 } RainEmbed;
-__attribute__((weak)) const RainEmbed rain_embed_table[1] = {{0, 0, 0, 0, 0}};
-__attribute__((weak)) const int64_t rain_embed_count = 0;
+__attribute__((weak)) RainEmbed rain_embed_table[1] = {{0, 0, 0, 0, 0}};
+__attribute__((weak)) int64_t rain_embed_count = 0;
 
 void rain_os_embed_read(RainArray *out, const RainStr *id) {
   int64_t lo = 0, hi = rain_embed_count;
